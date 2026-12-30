@@ -1,0 +1,949 @@
+/// Wave 8 Dynamic Agni Source Struct Layout & Ownership Analyzer.
+/// Parses real `.agni` source text to compute target-aware `TypeLayout` + visual bars
+/// with exact 1-based source line mapping, and extracts enclosing-function ownership/borrow events.
+/// UTF-8 safe: slices validated `StringView` spans directly (never calls `push_byte` on >= 0x80).
+module source_analyzer;
+
+import ide_debug_controller;
+import layout;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+pub const MAX_SOURCE_OWNERSHIP_EVENTS: usize = 64;
+
+/// Analyzed struct layout paired with proportional visual bars and 1:1 source line mapping.
+pub struct AnalyzedSourceStruct {
+    pub layout: layout::TypeLayout;
+    pub bars: ArrayList<ide_debug_controller::LayoutBarSegment>;
+    pub decl_line: u32;
+    pub field_lines: ArrayList<u32>;
+    pub doc_signature: String;
+    pub doc_comment: String;
+}
+
+/// Dynamic ownership or borrow event extracted from real `.agni` source text.
+pub struct SourceOwnershipEvent {
+    pub event_kind: String;
+    pub place: String;
+    pub range_label: String;
+    pub branch_label: String;
+    pub line: u32;
+    pub is_error: bool;
+}
+
+struct ParsedFieldRaw {
+    name: String;
+    type_name: String;
+    line: u32;
+}
+
+struct ParsedStructRaw {
+    name: String;
+    decl_line: u32;
+    end_line: u32;
+    doc_signature: String;
+    doc_comment: String;
+    fields: ArrayList<ParsedFieldRaw>;
+}
+
+struct KnownStructSize {
+    name: String;
+    size: usize;
+    align: usize;
+}
+
+fn is_ascii_ident_start(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+}
+
+fn is_ascii_ident_char(b: u8): bool {
+    return is_ascii_ident_start(b) || (b >= b'0' && b <= b'9');
+}
+
+fn align_up_val(value: usize, align: usize): usize {
+    if (align <= 1) {
+        return value;
+    }
+    let rem = value % align;
+    if (rem == 0) {
+        return value;
+    }
+    return value + (align - rem);
+}
+
+fn strip_line_comment(line: StringView): StringView {
+    var in_str = false;
+    var escaped = false;
+    let bs = line.bytes();
+    var i: usize = 0;
+    while (i < bs.len()) {
+        let b = bs[i];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == b'"') {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if (b == b'/' && i + 1 < bs.len() && bs[i + 1] == b'/') {
+            return line.slice(0, i);
+        }
+        i += 1;
+    }
+    return line;
+}
+
+fn strip_type_wrappers(raw: StringView): StringView {
+    let trimmed = raw.trim();
+    var start: usize = 0;
+    var end: usize = trimmed.byte_len();
+    if (trimmed.starts_with("const ")) {
+        start = 6;
+    } else if (trimmed.starts_with("mut ")) {
+        start = 4;
+    }
+    while (start < end && (trimmed.byte(start) == b' ' || trimmed.byte(start) == b'\t')) {
+        start += 1;
+    }
+    while (end > start && (trimmed.byte(end - 1) == b' ' || trimmed.byte(end - 1) == b'\t')) {
+        end -= 1;
+    }
+    while (end - start >= 2 && trimmed.byte(start) == b'(' && trimmed.byte(end - 1) == b')') {
+        var depth: i32 = 0;
+        var wraps_all = true;
+        for (i in start..end) {
+            let ch = trimmed.byte(i);
+            if (ch == b'(') {
+                depth += 1;
+            } else if (ch == b')') {
+                depth -= 1;
+                if (depth == 0 && i + 1 < end) {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if (wraps_all) {
+            start += 1;
+            end -= 1;
+            while (start < end && (trimmed.byte(start) == b' ' || trimmed.byte(start) == b'\t')) {
+                start += 1;
+            }
+            while (end > start && (trimmed.byte(end - 1) == b' ' || trimmed.byte(end - 1) == b'\t')) {
+                end -= 1;
+            }
+        } else {
+            break;
+        }
+    }
+    return trimmed.slice(start, end);
+}
+
+fn base_type_ident(raw: StringView): StringView {
+    var t = raw.trim();
+    if let col = t.rfind("::") {
+        t = t.slice(col + 2, t.byte_len()).trim();
+    }
+    if let gen = t.find("<") {
+        t = t.slice(0, gen).trim();
+    }
+    return t;
+}
+
+fn lookup_known_struct(known: Slice<KnownStructSize>, type_name: StringView): (usize, usize)? {
+    let base = base_type_ident(type_name);
+    for (i in 0..known.len()) {
+        if (known[i].name.view() == type_name || known[i].name.view() == base) {
+            return (known[i].size, known[i].align);
+        }
+    }
+    return null;
+}
+
+/// Resolves `(size, align, is_estimated)` for an Agni field type on `target`.
+/// Matches real Agni 0.18.0 x64 ABI (including `String`/`ArrayList` = 40/8).
+fn resolve_field_abi(
+    raw_type: StringView,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownStructSize>,
+    depth: u32
+): (usize, usize, bool) {
+    let ptr_sz = target.pointer_bytes;
+    let ptr_al = target.pointer_bytes;
+    if (depth > 8) {
+        return (ptr_sz, ptr_al, true);
+    }
+    let t = strip_type_wrappers(raw_type);
+    if (t.is_empty()) {
+        return (ptr_sz, ptr_al, true);
+    }
+
+    // Optional `T?` (niche-optimized pointer/ref stays pointer-sized).
+    if (t.ends_with("?")) {
+        let inner = strip_type_wrappers(t.slice(0, t.byte_len() - 1));
+        if (inner.starts_with("&") || inner.starts_with("*") || inner.ends_with("*")) {
+            return (ptr_sz, ptr_al, false);
+        }
+        let iv = resolve_field_abi(inner, target, known, depth + 1);
+        let sz = align_up_val(iv.0 + 1, iv.1);
+        return (sz, iv.1, iv.2);
+    }
+
+    // Pointers & references.
+    if (t.starts_with("&") || t.starts_with("*") || t.ends_with("*")) {
+        return (ptr_sz, ptr_al, false);
+    }
+
+    // Fixed array syntax `T[N]` or `[T; N]`.
+    if (t.ends_with("]") && !t.starts_with("[")) {
+        if let br = t.rfind("[") {
+            let elem_s = t.slice(0, br).trim();
+            let count_s = t.slice(br + 1, t.byte_len() - 1).trim();
+            var cnt: usize = 0;
+            var cnt_ok = false;
+            match count_s.parse<usize>() { ok(v) => { cnt = v; cnt_ok = true; }, err(_e) => {} }
+            if (cnt_ok) {
+                let ev = resolve_field_abi(elem_s, target, known, depth + 1);
+                return (ev.0 * cnt, ev.1, ev.2);
+            }
+        }
+    }
+    if (t.starts_with("[") && t.ends_with("]")) {
+        let inside = t.slice(1, t.byte_len() - 1);
+        if let semi = inside.find(";") {
+            let elem_s = inside.slice(0, semi).trim();
+            let count_s = inside.slice(semi + 1, inside.byte_len()).trim();
+            var cnt: usize = 0;
+            var cnt_ok = false;
+            match count_s.parse<usize>() { ok(v) => { cnt = v; cnt_ok = true; }, err(_e) => {} }
+            if (cnt_ok) {
+                let ev = resolve_field_abi(elem_s, target, known, depth + 1);
+                return (ev.0 * cnt, ev.1, ev.2);
+            }
+        }
+    }
+
+    // Primitives & built-ins.
+    if (t == "void" || t == "()") {
+        return (0, 1, false);
+    }
+    if (t == "bool" || t == "u8" || t == "i8") {
+        return (1, 1, false);
+    }
+    if (t == "u16" || t == "i16") {
+        return (2, 2, false);
+    }
+    if (t == "u32" || t == "i32" || t == "f32" || t == "char") {
+        return (4, 4, false);
+    }
+    if (t == "u64" || t == "i64" || t == "f64" || t == "usize" || t == "isize" || t == "c_size" || t == "NodeId" || t == "FontId") {
+        var al = ptr_al;
+        if (t == "u64" || t == "i64" || t == "f64") {
+            al = target.max_scalar_align;
+        }
+        return (8, al, false);
+    }
+    if (t == "u128" || t == "i128") {
+        return (16, 16, false);
+    }
+
+    // Standard views & fat pointers.
+    let base = base_type_ident(t);
+    if (base == "StringView" || base == "Slice" || base == "SliceMut" || base == "PathView") {
+        return (ptr_sz * 2, ptr_al, false);
+    }
+    // Real Agni 0.18.0 owned String / ArrayList / PathBuf = 40B, align 8 (embeds AllocRef).
+    if (base == "String" || base == "ArrayList" || base == "PathBuf") {
+        return (40, ptr_al, false);
+    }
+
+    // Struct declared in the same source file.
+    if let ks = lookup_known_struct(known, t) {
+        return (ks.0, ks.1, false);
+    }
+
+    // Unknown nominal type -> conservative pointer-sized estimate (flagged unstable, never panics).
+    return (ptr_sz, ptr_al, true);
+}
+
+/// Checks if a trimmed line begins a struct declaration and returns `(struct_name, rest_after_name)`
+/// when matched. Handles `pub`, `pub(pkg)`, `ref`, `c`, `linear` modifiers.
+fn parse_struct_header(line: StringView): (StringView, StringView)? {
+    var rest = line.trim();
+    if (rest.starts_with("pub(pkg) ")) {
+        rest = rest.slice(9, rest.byte_len()).trim();
+    } else if (rest.starts_with("pub ")) {
+        rest = rest.slice(4, rest.byte_len()).trim();
+    }
+    if (rest.starts_with("ref ")) {
+        rest = rest.slice(4, rest.byte_len()).trim();
+    }
+    if (rest.starts_with("linear ")) {
+        rest = rest.slice(7, rest.byte_len()).trim();
+    }
+    if (rest.starts_with("c ")) {
+        rest = rest.slice(2, rest.byte_len()).trim();
+    }
+    if (!rest.starts_with("struct ")) {
+        return null;
+    }
+    rest = rest.slice(7, rest.byte_len()).trim();
+    let bs = rest.bytes();
+    if (bs.len() == 0 || !is_ascii_ident_start(bs[0])) {
+        return null;
+    }
+    var name_end: usize = 1;
+    while (name_end < bs.len() && is_ascii_ident_char(bs[name_end])) {
+        name_end += 1;
+    }
+    let name = rest.slice(0, name_end);
+    let after = rest.slice(name_end, rest.byte_len()).trim();
+    // Skip generic params if needed, but require `{` on header line or handle next token.
+    if (!after.contains("{")) {
+        return null;
+    }
+    return (name, after);
+}
+
+/// Parses one `[pub] field_name: Type [= default]` segment into `(name, type_name)`.
+fn parse_field_entry(raw_entry: StringView, line_no: u32): ParsedFieldRaw? {
+    var s = raw_entry.trim();
+    if (s.is_empty()) {
+        return null;
+    }
+    if (s.starts_with("pub(pkg) ")) {
+        s = s.slice(9, s.byte_len()).trim();
+    } else if (s.starts_with("pub ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    if (s.starts_with("var ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    // Find field name followed by `:`.
+    let bs = s.bytes();
+    if (bs.len() == 0 || !is_ascii_ident_start(bs[0])) {
+        return null;
+    }
+    var n_end: usize = 1;
+    while (n_end < bs.len() && is_ascii_ident_char(bs[n_end])) {
+        n_end += 1;
+    }
+    let fname = s.slice(0, n_end);
+    let after_name = s.slice(n_end, s.byte_len()).trim();
+    if (!after_name.starts_with(":")) {
+        return null;
+    }
+    // Guard against `::` module qualifier.
+    if (after_name.starts_with("::")) {
+        return null;
+    }
+    var type_part = after_name.slice(1, after_name.byte_len()).trim();
+    // Strip optional `= default_expr`.
+    var depth_angle: i32 = 0;
+    var depth_paren: i32 = 0;
+    var depth_brack: i32 = 0;
+    let tb = type_part.bytes();
+    for (i in 0..tb.len()) {
+        let ch = tb[i];
+        if (ch == b'<') { depth_angle += 1; }
+        else if (ch == b'>' && depth_angle > 0) { depth_angle -= 1; }
+        else if (ch == b'(') { depth_paren += 1; }
+        else if (ch == b')' && depth_paren > 0) { depth_paren -= 1; }
+        else if (ch == b'[') { depth_brack += 1; }
+        else if (ch == b']' && depth_brack > 0) { depth_brack -= 1; }
+        else if (ch == b'=' && depth_angle == 0 && depth_paren == 0 && depth_brack == 0) {
+            type_part = type_part.slice(0, i).trim();
+            break;
+        }
+    }
+    if (type_part.is_empty()) {
+        return null;
+    }
+    return ParsedFieldRaw {
+        name: String::from(fname),
+        type_name: String::from(type_part),
+        line: line_no,
+    };
+}
+
+/// Splits struct body text on top-level `,` or `;` (respecting `<...>`, `(...)`, `[...]`).
+fn append_fields_from_segment(seg: StringView, line_no: u32, fields: &mut ArrayList<ParsedFieldRaw>) {
+    let s = seg.trim();
+    if (s.is_empty()) {
+        return;
+    }
+    let bs = s.bytes();
+    var start: usize = 0;
+    var d_angle: i32 = 0;
+    var d_paren: i32 = 0;
+    var d_brack: i32 = 0;
+    for (i in 0..bs.len()) {
+        let ch = bs[i];
+        if (ch == b'<') { d_angle += 1; }
+        else if (ch == b'>' && d_angle > 0) { d_angle -= 1; }
+        else if (ch == b'(') { d_paren += 1; }
+        else if (ch == b')' && d_paren > 0) { d_paren -= 1; }
+        else if (ch == b'[') { d_brack += 1; }
+        else if (ch == b']' && d_brack > 0) { d_brack -= 1; }
+        else if ((ch == b',' || ch == b';') && d_angle == 0 && d_paren == 0 && d_brack == 0) {
+            if let f = parse_field_entry(s.slice(start, i), line_no) {
+                fields.push(move f);
+            }
+            start = i + 1;
+        }
+    }
+    if (start < bs.len()) {
+        if let f = parse_field_entry(s.slice(start, bs.len()), line_no) {
+            fields.push(move f);
+        }
+    }
+}
+
+fn parse_all_structs(source: StringView): ArrayList<ParsedStructRaw> {
+    var structs = ArrayList<ParsedStructRaw>::new();
+    var pending_doc = String::new();
+    var in_struct = false;
+    var brace_depth: i32 = 0;
+    var cur_name = String::new();
+    var cur_decl_line: u32 = 0;
+    var cur_sig = String::new();
+    var cur_doc = String::new();
+    var cur_fields = ArrayList<ParsedFieldRaw>::new();
+
+    var pos: usize = 0;
+    let total = source.byte_len();
+    var line_no: u32 = 1;
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && source.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = source.slice(pos, line_end);
+        let trimmed = raw_line.trim();
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+
+        if (!in_struct) {
+            if (trimmed.starts_with("///")) {
+                var doc_line = trimmed.slice(3, trimmed.byte_len());
+                if (doc_line.starts_with(" ")) {
+                    doc_line = doc_line.slice(1, doc_line.byte_len());
+                }
+                if (!pending_doc.is_empty()) {
+                    pending_doc.push_str("\n");
+                }
+                pending_doc.push_str(doc_line.trim_end());
+                line_no += 1;
+                continue;
+            }
+            let code = strip_line_comment(trimmed).trim();
+            if (code.is_empty()) {
+                line_no += 1;
+                continue;
+            }
+            if let hdr = parse_struct_header(code) {
+                cur_name = String::from(hdr.0);
+                cur_decl_line = line_no;
+                cur_sig = String::from(code);
+                cur_doc = move pending_doc;
+                pending_doc = String::new();
+                cur_fields = ArrayList<ParsedFieldRaw>::new();
+                in_struct = true;
+                brace_depth = 0;
+
+                if let open_b = code.find("{") {
+                    let after_open = code.slice(open_b + 1, code.byte_len());
+                    if let close_b = after_open.find("}") {
+                        append_fields_from_segment(after_open.slice(0, close_b), line_no, &mut cur_fields);
+                        structs.push(ParsedStructRaw {
+                            name: move cur_name,
+                            decl_line: cur_decl_line,
+                            end_line: line_no,
+                            doc_signature: move cur_sig,
+                            doc_comment: move cur_doc,
+                            fields: move cur_fields,
+                        });
+                        cur_name = String::new();
+                        cur_sig = String::new();
+                        cur_doc = String::new();
+                        cur_fields = ArrayList<ParsedFieldRaw>::new();
+                        in_struct = false;
+                    } else {
+                        brace_depth = 1;
+                        append_fields_from_segment(after_open, line_no, &mut cur_fields);
+                    }
+                }
+            } else {
+                pending_doc.clear();
+            }
+        } else {
+            let code = strip_line_comment(trimmed).trim();
+            if (!code.is_empty()) {
+                if (brace_depth == 1) {
+                    if let close_b = code.find("}") {
+                        append_fields_from_segment(code.slice(0, close_b), line_no, &mut cur_fields);
+                        brace_depth = 0;
+                        structs.push(ParsedStructRaw {
+                            name: move cur_name,
+                            decl_line: cur_decl_line,
+                            end_line: line_no,
+                            doc_signature: move cur_sig,
+                            doc_comment: move cur_doc,
+                            fields: move cur_fields,
+                        });
+                        cur_name = String::new();
+                        cur_sig = String::new();
+                        cur_doc = String::new();
+                        cur_fields = ArrayList<ParsedFieldRaw>::new();
+                        in_struct = false;
+                    } else {
+                        append_fields_from_segment(code, line_no, &mut cur_fields);
+                    }
+                } else {
+                    let cb = code.bytes();
+                    for (ci in 0..cb.len()) {
+                        if (cb[ci] == b'{') { brace_depth += 1; }
+                        else if (cb[ci] == b'}') { brace_depth -= 1; }
+                    }
+                    if (brace_depth <= 0) {
+                        structs.push(ParsedStructRaw {
+                            name: move cur_name,
+                            decl_line: cur_decl_line,
+                            end_line: line_no,
+                            doc_signature: move cur_sig,
+                            doc_comment: move cur_doc,
+                            fields: move cur_fields,
+                        });
+                        cur_name = String::new();
+                        cur_sig = String::new();
+                        cur_doc = String::new();
+                        cur_fields = ArrayList<ParsedFieldRaw>::new();
+                        in_struct = false;
+                    }
+                }
+            }
+        }
+        line_no += 1;
+    }
+    return structs;
+}
+
+/// Computes layout for one parsed struct using `known` previously-computed struct sizes.
+fn build_type_layout_for_parsed(
+    st: &ParsedStructRaw,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownStructSize>
+): layout::TypeLayout {
+    var specs = ArrayList<layout::FieldSpec>::new();
+    var any_estimated = false;
+    var est_note = String::new();
+    for (i in 0..st.fields.len()) {
+        let f = &st.fields[i];
+        let abi = resolve_field_abi(f.type_name.view(), target, known, 0);
+        if (abi.2) {
+            any_estimated = true;
+            if (est_note.is_empty()) {
+                est_note = String::from("conservative size estimate for ");
+                est_note.push_str(f.type_name.view());
+            }
+        }
+        specs.push(layout::FieldSpec::concrete(f.name.view(), f.type_name.view(), abi.0, abi.1));
+    }
+    var lay = layout::compute_struct_layout(st.name.view(), target, specs.as_slice(), "natural_c_abi", any_estimated);
+    if (any_estimated) {
+        lay.unknown_reason = move est_note;
+    }
+    return lay;
+}
+
+/// Dynamically parses real `.agni` source text, selects the struct enclosing `cursor_line_1based`
+/// (or nearest/first struct if cursor is outside all structs), computes its target-aware layout
+/// via `layout::compute_struct_layout`, and aligns `field_lines` 1:1 with `bars`.
+pub fn analyze_struct_at_line(
+    source: StringView,
+    cursor_line_1based: u32,
+    target: &layout::LayoutTarget
+): AnalyzedSourceStruct? {
+    let structs = parse_all_structs(source);
+    if (structs.len() == 0) {
+        return null;
+    }
+
+    // Build size table incrementally so nested previously-declared structs resolve accurately.
+    var known = ArrayList<KnownStructSize>::new();
+    for (i in 0..structs.len()) {
+        let lay_i = build_type_layout_for_parsed(&structs[i], target, known.as_slice());
+        known.push(KnownStructSize {
+            name: structs[i].name.clone(),
+            size: lay_i.size,
+            align: lay_i.align,
+        });
+    }
+
+    // Pick struct enclosing cursor_line_1based; fallback to nearest / first struct.
+    var chosen: usize = 0;
+    var found_enclosing = false;
+    for (i in 0..structs.len()) {
+        if (cursor_line_1based >= structs[i].decl_line && cursor_line_1based <= structs[i].end_line) {
+            chosen = i;
+            found_enclosing = true;
+            break;
+        }
+    }
+    if (!found_enclosing && cursor_line_1based > 0) {
+        var best_dist: u32 = 0xFFFFFFFF;
+        for (i in 0..structs.len()) {
+            var d: u32 = 0;
+            if (cursor_line_1based < structs[i].decl_line) {
+                d = structs[i].decl_line - cursor_line_1based;
+            } else {
+                d = cursor_line_1based - structs[i].end_line;
+            }
+            if (d < best_dist) {
+                best_dist = d;
+                chosen = i;
+            }
+        }
+    }
+
+    let st = &structs[chosen];
+    // Recompute using only sizes declared before `chosen` (fallback to full table if self-free).
+    let lay = build_type_layout_for_parsed(st, target, known.as_slice());
+    let bars = ide_debug_controller::build_layout_visual_bars(&lay);
+
+    // Align `field_lines` 1:1 with `bars` (`decl_line` for padding/tail-padding/symbolic/empty).
+    var field_lines = ArrayList<u32>::new();
+    for (bi in 0..bars.len()) {
+        if (bars[bi].kind.view() == "field") {
+            var fline = st.decl_line;
+            for (fi in 0..st.fields.len()) {
+                if (st.fields[fi].name.view() == bars[bi].label.view()) {
+                    fline = st.fields[fi].line;
+                    break;
+                }
+            }
+            field_lines.push(fline);
+        } else {
+            field_lines.push(st.decl_line);
+        }
+    }
+
+    return AnalyzedSourceStruct {
+        layout: move lay,
+        bars: move bars,
+        decl_line: st.decl_line,
+        field_lines: move field_lines,
+        doc_signature: st.doc_signature.clone(),
+        doc_comment: st.doc_comment.clone(),
+    };
+}
+
+fn format_range_label(line: u32, col: u32): String {
+    var out = String::from("L");
+    out.fmt_unsigned(line as u64, 0, b'D', 0);
+    out.push_str(":");
+    out.fmt_unsigned(col as u64, 0, b'D', 0);
+    return out;
+}
+
+fn parse_fn_name_on_line(code: StringView): StringView? {
+    var s = code.trim();
+    if (s.starts_with("pub(pkg) ")) { s = s.slice(9, s.byte_len()).trim(); }
+    else if (s.starts_with("pub ")) { s = s.slice(4, s.byte_len()).trim(); }
+    if (s.starts_with("mut ")) { s = s.slice(4, s.byte_len()).trim(); }
+    if (s.starts_with("move ")) { s = s.slice(5, s.byte_len()).trim(); }
+    if (s.starts_with("const ")) { s = s.slice(6, s.byte_len()).trim(); }
+    if (s.starts_with("unsafe ")) { s = s.slice(7, s.byte_len()).trim(); }
+    if (s.starts_with("async ")) { s = s.slice(6, s.byte_len()).trim(); }
+    if (!s.starts_with("fn ")) {
+        return null;
+    }
+    s = s.slice(3, s.byte_len()).trim();
+    var end: usize = 0;
+    let bs = s.bytes();
+    while (end < bs.len()) {
+        let ch = bs[end];
+        if (is_ascii_ident_char(ch) || ch == b'.' || ch == b':') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if (end == 0) {
+        return null;
+    }
+    return s.slice(0, end);
+}
+
+fn extract_place_from(after: StringView): StringView {
+    var s = after.trim();
+    if (s.starts_with("*")) {
+        s = s.slice(1, s.byte_len()).trim();
+    }
+    let bs = s.bytes();
+    var end: usize = 0;
+    while (end < bs.len()) {
+        let ch = bs[end];
+        if (is_ascii_ident_char(ch) || ch == b'.') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if (end == 0) {
+        return "expr";
+    }
+    return s.slice(0, end);
+}
+
+fn find_col_1based(raw_line: StringView, needle: StringView): u32 {
+    if let idx = raw_line.find(needle) {
+        return (idx as u32) + 1;
+    }
+    return 1;
+}
+
+/// Replaces bytes inside `"..."` string literals and `'...'` char literals with ASCII spaces
+/// while keeping exact byte columns intact (UTF-8 safe: copies non-literal slices directly).
+fn mask_literals_keep_cols(line: StringView): String {
+    var out = String::new();
+    let bs = line.bytes();
+    var i: usize = 0;
+    var in_str = false;
+    var in_char = false;
+    var escaped = false;
+    while (i < bs.len()) {
+        let b = bs[i];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_str = false;
+            }
+            if (b < 0x80) {
+                out.push_byte(b' ');
+                i += 1;
+            } else {
+                var end = i + 1;
+                while (end < bs.len() && (bs[end] & 0xC0) == 0x80) {
+                    end += 1;
+                }
+                for (_k in i..end) {
+                    out.push_byte(b' ');
+                }
+                i = end;
+            }
+            continue;
+        }
+        if (in_char) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'\'') {
+                in_char = false;
+            }
+            out.push_byte(b' ');
+            i += 1;
+            continue;
+        }
+        if (b == b'"') {
+            in_str = true;
+            out.push_byte(b' ');
+            i += 1;
+            continue;
+        }
+        if (b == b'\'') {
+            in_char = true;
+            out.push_byte(b' ');
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            out.push_byte(b);
+            i += 1;
+        } else {
+            var end = i + 1;
+            while (end < bs.len() && (bs[end] & 0xC0) == 0x80) {
+                end += 1;
+            }
+            out.push_str(line.slice(i, end));
+            i = end;
+        }
+    }
+    return out;
+}
+
+/// Finds a word-bounded `move ` expression (rejects `remove `, `xmove `, and `move fn`).
+fn find_move_operand_col(masked: StringView): usize? {
+    let bs = masked.bytes();
+    if (bs.len() < 5) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + 5 <= bs.len()) {
+        if (bs[i] == b'm' && bs[i + 1] == b'o' && bs[i + 2] == b'v' &&
+            bs[i + 3] == b'e' && (bs[i + 4] == b' ' || bs[i + 4] == b'\t')) {
+            var left_ok = true;
+            if (i > 0 && is_ascii_ident_char(bs[i - 1])) {
+                left_ok = false;
+            }
+            if (left_ok) {
+                let after = masked.slice(i + 5, bs.len()).trim();
+                if (!after.starts_with("fn ") && !after.starts_with("fn(") && !after.is_empty()) {
+                    return i;
+                }
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Dynamically scans real `.agni` source text tracking the enclosing function name and extracting
+/// `create`, `shared_borrow`, `mut_borrow`, `move`, and `drop` ownership events (capped at 64).
+/// Masks string and char literals before scanning borrows, moves, and braces.
+pub fn analyze_ownership_events_in_source(source: StringView): ArrayList<SourceOwnershipEvent> {
+    var events = ArrayList<SourceOwnershipEvent>::new();
+    var cur_fn = String::from("<module>");
+    var fn_exit_depth: i32 = -1;
+    var brace_depth: i32 = 0;
+
+    var pos: usize = 0;
+    let total = source.byte_len();
+    var line_no: u32 = 1;
+    while (pos < total && events.len() < MAX_SOURCE_OWNERSHIP_EVENTS) {
+        var line_end = pos;
+        while (line_end < total && source.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = source.slice(pos, line_end);
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+
+        let code = strip_line_comment(raw_line).trim();
+        if (!code.is_empty()) {
+            let masked_owned = mask_literals_keep_cols(code);
+            let masked = masked_owned.view();
+            let raw_masked_owned = mask_literals_keep_cols(raw_line);
+            let raw_masked = raw_masked_owned.view();
+
+            if let fn_nm = parse_fn_name_on_line(masked) {
+                cur_fn = String::from(fn_nm);
+                fn_exit_depth = brace_depth;
+            }
+
+            // Binding creation: `let <name>` or `var <name>`.
+            if (events.len() < MAX_SOURCE_OWNERSHIP_EVENTS) {
+                var kw: StringView = "";
+                if (masked.starts_with("let ")) { kw = "let "; }
+                else if (masked.starts_with("var ")) { kw = "var "; }
+                if (!kw.is_empty()) {
+                    let place = extract_place_from(masked.slice(kw.byte_len(), masked.byte_len()));
+                    let col = find_col_1based(raw_masked, kw);
+                    events.push(SourceOwnershipEvent {
+                        event_kind: String::from("create"),
+                        place: String::from(place),
+                        range_label: format_range_label(line_no, col),
+                        branch_label: cur_fn.clone(),
+                        line: line_no,
+                        is_error: false,
+                    });
+                }
+            }
+
+            // Mutable borrow: `&mut <expr>`.
+            if (events.len() < MAX_SOURCE_OWNERSHIP_EVENTS) {
+                if let idx = masked.find("&mut ") {
+                    let place = extract_place_from(masked.slice(idx + 5, masked.byte_len()));
+                    let col = find_col_1based(raw_masked, "&mut ");
+                    events.push(SourceOwnershipEvent {
+                        event_kind: String::from("mut_borrow"),
+                        place: String::from(place),
+                        range_label: format_range_label(line_no, col),
+                        branch_label: cur_fn.clone(),
+                        line: line_no,
+                        is_error: false,
+                    });
+                } else if let idx_s = masked.find("&") {
+                    // Shared borrow: `&<expr>` (skip `&&`, `&raw`, `&=`).
+                    var is_real_borrow = true;
+                    if (idx_s + 1 < masked.byte_len()) {
+                        let nx = masked.byte(idx_s + 1);
+                        if (nx == b'&' || nx == b'=' || nx == b' ' || nx == b'\t') {
+                            is_real_borrow = false;
+                        }
+                    } else {
+                        is_real_borrow = false;
+                    }
+                    if (is_real_borrow && masked.slice(idx_s, masked.byte_len()).starts_with("&raw")) {
+                        is_real_borrow = false;
+                    }
+                    if (is_real_borrow) {
+                        let place = extract_place_from(masked.slice(idx_s + 1, masked.byte_len()));
+                        let col = find_col_1based(raw_masked, "&");
+                        events.push(SourceOwnershipEvent {
+                            event_kind: String::from("shared_borrow"),
+                            place: String::from(place),
+                            range_label: format_range_label(line_no, col),
+                            branch_label: cur_fn.clone(),
+                            line: line_no,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+
+            // Explicit word-bounded move: `move <expr>` (never `remove ` or `move fn`).
+            if (events.len() < MAX_SOURCE_OWNERSHIP_EVENTS) {
+                if let idx_m = find_move_operand_col(masked) {
+                    let place = extract_place_from(masked.slice(idx_m + 5, masked.byte_len()));
+                    let col = find_col_1based(raw_masked, "move ");
+                    events.push(SourceOwnershipEvent {
+                        event_kind: String::from("move"),
+                        place: String::from(place),
+                        range_label: format_range_label(line_no, col),
+                        branch_label: cur_fn.clone(),
+                        line: line_no,
+                        is_error: false,
+                    });
+                }
+            }
+
+            // Track braces on masked line so `b'{'` / `b'}'` / `"}"` never corrupt scope depth.
+            let cb = masked.bytes();
+            for (ci in 0..cb.len()) {
+                if (cb[ci] == b'{') {
+                    brace_depth += 1;
+                } else if (cb[ci] == b'}') {
+                    brace_depth -= 1;
+                    if (fn_exit_depth >= 0 && brace_depth == fn_exit_depth) {
+                        cur_fn = String::from("<module>");
+                        fn_exit_depth = -1;
+                    }
+                }
+            }
+        }
+        line_no += 1;
+    }
+    return events;
+}

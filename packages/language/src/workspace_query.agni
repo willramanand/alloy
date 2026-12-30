@@ -1,0 +1,770 @@
+module workspace_query;
+
+import context;
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+/// Dynamic symbol documentation & declaration signature extracted from real `.agni` source.
+pub struct SymbolDocInfo {
+    pub symbol_name: String;
+    pub kind_label: String;
+    pub signature: String;
+    pub doc_body: String;
+    pub decl_line: u32;
+}
+
+/// Real file content entry passed into `search_workspace_text`.
+pub struct WorkspaceFileText {
+    pub rel_path: String;
+    pub text: String;
+}
+
+/// One workspace text search match with 1-based line/column and trimmed preview.
+pub struct WorkspaceSearchHit {
+    pub rel_path: String;
+    pub line: u32;
+    pub col: u32;
+    pub preview: String;
+}
+
+/// Instant local completion item extracted directly from an open `.agni` document.
+pub struct LocalCompletionItem {
+    pub label: String;
+    pub detail: String;
+    pub kind_badge: String;
+}
+
+// ------------------------------------------------------------------ UTF-8 safe byte helpers
+
+fn is_ascii_alpha(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+}
+
+fn is_ascii_digit(b: u8): bool {
+    return b >= b'0' && b <= b'9';
+}
+
+fn is_ident_start(b: u8): bool {
+    return is_ascii_alpha(b) || b == b'_';
+}
+
+fn is_ident_cont(b: u8): bool {
+    return is_ascii_alpha(b) || is_ascii_digit(b) || b == b'_';
+}
+
+fn is_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+fn ascii_lower(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + 32;
+    }
+    return b;
+}
+
+fn bytes_to_string_lossy(slice: Slice<u8>): String {
+    return String::from_utf8_lossy(slice);
+}
+
+fn bytes_eq_lit(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s != lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn trim_slice(bytes: Slice<u8>, s: usize, e: usize): (usize, usize) {
+    var a = s;
+    var b = e;
+    while (a < b && is_ws(bytes[a])) {
+        a += 1;
+    }
+    while (b > a && is_ws(bytes[b - 1])) {
+        b -= 1;
+    }
+    return (a, b);
+}
+
+fn truncate_utf8_safe(bytes: Slice<u8>, max_bytes: usize): Slice<u8> {
+    if (bytes.len() <= max_bytes) {
+        return bytes;
+    }
+    var end = max_bytes;
+    while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+        end -= 1;
+    }
+    return bytes[0..end];
+}
+
+struct LineRange {
+    start: usize;
+    end: usize; // excludes \r / \n
+}
+
+fn split_line_ranges(bytes: Slice<u8>): ArrayList<LineRange> {
+    var lines = ArrayList<LineRange>::new();
+    let n = bytes.len();
+    var i: usize = 0;
+    var ls: usize = 0;
+    while (i < n) {
+        if (bytes[i] == b'\r') {
+            lines.push(LineRange { start: ls, end: i });
+            if (i + 1 < n && bytes[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            ls = i;
+        } else if (bytes[i] == b'\n') {
+            lines.push(LineRange { start: ls, end: i });
+            i += 1;
+            ls = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push(LineRange { start: ls, end: n });
+    return lines;
+}
+
+fn starts_with_lit(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s < lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn collapse_signature_line(bytes: Slice<u8>, start: usize, end: usize): String {
+    let (ts, te) = trim_slice(bytes, start, end);
+    var out = ArrayList<u8>::with_capacity(te - ts);
+    var prev_ws = false;
+    var i = ts;
+    while (i < te) {
+        let ch = bytes[i];
+        if (is_ws(ch)) {
+            if (!prev_ws && out.len() > 0) {
+                out.push(b' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+        i += 1;
+    }
+    while (out.len() > 0 && (out[out.len() - 1] == b' ' || out[out.len() - 1] == b'{' || out[out.len() - 1] == b';')) {
+        discard out.pop();
+    }
+    while (out.len() > 0 && out[out.len() - 1] == b' ') {
+        discard out.pop();
+    }
+    return bytes_to_string_lossy(out.as_slice());
+}
+
+fn extract_ident_at(bytes: Slice<u8>, line_start: usize, line_end: usize, col_1based: u32): String {
+    if (line_start >= line_end) {
+        return String::new();
+    }
+    let col_idx: usize = if (col_1based > 0) { (col_1based - 1) as usize } else { 0 };
+    var pos = line_start + col_idx;
+    if (pos >= line_end) {
+        pos = line_end - 1;
+    }
+    // If pointing right after an identifier char (e.g. cursor at `foo|(`), step back 1 byte.
+    if (!is_ident_cont(bytes[pos]) && pos > line_start && is_ident_cont(bytes[pos - 1])) {
+        pos -= 1;
+    }
+    if (!is_ident_cont(bytes[pos])) {
+        return String::new();
+    }
+    var s = pos;
+    while (s > line_start && is_ident_cont(bytes[s - 1])) {
+        s -= 1;
+    }
+    if (!is_ident_start(bytes[s])) {
+        return String::new();
+    }
+    var e = pos + 1;
+    while (e < line_end && is_ident_cont(bytes[e])) {
+        e += 1;
+    }
+    return bytes_to_string_lossy(bytes[s..e]);
+}
+
+// ------------------------------------------------------------------ declaration scanner
+
+struct ParsedDecl {
+    name: String;
+    kind_label: String;
+    signature: String;
+    doc_body: String;
+    decl_line: u32;
+    end_line: u32;
+}
+
+fn is_decl_modifier(bytes: Slice<u8>, s: usize, e: usize): bool {
+    return bytes_eq_lit(bytes, s, e, "pub") ||
+        bytes_eq_lit(bytes, s, e, "mut") ||
+        bytes_eq_lit(bytes, s, e, "move") ||
+        bytes_eq_lit(bytes, s, e, "async") ||
+        bytes_eq_lit(bytes, s, e, "gen") ||
+        bytes_eq_lit(bytes, s, e, "inline") ||
+        bytes_eq_lit(bytes, s, e, "noinline") ||
+        bytes_eq_lit(bytes, s, e, "unsafe") ||
+        bytes_eq_lit(bytes, s, e, "extern") ||
+        bytes_eq_lit(bytes, s, e, "export") ||
+        bytes_eq_lit(bytes, s, e, "linear") ||
+        bytes_eq_lit(bytes, s, e, "ref") ||
+        bytes_eq_lit(bytes, s, e, "reflect") ||
+        bytes_eq_lit(bytes, s, e, "thread_local") ||
+        bytes_eq_lit(bytes, s, e, "drop") ||
+        bytes_eq_lit(bytes, s, e, "c") ||
+        bytes_eq_lit(bytes, s, e, "C");
+}
+
+fn read_word(bytes: Slice<u8>, pos: usize, end: usize): (usize, usize) {
+    var s = pos;
+    while (s < end && (bytes[s] == b' ' || bytes[s] == b'\t')) {
+        s += 1;
+    }
+    if (s >= end || !is_ident_start(bytes[s])) {
+        return (s, s);
+    }
+    var e = s + 1;
+    while (e < end && is_ident_cont(bytes[e])) {
+        e += 1;
+    }
+    return (s, e);
+}
+
+fn skip_vis_group(bytes: Slice<u8>, pos: usize, end: usize): usize {
+    var p = pos;
+    if (p < end && bytes[p] == b'(') {
+        while (p < end && bytes[p] != b')') {
+            p += 1;
+        }
+        if (p < end && bytes[p] == b')') {
+            p += 1;
+        }
+    }
+    return p;
+}
+
+/// Parses `(kind_label, symbol_name)` from a single declaration line, if any.
+fn parse_decl_header(bytes: Slice<u8>, ls: usize, le: usize): (String, String)? {
+    var p = ls;
+    var has_const_mod = false;
+    while (p < le) {
+        let (ws, we) = read_word(bytes, p, le);
+        if (ws == we) {
+            return null;
+        }
+        if (bytes_eq_lit(bytes, ws, we, "pub")) {
+            p = skip_vis_group(bytes, we, le);
+            continue;
+        }
+        if (is_decl_modifier(bytes, ws, we)) {
+            p = we;
+            continue;
+        }
+        if (bytes_eq_lit(bytes, ws, we, "const")) {
+            let (ns, ne) = read_word(bytes, we, le);
+            if (ns < ne && bytes_eq_lit(bytes, ns, ne, "fn")) {
+                has_const_mod = true;
+                p = we;
+                continue;
+            }
+            if (ns < ne) {
+                return (String::from("const"), bytes_to_string_lossy(bytes[ns..ne]));
+            }
+            return null;
+        }
+        var kind: StringView = "";
+        if (bytes_eq_lit(bytes, ws, we, "fn")) { kind = "fn"; }
+        else if (bytes_eq_lit(bytes, ws, we, "struct")) { kind = "struct"; }
+        else if (bytes_eq_lit(bytes, ws, we, "union")) { kind = "struct"; }
+        else if (bytes_eq_lit(bytes, ws, we, "enum")) { kind = "enum"; }
+        else if (bytes_eq_lit(bytes, ws, we, "interface")) { kind = "type"; }
+        else if (bytes_eq_lit(bytes, ws, we, "type")) { kind = "type"; }
+        else if (bytes_eq_lit(bytes, ws, we, "distinct")) { kind = "type"; }
+        else if (bytes_eq_lit(bytes, ws, we, "static")) { kind = "const"; }
+        else if (bytes_eq_lit(bytes, ws, we, "module")) { kind = "module"; }
+        if (kind.is_empty()) {
+            return null;
+        }
+        let (ns, ne) = read_word(bytes, we, le);
+        if (ns == ne) {
+            return null;
+        }
+        var final_s = ns;
+        var final_e = ne;
+        // Handle `fn pkg::Type.method` or `module a::b::c`
+        if (context::str_eq(kind, "fn") || context::str_eq(kind, "module")) {
+            var scan = ne;
+            while (scan < le) {
+                while (scan < le && (bytes[scan] == b' ' || bytes[scan] == b'\t')) { scan += 1; }
+                if (scan + 1 < le && bytes[scan] == b':' && bytes[scan + 1] == b':') {
+                    let (n2s, n2e) = read_word(bytes, scan + 2, le);
+                    if (n2s < n2e) {
+                        final_s = n2s;
+                        final_e = n2e;
+                        scan = n2e;
+                        continue;
+                    }
+                } else if (context::str_eq(kind, "fn") && scan < le && bytes[scan] == b'.') {
+                    let (n2s, n2e) = read_word(bytes, scan + 1, le);
+                    if (n2s < n2e) {
+                        final_s = n2s;
+                        final_e = n2e;
+                        scan = n2e;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        discard has_const_mod;
+        return (String::from(kind), bytes_to_string_lossy(bytes[final_s..final_e]));
+    }
+    return null;
+}
+
+fn collect_preceding_docs(bytes: Slice<u8>, lines: &ArrayList<LineRange>, decl_idx: usize): String {
+    if (decl_idx == 0) {
+        return String::new();
+    }
+    var rev = ArrayList<String>::new();
+    var idx = decl_idx;
+    while (idx > 0) {
+        idx -= 1;
+        let lr = lines[idx];
+        let (ts, te) = trim_slice(bytes, lr.start, lr.end);
+        if (ts == te) {
+            break;
+        }
+        if (starts_with_lit(bytes, ts, te, "///")) {
+            var ds = ts + 3;
+            if (ds < te && bytes[ds] == b' ') {
+                ds += 1;
+            }
+            let (ds2, de2) = trim_slice(bytes, ds, te);
+            rev.push(bytes_to_string_lossy(bytes[ds2..de2]));
+        } else if (bytes[ts] == b'@' && rev.len() == 0) {
+            // Skip attribute/annotation lines directly between `///` doc block and declaration.
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (rev.len() == 0) {
+        return String::new();
+    }
+    var out = ArrayList<u8>::new();
+    var k = rev.len();
+    while (k > 0) {
+        k -= 1;
+        if (out.len() > 0) {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(rev[k].as_bytes());
+    }
+    return bytes_to_string_lossy(out.as_slice());
+}
+
+fn collect_signature_end(bytes: Slice<u8>, lines: &ArrayList<LineRange>, start_idx: usize): usize {
+    let first = lines[start_idx];
+    let max_lines = if (start_idx + 4 < lines.len()) { start_idx + 4 } else { lines.len() };
+    var idx = start_idx;
+    while (idx < max_lines) {
+        let lr = lines[idx];
+        var i = lr.start;
+        while (i < lr.end) {
+            let ch = bytes[i];
+            if (ch == b'{' || ch == b';') {
+                return i;
+            }
+            if (ch == b'=' && i + 1 < lr.end && bytes[i + 1] == b'>') {
+                return i;
+            }
+            if (ch == b'/' && i + 1 < lr.end && bytes[i + 1] == b'/') {
+                break;
+            }
+            i += 1;
+        }
+        idx += 1;
+    }
+    return first.end;
+}
+
+fn compute_decl_end_line(bytes: Slice<u8>, lines: &ArrayList<LineRange>, start_idx: usize): u32 {
+    var depth: i32 = 0;
+    var opened = false;
+    var idx = start_idx;
+    while (idx < lines.len()) {
+        let lr = lines[idx];
+        var i = lr.start;
+        while (i < lr.end) {
+            let ch = bytes[i];
+            if (ch == b'/' && i + 1 < lr.end && bytes[i + 1] == b'/') {
+                break;
+            }
+            if (ch == b'"') {
+                i += 1;
+                while (i < lr.end && bytes[i] != b'"') {
+                    if (bytes[i] == b'\\' && i + 1 < lr.end) { i += 2; } else { i += 1; }
+                }
+                if (i < lr.end) { i += 1; }
+                continue;
+            }
+            if (ch == b'{') {
+                depth += 1;
+                opened = true;
+            } else if (ch == b'}') {
+                depth -= 1;
+                if (opened && depth <= 0) {
+                    return (idx + 1) as u32;
+                }
+            } else if (!opened && ch == b';') {
+                return (idx + 1) as u32;
+            }
+            i += 1;
+        }
+        idx += 1;
+    }
+    return lines.len() as u32;
+}
+
+fn parse_all_decls(bytes: Slice<u8>, lines: &ArrayList<LineRange>): ArrayList<ParsedDecl> {
+    var decls = ArrayList<ParsedDecl>::new();
+    var brace_depth: i32 = 0;
+    var in_block_comment: i32 = 0;
+    for (idx in 0..lines.len()) {
+        let lr = lines[idx];
+        let (ts, te) = trim_slice(bytes, lr.start, lr.end);
+        if (brace_depth == 0 && in_block_comment == 0 && ts < te && !starts_with_lit(bytes, ts, te, "//")) {
+            if let hdr = parse_decl_header(bytes, ts, te) {
+                let (kind_lbl, sym_name) = move hdr;
+                let sig_end = collect_signature_end(bytes, lines, idx);
+                let sig = collapse_signature_line(bytes, ts, sig_end);
+                let doc = collect_preceding_docs(bytes, lines, idx);
+                let end_ln = compute_decl_end_line(bytes, lines, idx);
+                decls.push(ParsedDecl {
+                    name: move sym_name,
+                    kind_label: move kind_lbl,
+                    signature: move sig,
+                    doc_body: move doc,
+                    decl_line: (idx + 1) as u32,
+                    end_line: end_ln,
+                });
+            }
+        }
+        // Track brace depth & nested block comments across lines.
+        var i = lr.start;
+        while (i < lr.end) {
+            let ch = bytes[i];
+            if (in_block_comment > 0) {
+                if (ch == b'/' && i + 1 < lr.end && bytes[i + 1] == b'*') {
+                    in_block_comment += 1;
+                    i += 2;
+                    continue;
+                }
+                if (ch == b'*' && i + 1 < lr.end && bytes[i + 1] == b'/') {
+                    in_block_comment -= 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if (ch == b'/' && i + 1 < lr.end && bytes[i + 1] == b'/') {
+                break;
+            }
+            if (ch == b'/' && i + 1 < lr.end && bytes[i + 1] == b'*') {
+                in_block_comment = 1;
+                i += 2;
+                continue;
+            }
+            if (ch == b'"') {
+                i += 1;
+                while (i < lr.end && bytes[i] != b'"') {
+                    if (bytes[i] == b'\\' && i + 1 < lr.end) { i += 2; } else { i += 1; }
+                }
+                if (i < lr.end) { i += 1; }
+                continue;
+            }
+            if (ch == b'{') { brace_depth += 1; }
+            else if (ch == b'}' && brace_depth > 0) { brace_depth -= 1; }
+            i += 1;
+        }
+    }
+    return decls;
+}
+
+/// Extracts real dynamic documentation (`///`), kind, declaration line, and clean
+/// single-line signature for the symbol under `(line_1based, col_1based)` (or its
+/// enclosing declaration when the cursor sits inside a body).
+pub fn extract_symbol_doc_at_line(
+    source: StringView,
+    line_1based: u32,
+    col_1based: u32
+): SymbolDocInfo {
+    let bytes = source.bytes();
+    let lines = split_line_ranges(bytes);
+    if (lines.len() == 0) {
+        return SymbolDocInfo {
+            symbol_name: String::new(),
+            kind_label: String::from("symbol"),
+            signature: String::new(),
+            doc_body: String::new(),
+            decl_line: line_1based,
+        };
+    }
+    let decls = parse_all_decls(bytes, &lines);
+    let line_idx: usize = if (line_1based > 0) { (line_1based - 1) as usize } else { 0 };
+    let clamped_idx = if (line_idx < lines.len()) { line_idx } else { lines.len() - 1 };
+    let cur_lr = lines[clamped_idx];
+    let ident = extract_ident_at(bytes, cur_lr.start, cur_lr.end, col_1based);
+
+    // 1. Exact identifier under cursor matching a declared symbol in the file.
+    if (!ident.is_empty()) {
+        for (i in 0..decls.len()) {
+            if (context::str_eq(decls[i].name.view(), ident.view())) {
+                return SymbolDocInfo {
+                    symbol_name: decls[i].name.clone(),
+                    kind_label: decls[i].kind_label.clone(),
+                    signature: decls[i].signature.clone(),
+                    doc_body: decls[i].doc_body.clone(),
+                    decl_line: decls[i].decl_line,
+                };
+            }
+        }
+    }
+
+    // 2. Declaration starting on `line_1based`.
+    for (i in 0..decls.len()) {
+        if (decls[i].decl_line == line_1based) {
+            return SymbolDocInfo {
+                symbol_name: decls[i].name.clone(),
+                kind_label: decls[i].kind_label.clone(),
+                signature: decls[i].signature.clone(),
+                doc_body: decls[i].doc_body.clone(),
+                decl_line: decls[i].decl_line,
+            };
+        }
+    }
+
+    // 3. Enclosing declaration containing `line_1based`.
+    var best_idx: usize? = null;
+    for (i in 0..decls.len()) {
+        if (decls[i].decl_line <= line_1based && line_1based <= decls[i].end_line) {
+            best_idx = i;
+        }
+    }
+    if let bi = best_idx {
+        return SymbolDocInfo {
+            symbol_name: decls[bi].name.clone(),
+            kind_label: decls[bi].kind_label.clone(),
+            signature: decls[bi].signature.clone(),
+            doc_body: decls[bi].doc_body.clone(),
+            decl_line: decls[bi].decl_line,
+        };
+    }
+
+    // 4. Fallback for an undeclared identifier under cursor.
+    if (!ident.is_empty()) {
+        return SymbolDocInfo {
+            symbol_name: ident.clone(),
+            kind_label: String::from("symbol"),
+            signature: move ident,
+            doc_body: String::new(),
+            decl_line: line_1based,
+        };
+    }
+
+    return SymbolDocInfo {
+        symbol_name: String::new(),
+        kind_label: String::from("symbol"),
+        signature: String::new(),
+        doc_body: String::new(),
+        decl_line: line_1based,
+    };
+}
+
+// ------------------------------------------------------------------ workspace text search
+
+fn find_ci_ascii(haystack: Slice<u8>, needle: Slice<u8>, from: usize): usize? {
+    if (needle.len() == 0 || from + needle.len() > haystack.len()) {
+        return null;
+    }
+    var i = from;
+    let limit = haystack.len() - needle.len();
+    while (i <= limit) {
+        var matched = true;
+        for (j in 0..needle.len()) {
+            if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Case-insensitive ASCII substring search across real workspace files.
+/// Returns trimmed UTF-8-safe line previews capped at `max_hits`.
+pub fn search_workspace_text(
+    files: Slice<WorkspaceFileText>,
+    query: StringView,
+    max_hits: usize
+): ArrayList<WorkspaceSearchHit> {
+    var hits = ArrayList<WorkspaceSearchHit>::new();
+    let qbytes = query.bytes();
+    if (qbytes.len() == 0 || max_hits == 0) {
+        return hits;
+    }
+    for (fi in 0..files.len()) {
+        if (hits.len() >= max_hits) {
+            break;
+        }
+        let file = &files[fi];
+        let bytes = file.text.as_bytes();
+        let lines = split_line_ranges(bytes);
+        for (li in 0..lines.len()) {
+            if (hits.len() >= max_hits) {
+                break;
+            }
+            let lr = lines[li];
+            let line_slice = bytes[lr.start..lr.end];
+            if let match_off = find_ci_ascii(line_slice, qbytes, 0) {
+                let (ts, te) = trim_slice(bytes, lr.start, lr.end);
+                let trimmed = truncate_utf8_safe(bytes[ts..te], 200);
+                hits.push(WorkspaceSearchHit {
+                    rel_path: file.rel_path.clone(),
+                    line: (li + 1) as u32,
+                    col: (match_off + 1) as u32,
+                    preview: bytes_to_string_lossy(trimmed),
+                });
+            }
+        }
+    }
+    return hits;
+}
+
+// ------------------------------------------------------------------ local identifier completion extractor
+
+fn prefix_match_ci(label: StringView, prefix: StringView): bool {
+    let lb = label.bytes();
+    let pb = prefix.bytes();
+    if (pb.len() == 0) {
+        return true;
+    }
+    if (pb.len() > lb.len()) {
+        return false;
+    }
+    for (i in 0..pb.len()) {
+        if (ascii_lower(lb[i]) != ascii_lower(pb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn contains_label(items: &ArrayList<LocalCompletionItem>, label: StringView): bool {
+    for (i in 0..items.len()) {
+        if (context::str_eq(items[i].label.view(), label)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn decl_kind_badge(kind_label: StringView): StringView {
+    if (context::str_eq(kind_label, "fn")) { return "fn"; }
+    if (context::str_eq(kind_label, "struct")) { return "st"; }
+    if (context::str_eq(kind_label, "enum")) { return "en"; }
+    if (context::str_eq(kind_label, "const")) { return "cn"; }
+    if (context::str_eq(kind_label, "type")) { return "ty"; }
+    return "md";
+}
+
+/// Extracts real declared functions (`fn`), structs (`st`), enums (`en`), constants (`cn`),
+/// types (`ty`), and local `let`/`var` bindings (`vr`) matching `prefix` from an open `.agni` source.
+pub fn extract_local_completions(
+    source: StringView,
+    prefix: StringView,
+    max_items: usize
+): ArrayList<LocalCompletionItem> {
+    var out = ArrayList<LocalCompletionItem>::new();
+    if (max_items == 0) {
+        return out;
+    }
+    let bytes = source.bytes();
+    let lines = split_line_ranges(bytes);
+    let decls = parse_all_decls(bytes, &lines);
+
+    // 1. Top-level declarations (functions, structs, enums, constants, types, modules).
+    for (i in 0..decls.len()) {
+        if (out.len() >= max_items) {
+            return out;
+        }
+        if (context::str_eq(decls[i].kind_label.view(), "module")) {
+            continue;
+        }
+        if (prefix_match_ci(decls[i].name.view(), prefix) && !contains_label(&out, decls[i].name.view())) {
+            out.push(LocalCompletionItem {
+                label: decls[i].name.clone(),
+                detail: decls[i].signature.clone(),
+                kind_badge: String::from(decl_kind_badge(decls[i].kind_label.view())),
+            });
+        }
+    }
+
+    // 2. Local `let` / `var` bindings.
+    for (li in 0..lines.len()) {
+        if (out.len() >= max_items) {
+            return out;
+        }
+        let lr = lines[li];
+        let (ts, te) = trim_slice(bytes, lr.start, lr.end);
+        if (ts == te || starts_with_lit(bytes, ts, te, "//")) {
+            continue;
+        }
+        let (ws, we) = read_word(bytes, ts, te);
+        if (ws == we) {
+            continue;
+        }
+        if (bytes_eq_lit(bytes, ws, we, "let") || bytes_eq_lit(bytes, ws, we, "var")) {
+            let (ns, ne) = read_word(bytes, we, te);
+            if (ns < ne) {
+                let name = bytes_to_string_lossy(bytes[ns..ne]);
+                if (prefix_match_ci(name.view(), prefix) && !contains_label(&out, name.view())) {
+                    let detail = collapse_signature_line(bytes, ts, te);
+                    out.push(LocalCompletionItem {
+                        label: move name,
+                        detail: move detail,
+                        kind_badge: String::from("vr"),
+                    });
+                }
+            }
+        }
+    }
+    return out;
+}

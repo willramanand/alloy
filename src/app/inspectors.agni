@@ -1,0 +1,552 @@
+/// Modular Alloy workspace inspectors: Explorer tree, Breadcrumbs, P0–P3 multilingual highlighting,
+/// dynamic Type Layout & Ownership analysis, Symbol Docs & live Markdown Preview, Workspace Search,
+/// and live Git status / real `git diff` loading.
+module app::inspectors;
+
+import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_debug_inspect;
+import studio_language;
+import studio_platform;
+import studio_workbench;
+import studio_workflows;
+
+/// Clones a `StringView` into an owned `String`.
+pub fn clone_str(s: StringView): String => String::from(s);
+
+/// Converts `IdeHighlightToken` list from `studio_language` 1:1 into workbench `SyntaxTokenSpan`s.
+pub fn apply_highlight_tokens(
+    wb: &mut studio_workbench::StudioWorkbench,
+    tokens: &ArrayList<studio_language::IdeHighlightToken>,
+) {
+    wb.primary_view.syntax_spans.clear();
+    wb.primary_view.syntax_spans.reserve(tokens.len());
+    var i: usize = 0;
+    while (i < tokens.len()) {
+        let t = tokens[i];
+        wb.primary_view.syntax_spans.push(
+            studio_workbench::SyntaxTokenSpan {
+                start_byte: t.start_byte,
+                end_byte: t.end_byte,
+                kind: t.kind_id as u16,
+            }
+        );
+        i += 1;
+    }
+    wb.primary_view.line_cache.clear();
+}
+
+/// Builds clean `"workspace > seg1 > seg2 > Symbol"` breadcrumbs from any relative/absolute path.
+pub fn build_breadcrumbs_for_path(rel_path: StringView, active_symbol: StringView,): String {
+    var out = String::from("workspace");
+    let bs = rel_path.bytes();
+    var seg_start: usize = 0;
+    var i: usize = 0;
+    while (i <= bs.len()) {
+        let is_sep = i == bs.len() || bs[i] == b'\\' || bs[i] == b'/';
+        if (is_sep) {
+            if (i > seg_start) {
+                let seg = rel_path.slice(seg_start, i);
+                if (seg != ".") {
+                    out.push_str(" > ");
+                    out.push_str(seg);
+                }
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if (!active_symbol.bytes().is_empty()) {
+        out.push_str(" > ");
+        out.push_str(active_symbol);
+    }
+    return out;
+}
+
+/// Populates the Left Tool Window Explorer from real filesystem scan (`scan_project_tree`)
+/// with a collapsible root `"workspace"` node.
+pub fn load_project_explorer(
+    wb: &mut studio_workbench::StudioWorkbench,
+    root_dir: StringView,
+    expand_docs_and_src_only: bool,
+) {
+    let entries = studio_platform::scan_project_tree(PathView::new(root_dir), 260);
+    wb.left_tool.explorer.clear();
+    wb.left_tool.explorer.push(
+        studio_workbench::ExplorerEntry {
+            name: String::from("workspace"),
+            rel_path: String::from("."),
+            is_dir: true,
+            expanded: true,
+            depth: 0,
+            lang_badge: String::from("DR"),
+            git_flag: String::new(),
+        }
+    );
+    var i: usize = 0;
+    while (i < entries.len()) {
+        let e = &entries[i];
+        let nm = e.name.view();
+        let exp = if (!e.is_dir) {
+            false
+        } else if (expand_docs_and_src_only) {
+            nm == "docs" || nm == "decisions" || nm == "src"
+        } else {
+            nm == "src" || nm == "docs" || nm == "packages"
+        };
+        wb.left_tool.explorer.push(
+            studio_workbench::ExplorerEntry {
+                name: clone_str(nm),
+                rel_path: clone_str(e.rel_path.view()),
+                is_dir: e.is_dir,
+                expanded: exp,
+                depth: (e.depth + 1) as u32,
+                lang_badge: clone_str(e.lang_badge.view()),
+                git_flag: String::new(),
+            }
+        );
+        i += 1;
+    }
+}
+
+/// Populates Outline entries from `AgniSyntaxEngine` symbols.
+pub fn load_outline_from_symbols(
+    wb: &mut studio_workbench::StudioWorkbench,
+    syms: &ArrayList<studio_language::OutlineSymbol>,
+) {
+    wb.left_tool.outline.clear();
+    var i: usize = 0;
+    while (i < syms.len()) {
+        let s = &syms[i];
+        let badge: StringView = match s.kind {
+            .function_decl => "fn",
+            .struct_decl => "st",
+            .union_decl => "un",
+            .enum_decl => "en",
+            .interface_decl => "if",
+            .const_decl => "cn",
+            .static_decl => "sv",
+            .type_alias => "ty",
+            .distinct_type => "dt",
+            .test_decl => "ts",
+            .module_decl => "md",
+        };
+        wb.left_tool.outline.push(
+            studio_workbench::OutlineEntry {
+                name: clone_str(s.name.view()),
+                kind_badge: String::from(badge),
+                is_pub: s.is_pub,
+                line: (s.name_span.start_utf8.line + 1) as u32,
+            }
+        );
+        i += 1;
+    }
+}
+
+/// Populates Outline entries from `IdeLspSession` `IdeOutlineItem`s.
+pub fn load_outline_from_items(
+    wb: &mut studio_workbench::StudioWorkbench,
+    items: &ArrayList<studio_language::IdeOutlineItem>,
+) {
+    wb.left_tool.outline.clear();
+    var i: usize = 0;
+    while (i < items.len()) {
+        let s = &items[i];
+        wb.left_tool.outline.push(
+            studio_workbench::OutlineEntry {
+                name: clone_str(s.name.view()),
+                kind_badge: clone_str(s.kind_name.view()),
+                is_pub: s.is_pub,
+                line: s.line,
+            }
+        );
+        i += 1;
+    }
+}
+
+/// Dynamically synchronizes language mode, P0–P3 syntax highlighting, Outline, Type Layout,
+/// Ownership events, Symbol Docs, and live Markdown Preview for the active file & cursor.
+pub fn sync_dynamic_inspectors_for_active_doc(
+    wb: &mut studio_workbench::StudioWorkbench,
+    rel_or_abs_path: StringView,
+    source_text: StringView,
+    caret_line_1based: u32,
+    caret_col_1based: u32,
+    layout_field_lines_out: &mut ArrayList<u32>,
+) {
+    let lang_id = studio_language::detect_alloy_language(rel_or_abs_path);
+    let spec = studio_language::alloy_language_spec(lang_id);
+    wb.shell.lang_mode = clone_str(spec.display_name.view());
+
+    let htoks = studio_language::highlight_any_file(rel_or_abs_path, source_text);
+    apply_highlight_tokens(wb, &htoks);
+
+    var active_symbol = String::new();
+    layout_field_lines_out.clear();
+
+    if (lang_id == studio_language::AlloyLangId::agni) {
+        let tree = studio_language::AgniSyntaxEngine::full_parse(source_text);
+        load_outline_from_symbols(wb, &tree.symbols);
+
+        let tgt = studio_debug_inspect::target_windows_x64();
+        if let analyzed = studio_debug_inspect::analyze_struct_at_line(
+            source_text,
+            caret_line_1based,
+            &tgt
+        ) {
+            active_symbol = clone_str(analyzed.layout.type_name.view());
+            wb.right_tool.type_name = clone_str(analyzed.layout.type_name.view());
+            wb.right_tool.type_size_bytes = analyzed.layout.size as u32;
+            wb.right_tool.type_align_bytes = analyzed.layout.align as u32;
+            wb.right_tool.layout_fields.clear();
+            var i: usize = 0;
+            while (i < analyzed.bars.len()) {
+                let b = &analyzed.bars[i];
+                let is_pad = b.is_padding || b.kind.view() == "padding" ||
+                    b.kind.view() == "tail_padding";
+                let label = if (is_pad) {
+                    String::from("padding")
+                } else {
+                    clone_str(b.label.view())
+                };
+                wb.right_tool.layout_fields.push(
+                    studio_workbench::LayoutFieldRow {
+                        name: move label,
+                        offset_bytes: b.offset as u32,
+                        size_bytes: b.size as u32,
+                        is_padding: is_pad,
+                    }
+                );
+                let fline = if (i < analyzed.field_lines.len()) {
+                    analyzed.field_lines[i]
+                } else {
+                    analyzed.decl_line
+                };
+                layout_field_lines_out.push(fline);
+                i += 1;
+            }
+            var matched_idx: usize? = null;
+            var fi: usize = 0;
+            while (fi < layout_field_lines_out.len()) {
+                if (
+                    layout_field_lines_out[fi] == caret_line_1based &&
+                        !wb.right_tool.layout_fields[fi].is_padding
+                ) {
+                    matched_idx = fi;
+                    break;
+                }
+                fi += 1;
+            }
+            if let mi = matched_idx {
+                wb.right_tool.selected_layout_field_idx = mi;
+            } else if (wb.right_tool.selected_layout_field_idx >= wb.right_tool.layout_fields.len()) {
+                wb.right_tool.selected_layout_field_idx = 0;
+            }
+        } else {
+            wb.right_tool.type_name = String::from("(no struct in file)");
+            wb.right_tool.type_size_bytes = 0;
+            wb.right_tool.type_align_bytes = 0;
+            wb.right_tool.layout_fields.clear();
+        }
+
+        let own_evs = studio_debug_inspect::analyze_ownership_events_in_source(source_text);
+        wb.right_tool.ownership_events.clear();
+        var oi: usize = 0;
+        while (oi < own_evs.len()) {
+            let ev = &own_evs[oi];
+            wb.right_tool.ownership_events.push(
+                studio_workbench::OwnershipEventRow {
+                    event_kind: clone_str(ev.event_kind.view()),
+                    place: clone_str(ev.place.view()),
+                    range_label: clone_str(ev.range_label.view()),
+                    branch_label: clone_str(ev.branch_label.view()),
+                    is_error: ev.is_error,
+                }
+            );
+            oi += 1;
+        }
+
+        wb.right_tool.md_preview_rows.clear();
+        let sdoc = studio_language::extract_symbol_doc_at_line(
+            source_text,
+            caret_line_1based,
+            caret_col_1based
+        );
+        wb.right_tool.doc_signature = clone_str(sdoc.signature.view());
+        wb.right_tool.doc_body = if (sdoc.doc_body.view().bytes().is_empty()) {
+            String::from("No leading /// doc comment on this declaration.")
+        } else {
+            clone_str(sdoc.doc_body.view())
+        };
+        if (
+            active_symbol.view().bytes().is_empty() && !sdoc.symbol_name.view().bytes().is_empty()
+        ) {
+            active_symbol = clone_str(sdoc.symbol_name.view());
+        }
+    } else if (lang_id == studio_language::AlloyLangId::markdown) {
+        wb.right_tool.type_name = String::new();
+        wb.right_tool.type_size_bytes = 0;
+        wb.right_tool.type_align_bytes = 0;
+        wb.right_tool.layout_fields.clear();
+        wb.right_tool.ownership_events.clear();
+        let blocks = studio_language::parse_markdown_preview(source_text);
+        wb.right_tool.md_preview_rows.clear();
+        wb.left_tool.outline.clear();
+        var bi: usize = 0;
+        while (bi < blocks.len()) {
+            let b = &blocks[bi];
+            let kid = studio_language::md_block_kind_id(b.kind);
+            wb.right_tool.md_preview_rows.push(
+                studio_workbench::MarkdownPreviewRow {
+                    kind: kid,
+                    text: clone_str(b.text.view()),
+                    meta: clone_str(b.meta.view()),
+                }
+            );
+            if (kid <= 2) {
+                let hbadge: StringView = if (kid == 0) {
+                    "H1"
+                } else if (kid == 1) {
+                    "H2"
+                } else {
+                    "H3"
+                };
+                wb.left_tool.outline.push(
+                    studio_workbench::OutlineEntry {
+                        name: clone_str(b.text.view()),
+                        kind_badge: String::from(hbadge),
+                        is_pub: kid == 0,
+                        line: b.line,
+                    }
+                );
+            }
+            bi += 1;
+        }
+        wb.shell.right_dock_tab = studio_workbench::RightDockTab::docs;
+        wb.right_tool.mode = studio_workbench::RightToolViewMode::docs;
+    } else {
+        wb.right_tool.type_name = String::new();
+        wb.right_tool.type_size_bytes = 0;
+        wb.right_tool.type_align_bytes = 0;
+        wb.right_tool.layout_fields.clear();
+        wb.right_tool.ownership_events.clear();
+        wb.left_tool.outline.clear();
+        wb.right_tool.md_preview_rows.clear();
+        let probe = studio_language::probe_language_server(lang_id);
+        var sig = clone_str(spec.display_name.view());
+        sig.push_str(" (");
+        sig.push_str(studio_language::alloy_tier_name(spec.tier));
+        sig.push_str(" — ");
+        sig.push_str(studio_language::alloy_support_level_name(spec.support_level));
+        sig.push(')');
+        wb.right_tool.doc_signature = move sig;
+
+        var body = String::from("Language server: ");
+        if (probe.executable.view().bytes().is_empty()) {
+            body.push_str("Built-in native Alloy engine");
+        } else {
+            body.push_str(probe.executable.view());
+            body.push_str(" [");
+            body.push_str(probe.status.view());
+            body.push(']');
+            if (!probe.resolved_path.view().bytes().is_empty()) {
+                body.push_str(" @ ");
+                body.push_str(probe.resolved_path.view());
+            }
+        }
+        wb.right_tool.doc_body = move body;
+    }
+
+    wb.shell.breadcrumbs = build_breadcrumbs_for_path(rel_or_abs_path, active_symbol.view());
+}
+
+/// Refreshes live Git branch & changed files from the real repository on disk.
+pub fn refresh_git_panel(wb: &mut studio_workbench::StudioWorkbench, root_dir: StringView) {
+    match studio_workflows::GitPanelModel::open(PathView::new(root_dir)) {
+        ok(git_panel) => {
+            if (!git_panel.branch_name.view().bytes().is_empty()) {
+                wb.shell.git_branch = clone_str(git_panel.branch_name.view());
+                wb.left_tool.branch_name = clone_str(git_panel.branch_name.view());
+            }
+            wb.left_tool.git_items.clear();
+            var gi: usize = 0;
+            while (gi < git_panel.staged.len() && gi < 40) {
+                wb.left_tool.git_items.push(
+                    studio_workbench::GitEntry {
+                        path: clone_str(git_panel.staged[gi].path_display.view()),
+                        status_code: String::from("A"),
+                        staged: true,
+                    }
+                );
+                gi += 1;
+            }
+            var ui: usize = 0;
+            while (ui < git_panel.unstaged.len() && ui < 40) {
+                wb.left_tool.git_items.push(
+                    studio_workbench::GitEntry {
+                        path: clone_str(git_panel.unstaged[ui].path_display.view()),
+                        status_code: String::from("M"),
+                        staged: false,
+                    }
+                );
+                ui += 1;
+            }
+        },
+        err(_) => {
+            // Non-git workspaces omit Git panel entries safely.
+        },
+    };
+}
+
+/// Runs real `git diff` on `rel_path` and populates side-by-side hunks into `wb.diff_model`.
+pub fn open_real_git_diff(
+    wb: &mut studio_workbench::StudioWorkbench,
+    project_dir: StringView,
+    rel_path: StringView,
+): bool {
+    let diff_res = match studio_workflows::diff_index_worktree(
+        PathView::new(project_dir),
+        rel_path
+    ) {
+        ok(fd) => if (!fd.hunks.is_empty()) {
+            ok(move fd)
+        } else {
+            studio_workflows::diff_base_index(PathView::new(project_dir), rel_path)
+        },
+        err(_) => studio_workflows::diff_base_index(PathView::new(project_dir), rel_path),
+    };
+
+    wb.diff_model.title = clone_str(rel_path);
+    wb.diff_model.rows.clear();
+    match move diff_res {
+        ok(fd) => {
+            var hi: usize = 0;
+            while (hi < fd.hunks.len()) {
+                let h = &fd.hunks[hi];
+                var hdr = String::from("@@ -");
+                hdr.push_str(studio_platform::format_u64(h.old_start as u64).view());
+                hdr.push(',');
+                hdr.push_str(studio_platform::format_u64(h.old_count as u64).view());
+                hdr.push_str(" +");
+                hdr.push_str(studio_platform::format_u64(h.new_start as u64).view());
+                hdr.push(',');
+                hdr.push_str(studio_platform::format_u64(h.new_count as u64).view());
+                hdr.push_str(" @@");
+                wb.diff_model.rows.push(
+                    studio_workbench::DiffRow {
+                        old_line: 0,
+                        new_line: 0,
+                        kind: studio_workbench::DiffRowKind::header,
+                        left_text: clone_str(hdr.view()),
+                        right_text: clone_str(rel_path),
+                    }
+                );
+                var old_ln = h.old_start as u32;
+                var new_ln = h.new_start as u32;
+                var li: usize = 0;
+                while (li < h.lines.len()) {
+                    let hl = &h.lines[li];
+                    let txt = String::from_utf8_lossy(hl.bytes.as_slice());
+                    match hl.kind {
+                        .context => {
+                            wb.diff_model.rows.push(
+                                studio_workbench::DiffRow {
+                                    old_line: old_ln,
+                                    new_line: new_ln,
+                                    kind: studio_workbench::DiffRowKind::equal,
+                                    left_text: clone_str(txt.view()),
+                                    right_text: move txt,
+                                }
+                            );
+                            old_ln += 1;
+                            new_ln += 1;
+                        },
+                        .removed => {
+                            wb.diff_model.rows.push(
+                                studio_workbench::DiffRow {
+                                    old_line: old_ln,
+                                    new_line: 0,
+                                    kind: studio_workbench::DiffRowKind::removed,
+                                    left_text: move txt,
+                                    right_text: String::new(),
+                                }
+                            );
+                            old_ln += 1;
+                        },
+                        .added => {
+                            wb.diff_model.rows.push(
+                                studio_workbench::DiffRow {
+                                    old_line: 0,
+                                    new_line: new_ln,
+                                    kind: studio_workbench::DiffRowKind::added,
+                                    left_text: String::new(),
+                                    right_text: move txt,
+                                }
+                            );
+                            new_ln += 1;
+                        },
+                        .no_newline_marker => {},
+                    };
+                    li += 1;
+                }
+                hi += 1;
+            }
+        },
+        err(_) => {
+            // Non-git workspaces omit Git panel entries safely.
+        },
+    };
+    wb.diff_model.virtual_total_rows = wb.diff_model.rows.len();
+    wb.shell.diff_open = true;
+    return !wb.diff_model.rows.is_empty();
+}
+
+/// Runs a real workspace text search across project source files.
+pub fn populate_workspace_search(
+    wb: &mut studio_workbench::StudioWorkbench,
+    root_dir: StringView,
+    query: StringView,
+) {
+    var files = ArrayList<studio_language::WorkspaceFileText>::new();
+    var i: usize = 0;
+    while (i < wb.left_tool.explorer.len() && files.len() < 48) {
+        let e = &wb.left_tool.explorer[i];
+        if (
+            !e.is_dir &&
+                (e.lang_badge.view() == "AG" || e.lang_badge.view() == "UI" ||
+                    e.lang_badge.view() == "TM" || e.lang_badge.view() == "MD")
+        ) {
+            let full = PathView::new(root_dir).join(PathView::new(e.rel_path.view()));
+            match fs::read_to_string(full.view()) {
+                ok(txt) => {
+                    files.push(
+                        studio_language::WorkspaceFileText {
+                            rel_path: clone_str(e.rel_path.view()),
+                            text: move txt,
+                        }
+                    );
+                },
+                err(_) => {
+                    // Non-git workspaces omit Git panel entries safely.
+                },
+            };
+        }
+        i += 1;
+    }
+    let hits = studio_language::search_workspace_text(files.as_slice(), query, 50);
+    wb.left_tool.search_hits.clear();
+    var hi: usize = 0;
+    while (hi < hits.len()) {
+        wb.left_tool.search_hits.push(
+            studio_workbench::SearchHitEntry {
+                file: clone_str(hits[hi].rel_path.view()),
+                line: hits[hi].line,
+                preview: clone_str(hits[hi].preview.view()),
+            }
+        );
+        hi += 1;
+    }
+}

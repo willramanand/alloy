@@ -1,0 +1,541 @@
+/// Modular Alloy live debugger (`lldb-dap.exe` + `--debug=full`) and integrated Win32 ConPTY
+/// terminal bridge (`PtySession` -> `TerminalEmu` -> `TerminalGridSurface`).
+module app::debug_term;
+
+import app::inspectors;
+import std::collection::ArrayList;
+import std::env;
+import std::fs;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::Duration;
+import studio_debug_inspect;
+import studio_platform;
+import studio_workbench;
+import studio_workflows;
+
+/// Copies non-blank SGR-colored rows from a live `TerminalEmu` into `wb.terminal_view`,
+/// keeping the visible content anchored cleanly at the top of the bottom terminal pane.
+pub fn sync_terminal_surface(
+    wb: &mut studio_workbench::StudioWorkbench,
+    emu: &studio_workflows::TerminalEmu,
+) {
+    let grid = studio_workflows::export_terminal_grid_rows(emu);
+    var non_empty_rows = ArrayList<usize>::new();
+    var r: usize = 0;
+    while (r < grid.grid_rows.len()) {
+        let cells = &grid.grid_rows[r].cells;
+        var has_char = false;
+        var c: usize = 0;
+        while (c < cells.len()) {
+            if (cells[c].codepoint > 32) {
+                has_char = true;
+                break;
+            }
+            c += 1;
+        }
+        if (has_char) {
+            non_empty_rows.push(r);
+        }
+        r += 1;
+    }
+
+    let max_vis: usize = 10;
+    let start_idx = if (non_empty_rows.len() > max_vis) {
+        non_empty_rows.len() - max_vis
+    } else {
+        0
+    };
+    let vis_count = non_empty_rows.len() - start_idx;
+    wb.terminal_view.resize(120, if (vis_count > 8) { vis_count } else { 8 });
+    wb.terminal_view.cursor_row = if (vis_count > 0) { vis_count - 1 } else { 0 };
+    wb.terminal_view.cursor_col = 0;
+
+    var out_r: usize = 0;
+    var ni = start_idx;
+    while (ni < non_empty_rows.len()) {
+        let src_r = non_empty_rows[ni];
+        let cells = &grid.grid_rows[src_r].cells;
+        var run_start: usize = 0;
+        while (run_start < cells.len()) {
+            let fg = cells[run_start].fg_rgba;
+            let bg = cells[run_start].bg_rgba;
+            var run_end = run_start + 1;
+            while (
+                run_end < cells.len() && cells[run_end].fg_rgba == fg &&
+                    cells[run_end].bg_rgba == bg
+            ) {
+                run_end += 1;
+            }
+            var seg = String::with_capacity(run_end - run_start);
+            var c = run_start;
+            while (c < run_end) {
+                let cp = cells[c].codepoint;
+                if (cp >= 32) {
+                    if let ch = char::from_u32(cp) {
+                        seg.push(ch);
+                    } else {
+                        seg.push(' ');
+                    }
+                } else {
+                    seg.push(' ');
+                }
+                c += 1;
+            }
+            let trimmed = seg.view().trim_end();
+            if (!trimmed.bytes().is_empty()) {
+                let out_fg = if (fg == 0) { 0xE6E8_EDFF } else { fg };
+                let out_bg = if (bg == 0) { 0x1416_1BFF } else { bg };
+                wb.terminal_view.write_sgr(
+                    run_start,
+                    out_r,
+                    trimmed,
+                    out_fg,
+                    out_bg,
+                    false,
+                    false
+                );
+            }
+            run_start = run_end;
+        }
+        out_r += 1;
+        ni += 1;
+    }
+}
+
+/// Runs a real Win32 ConPTY command inside `project_dir` and renders its live terminal grid.
+pub fn run_live_conpty_snapshot(
+    wb: &mut studio_workbench::StudioWorkbench,
+    project_dir: StringView,
+    agni_bin: StringView,
+) {
+    var emu = studio_workflows::TerminalEmu::new(110, 14, 200);
+    // Prefix real command echo + run real `agni --version` and `git status -sb` inside Win32 ConPTY
+    var banner = ArrayList<u8>::with_capacity(64);
+    banner.push(27);
+    banner.extend_from_slice("[32mPS workspace>".bytes());
+    banner.push(27);
+    banner.extend_from_slice("[0m agni --version && git status -sb\r\n".bytes());
+    emu.feed(banner.as_slice());
+
+    var cmd_str = String::from("\"");
+    cmd_str.push_str(agni_bin);
+    cmd_str.push_str("\" --version && git status -sb");
+
+    var pspec = studio_platform::PtySpec::new("cmd.exe", 110, 14);
+    pspec.arg("/C");
+    pspec.arg(cmd_str.view());
+    pspec.set_cwd(project_dir);
+
+    var captured_any = false;
+    match studio_platform::PtySession::spawn(&pspec) {
+        ok(pty_s) => {
+            var pty = move pty_s;
+            var tries: usize = 0;
+            while (tries < 30) {
+                match pty.read_nonblocking(8192) {
+                    ok(chunk) => {
+                        if (!chunk.is_empty()) {
+                            emu.feed(chunk.as_slice());
+                            captured_any = true;
+                        }
+                    },
+                    err(_) => {
+                        // Non-fatal ConPTY/command poll; terminal retains existing output safely.
+                    },
+                };
+                thread::sleep(Duration::from_millis(30));
+                tries += 1;
+            }
+            pty.close();
+        },
+        err(_) => {
+            // Non-fatal ConPTY/command poll; terminal retains existing output safely.
+        },
+    };
+    if (!captured_any) {
+        // Fallback: run the real commands directly if ConPTY closed before first poll
+        match Command::new(agni_bin).arg("--version").stdout(.piped).stderr(.piped).output() {
+            ok(o) => {
+                emu.feed(o.stdout.as_slice());
+                emu.feed("\r\n".bytes());
+            },
+            err(_) => {
+                // Non-fatal ConPTY/command poll; terminal retains existing output safely.
+            },
+        };
+    }
+    sync_terminal_surface(wb, &emu);
+}
+
+fn path_basename(p: StringView): StringView {
+    let bs = p.bytes();
+    var last: usize = 0;
+    var i: usize = 0;
+    while (i < bs.len()) {
+        if (bs[i] == b'\\' || bs[i] == b'/') {
+            last = i + 1;
+        }
+        i += 1;
+    }
+    return if (last < bs.len()) { p.slice(last, bs.len()) } else { p };
+}
+
+/// Syncs a live paused `IdeDebugController` into the Workbench Debug 3-Pane Tool Window,
+/// Editor Gutter Markers, and Inline Debug Value Pills.
+pub fn sync_debug_ui_from_controller(
+    wb: &mut studio_workbench::StudioWorkbench,
+    ctrl: &studio_debug_inspect::IdeDebugController,
+    status_label: StringView,
+    eval_line: StringView,
+) {
+    wb.bottom_tool.debug_status = inspectors::clone_str(status_label);
+    wb.bottom_tool.eval_console_line = inspectors::clone_str(eval_line);
+    wb.bottom_tool.frames.clear();
+    wb.bottom_tool.variables.clear();
+    wb.bottom_tool.breakpoints.clear();
+    wb.primary_view.gutter_meta.clear();
+    wb.primary_view.inline_pills.clear();
+
+    var exec_line_0based: usize? = null;
+    var fi: usize = 0;
+    while (fi < ctrl.frames.len()) {
+        let f = &ctrl.frames[fi];
+        if (fi == 0 && f.line > 0) {
+            exec_line_0based = (f.line - 1) as usize;
+        }
+        var loc = inspectors::clone_str(f.source_path.view());
+        if (loc.view().bytes().is_empty()) {
+            loc = String::from("main.agni");
+        }
+        loc.push(':');
+        loc.push_str(studio_platform::format_u64(f.line as u64).view());
+        wb.bottom_tool.frames.push(
+            studio_workbench::StackFrameRow {
+                depth: fi as u32,
+                function_name: inspectors::clone_str(f.name.view()),
+                location: move loc,
+            }
+        );
+        fi += 1;
+    }
+    var vi: usize = 0;
+    while (vi < ctrl.active_locals.len()) {
+        let v = &ctrl.active_locals[vi];
+        wb.bottom_tool.variables.push(
+            studio_workbench::VariableRow {
+                name: inspectors::clone_str(v.name.view()),
+                type_name: inspectors::clone_str(v.type_name.view()),
+                value: inspectors::clone_str(v.display_value.view()),
+                optimized_out: v.state == studio_debug_inspect::ValueState::optimized_out,
+                expandable: v.kind == studio_debug_inspect::DecodedKind::struct_val || v.kind == studio_debug_inspect::DecodedKind::slice || v.kind == studio_debug_inspect::DecodedKind::collection,
+                expanded: false,
+            }
+        );
+        vi += 1;
+    }
+    var wi: usize = 0;
+    while (wi < ctrl.watches.items.len()) {
+        let w = &ctrl.watches.items[wi];
+        var wname = String::from("[watch] ");
+        wname.push_str(w.expression.view());
+        wb.bottom_tool.variables.push(
+            studio_workbench::VariableRow {
+                name: move wname,
+                type_name: inspectors::clone_str(w.type_name.view()),
+                value: inspectors::clone_str(w.value_text.view()),
+                optimized_out: false,
+                expandable: false,
+                expanded: false,
+            }
+        );
+        wi += 1;
+    }
+    var bi: usize = 0;
+    while (bi < ctrl.breakpoints.items.len()) {
+        let bp = &ctrl.breakpoints.items[bi];
+        let leaf = path_basename(bp.file_path.view());
+        var bloc = if (leaf.bytes().is_empty()) {
+            String::from("main.agni")
+        } else {
+            inspectors::clone_str(leaf)
+        };
+        bloc.push(':');
+        bloc.push_str(studio_platform::format_u64(bp.line as u64).view());
+        wb.bottom_tool.breakpoints.push(
+            studio_workbench::BreakpointRow {
+                location: move bloc,
+                enabled: bp.enabled,
+                condition: inspectors::clone_str(bp.condition.view()),
+            }
+        );
+        let ln0 = if (bp.line > 0) { (bp.line - 1) as usize } else { 0 };
+        var is_exec = false;
+        if let some_ln = exec_line_0based {
+            is_exec = some_ln == ln0;
+        }
+        let bp_kind = if (!bp.enabled) {
+            studio_workbench::BreakpointMarkerKind::disabled
+        } else if (!bp.condition.view().bytes().is_empty()) {
+            studio_workbench::BreakpointMarkerKind::conditional
+        } else if (!bp.log_message.view().bytes().is_empty()) {
+            studio_workbench::BreakpointMarkerKind::logpoint
+        } else {
+            studio_workbench::BreakpointMarkerKind::active
+        };
+        wb.primary_view.gutter_meta.push(
+            studio_workbench::LineGutterMeta {
+                line: ln0,
+                bp: bp_kind,
+                is_exec_line: is_exec,
+                diag_severity: 0,
+                git_bar: studio_workbench::GitBarKind::none,
+                is_fold_start: false,
+                is_folded: false,
+            }
+        );
+        bi += 1;
+    }
+    if let eln = exec_line_0based {
+        var has_exec_row = false;
+        var gi: usize = 0;
+        while (gi < wb.primary_view.gutter_meta.len()) {
+            if (wb.primary_view.gutter_meta[gi].line == eln) {
+                wb.primary_view.gutter_meta[gi].is_exec_line = true;
+                has_exec_row = true;
+                break;
+            }
+            gi += 1;
+        }
+        if (!has_exec_row) {
+            wb.primary_view.gutter_meta.push(
+                studio_workbench::LineGutterMeta {
+                    line: eln,
+                    bp: studio_workbench::BreakpointMarkerKind::none,
+                    is_exec_line: true,
+                    diag_severity: 0,
+                    git_bar: studio_workbench::GitBarKind::none,
+                    is_fold_start: false,
+                    is_folded: false,
+                }
+            );
+        }
+    }
+    var ii: usize = 0;
+    while (ii < ctrl.inline_values.len()) {
+        let iv = &ctrl.inline_values[ii];
+        wb.primary_view.inline_pills.push(
+            studio_workbench::InlinePill {
+                line: if (iv.line > 0) { (iv.line - 1) as usize } else { 0 },
+                is_debug_value: true,
+                text: inspectors::clone_str(iv.text.view()),
+            }
+        );
+        ii += 1;
+    }
+}
+
+/// Runs a real `--debug=full` build + live `lldb-dap.exe` session pausing on conditional
+/// breakpoint `main.agni:12 (i == 3)` so locals (`sum = 3`, `i = 3`), watch (`sum + i = 6`),
+/// and console eval (`> sum + i => 6`) all evaluate cleanly in frame 0!
+pub fn start_live_debug_session(
+    wb: &mut studio_workbench::StudioWorkbench,
+    agni_bin: StringView,
+    layout_field_lines: &mut ArrayList<u32>,
+): studio_debug_inspect::IdeDebugController {
+    let temp_root = match env::temp_dir() {
+        ok(t) => String::from_utf8_lossy(t.as_bytes()),
+        err(_) => String::from("."),
+    };
+    let dbg_dir = PathView::new(temp_root.view()).join(PathView::new("alloy_live_dbg"));
+    // Best-effort creation of temp debug scratch directory before writing fixture.
+    discard fs::create_dir_all(dbg_dir.view());
+    let src_path = dbg_dir.view().join(PathView::new("main.agni"));
+    let exe_path = dbg_dir.view().join(PathView::new("live_dbg.exe"));
+    let src_code: StringView = "module main;\n\nfn add_step(acc: i64, val: i64): i64 {\n    let next_val: i64 = acc + val;\n    return next_val;\n}\n\nfn main(): i32 {\n    var sum: i64 = 0;\n    var i: i64 = 1;\n    while (i <= 5) {\n        sum = add_step(sum, i);\n        i += 1;\n    }\n    return (sum as i32) - 15;\n}";
+    // Best-effort write of debug fixture; compile check below validates presence.
+    discard fs::write_atomic_durable(src_path.view(), src_code.bytes());
+    let src_path_str = String::from_utf8_lossy(src_path.as_bytes());
+    let exe_path_str = String::from_utf8_lossy(exe_path.as_bytes());
+    let dbg_dir_str = String::from_utf8_lossy(dbg_dir.as_bytes());
+
+    let doc_id = wb.open_persistent_document(src_path_str.view(), "main.agni", src_code);
+    if let didx = wb.find_doc_index(doc_id) {
+        let line11_off = wb.docs[didx].line_start_byte(11);
+        wb.primary_view.set_caret(&wb.docs[didx], line11_off + 8);
+    }
+    inspectors::sync_dynamic_inspectors_for_active_doc(
+        wb,
+        "src/main.agni",
+        src_code,
+        12,
+        9,
+        layout_field_lines,
+    );
+
+    wb.shell.project_name = String::from("Alloy");
+    wb.shell.workspace_context = String::from("live_dbg");
+    wb.shell.run_config_label = String::from("Debug");
+    wb.shell.breadcrumbs = String::from("live_dbg > src > main.agni > fn main()");
+    wb.shell.bottom_panel_open = true;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
+    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::debug;
+    wb.shell.right_dock_open = true;
+
+    let build_ok = match Command::new(
+        agni_bin
+    ).arg(
+        "build"
+    ).arg(
+        src_path_str.view()
+    ).arg(
+        "--debug=full"
+    ).arg("-o").arg(exe_path_str.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    };
+
+    var ctrl = studio_debug_inspect::IdeDebugController::new();
+    if (build_ok) {
+        // Conditional breakpoint active at main.agni:12 (`i == 3`); secondary BP at line 4 disabled
+        ctrl.breakpoints.add_conditional(src_path_str.view(), 12, "i == 3");
+        let bp4 = ctrl.breakpoints.add_line(src_path_str.view(), 4);
+        ctrl.breakpoints.set_enabled(bp4, false);
+        ctrl.watches.add("sum + i");
+
+        let started = ctrl.start_debug(
+            studio_debug_inspect::DEFAULT_LLDB_DAP_WIN,
+            exe_path_str.view(),
+            dbg_dir_str.view(),
+            src_path_str.view(),
+            src_code,
+            false,
+            12000,
+        );
+        match move started {
+            ok() => {
+                match ctrl.wait_for_pause(12000) {
+                    ok(_) => {
+                        let eval_res = ctrl.eval_console("sum + i", 5000);
+                        var eval_line = String::from("> sum + i  =>  ");
+                        eval_line.push_str(eval_res.output_text.view());
+                        sync_debug_ui_from_controller(
+                            wb,
+                            &ctrl,
+                            "PAUSED @ main.agni:12 (i == 3)",
+                            eval_line.view(),
+                        );
+                    },
+                    err(_) => {
+                        sync_debug_ui_from_controller(wb, &ctrl, "LLDB-DAP TIMEOUT", "> ");
+                    },
+                };
+            },
+            err(_) => {
+                sync_debug_ui_from_controller(wb, &ctrl, "LLDB-DAP START FAILED", "> ");
+            },
+        };
+    } else {
+        sync_debug_ui_from_controller(wb, &ctrl, "BUILD --debug=full FAILED", "> ");
+    }
+    return ctrl;
+}
+
+/// Builds and launches a REAL `--debug=full` `lldb-dap.exe` session for the user's open
+/// `active_project` (respecting user gutter breakpoints and preserving workspace context!).
+pub fn start_project_debug_session(
+    wb: &mut studio_workbench::StudioWorkbench,
+    agni_bin: StringView,
+    active_project: StringView,
+): studio_debug_inspect::IdeDebugController {
+    wb.shell.bottom_panel_open = true;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
+    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::debug;
+
+    var active_src_path = String::new();
+    var active_src_text = String::new();
+    if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+        active_src_path = inspectors::clone_str(wb.docs[didx].path.view());
+        active_src_text = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
+    }
+    if (active_src_path.view().bytes().is_empty()) {
+        let entry = PathView::new(active_project).join(PathView::new("src\\main.agni"));
+        active_src_path = String::from_utf8_lossy(entry.as_bytes());
+        active_src_text = match fs::read_to_string(entry.view()) {
+            ok(s) => move s,
+            err(_) => String::new(),
+        };
+    }
+
+    let out_dir = PathView::new(active_project).join(PathView::new(".agni\\build\\debug"));
+    // Best-effort debug output dir creation; compiler check below verifies artifact creation.
+    discard fs::create_dir_all(out_dir.view());
+    let exe_path = out_dir.view().join(PathView::new("alloy_debug_target.exe"));
+    let exe_path_str = String::from_utf8_lossy(exe_path.as_bytes());
+
+    let build_ok = match Command::new(
+        agni_bin
+    ).arg(
+        "build"
+    ).arg(
+        "--debug=full"
+    ).arg(
+        "-o"
+    ).arg(exe_path_str.view()).cwd(active_project).stdout(.piped).stderr(.piped).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    };
+
+    var ctrl = studio_debug_inspect::IdeDebugController::new();
+    var added_any_bp = false;
+    var gi: usize = 0;
+    while (gi < wb.primary_view.gutter_meta.len()) {
+        let gm = &wb.primary_view.gutter_meta[gi];
+        if (gm.bp != studio_workbench::BreakpointMarkerKind::none) {
+            ctrl.breakpoints.add_line(active_src_path.view(), (gm.line + 1) as i64);
+            added_any_bp = true;
+        }
+        gi += 1;
+    }
+    if (!added_any_bp) {
+        let caret_ln = if (wb.shell.status.caret_line > 0) {
+            wb.shell.status.caret_line
+        } else {
+            1
+        };
+        ctrl.breakpoints.add_line(active_src_path.view(), caret_ln as i64);
+    }
+
+    if (build_ok) {
+        let started = ctrl.start_debug(
+            studio_debug_inspect::DEFAULT_LLDB_DAP_WIN,
+            exe_path_str.view(),
+            active_project,
+            active_src_path.view(),
+            active_src_text.view(),
+            false,
+            12000,
+        );
+        match move started {
+            ok() => {
+                match ctrl.wait_for_pause(12000) {
+                    ok(_) => {
+                        sync_debug_ui_from_controller(wb, &ctrl, "PAUSED (project)", "> ");
+                    },
+                    err(_) => {
+                        sync_debug_ui_from_controller(wb, &ctrl, "RUNNING / EXITED", "> ");
+                    },
+                };
+            },
+            err(_) => {
+                sync_debug_ui_from_controller(wb, &ctrl, "LLDB-DAP START FAILED", "> ");
+            },
+        };
+    } else {
+        sync_debug_ui_from_controller(wb, &ctrl, "PROJECT BUILD --debug=full FAILED", "> ");
+    }
+    return ctrl;
+}

@@ -52,7 +52,7 @@ $stJson = if ($stExit -eq 0) { $stRaw | ConvertFrom-Json } else { $null }
 
 # 3. Screenshot capture QA (supports both pre-wire and post-wire `--capture-screenshot`)
 $supportsCapture = (Test-Path $mainSrc) -and ((Get-Content $mainSrc -Raw) -match "--capture-screenshot")
-$demoStates = @("coding", "debug", "wizard", "diff_term", "light_theme")
+$demoStates = @("hero_layout", "coding", "debug", "wizard", "diff_term", "light_theme")
 $shotResults = @()
 $shotStatus = "pending_coordinator_wire"
 
@@ -94,7 +94,7 @@ $overallPass = $cliAllPass -and ($stExit -eq 0) -and ($shotStatus -in @("PASS", 
 
 $report = [ordered]@{
     schema_version = "1.0.0"
-    wave = 4
+    wave = 6
     captured_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     binary = ".agni/build/release/agni_studio.exe"
     binary_size_bytes = (Get-Item $exe).Length
@@ -105,6 +105,7 @@ $report = [ordered]@{
         status = if ($stExit -eq 0) { "PASS" } else { "FAIL" }
         cases = if ($stJson) { $stJson.self_test_cases } else { 0 }
     }
+    demo_states_expected = $demoStates
     screenshot_capture_supported = $supportsCapture
     screenshot_capture_status = $shotStatus
     screenshots = $shotResults

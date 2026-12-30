@@ -1,0 +1,337 @@
+/// Native Win32 frameless window chrome, OS-native drag (Aero Snap), rounded corners,
+/// DWM shadow margin, and minimize / maximize-restore / close controls (Wave 6).
+/// POSIX targets return explicit `false` / `0` until native Linux/macOS window hooks are wired.
+module window_chrome;
+
+import std::collection::array_list::ArrayList;
+import std::string::StringView;
+@target::os("windows")
+import std::string::utf16;
+
+// ---- Win32 User32 / Dwmapi FFI ----
+
+@target::os("windows")
+@link::library("user32")
+extern C fn FindWindowW(class_name: (const u16*)?, window_name: (const u16*)?): c_size;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn IsWindow(hwnd: c_size): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn GetWindowLongPtrW(hwnd: c_size, index: c_int): isize;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn SetWindowLongPtrW(hwnd: c_size, index: c_int, new_long: isize): isize;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn SetWindowPos(
+    hwnd: c_size,
+    insert_after: c_size,
+    x: c_int,
+    y: c_int,
+    cx: c_int,
+    cy: c_int,
+    flags: u32
+): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn ReleaseCapture(): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn SendMessageW(hwnd: c_size, msg: u32, wparam: usize, lparam: isize): isize;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn PostMessageW(hwnd: c_size, msg: u32, wparam: usize, lparam: isize): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn ShowWindow(hwnd: c_size, cmd: c_int): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn IsZoomed(hwnd: c_size): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn IsIconic(hwnd: c_size): c_int;
+
+@target::os("windows")
+@link::library("dwmapi")
+extern C fn DwmSetWindowAttribute(
+    hwnd: c_size,
+    attr: u32,
+    value: const u32*,
+    value_size: u32
+): i32;
+
+@target::os("windows")
+@link::library("dwmapi")
+extern C fn DwmExtendFrameIntoClientArea(hwnd: c_size, margins: const i32*): i32;
+
+// ---- Win32 window style & message constants ----
+
+pub const GWL_STYLE: i32 = -16;
+pub const WS_CAPTION: isize = 0x00C00000;
+pub const WS_SYSMENU: isize = 0x00080000;
+pub const WS_THICKFRAME: isize = 0x00040000;
+pub const WS_MINIMIZEBOX: isize = 0x00020000;
+pub const WS_MAXIMIZEBOX: isize = 0x00010000;
+
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_ROUND: u32 = 2;
+
+const WM_CLOSE: u32 = 0x0010;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const HTCAPTION: usize = 2;
+
+const SW_MAXIMIZE: i32 = 3;
+const SW_MINIMIZE: i32 = 6;
+const SW_RESTORE: i32 = 9;
+
+// ---- Title validation & lookup helpers ----
+
+@target::os("windows")
+fn find_hwnd_by_title(title: StringView): usize {
+    let tb = title.bytes();
+    if (tb.len() == 0) {
+        return 0;
+    }
+    for (i in 0..tb.len()) {
+        if (tb[i] == 0) {
+            return 0;
+        }
+    }
+    var wtitle = ArrayList<u16>::new();
+    match utf16::from_wtf8(tb, &mut wtitle) {
+        ok() => {},
+        err(_e) => {
+            return 0;
+        },
+    }
+    wtitle.push(0);
+    let ts = wtitle.as_slice();
+    var hwnd: usize = 0;
+    /// SAFETY(ffi): `ts` is NUL-terminated UTF-16 passed to `FindWindowW`.
+    unsafe {
+        hwnd = FindWindowW(null, &raw ts[0]);
+        if (hwnd != 0 && IsWindow(hwnd) == 0) {
+            return 0;
+        }
+    }
+    return hwnd;
+}
+
+// ---- Windows implementation ----
+
+/// Strips `WS_CAPTION` and `WS_SYSMENU` from `hwnd` while preserving `WS_THICKFRAME`,
+/// `WS_MINIMIZEBOX`, and `WS_MAXIMIZEBOX`, applies rounded corners + 1px DWM shadow margin,
+/// and forces a frame refresh.
+@target::os("windows")
+pub fn apply_frameless_chrome_by_hwnd(hwnd: usize): bool {
+    if (hwnd == 0) {
+        return false;
+    }
+    var ok_apply = false;
+    /// SAFETY(ffi): Modifies style bits, DWM corner preference, and 1px frame margin of a validated live `HWND`.
+    unsafe {
+        if (IsWindow(hwnd) == 0) {
+            return false;
+        }
+        let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        var next = cur & (~(WS_CAPTION | WS_SYSMENU));
+        next = next | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        discard SetWindowLongPtrW(hwnd, GWL_STYLE, next);
+
+        let corner: u32 = DWMWCP_ROUND;
+        // Best effort: Win10 ignores DWMWA_WINDOW_CORNER_PREFERENCE while Win11 rounds corners.
+        discard DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &raw corner,
+            4
+        );
+        let margins: i32[4] = [1, 1, 1, 1];
+        discard DwmExtendFrameIntoClientArea(hwnd, &raw margins[0]);
+
+        let pos_ok = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
+        );
+        ok_apply = (pos_ok != 0);
+    }
+    return ok_apply;
+}
+
+/// Applies native Win11 frameless chrome to the top-level window matching exact `title`.
+@target::os("windows")
+pub fn apply_frameless_chrome_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    return apply_frameless_chrome_by_hwnd(hwnd);
+}
+
+/// Reads the live Win32 `GWL_STYLE` bitmask of the window matching exact `title` (0 if absent).
+@target::os("windows")
+pub fn window_style_by_title(title: StringView): isize {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return 0;
+    }
+    /// SAFETY(ffi): Queries style flags on validated live `HWND`.
+    unsafe {
+        return GetWindowLongPtrW(hwnd, GWL_STYLE);
+    }
+}
+
+/// Starts an OS-native caption drag (`ReleaseCapture` + `WM_NCLBUTTONDOWN/HTCAPTION`),
+/// enabling full Aero Snap and multi-monitor drag behavior on Windows.
+@target::os("windows")
+pub fn begin_window_drag_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Releases mouse capture and forwards `HTCAPTION` drag message to validated live `HWND`.
+    unsafe {
+        discard ReleaseCapture();
+        discard SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+    return true;
+}
+
+/// Minimizes the top-level window matching exact `title`.
+@target::os("windows")
+pub fn window_minimize_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Minimizes validated live `HWND` via `ShowWindow(SW_MINIMIZE)`.
+    unsafe {
+        discard ShowWindow(hwnd, SW_MINIMIZE);
+    }
+    return true;
+}
+
+/// Toggles maximize/restore on the top-level window matching exact `title`.
+@target::os("windows")
+pub fn window_toggle_maximize_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Queries zoom state and toggles `SW_RESTORE`/`SW_MAXIMIZE` on validated live `HWND`.
+    unsafe {
+        if (IsZoomed(hwnd) != 0) {
+            discard ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            discard ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+    return true;
+}
+
+/// True when the top-level window matching exact `title` is currently maximized.
+@target::os("windows")
+pub fn window_is_maximized_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Queries zoom state on validated live `HWND`.
+    unsafe {
+        return IsZoomed(hwnd) != 0;
+    }
+}
+
+/// True when the top-level window matching exact `title` is currently minimized.
+@target::os("windows")
+pub fn window_is_minimized_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Queries minimized state on validated live `HWND`.
+    unsafe {
+        return IsIconic(hwnd) != 0;
+    }
+}
+
+/// Posts `WM_CLOSE` asynchronously to the top-level window matching exact `title`.
+@target::os("windows")
+pub fn window_close_by_title(title: StringView): bool {
+    let hwnd = find_hwnd_by_title(title);
+    if (hwnd == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Posts `WM_CLOSE` to validated live `HWND`.
+    unsafe {
+        return PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+    }
+}
+
+// ---- Non-Windows explicit stubs ----
+
+@target::family("posix")
+pub fn apply_frameless_chrome_by_hwnd(_hwnd: usize): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn apply_frameless_chrome_by_title(_title: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn window_style_by_title(_title: StringView): isize {
+    return 0;
+}
+
+@target::family("posix")
+pub fn begin_window_drag_by_title(_title: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn window_minimize_by_title(_title: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn window_toggle_maximize_by_title(_title: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn window_is_maximized_by_title(_title: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn window_is_minimized_by_title(_title: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn window_close_by_title(_title: StringView): bool {
+    return false;
+}

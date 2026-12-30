@@ -1,17 +1,35 @@
-/// Rich JetBrains-caliber interactive Veyl canvas renderers for all enterprise tool windows:
-/// - Left Tool Window (`Project | Outline | Search | Git | Pkgs`)
+/// Obsidian + Agni Ember interactive Veyl canvas renderers for all enterprise tool windows:
+/// - Left Tool Window (`256px`: `PROJECT` w/ vector file icons & header actions, `OUTLINE`, `FIND IN FILES`, `GIT CHANGES`, `PACKAGES`)
 /// - Bottom Tool Window (`Problems | Debug (3-pane) | Tests | Build | Profiler`)
-/// - Right Contextual Tool Window (`Ownership | Layout | Docs | Refactor`)
+/// - Right Contextual Tool Window (`340px`: own 4-tab orange-underline header `Ownership | Type Layout | Documentation | Refactor`,
+///   42px proportional hatched memory bar & rounded field card table in `JetBrains Mono`)
 /// - New Project Template Wizard Modal (7 real Agni project templates)
 module tool_views;
 
+import icons::draw_file_icon;
+import icons::draw_icon_check_box;
+import icons::draw_icon_chevron_down;
+import icons::draw_icon_chevron_right;
+import icons::draw_icon_collapse;
+import icons::draw_icon_external_arrow;
+import icons::draw_icon_layout_bars;
+import icons::draw_icon_lightbulb;
+import icons::draw_icon_more_dots;
+import icons::draw_icon_new_file;
+import icons::draw_icon_pin;
+import icons::draw_icon_purple_cube;
+import icons::draw_icon_refresh;
 import std::collection::ArrayList;
 import std::string::String;
 import std::string::StringView;
+import theme_tokens::FONT_CODE;
+import theme_tokens::FONT_UI;
 import theme_tokens::StudioPalette;
+import theme_tokens::layout_field_color;
 import veyl::CanvasDrawList;
 import veyl::CanvasShapeStyle;
 import veyl::CanvasStroke;
+import veyl::CanvasTextAlign;
 import veyl::CanvasTextOptions;
 
 fn push_u32_dec(out: &mut String, var n: u32) {
@@ -75,8 +93,44 @@ fn draw_badge(
     fg: u32,
     label: StringView,
 ) {
-    dl.rounded_rect([x, y, w, h], 3.0, CanvasShapeStyle { fill_rgba: bg, stroke_rgba: 0, stroke_w: 0.0 });
-    dl.text_ex([x + 4.0, y + 2.0], label, 10.0, fg, CanvasTextOptions { weight: 700, .. });
+    dl.rounded_rect(
+        [x, y, w, h],
+        4.0,
+        CanvasShapeStyle { fill_rgba: bg, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.text_ex(
+        [x + 5.0, y + 2.0],
+        label,
+        10.0,
+        fg,
+        CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+    );
+}
+
+fn draw_diagonal_hatch(
+    dl: &mut CanvasDrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: u32,
+    step: f32,
+) {
+    if (w <= 2.0 || h <= 2.0) {
+        return;
+    }
+    dl.push_clip([x, y, w, h]);
+    var sx = x - h;
+    let end_x = x + w + h;
+    while (sx < end_x) {
+        dl.line(
+            [sx, y + h],
+            [sx + h, y],
+            CanvasStroke { width: 1.0, color_rgba: color }
+        );
+        sx += step;
+    }
+    dl.pop_clip();
 }
 
 // ============================================================================
@@ -137,6 +191,8 @@ pub struct LeftToolModel {
     pub mode: LeftToolViewMode;
     pub branch_name: String;
     pub selected_idx: usize;
+    pub hover_row: i32;
+    pub hover_accordion: i32; // 0=none, 1=outline, 2=timeline
     pub row_height: f32;
     pub scroll_row: usize;
     pub explorer: ArrayList<ExplorerEntry>;
@@ -152,7 +208,9 @@ pub fn LeftToolModel::new(): LeftToolModel {
         mode: LeftToolViewMode::project,
         branch_name: String::from("main"),
         selected_idx: 0,
-        row_height: 22.0,
+        hover_row: -1,
+        hover_accordion: 0,
+        row_height: 24.0,
         scroll_row: 0,
         explorer: ArrayList<ExplorerEntry>::new(),
         outline: ArrayList<OutlineEntry>::new(),
@@ -162,13 +220,62 @@ pub fn LeftToolModel::new(): LeftToolModel {
     };
 }
 
-/// Hit-tests a local Y pixel inside the left tool window to a logical row index.
+/// Hit-tests the bottom pinned `> Outline` (1) / `> Timeline` (2) footer accordions.
+pub fn LeftToolModel.hit_test_left_accordion(local_y: f32, h: f32): i32 {
+    if (self.mode != LeftToolViewMode::project || h <= 160.0) {
+        return 0;
+    }
+    let ay1 = h - 64.0;
+    let ay2 = h - 32.0;
+    if (local_y >= ay1 && local_y < ay2) {
+        return 1;
+    }
+    if (local_y >= ay2 && local_y <= h) {
+        return 2;
+    }
+    return 0;
+}
+
+fn explorer_row_visible(items: Slice<ExplorerEntry>, target: usize): bool {
+    if (target >= items.len()) {
+        return false;
+    }
+    var cur_depth = items[target].depth;
+    var i = target;
+    while (i > 0 && cur_depth > 0) {
+        i -= 1;
+        if (items[i].depth < cur_depth) {
+            if (items[i].is_dir && !items[i].expanded) {
+                return false;
+            }
+            cur_depth = items[i].depth;
+        }
+    }
+    return true;
+}
+
+/// Hit-tests a local Y pixel inside the left tool window to a logical row index,
+/// skipping hidden descendants of collapsed directories.
 pub fn LeftToolModel.hit_test_left_row(local_y: f32): usize? {
-    if (local_y < 24.0) {
+    if (local_y < 32.0) {
         return null;
     }
-    let rh = if (self.row_height > 4.0) { self.row_height } else { 22.0 };
-    let row = self.scroll_row + (((local_y - 24.0) / rh) as usize);
+    let rh = if (self.row_height > 4.0) { self.row_height } else { 24.0 };
+    let visual_row = self.scroll_row + (((local_y - 32.0) / rh) as usize);
+    if (self.mode == LeftToolViewMode::project) {
+        var vis_i: usize = 0;
+        let slice = self.explorer.as_slice();
+        for (i in 0..slice.len()) {
+            if (!explorer_row_visible(slice, i)) {
+                continue;
+            }
+            if (vis_i == visual_row) {
+                return i;
+            }
+            vis_i += 1;
+        }
+        return null;
+    }
     let count = match self.mode {
         .project => self.explorer.len(),
         .outline => self.outline.len(),
@@ -176,13 +283,13 @@ pub fn LeftToolModel.hit_test_left_row(local_y: f32): usize? {
         .git => self.git_items.len(),
         .packages => self.packages.len(),
     };
-    if (row >= count) {
+    if (visual_row >= count) {
         return null;
     }
-    return row;
+    return visual_row;
 }
 
-/// Renders the Left Tool Window into `dl`.
+/// Renders the Left Tool Window (`256px` wide) with crisp header action icons and vector file glyphs.
 pub fn LeftToolModel.paint_left_tool(
     dl: &mut CanvasDrawList,
     w: f32,
@@ -190,60 +297,129 @@ pub fn LeftToolModel.paint_left_tool(
     p: &StudioPalette,
 ) {
     dl.clear();
-    dl.rect([0.0, 0.0, w, h], CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 });
+    dl.rect(
+        [0.0, 0.0, w, h],
+        CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.line(
+        [w - 1.0, 0.0],
+        [w - 1.0, h],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
+
     let header_title: StringView = match self.mode {
-        .project => "PROJECT",
-        .outline => "STRUCTURE",
-        .search => "FIND IN FILES",
-        .git => "GIT CHANGES",
-        .packages => "PACKAGES",
+        .project => "Project",
+        .outline => "Outline",
+        .search => "Find in Files",
+        .git => "Git Changes",
+        .packages => "Packages",
     };
-    dl.rect([0.0, 0.0, w, 24.0], CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 });
-    dl.text_ex([10.0, 5.0], header_title, 11.0, p.text_secondary, CanvasTextOptions { weight: 700, .. });
-    dl.line([0.0, 24.0], [w, 24.0], CanvasStroke { width: 1.0, color_rgba: p.border });
-
+    dl.text_ex(
+        [14.0, 9.0],
+        header_title,
+        13.0,
+        p.text_primary,
+        CanvasTextOptions { family: FONT_UI, weight: 600, .. },
+    );
     if (self.mode == LeftToolViewMode::git) {
-        draw_badge(dl, w - 82.0, 4.0, 74.0, 16.0, p.accent_soft, p.accent, self.branch_name.view());
+        draw_badge(
+            dl,
+            w - 78.0,
+            8.0,
+            68.0,
+            16.0,
+            p.accent_soft,
+            p.accent_flame,
+            self.branch_name.view()
+        );
+    } else if (w > 160.0) {
+        draw_icon_new_file(dl, w - 66.0, 9.0, 14.0, p.text_secondary);
+        draw_icon_collapse(dl, w - 44.0, 9.0, 14.0, p.text_secondary);
+        draw_icon_more_dots(dl, w - 22.0, 9.0, 14.0, p.text_secondary);
     }
+    dl.line(
+        [0.0, 32.0],
+        [w, 32.0],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
 
-    let rh = if (self.row_height > 4.0) { self.row_height } else { 22.0 };
-    let vis_cap = ((h - 24.0) / rh) as usize + 1;
-    var y: f32 = 26.0;
-    dl.push_clip([0.0, 24.0, w, if (h > 24.0) { h - 24.0 } else { 0.0 }]);
+    let rh = if (self.row_height > 4.0) { self.row_height } else { 24.0 };
+    let footer_h: f32 = if (self.mode == LeftToolViewMode::project && h > 160.0) {
+        64.0
+    } else {
+        0.0
+    };
+    let body_h = if (h > 32.0 + footer_h) { h - 32.0 - footer_h } else { 0.0 };
+    let vis_cap = (body_h / rh) as usize + 1;
+    var y: f32 = 34.0;
+    dl.push_clip([0.0, 32.0, w - 1.0, body_h]);
 
     match self.mode {
         .project => {
-            var end = self.scroll_row + vis_cap;
-            if (end > self.explorer.len()) {
-                end = self.explorer.len();
-            }
-            for (var i = self.scroll_row; i < end; i += 1) {
+            var vis_seen: usize = 0;
+            var drawn: usize = 0;
+            var hide_above_depth: i32 = -1;
+            for (var i: usize = 0; i < self.explorer.len(); i += 1) {
                 let it = &self.explorer[i];
-                if (i == self.selected_idx) {
-                    dl.rect([2.0, y, w - 4.0, rh - 1.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
-                }
-                let indent = 8.0 + (it.depth as f32) * 14.0;
-                let avail_w = if (w > indent + 56.0) { w - indent - 56.0 } else { 60.0 };
-                let max_c = (avail_w / 6.8) as usize;
-                let disp_name = truncate_ellipsis(it.name.view(), if (max_c < 8) { 8 } else { max_c });
-                if (it.is_dir) {
-                    let chev = if (it.expanded) { "v" } else { ">" };
-                    dl.text_ex([indent, y + 4.0], chev, 11.0, p.text_muted, CanvasTextOptions { .. });
-                    dl.rounded_rect([indent + 12.0, y + 5.0, 12.0, 10.0], 2.0, CanvasShapeStyle { fill_rgba: 0x6C7B_95FF, stroke_rgba: 0, stroke_w: 0.0 });
-                    dl.text_ex([indent + 28.0, y + 4.0], disp_name.view(), 12.0, p.text_primary, CanvasTextOptions { weight: 600, .. });
-                } else {
-                    let badge_bg: u32 = if (it.lang_badge.view() == "AG") {
-                        0x3574_F044
-                    } else if (it.lang_badge.view() == "UI") {
-                        0xC77D_BB44
-                    } else if (it.lang_badge.view() == "TM") {
-                        0xE0A8_2E44
+                if (hide_above_depth >= 0) {
+                    if ((it.depth as i32) > hide_above_depth) {
+                        continue;
                     } else {
-                        0x56A8_F533
-                    };
-                    draw_badge(dl, indent + 4.0, y + 3.0, 24.0, 15.0, badge_bg, p.text_primary, it.lang_badge.view());
-                    dl.text_ex([indent + 32.0, y + 4.0], disp_name.view(), 12.0, p.text_primary, CanvasTextOptions { .. });
+                        hide_above_depth = -1;
+                    }
                 }
+                if (it.is_dir && !it.expanded) {
+                    hide_above_depth = it.depth as i32;
+                }
+                if (vis_seen < self.scroll_row) {
+                    vis_seen += 1;
+                    continue;
+                }
+                if (drawn >= vis_cap) {
+                    break;
+                }
+                if (i == self.selected_idx) {
+                    dl.rect(
+                        [0.0, y, w - 1.0, rh],
+                        CanvasShapeStyle {
+                            fill_rgba: p.current_line,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rect(
+                        [0.0, y, w - 1.0, rh],
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                }
+                let icon_x = 18.0 + (it.depth as f32) * 14.0;
+                draw_file_icon(
+                    dl,
+                    icon_x,
+                    y + 4.5,
+                    it.lang_badge.view(),
+                    it.is_dir,
+                    it.expanded,
+                    p
+                );
+                let text_x = icon_x + 20.0;
+                let right_pad: f32 = if (!it.git_flag.is_empty()) { 24.0 } else { 10.0 };
+                let avail_w = if (w > text_x + right_pad) { w - text_x - right_pad } else { 40.0 };
+                dl.text_ex(
+                    [text_x, y + 4.5],
+                    it.name.view(),
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        weight: if (it.is_dir) { 600 } else { 400 },
+                        max_width: avail_w,
+                        ellipsis: true,
+                        ..
+                    },
+                );
                 if (!it.git_flag.is_empty()) {
                     let gcol = if (it.git_flag.view() == "A") {
                         p.git_added
@@ -252,9 +428,17 @@ pub fn LeftToolModel.paint_left_tool(
                     } else {
                         p.warning
                     };
-                    dl.text_ex([w - 18.0, y + 4.0], it.git_flag.view(), 11.0, gcol, CanvasTextOptions { weight: 700, .. });
+                    dl.text_ex(
+                        [w - 18.0, y + 5.0],
+                        it.git_flag.view(),
+                        11.0,
+                        gcol,
+                        CanvasTextOptions { family: FONT_CODE, weight: 700, .. }
+                    );
                 }
                 y += rh;
+                vis_seen += 1;
+                drawn += 1;
             }
         },
         .outline => {
@@ -266,16 +450,56 @@ pub fn LeftToolModel.paint_left_tool(
             for (var i = self.scroll_row; i < end; i += 1) {
                 let sym = &self.outline[i];
                 if (i == self.selected_idx) {
-                    dl.rect([2.0, y, w - 4.0, rh - 1.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.elevated,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
                 }
                 let kcol = if (sym.is_pub) { p.tok_function } else { p.tok_keyword };
-                draw_badge(dl, 8.0, y + 3.0, 26.0, 15.0, p.elevated, kcol, sym.kind_badge.view());
-                let max_sym = if (w > 88.0) { ((w - 88.0) / 6.8) as usize } else { 8 };
-                let sym_lbl = truncate_ellipsis(sym.name.view(), max_sym);
-                dl.text_ex([38.0, y + 4.0], sym_lbl.view(), 12.0, p.text_primary, CanvasTextOptions { .. });
+                draw_badge(
+                    dl,
+                    10.0,
+                    y + 4.0,
+                    26.0,
+                    16.0,
+                    p.bg_card,
+                    kcol,
+                    sym.kind_badge.view()
+                );
+                let avail_w = if (w > 82.0) { w - 82.0 } else { 40.0 };
+                dl.text_ex(
+                    [42.0, y + 4.5],
+                    sym.name.view(),
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: avail_w,
+                        ellipsis: true,
+                        ..
+                    },
+                );
                 lbuf.clear();
                 push_u32_dec(&mut lbuf, sym.line);
-                dl.text_ex([w - 34.0, y + 4.0], lbuf.view(), 10.0, p.text_muted, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [w - 34.0, y + 5.0],
+                    lbuf.view(),
+                    10.5,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
                 y += rh;
             }
         },
@@ -287,13 +511,49 @@ pub fn LeftToolModel.paint_left_tool(
             for (var i = self.scroll_row; i < end; i += 1) {
                 let hit = &self.search_hits[i];
                 if (i == self.selected_idx) {
-                    dl.rect([2.0, y, w - 4.0, rh - 1.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.elevated,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
                 }
-                let file_lbl = truncate_ellipsis(hit.file.view(), 12);
-                let max_prev = if (w > 100.0) { ((w - 100.0) / 6.2) as usize } else { 8 };
-                let prev_lbl = truncate_ellipsis(hit.preview.view(), max_prev);
-                dl.text_ex([8.0, y + 4.0], file_lbl.view(), 11.0, p.info, CanvasTextOptions { weight: 600, .. });
-                dl.text_ex([92.0, y + 4.0], prev_lbl.view(), 11.0, p.text_primary, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [10.0, y + 5.0],
+                    hit.file.view(),
+                    11.0,
+                    p.info,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        weight: 600,
+                        max_width: 82.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                let prev_w = if (w > 106.0) { w - 106.0 } else { 40.0 };
+                dl.text_ex(
+                    [96.0, y + 5.0],
+                    hit.preview.view(),
+                    11.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: prev_w,
+                        ellipsis: true,
+                        ..
+                    }
+                );
                 y += rh;
             }
         },
@@ -305,14 +565,48 @@ pub fn LeftToolModel.paint_left_tool(
             for (var i = self.scroll_row; i < end; i += 1) {
                 let g = &self.git_items[i];
                 if (i == self.selected_idx) {
-                    dl.rect([2.0, y, w - 4.0, rh - 1.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.elevated,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
                 }
-                let bg: u32 = if (g.staged) { 0x5796_5C33 } else { 0xE0A8_2E33 };
+                let bg: u32 = if (g.staged) { 0x192E_1BFF } else { 0x2E26_12FF };
                 let fg = if (g.staged) { p.success } else { p.warning };
-                draw_badge(dl, 8.0, y + 3.0, 22.0, 15.0, bg, fg, g.status_code.view());
-                let max_g = if (w > 46.0) { ((w - 46.0) / 6.8) as usize } else { 8 };
-                let g_lbl = truncate_ellipsis(g.path.view(), max_g);
-                dl.text_ex([34.0, y + 4.0], g_lbl.view(), 12.0, p.text_primary, CanvasTextOptions { .. });
+                draw_badge(
+                    dl,
+                    10.0,
+                    y + 4.0,
+                    22.0,
+                    16.0,
+                    bg,
+                    fg,
+                    g.status_code.view()
+                );
+                let avail_w = if (w > 48.0) { w - 48.0 } else { 40.0 };
+                dl.text_ex(
+                    [38.0, y + 4.5],
+                    g.path.view(),
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        max_width: avail_w,
+                        ellipsis: true,
+                        ..
+                    }
+                );
                 y += rh;
             }
         },
@@ -324,17 +618,115 @@ pub fn LeftToolModel.paint_left_tool(
             for (var i = self.scroll_row; i < end; i += 1) {
                 let pkg = &self.packages[i];
                 if (i == self.selected_idx) {
-                    dl.rect([2.0, y, w - 4.0, rh - 1.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.elevated,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                        5.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
                 }
-                let max_p = if (w > 84.0) { ((w - 84.0) / 6.8) as usize } else { 8 };
-                let pkg_lbl = truncate_ellipsis(pkg.name.view(), max_p);
-                dl.text_ex([8.0, y + 4.0], pkg_lbl.view(), 12.0, p.text_primary, CanvasTextOptions { weight: 600, .. });
-                draw_badge(dl, w - 66.0, y + 3.0, 56.0, 15.0, p.elevated, p.tok_number, pkg.version.view());
+                let avail_w = if (w > 86.0) { w - 86.0 } else { 40.0 };
+                dl.text_ex(
+                    [10.0, y + 4.5],
+                    pkg.name.view(),
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        weight: 600,
+                        max_width: avail_w,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.rounded_rect(
+                    [w - 68.0, y + 4.0, 58.0, 16.0],
+                    4.0,
+                    CanvasShapeStyle {
+                        fill_rgba: p.bg_card,
+                        stroke_rgba: p.border_subtle,
+                        stroke_w: 1.0
+                    }
+                );
+                dl.text_ex(
+                    [w - 62.0, y + 5.5],
+                    pkg.version.view(),
+                    10.0,
+                    p.tok_number,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
                 y += rh;
             }
         },
     };
     dl.pop_clip();
+
+    // Bottom pinned collapsible accordions (`> Outline`, `> Timeline`) matching #176/#184.
+    if (self.mode == LeftToolViewMode::project && h > 160.0) {
+        let ay1 = h - 64.0;
+        let ay2 = h - 32.0;
+        let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+        if (self.hover_accordion == 1) {
+            dl.rect(
+                [0.0, ay1, w - 1.0, 32.0],
+                CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+        }
+        dl.line(
+            [0.0, ay1],
+            [w, ay1],
+            CanvasStroke { width: 1.0, color_rgba: p.border }
+        );
+        draw_icon_chevron_right(
+            dl,
+            12.0,
+            ay1 + 11.0,
+            10.0,
+            if (self.hover_accordion == 1) { p.text_primary } else { p.text_secondary }
+        );
+        dl.text_ex(
+            [28.0, ay1 + 8.5],
+            "Outline",
+            12.0,
+            p.text_primary,
+            CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+        );
+        if (self.hover_accordion == 2) {
+            dl.rect(
+                [0.0, ay2, w - 1.0, 32.0],
+                CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+        }
+        dl.line(
+            [0.0, ay2],
+            [w, ay2],
+            CanvasStroke { width: 1.0, color_rgba: p.border }
+        );
+        draw_icon_chevron_right(
+            dl,
+            12.0,
+            ay2 + 11.0,
+            10.0,
+            if (self.hover_accordion == 2) { p.text_primary } else { p.text_secondary }
+        );
+        dl.text_ex(
+            [28.0, ay2 + 8.5],
+            "Timeline",
+            12.0,
+            p.text_primary,
+            CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+        );
+    }
 }
 
 // ============================================================================
@@ -410,12 +802,16 @@ pub struct BottomToolModel {
     pub eval_console_line: String;
     pub selected_frame_idx: usize;
     pub selected_problem_idx: usize;
+    pub hover_row: i32;
+    pub hover_pane: i32; // -1=none, 0=frames, 1=vars, 2=breakpoints
+    pub hover_debug_btn: i32; // -1=none, 0=continue, 1=next, 2=stepIn, 3=stepOut, 4=stop
     pub frames: ArrayList<StackFrameRow>;
     pub variables: ArrayList<VariableRow>;
     pub breakpoints: ArrayList<BreakpointRow>;
     pub problems: ArrayList<ProblemRow>;
     pub test_rows: ArrayList<TestResultRow>;
     pub build_lines: ArrayList<String>;
+    pub build_duration_ms: u32;
     pub profiler_spans: ArrayList<ProfilerSpanRow>;
 }
 
@@ -427,13 +823,52 @@ pub fn BottomToolModel::new(): BottomToolModel {
         eval_console_line: String::from("> "),
         selected_frame_idx: 0,
         selected_problem_idx: 0,
+        hover_row: -1,
+        hover_pane: -1,
+        hover_debug_btn: -1,
         frames: ArrayList<StackFrameRow>::new(),
         variables: ArrayList<VariableRow>::new(),
         breakpoints: ArrayList<BreakpointRow>::new(),
         problems: ArrayList<ProblemRow>::new(),
         test_rows: ArrayList<TestResultRow>::new(),
         build_lines: ArrayList<String>::new(),
+        build_duration_ms: 0,
         profiler_spans: ArrayList<ProfilerSpanRow>::new(),
+    };
+}
+
+/// Hit-tests clickable Debug sub-bar control button index (`0..4`, `-1` if none).
+pub fn BottomToolModel.hit_test_debug_btn_idx(local_x: f32, local_y: f32): i32 {
+    if (self.mode != BottomToolViewMode::debug || local_y < 0.0 || local_y > 24.0) {
+        return -1;
+    }
+    if (local_x >= 174.0 && local_x < 242.0) {
+        return 0;
+    }
+    if (local_x >= 246.0 && local_x < 318.0) {
+        return 1;
+    }
+    if (local_x >= 322.0 && local_x < 392.0) {
+        return 2;
+    }
+    if (local_x >= 396.0 && local_x < 462.0) {
+        return 3;
+    }
+    if (local_x >= 466.0 && local_x < 514.0) {
+        return 4;
+    }
+    return -1;
+}
+
+/// Hit-tests clickable Debug sub-bar control buttons returning command string (`""` if none).
+pub fn BottomToolModel.hit_test_debug_cmd_btn(local_x: f32, local_y: f32): StringView {
+    return match self.hit_test_debug_btn_idx(local_x, local_y) {
+        0 => "continue",
+        1 => "next",
+        2 => "stepIn",
+        3 => "stepOut",
+        4 => "stop",
+        _ => "",
     };
 }
 
@@ -498,75 +933,249 @@ pub fn BottomToolModel.paint_bottom_tool(
     p: &StudioPalette,
 ) {
     dl.clear();
-    dl.rect([0.0, 0.0, w, h], CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 });
-    dl.rect([0.0, 0.0, w, 24.0], CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: 0, stroke_w: 0.0 });
-    dl.line([0.0, 24.0], [w, 24.0], CanvasStroke { width: 1.0, color_rgba: p.border });
+    dl.rect(
+        [0.0, 0.0, w, h],
+        CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.rect(
+        [0.0, 0.0, w, 24.0],
+        CanvasShapeStyle { fill_rgba: p.bg_chrome, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.line(
+        [0.0, 24.0],
+        [w, 24.0],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
 
     let body_h = if (h > 24.0) { h - 24.0 } else { 0.0 };
     match self.mode {
         .debug => {
             let is_paused = self.debug_status.view() == "PAUSED";
-            let status_bg: u32 = if (is_paused) { 0x5796_5C33 } else { p.elevated };
+            let status_bg: u32 = if (is_paused) { 0x192E_1BFF } else { p.elevated };
             let status_fg = if (is_paused) { p.exec_arrow } else { p.text_secondary };
-            draw_badge(dl, 8.0, 4.0, 70.0, 16.0, status_bg, status_fg, self.debug_status.view());
-            dl.text_ex([88.0, 5.0], "Continue F9  |  Step Over F8  |  Step Into F7  |  Step Out  |  Stop", 10.5, p.text_secondary, CanvasTextOptions { .. });
+            dl.rounded_rect(
+                [8.0, 4.0, 156.0, 16.0],
+                4.0,
+                CanvasShapeStyle { fill_rgba: status_bg, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+            dl.text_ex(
+                [10.0, 5.5],
+                self.debug_status.view(),
+                9.5,
+                status_fg,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    weight: 700,
+                    max_width: 152.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            // Clickable Debug control buttons with hover states (#184)
+            let dbg_labels: StringView[5] = [
+                "Continue",
+                "Step Over",
+                "Step Into",
+                "Step Out",
+                "Stop"
+            ];
+            let dbg_xs: f32[5] = [174.0, 246.0, 322.0, 396.0, 466.0];
+            let dbg_ws: f32[5] = [68.0, 72.0, 70.0, 66.0, 48.0];
+            for (bi in 0..5) {
+                let bhov = (bi as i32) == self.hover_debug_btn;
+                let bbg = if (bhov) { p.elevated } else { p.bg_card };
+                let bbd = if (bhov) { p.accent } else { p.border_subtle };
+                dl.rounded_rect(
+                    [dbg_xs[bi], 3.0, dbg_ws[bi], 18.0],
+                    4.0,
+                    CanvasShapeStyle { fill_rgba: bbg, stroke_rgba: bbd, stroke_w: 1.0 }
+                );
+                let tfg = if (bi == 4) {
+                    p.error
+                } else if (bhov) {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                dl.text_ex(
+                    [dbg_xs[bi] + 8.0, 5.0],
+                    dbg_labels[bi],
+                    10.5,
+                    tfg,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                );
+            }
 
             let p1 = w * 0.30;
             let p2 = w * 0.68;
-            let hdr_bg: u32 = if (p.is_dark) { 0x2628_2BFF } else { 0xEFF1_F5FF };
+            let hdr_bg: u32 = if (p.is_dark) { 0x1819_1BFF } else { 0xECEE_F3FF };
             dl.push_clip([0.0, 24.0, w, body_h]);
-            dl.rect([0.0, 24.0, w, 19.0], CanvasShapeStyle { fill_rgba: hdr_bg, stroke_rgba: 0, stroke_w: 0.0 });
-            dl.line([0.0, 43.0], [w, 43.0], CanvasStroke { width: 1.0, color_rgba: p.border });
-            dl.rect([0.0, 24.0, w, body_h], CanvasShapeStyle { fill_rgba: 0, stroke_rgba: p.border, stroke_w: 1.0 });
-            dl.line([p1, 24.0], [p1, h], CanvasStroke { width: 1.0, color_rgba: p.border });
-            dl.line([p2, 24.0], [p2, h], CanvasStroke { width: 1.0, color_rgba: p.border });
+            dl.rect(
+                [0.0, 24.0, w, 19.0],
+                CanvasShapeStyle { fill_rgba: hdr_bg, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+            dl.line(
+                [0.0, 43.0],
+                [w, 43.0],
+                CanvasStroke { width: 1.0, color_rgba: p.border }
+            );
+            dl.line(
+                [p1, 24.0],
+                [p1, h],
+                CanvasStroke { width: 1.0, color_rgba: p.border }
+            );
+            dl.line(
+                [p2, 24.0],
+                [p2, h],
+                CanvasStroke { width: 1.0, color_rgba: p.border }
+            );
 
             // Pane 1: Call Stack
             dl.push_clip([0.0, 24.0, p1, body_h]);
-            dl.text_ex([8.0, 28.0], "CALL STACK", 10.0, p.text_muted, CanvasTextOptions { weight: 700, .. });
+            dl.text_ex(
+                [10.0, 28.0],
+                "CALL STACK",
+                10.0,
+                p.text_muted,
+                CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
+            );
             var y: f32 = 46.0;
-            let fn_max = if (p1 > 120.0) { ((p1 - 116.0) / 6.6) as usize } else { 8 };
             for (i in 0..self.frames.len()) {
                 if (y > h - 16.0) {
                     break;
                 }
                 let fr = &self.frames[i];
                 if (i == self.selected_frame_idx) {
-                    dl.rect([2.0, y - 2.0, p1 - 4.0, 19.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
+                    dl.rounded_rect(
+                        [4.0, y - 2.0, p1 - 8.0, 19.0],
+                        4.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.accent_soft,
+                            stroke_rgba: p.accent,
+                            stroke_w: 1.0
+                        }
+                    );
+                } else if (self.hover_pane == 0 && (i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [4.0, y - 2.0, p1 - 8.0, 19.0],
+                        4.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
                 }
-                let fn_lbl = truncate_ellipsis(fr.function_name.view(), fn_max);
-                let loc_lbl = truncate_ellipsis(fr.location.view(), 15);
-                dl.text_ex([8.0, y], fn_lbl.view(), 11.5, p.tok_function, CanvasTextOptions { weight: 600, .. });
-                dl.text_ex([p1 - 104.0, y + 1.0], loc_lbl.view(), 10.5, p.text_muted, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [10.0, y],
+                    fr.function_name.view(),
+                    11.5,
+                    p.tok_function,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        weight: 600,
+                        max_width: if (p1 > 120.0) { p1 - 118.0 } else { 60.0 },
+                        ellipsis: true,
+                        ..
+                    },
+                );
+                dl.text_ex(
+                    [p1 - 104.0, y + 1.0],
+                    fr.location.view(),
+                    10.5,
+                    p.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 96.0,
+                        ellipsis: true,
+                        ..
+                    },
+                );
                 y += 20.0;
             }
             dl.pop_clip();
 
             // Pane 2: Variables & Watches
             dl.push_clip([p1, 24.0, p2 - p1, body_h]);
-            dl.text_ex([p1 + 8.0, 28.0], "VARIABLES & WATCHES", 10.0, p.text_muted, CanvasTextOptions { weight: 700, .. });
+            dl.text_ex(
+                [p1 + 10.0, 28.0],
+                "VARIABLES & WATCHES",
+                10.0,
+                p.text_muted,
+                CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
+            );
             y = 46.0;
             let p2_w = p2 - p1;
-            let val_max = if (p2_w > 196.0) { ((p2_w - 194.0) / 6.6) as usize } else { 8 };
             for (i in 0..self.variables.len()) {
                 if (y > h - 16.0) {
                     break;
                 }
                 let vr = &self.variables[i];
+                if (self.hover_pane == 1 && (i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [p1 + 4.0, y - 2.0, p2 - p1 - 8.0, 19.0],
+                        4.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                }
                 var chev: StringView = " ";
                 if (vr.expandable) {
                     chev = if (vr.expanded) { "v" } else { ">" };
                 }
-                let vn_lbl = truncate_ellipsis(vr.name.view(), 12);
-                let vt_lbl = truncate_ellipsis(vr.type_name.view(), 10);
-                dl.text_ex([p1 + 8.0, y], chev, 11.0, p.text_muted, CanvasTextOptions { .. });
-                dl.text_ex([p1 + 20.0, y], vn_lbl.view(), 11.5, p.tok_field, CanvasTextOptions { weight: 600, .. });
-                dl.text_ex([p1 + 108.0, y], vt_lbl.view(), 10.5, p.tok_type, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [p1 + 8.0, y],
+                    chev,
+                    11.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_UI, .. }
+                );
+                dl.text_ex(
+                    [p1 + 20.0, y],
+                    vr.name.view(),
+                    11.5,
+                    p.tok_variable,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        weight: 600,
+                        max_width: 82.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [p1 + 106.0, y],
+                    vr.type_name.view(),
+                    10.5,
+                    p.tok_type,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 72.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
                 if (vr.optimized_out) {
-                    draw_badge(dl, p1 + 184.0, y - 1.0, 96.0, 16.0, p.elevated, p.warning, "[optimized out]");
+                    draw_badge(
+                        dl,
+                        p1 + 182.0,
+                        y - 1.0,
+                        98.0,
+                        16.0,
+                        p.elevated,
+                        p.warning,
+                        "[optimized out]"
+                    );
                 } else {
-                    let vv_lbl = truncate_ellipsis(vr.value.view(), val_max);
-                    dl.text_ex([p1 + 184.0, y], vv_lbl.view(), 11.5, p.debug_pill_fg, CanvasTextOptions { .. });
+                    dl.text_ex(
+                        [p1 + 182.0, y],
+                        vr.value.view(),
+                        11.5,
+                        p.debug_pill_fg,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: if (p2_w > 194.0) { p2_w - 194.0 } else { 40.0 },
+                            ellipsis: true,
+                            ..
+                        },
+                    );
                 }
                 y += 20.0;
             }
@@ -574,27 +1183,82 @@ pub fn BottomToolModel.paint_bottom_tool(
 
             // Pane 3: Breakpoints & Console
             dl.push_clip([p2, 24.0, w - p2, body_h]);
-            dl.text_ex([p2 + 8.0, 28.0], "BREAKPOINTS & CONSOLE", 10.0, p.text_muted, CanvasTextOptions { weight: 700, .. });
+            dl.text_ex(
+                [p2 + 10.0, 28.0],
+                "BREAKPOINTS & CONSOLE",
+                10.0,
+                p.text_muted,
+                CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
+            );
             y = 46.0;
             for (i in 0..self.breakpoints.len()) {
                 if (y > h - 42.0) {
                     break;
                 }
                 let bp = &self.breakpoints[i];
+                if (self.hover_pane == 2 && (i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [p2 + 4.0, y - 2.0, w - p2 - 8.0, 19.0],
+                        4.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                }
                 let dot_c = if (bp.enabled) { p.bp_active } else { p.bp_disabled };
-                let bp_loc = truncate_ellipsis(bp.location.view(), 18);
-                dl.circle([p2 + 14.0, y + 6.0], 4.5, CanvasShapeStyle { fill_rgba: dot_c, stroke_rgba: 0, stroke_w: 0.0 });
-                dl.text_ex([p2 + 24.0, y], bp_loc.view(), 11.5, p.text_primary, CanvasTextOptions { .. });
+                dl.circle(
+                    [p2 + 14.0, y + 6.0],
+                    4.5,
+                    CanvasShapeStyle { fill_rgba: dot_c, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                dl.text_ex(
+                    [p2 + 24.0, y],
+                    bp.location.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 120.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
                 if (!bp.condition.is_empty()) {
-                    let cond_lbl = truncate_ellipsis(bp.condition.view(), 16);
-                    dl.text_ex([p2 + 148.0, y], cond_lbl.view(), 10.5, p.bp_conditional, CanvasTextOptions { .. });
+                    dl.text_ex(
+                        [p2 + 148.0, y],
+                        bp.condition.view(),
+                        10.5,
+                        p.bp_conditional,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: 110.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
                 }
                 y += 20.0;
             }
-            dl.rect([p2 + 6.0, h - 26.0, w - p2 - 12.0, 20.0], CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: p.border, stroke_w: 1.0 });
-            let ev_max = if (w > p2 + 24.0) { ((w - p2 - 20.0) / 6.6) as usize } else { 8 };
-            let ev_lbl = truncate_ellipsis(self.eval_console_line.view(), ev_max);
-            dl.text_ex([p2 + 12.0, h - 22.0], ev_lbl.view(), 11.0, p.debug_pill_fg, CanvasTextOptions { .. });
+            dl.rounded_rect(
+                [p2 + 6.0, h - 26.0, w - p2 - 12.0, 20.0],
+                4.0,
+                CanvasShapeStyle {
+                    fill_rgba: p.bg_input,
+                    stroke_rgba: p.border_subtle,
+                    stroke_w: 1.0
+                }
+            );
+            dl.text_ex(
+                [p2 + 12.0, h - 22.0],
+                self.eval_console_line.view(),
+                11.0,
+                p.debug_pill_fg,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: if (w > p2 + 24.0) { w - p2 - 24.0 } else { 40.0 },
+                    ellipsis: true,
+                    ..
+                },
+            );
             dl.pop_clip();
             dl.pop_clip();
         },
@@ -613,28 +1277,74 @@ pub fn BottomToolModel.paint_bottom_tool(
             sum.push_str(" errors, ");
             push_u32_dec(&mut sum, warn_cnt);
             sum.push_str(" warnings)");
-            dl.text_ex([10.0, 5.0], sum.view(), 11.0, p.text_secondary, CanvasTextOptions { weight: 700, .. });
+            dl.text_ex(
+                [10.0, 5.0],
+                sum.view(),
+                11.0,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
 
             dl.push_clip([0.0, 24.0, w, body_h]);
             var y: f32 = 30.0;
-            let msg_max = if (w > 296.0) { ((w - 290.0) / 6.6) as usize } else { 12 };
             for (i in 0..self.problems.len()) {
                 if (y > h - 16.0) {
                     break;
                 }
                 let pr = &self.problems[i];
                 if (i == self.selected_problem_idx) {
-                    dl.rect([2.0, y - 2.0, w - 4.0, 20.0], CanvasShapeStyle { fill_rgba: p.accent_soft, stroke_rgba: 0, stroke_w: 0.0 });
+                    dl.rounded_rect(
+                        [4.0, y - 2.0, w - 8.0, 20.0],
+                        4.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.accent_soft,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [4.0, y - 2.0, w - 8.0, 20.0],
+                        4.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
                 }
-                let b_bg: u32 = if (pr.is_error) { 0xF754_6433 } else { 0xE0A8_2E33 };
+                let b_bg: u32 = if (pr.is_error) { 0x331A_1BFF } else { 0x2E26_12FF };
                 let b_fg = if (pr.is_error) { p.error } else { p.warning };
                 let b_lbl = if (pr.is_error) { "ERR" } else { "WRN" };
-                let msg_lbl = truncate_ellipsis(pr.message.view(), msg_max);
-                let loc_lbl = truncate_ellipsis(pr.location.view(), 24);
                 draw_badge(dl, 8.0, y - 1.0, 34.0, 16.0, b_bg, b_fg, b_lbl);
-                dl.text_ex([48.0, y], pr.code.view(), 11.0, p.tok_number, CanvasTextOptions { weight: 600, .. });
-                dl.text_ex([102.0, y], msg_lbl.view(), 11.5, p.text_primary, CanvasTextOptions { .. });
-                dl.text_ex([w - 180.0, y], loc_lbl.view(), 11.0, p.text_muted, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [48.0, y],
+                    pr.code.view(),
+                    11.0,
+                    p.tok_number,
+                    CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+                );
+                dl.text_ex(
+                    [104.0, y],
+                    pr.message.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        max_width: if (w > 296.0) { w - 296.0 } else { 80.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [w - 180.0, y],
+                    pr.location.view(),
+                    11.0,
+                    p.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 170.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
                 y += 22.0;
             }
             dl.pop_clip();
@@ -654,67 +1364,137 @@ pub fn BottomToolModel.paint_bottom_tool(
             sum.push_str(" passed, ");
             push_u32_dec(&mut sum, fail_n);
             sum.push_str(" failed");
-            dl.text_ex([10.0, 5.0], sum.view(), 11.0, p.text_secondary, CanvasTextOptions { weight: 700, .. });
+            dl.text_ex(
+                [10.0, 5.0],
+                sum.view(),
+                11.0,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
 
             dl.push_clip([0.0, 24.0, w, body_h]);
             var y: f32 = 30.0;
             var dbuf = String::with_capacity(16);
-            let t_max = if (w > 142.0) { ((w - 138.0) / 6.6) as usize } else { 12 };
             for (i in 0..self.test_rows.len()) {
                 if (y > h - 16.0) {
                     break;
                 }
                 let tr = &self.test_rows[i];
+                if ((i as i32) == self.hover_row) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [4.0, y - 2.0, w - 8.0, 20.0],
+                        4.0,
+                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                }
                 let bg: u32 = match tr.status {
-                    .passed => 0x5796_5C33,
-                    .failed => 0xF754_6433,
+                    .passed => 0x192E_1BFF,
+                    .failed => 0x331A_1BFF,
                     .skipped => p.elevated,
                     .running => p.accent_soft,
                 };
                 let (fg, lbl) = match tr.status {
-                    .passed => (p.success, "PASS"),
+                    .passed => (p.exec_arrow, "PASS"),
                     .failed => (p.error, "FAIL"),
                     .skipped => (p.text_muted, "SKIP"),
                     .running => (p.info, "RUN "),
                 };
-                draw_badge(dl, 8.0, y - 1.0, 42.0, 16.0, bg, fg, lbl);
-                let name_lbl = truncate_ellipsis(tr.name.view(), t_max);
-                dl.text_ex([58.0, y], name_lbl.view(), 11.5, p.text_primary, CanvasTextOptions { .. });
+                draw_badge(dl, 8.0, y - 1.0, 44.0, 16.0, bg, fg, lbl);
+                dl.text_ex(
+                    [58.0, y],
+                    tr.name.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: if (w > 142.0) { w - 142.0 } else { 80.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
                 dbuf.clear();
                 push_u32_dec(&mut dbuf, tr.duration_ms);
                 dbuf.push_str(" ms");
-                dl.text_ex([w - 72.0, y], dbuf.view(), 11.0, p.text_muted, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [w - 72.0, y],
+                    dbuf.view(),
+                    11.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
                 y += 22.0;
             }
             dl.pop_clip();
         },
         .build => {
-            dl.text_ex([10.0, 5.0], "BUILD & RUN OUTPUT", 11.0, p.text_secondary, CanvasTextOptions { weight: 700, .. });
-            dl.push_clip([0.0, 24.0, w, body_h]);
-            var y: f32 = 30.0;
-            let bl_max = if (w > 28.0) { ((w - 22.0) / 6.5) as usize } else { 16 };
+            dl.rect(
+                [0.0, 0.0, w, h],
+                CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+            dl.push_clip([0.0, 0.0, w, h]);
+            var y: f32 = 14.0;
             for (i in 0..self.build_lines.len()) {
-                if (y > h - 16.0) {
+                if (y > h - 18.0) {
                     break;
                 }
                 let ln = self.build_lines[i].view();
-                let col = if (ln.starts_with("error") || ln.starts_with("FAIL")) {
-                    p.error
-                } else if (ln.starts_with("warn")) {
-                    p.warning
-                } else if (ln.starts_with("OK") || ln.starts_with("Built")) {
-                    p.success
+                if (ln.contains("Build succeeded")) {
+                    draw_icon_check_box(dl, 18.0, y + 1.0, 15.0, p.success);
+                    dl.text_ex(
+                        [40.0, y],
+                        "Build succeeded",
+                        13.5,
+                        p.success,
+                        CanvasTextOptions { family: FONT_CODE, weight: 600, .. },
+                    );
+                    if (self.build_duration_ms > 0) {
+                        var dbuf = String::with_capacity(16);
+                        push_u32_dec(&mut dbuf, self.build_duration_ms);
+                        dbuf.push_str(" ms");
+                        dl.text_ex(
+                            [186.0, y + 1.0],
+                            dbuf.view(),
+                            12.5,
+                            p.text_secondary,
+                            CanvasTextOptions { family: FONT_CODE, .. }
+                        );
+                    }
                 } else {
-                    p.text_primary
-                };
-                let ln_lbl = truncate_ellipsis(ln, bl_max);
-                dl.text_ex([10.0, y], ln_lbl.view(), 11.5, col, CanvasTextOptions { .. });
-                y += 18.0;
+                    let col = if (ln.starts_with("error") || ln.starts_with("FAIL")) {
+                        p.error
+                    } else if (ln.starts_with("warn")) {
+                        p.warning
+                    } else if (ln.starts_with("$ ")) {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    };
+                    dl.text_ex(
+                        [18.0, y],
+                        ln,
+                        13.5,
+                        col,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: if (w > 32.0) { w - 32.0 } else { 80.0 },
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                }
+                y += 24.0;
             }
             dl.pop_clip();
         },
         .profiler => {
-            dl.text_ex([10.0, 5.0], "BUILD PROFILER — STAGE TIMINGS", 11.0, p.text_secondary, CanvasTextOptions { weight: 700, .. });
+            dl.text_ex(
+                [10.0, 5.0],
+                "BUILD PROFILER — STAGE TIMINGS",
+                11.0,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
             dl.push_clip([0.0, 24.0, w, body_h]);
             var y: f32 = 30.0;
             var mbuf = String::with_capacity(16);
@@ -724,8 +1504,13 @@ pub fn BottomToolModel.paint_bottom_tool(
                     break;
                 }
                 let sp = &self.profiler_spans[i];
-                let st_lbl = truncate_ellipsis(sp.stage_name.view(), 18);
-                dl.text_ex([10.0, y], st_lbl.view(), 11.5, p.text_primary, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [10.0, y],
+                    sp.stage_name.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions { family: FONT_UI, max_width: 124.0, ellipsis: true, .. }
+                );
                 var pct = sp.percent_of_total;
                 if (pct < 0.02) {
                     pct = 0.02;
@@ -733,11 +1518,21 @@ pub fn BottomToolModel.paint_bottom_tool(
                 if (pct > 1.0) {
                     pct = 1.0;
                 }
-                dl.rounded_rect([140.0, y + 2.0, bar_max_w * pct, 12.0], 2.0, CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 });
+                dl.rounded_rect(
+                    [140.0, y + 2.0, bar_max_w * pct, 12.0],
+                    3.0,
+                    CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 }
+                );
                 mbuf.clear();
                 push_u32_dec(&mut mbuf, sp.duration_ms);
                 mbuf.push_str(" ms");
-                dl.text_ex([w - 72.0, y], mbuf.view(), 11.0, p.tok_number, CanvasTextOptions { .. });
+                dl.text_ex(
+                    [w - 72.0, y],
+                    mbuf.view(),
+                    11.0,
+                    p.tok_number,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
                 y += 22.0;
             }
             dl.pop_clip();
@@ -746,7 +1541,7 @@ pub fn BottomToolModel.paint_bottom_tool(
 }
 
 // ============================================================================
-// Right Contextual Tool Window: Ownership | Layout | Docs | Refactor
+// Right Contextual Tool Window (340px): Own 4-Tab Header + Type Layout Visualizer
 // ============================================================================
 
 /// Active mode inside the right contextual tool window canvas.
@@ -782,6 +1577,13 @@ pub struct RefactorDiffRow {
     pub is_removed: bool;
 }
 
+/// Parsed Markdown preview block row (`0=h1, 1=h2, 2=h3, 3=paragraph, 4=code_block, 5=bullet, 6=quote, 7=rule`).
+pub struct MarkdownPreviewRow {
+    pub kind: u8;
+    pub text: String;
+    pub meta: String;
+}
+
 /// Backing model for the Right Contextual Tool Window canvas.
 pub struct RightToolModel {
     pub mode: RightToolViewMode;
@@ -789,8 +1591,13 @@ pub struct RightToolModel {
     pub type_name: String;
     pub type_size_bytes: u32;
     pub type_align_bytes: u32;
+    pub selected_layout_field_idx: usize;
+    pub hover_tab: i32; // -1=none, 0=layout, 1=ownership, 2=docs, 3=refactor
+    pub hover_field_idx: i32;
+    pub hover_show_in_editor: bool;
     pub doc_signature: String;
     pub doc_body: String;
+    pub md_preview_rows: ArrayList<MarkdownPreviewRow>;
     pub ownership_events: ArrayList<OwnershipEventRow>;
     pub layout_fields: ArrayList<LayoutFieldRow>;
     pub refactor_rows: ArrayList<RefactorDiffRow>;
@@ -799,20 +1606,120 @@ pub struct RightToolModel {
 /// Creates a default `RightToolModel`.
 pub fn RightToolModel::new(): RightToolModel {
     return RightToolModel {
-        mode: RightToolViewMode::ownership,
+        mode: RightToolViewMode::layout,
         is_stale: false,
         type_name: String::new(),
         type_size_bytes: 0,
         type_align_bytes: 0,
+        selected_layout_field_idx: 2,
+        hover_tab: -1,
+        hover_field_idx: -1,
+        hover_show_in_editor: false,
         doc_signature: String::new(),
         doc_body: String::new(),
+        md_preview_rows: ArrayList<MarkdownPreviewRow>::new(),
         ownership_events: ArrayList<OwnershipEventRow>::new(),
         layout_fields: ArrayList<LayoutFieldRow>::new(),
         refactor_rows: ArrayList<RefactorDiffRow>::new(),
     };
 }
 
-/// Renders the Right Contextual Tool Window into `dl`.
+/// Typed hit-test result for the Right Inspector body in Type Layout mode.
+pub enum RightToolBodyHit: Copy {
+    none,
+    select_field { pub idx: usize },
+    show_in_editor,
+}
+
+/// Hit-tests the Type Layout segmented bar, field rows, and `Show in editor ↗` action link.
+pub fn RightToolModel.hit_test_right_body(
+    local_x: f32,
+    local_y: f32,
+    w: f32,
+    h: f32,
+): RightToolBodyHit {
+    if (self.mode != RightToolViewMode::layout || local_y <= 36.0) {
+        return RightToolBodyHit::none;
+    }
+    let pad_x: f32 = 18.0;
+    let content_w = if (w > 36.0) { w - 36.0 } else { 100.0 };
+    let total_b = if (self.type_size_bytes == 0) { 1 } else { self.type_size_bytes };
+
+    // Segmented memory bar (`y in 131..159`, sleek height 28px)
+    let bar_y: f32 = 131.0;
+    if (
+        local_y >= bar_y && local_y <= bar_y + 28.0 && local_x >= pad_x &&
+            local_x <= pad_x + content_w
+    ) {
+        let target_b = (((local_x - pad_x) / content_w) * (total_b as f32)) as u32;
+        for (i in 0..self.layout_fields.len()) {
+            let f = &self.layout_fields[i];
+            if (target_b >= f.offset_bytes && target_b < f.offset_bytes + f.size_bytes) {
+                return RightToolBodyHit::select_field { idx: i };
+            }
+        }
+    }
+
+    // Field rows (`y >= 203`, stride `28.0`)
+    var ry: f32 = 203.0;
+    var rows_drawn: usize = 0;
+    for (i in 0..self.layout_fields.len()) {
+        if (ry > h - 108.0) {
+            break;
+        }
+        if (local_y >= ry && local_y < ry + 28.0) {
+            return RightToolBodyHit::select_field { idx: i };
+        }
+        ry += 28.0;
+        rows_drawn += 1;
+    }
+    discard rows_drawn;
+
+    // `Show in editor ↗` link below Layout insights
+    let insights_top = ry + 12.0;
+    if (insights_top < h - 78.0) {
+        let link_y = insights_top + 12.0 + 24.0 + 18.0 + 26.0;
+        if (local_y >= link_y - 4.0 && local_y <= link_y + 20.0 && local_x >= pad_x) {
+            return RightToolBodyHit::show_in_editor;
+        }
+    }
+    return RightToolBodyHit::none;
+}
+
+/// Hit-tests the 3-tab header bar inside `right-tool-canvas` (`y in 0..36`):
+/// `Type Layout` | `Ownership` | `Docs` (plus trailing `...` -> `Refactor`).
+pub fn hit_test_right_tab(local_x: f32, local_y: f32, w: f32): RightToolViewMode? {
+    if (local_y < 0.0 || local_y > 36.0 || w <= 20.0) {
+        return null;
+    }
+    if (local_x < 106.0) {
+        return RightToolViewMode::layout;
+    }
+    if (local_x < 204.0) {
+        return RightToolViewMode::ownership;
+    }
+    if (local_x < w - 40.0) {
+        return RightToolViewMode::docs;
+    }
+    return RightToolViewMode::refactor;
+}
+
+fn short_field_label(name: StringView): StringView {
+    let b = name.bytes();
+    for (var i: usize = 0; i < b.len(); i += 1) {
+        if (b[i] == b':') {
+            return name.slice(0, i);
+        }
+    }
+    return name;
+}
+
+/// Renders the Right Contextual Tool Window (`348px`, `#1B1E24`):
+/// - Tab Bar (`36px`, `#16181D`): `Type Layout` (`#FF914D` underline) | `Ownership` | `Docs` | `...`
+/// - `[purple-cube]` bold type name + Pin; `Size  32 B    Alignment  8 B`
+/// - Byte Ruler (`0   8   16   24   32` + ticks) + `34px` rounded segmented bar w/ `#D8E4FF` selection ring
+/// - `Field | Offset | Size` table w/ italic muted `padding` & `#1D2F4D`/`#3B67A8` selected row
+/// - Dynamic `Layout insights` (amber lightbulb + padding bytes + % + `Show in editor ↗`)
 pub fn RightToolModel.paint_right_tool(
     dl: &mut CanvasDrawList,
     w: f32,
@@ -820,90 +1727,749 @@ pub fn RightToolModel.paint_right_tool(
     p: &StudioPalette,
 ) {
     dl.clear();
-    dl.rect([0.0, 0.0, w, h], CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 });
-    let title: StringView = match self.mode {
-        .ownership => "OWNERSHIP",
-        .layout => "TYPE LAYOUT",
-        .docs => "DOCUMENTATION",
-        .refactor => "REFACTOR PREVIEW",
-    };
-    dl.text_ex([10.0, 5.0], title, 11.0, p.text_secondary, CanvasTextOptions { weight: 700, .. });
-    if (self.is_stale) {
-        draw_badge(dl, w - 58.0, 4.0, 50.0, 16.0, 0xE0A8_2E33, p.warning, "STALE");
-    }
-    dl.line([0.0, 24.0], [w, 24.0], CanvasStroke { width: 1.0, color_rgba: p.border });
-    dl.push_clip([0.0, 24.0, w, if (h > 24.0) { h - 24.0 } else { 0.0 }]);
+    dl.rect(
+        [0.0, 0.0, w, h],
+        CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.line([0.0, 0.0], [0.0, h], CanvasStroke { width: 1.0, color_rgba: p.border });
 
-    var y: f32 = 32.0;
+    // ==================== Tab Bar (0..36px) ====================
+    dl.rect(
+        [1.0, 0.0, w - 1.0, 36.0],
+        CanvasShapeStyle { fill_rgba: p.bg_chrome, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.line(
+        [0.0, 36.0],
+        [w, 36.0],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
+
+    let t0_act = self.mode == RightToolViewMode::layout;
+    let t1_act = self.mode == RightToolViewMode::ownership;
+    let t2_act = self.mode == RightToolViewMode::docs;
+    dl.text_ex(
+        [16.0, 10.5],
+        "Type Layout",
+        12.0,
+        if (t0_act || self.hover_tab == 0) { p.text_primary } else { p.text_secondary },
+        CanvasTextOptions { family: FONT_UI, weight: if (t0_act) { 600 } else { 400 }, .. }
+    );
+    if (t0_act) {
+        dl.rect(
+            [14.0, 34.0, 78.0, 2.0],
+            CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+    }
+    dl.text_ex(
+        [112.0, 10.5],
+        "Ownership",
+        12.0,
+        if (t1_act || self.hover_tab == 1) { p.text_primary } else { p.text_secondary },
+        CanvasTextOptions { family: FONT_UI, weight: if (t1_act) { 600 } else { 400 }, .. }
+    );
+    if (t1_act) {
+        dl.rect(
+            [110.0, 34.0, 68.0, 2.0],
+            CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+    }
+    dl.text_ex(
+        [200.0, 10.5],
+        "Docs",
+        12.0,
+        if (t2_act || self.hover_tab == 2) { p.text_primary } else { p.text_secondary },
+        CanvasTextOptions { family: FONT_UI, weight: if (t2_act) { 600 } else { 400 }, .. }
+    );
+    if (t2_act) {
+        dl.rect(
+            [198.0, 34.0, 34.0, 2.0],
+            CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+    }
+    draw_icon_more_dots(
+        dl,
+        w - 28.0,
+        11.0,
+        14.0,
+        if (self.hover_tab == 3) { p.text_primary } else { p.text_secondary }
+    );
+
+    let body_h = if (h > 36.0) { h - 36.0 } else { 0.0 };
+    dl.push_clip([1.0, 36.0, w - 1.0, body_h]);
+
+    var y: f32 = 52.0;
     match self.mode {
         .ownership => {
+            if (self.is_stale) {
+                draw_badge(dl, w - 62.0, y, 48.0, 16.0, 0x2E26_12FF, p.warning, "STALE");
+            }
             for (i in 0..self.ownership_events.len()) {
-                if (y > h - 42.0) {
+                if (y > h - 46.0) {
                     break;
                 }
                 let ev = &self.ownership_events[i];
-                let border_c = if (ev.is_error) { p.error } else { p.border };
-                dl.rounded_rect([8.0, y, w - 16.0, 38.0], 4.0, CanvasShapeStyle { fill_rgba: p.elevated, stroke_rgba: border_c, stroke_w: 1.0 });
+                let border_c = if (ev.is_error) { p.error } else { p.border_subtle };
+                dl.rounded_rect(
+                    [16.0, y, w - 32.0, 46.0],
+                    6.0,
+                    CanvasShapeStyle {
+                        fill_rgba: p.bg_card,
+                        stroke_rgba: border_c,
+                        stroke_w: 1.0
+                    }
+                );
                 let kcol = if (ev.is_error) { p.error } else { p.tok_borrow };
-                let max_ev = if (w > 98.0) { ((w - 98.0) / 6.2) as usize } else { 10 };
-                let max_pl = if (w > 34.0) { ((w - 34.0) / 6.6) as usize } else { 12 };
-                let ev_lbl = truncate_ellipsis(ev.event_kind.view(), max_ev);
-                let pl_lbl = truncate_ellipsis(ev.place.view(), max_pl);
-                dl.text_ex([14.0, y + 4.0], ev_lbl.view(), 10.5, kcol, CanvasTextOptions { weight: 700, .. });
-                dl.text_ex([14.0, y + 19.0], pl_lbl.view(), 11.0, p.text_primary, CanvasTextOptions { .. });
-                dl.text_ex([w - 76.0, y + 4.0], ev.range_label.view(), 10.0, p.text_muted, CanvasTextOptions { .. });
-                y += 44.0;
+                dl.text_ex(
+                    [24.0, y + 6.0],
+                    ev.event_kind.view(),
+                    10.5,
+                    kcol,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        weight: 700,
+                        max_width: w - 120.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [24.0, y + 24.0],
+                    ev.place.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: w - 48.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [w - 84.0, y + 6.0],
+                    ev.range_label.view(),
+                    10.5,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
+                y += 54.0;
             }
         },
         .layout => {
-            var meta = String::from(self.type_name.view());
-            meta.push_str("  size=");
-            push_u32_dec(&mut meta, self.type_size_bytes);
-            meta.push_str("B  align=");
-            push_u32_dec(&mut meta, self.type_align_bytes);
-            meta.push('B');
-            dl.text_ex([10.0, y], meta.view(), 11.0, p.tok_type, CanvasTextOptions { weight: 700, .. });
-            y += 22.0;
+            let pad_x: f32 = 18.0;
+            let content_w = if (w > 36.0) { w - 36.0 } else { 100.0 };
 
-            let ruler_w = if (w > 24.0) { w - 20.0 } else { 40.0 };
+            if (self.type_size_bytes == 0 || self.layout_fields.is_empty()) {
+                let card_h: f32 = 88.0;
+                dl.rounded_rect(
+                    [pad_x, y, content_w, card_h],
+                    6.0,
+                    CanvasShapeStyle {
+                        fill_rgba: p.bg_card,
+                        stroke_rgba: p.border_subtle,
+                        stroke_w: 1.0
+                    }
+                );
+                dl.text_ex(
+                    [pad_x + 14.0, y + 16.0],
+                    "No struct in active file",
+                    13.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        weight: 600,
+                        max_width: content_w - 28.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [pad_x + 14.0, y + 40.0],
+                    "Open an Agni file with a struct to inspect memory layout, byte offsets, and padding.",
+                    11.5,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_UI, max_width: content_w - 28.0, .. }
+                );
+                dl.pop_clip();
+                return;
+            }
+
+            draw_icon_purple_cube(dl, pad_x, y + 1.0, 17.0);
+            dl.text_ex(
+                [pad_x + 24.0, y],
+                self.type_name.view(),
+                15.0,
+                p.text_primary,
+                CanvasTextOptions {
+                    family: FONT_UI,
+                    weight: 600,
+                    max_width: content_w - 50.0,
+                    ellipsis: true,
+                    ..
+                },
+            );
+            draw_icon_pin(dl, w - 30.0, y + 2.0, 14.0, p.text_secondary);
+            y += 28.0;
+
+            var sz_v = String::new();
+            push_u32_dec(&mut sz_v, self.type_size_bytes);
+            sz_v.push_str(" B");
+            var al_v = String::new();
+            push_u32_dec(&mut al_v, self.type_align_bytes);
+            al_v.push_str(" B");
+            dl.text_ex(
+                [pad_x, y],
+                "Size",
+                11.5,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_UI, .. }
+            );
+            dl.text_ex(
+                [pad_x + 30.0, y],
+                sz_v.view(),
+                12.0,
+                p.text_primary,
+                CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+            );
+            dl.text_ex(
+                [pad_x + 88.0, y],
+                "Alignment",
+                11.5,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_UI, .. }
+            );
+            dl.text_ex(
+                [pad_x + 150.0, y],
+                al_v.view(),
+                12.0,
+                p.text_primary,
+                CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+            );
+            y += 30.0;
+
             let total_b = if (self.type_size_bytes == 0) { 1 } else { self.type_size_bytes };
-            dl.rect([10.0, y, ruler_w, 28.0], CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: p.border, stroke_w: 1.0 });
+            var tick_buf = String::with_capacity(8);
+            for (ti in 0..5) {
+                let frac = (ti as f32) * 0.25;
+                let tx = pad_x + frac * content_w;
+                let bval = ((total_b as f32) * frac + 0.5) as u32;
+                tick_buf.clear();
+                push_u32_dec(&mut tick_buf, bval);
+                let lx = if (ti == 4) { tx - 14.0 } else if (ti == 0) { tx } else { tx - 6.0 };
+                dl.text_ex(
+                    [lx, y],
+                    tick_buf.view(),
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
+                dl.line(
+                    [tx, y + 14.0],
+                    [tx, y + 19.0],
+                    CanvasStroke { width: 1.0, color_rgba: p.border_subtle }
+                );
+            }
+            y += 21.0;
+
+            let bar_h: f32 = 28.0;
+            dl.rounded_rect(
+                [pad_x, y, content_w, bar_h],
+                5.0,
+                CanvasShapeStyle {
+                    fill_rgba: p.bg_input,
+                    stroke_rgba: p.border_subtle,
+                    stroke_w: 1.0
+                }
+            );
+
+            var non_pad_idx: usize = 0;
             for (i in 0..self.layout_fields.len()) {
                 let f = &self.layout_fields[i];
-                let fx = 10.0 + ((f.offset_bytes as f32) / (total_b as f32)) * ruler_w;
-                var fw = ((f.size_bytes as f32) / (total_b as f32)) * ruler_w;
+                let fx = pad_x + ((f.offset_bytes as f32) / (total_b as f32)) * content_w;
+                var fw = ((f.size_bytes as f32) / (total_b as f32)) * content_w;
                 if (fw < 6.0) {
                     fw = 6.0;
                 }
-                let fcol: u32 = if (f.is_padding) { 0x4E51_57AA } else if ((i & 1) == 0) { 0x3574_F099 } else { 0x5796_5C99 };
-                dl.rect([fx, y + 1.0, fw - 1.0, 26.0], CanvasShapeStyle { fill_rgba: fcol, stroke_rgba: p.border, stroke_w: 1.0 });
+                let fcol: u32 = if (f.is_padding) {
+                    p.layout_pad_bg
+                } else {
+                    let c = layout_field_color(non_pad_idx);
+                    non_pad_idx += 1;
+                    c
+                };
+                let is_sel = i == self.selected_layout_field_idx;
+                let draw_w = if (fw > 1.0) { fw - 1.0 } else { 1.0 };
+                dl.rect(
+                    [fx + 0.5, y + 1.0, draw_w, bar_h - 2.0],
+                    CanvasShapeStyle {
+                        fill_rgba: fcol,
+                        stroke_rgba: p.bg_chrome,
+                        stroke_w: 1.0
+                    }
+                );
+                if (f.is_padding) {
+                    draw_diagonal_hatch(
+                        dl,
+                        fx + 1.0,
+                        y + 1.0,
+                        if (fw > 2.0) { fw - 2.0 } else { 0.0 },
+                        bar_h - 2.0,
+                        p.layout_pad_hatch,
+                        5.5
+                    );
+                }
+                if (is_sel) {
+                    dl.rounded_rect(
+                        [fx, y, fw, bar_h],
+                        4.0,
+                        CanvasShapeStyle {
+                            fill_rgba: 0,
+                            stroke_rgba: p.layout_sel_ring,
+                            stroke_w: 2.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_field_idx) {
+                    dl.rounded_rect(
+                        [fx, y, fw, bar_h],
+                        4.0,
+                        CanvasShapeStyle {
+                            fill_rgba: 0,
+                            stroke_rgba: p.text_primary,
+                            stroke_w: 1.5
+                        }
+                    );
+                }
             }
-            y += 38.0;
-            var obuf = String::with_capacity(24);
+            y += bar_h + 20.0;
+
+            let col_off_x = w - 122.0;
+            let col_sz_x = w - 66.0;
+            dl.text_ex(
+                [pad_x + 20.0, y],
+                "Field",
+                11.0,
+                p.text_muted,
+                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
+            dl.text_ex(
+                [col_off_x, y],
+                "Offset",
+                11.0,
+                p.text_muted,
+                CanvasTextOptions {
+                    family: FONT_UI,
+                    weight: 600,
+                    max_width: 48.0,
+                    align: CanvasTextAlign::right,
+                    ..
+                }
+            );
+            dl.text_ex(
+                [col_sz_x, y],
+                "Size",
+                11.0,
+                p.text_muted,
+                CanvasTextOptions {
+                    family: FONT_UI,
+                    weight: 600,
+                    max_width: 48.0,
+                    align: CanvasTextAlign::right,
+                    ..
+                }
+            );
+            y += 20.0;
+            dl.line(
+                [pad_x, y],
+                [w - pad_x, y],
+                CanvasStroke { width: 1.0, color_rgba: p.border }
+            );
+            y += 4.0;
+
+            var pad_bytes: u32 = 0;
             for (i in 0..self.layout_fields.len()) {
-                if (y > h - 18.0) {
+                if (self.layout_fields[i].is_padding) {
+                    pad_bytes += self.layout_fields[i].size_bytes;
+                }
+            }
+            var obuf = String::with_capacity(16);
+            var sbuf = String::with_capacity(16);
+            non_pad_idx = 0;
+            for (i in 0..self.layout_fields.len()) {
+                if (y > h - 108.0) {
                     break;
                 }
                 let f = &self.layout_fields[i];
-                obuf.clear();
-                obuf.push('+');
-                push_u32_dec(&mut obuf, f.offset_bytes);
-                obuf.push_str(" (");
-                push_u32_dec(&mut obuf, f.size_bytes);
-                obuf.push_str("B)");
+                let is_sel = i == self.selected_layout_field_idx;
+                if (is_sel) {
+                    dl.rounded_rect(
+                        [pad_x - 6.0, y, content_w + 12.0, 26.0],
+                        5.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.layout_sel_bg,
+                            stroke_rgba: p.layout_sel_border,
+                            stroke_w: 1.0
+                        }
+                    );
+                } else if ((i as i32) == self.hover_field_idx) {
+                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                    dl.rounded_rect(
+                        [pad_x - 6.0, y, content_w + 12.0, 26.0],
+                        5.0,
+                        CanvasShapeStyle {
+                            fill_rgba: hbg,
+                            stroke_rgba: p.border_subtle,
+                            stroke_w: 1.0
+                        }
+                    );
+                }
+                let scol: u32 = if (f.is_padding) {
+                    p.layout_pad_bg
+                } else {
+                    let c = layout_field_color(non_pad_idx);
+                    non_pad_idx += 1;
+                    c
+                };
+                dl.rounded_rect(
+                    [pad_x + 2.0, y + 8.0, 10.0, 10.0],
+                    2.5,
+                    CanvasShapeStyle { fill_rgba: scol, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                if (f.is_padding) {
+                    draw_diagonal_hatch(
+                        dl,
+                        pad_x + 2.0,
+                        y + 8.0,
+                        10.0,
+                        10.0,
+                        p.layout_pad_hatch,
+                        4.0
+                    );
+                }
                 let ncol = if (f.is_padding) { p.text_muted } else { p.text_primary };
-                let max_fn = if (w > 94.0) { ((w - 94.0) / 6.6) as usize } else { 10 };
-                let fn_lbl = truncate_ellipsis(f.name.view(), max_fn);
-                dl.text_ex([10.0, y], fn_lbl.view(), 11.0, ncol, CanvasTextOptions { .. });
-                dl.text_ex([w - 76.0, y], obuf.view(), 10.5, p.tok_number, CanvasTextOptions { .. });
-                y += 19.0;
+                dl.text_ex(
+                    [pad_x + 20.0, y + 6.0],
+                    short_field_label(f.name.view()),
+                    12.0,
+                    ncol,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        italic: f.is_padding,
+                        max_width: col_off_x - pad_x - 26.0,
+                        ellipsis: true,
+                        ..
+                    },
+                );
+                obuf.clear();
+                push_u32_dec(&mut obuf, f.offset_bytes);
+                sbuf.clear();
+                push_u32_dec(&mut sbuf, f.size_bytes);
+                sbuf.push_str(" B");
+                dl.text_ex(
+                    [col_off_x, y + 6.0],
+                    obuf.view(),
+                    12.0,
+                    p.text_secondary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 48.0,
+                        align: CanvasTextAlign::right,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [col_sz_x, y + 6.0],
+                    sbuf.view(),
+                    12.0,
+                    p.text_secondary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        italic: true,
+                        max_width: 48.0,
+                        align: CanvasTextAlign::right,
+                        ..
+                    }
+                );
+                y += 28.0;
+            }
+
+            y += 12.0;
+            if (y < h - 78.0) {
+                dl.line(
+                    [pad_x, y],
+                    [w - pad_x, y],
+                    CanvasStroke { width: 1.0, color_rgba: p.border }
+                );
+                y += 12.0;
+                draw_icon_chevron_down(dl, pad_x, y + 3.0, 10.0, p.text_secondary);
+                dl.text_ex(
+                    [pad_x + 16.0, y],
+                    "Layout insights",
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                );
+                y += 24.0;
+
+                draw_icon_lightbulb(dl, pad_x + 2.0, y + 1.0, 14.0, p.warning);
+                var pmsg = String::new();
+                push_u32_dec(&mut pmsg, pad_bytes);
+                pmsg.push_str(" bytes of padding");
+                dl.text_ex(
+                    [pad_x + 22.0, y],
+                    pmsg.view(),
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                );
+                y += 18.0;
+
+                let tenths = ((pad_bytes * 1000) / total_b) as u32;
+                var pct_msg = String::new();
+                push_u32_dec(&mut pct_msg, tenths / 10);
+                pct_msg.push('.');
+                push_u32_dec(&mut pct_msg, tenths % 10);
+                pct_msg.push_str("% of total size");
+                dl.text_ex(
+                    [pad_x + 22.0, y],
+                    pct_msg.view(),
+                    11.5,
+                    p.text_secondary,
+                    CanvasTextOptions { family: FONT_UI, italic: true, .. }
+                );
+                y += 26.0;
+
+                let link_col = if (self.hover_show_in_editor) {
+                    p.accent_gold
+                } else {
+                    p.accent
+                };
+                dl.text_ex(
+                    [pad_x + 22.0, y],
+                    "Show in editor",
+                    12.0,
+                    link_col,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                );
+                if (self.hover_show_in_editor) {
+                    dl.line(
+                        [pad_x + 22.0, y + 16.0],
+                        [pad_x + 120.0, y + 16.0],
+                        CanvasStroke { width: 1.0, color_rgba: link_col }
+                    );
+                }
+                draw_icon_external_arrow(dl, pad_x + 108.0, y + 2.0, 12.0, link_col);
             }
         },
         .docs => {
-            dl.rounded_rect([8.0, y, w - 16.0, 28.0], 4.0, CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: p.border, stroke_w: 1.0 });
-            dl.text_ex([14.0, y + 7.0], self.doc_signature.view(), 11.0, p.tok_function, CanvasTextOptions { weight: 600, .. });
-            y += 38.0;
-            dl.text_ex([10.0, y], self.doc_body.view(), 11.0, p.text_primary, CanvasTextOptions { max_width: w - 20.0, .. });
+            if (!self.md_preview_rows.is_empty()) {
+                let pad_x: f32 = 16.0;
+                let content_w = if (w > 32.0) { w - 32.0 } else { 100.0 };
+                dl.text_ex(
+                    [pad_x, y],
+                    "MARKDOWN PREVIEW",
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.5, .. }
+                );
+                y += 22.0;
+                for (i in 0..self.md_preview_rows.len()) {
+                    if (y > h - 18.0) {
+                        break;
+                    }
+                    let row = &self.md_preview_rows[i];
+                    if (row.kind == 0) {
+                        // H1
+                        dl.text_ex(
+                            [pad_x, y],
+                            row.text.view(),
+                            16.0,
+                            p.text_primary,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                weight: 700,
+                                max_width: content_w,
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 24.0;
+                        dl.line(
+                            [pad_x, y],
+                            [w - pad_x, y],
+                            CanvasStroke { width: 1.0, color_rgba: p.border }
+                        );
+                        y += 10.0;
+                    } else if (row.kind == 1) {
+                        // H2
+                        y += 4.0;
+                        dl.text_ex(
+                            [pad_x, y],
+                            row.text.view(),
+                            14.0,
+                            p.text_primary,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                weight: 700,
+                                max_width: content_w,
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 22.0;
+                    } else if (row.kind == 2) {
+                        // H3
+                        y += 2.0;
+                        dl.text_ex(
+                            [pad_x, y],
+                            row.text.view(),
+                            13.0,
+                            p.accent,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                weight: 600,
+                                max_width: content_w,
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 20.0;
+                    } else if (row.kind == 4) {
+                        // Code block card (`#14161B` dark / `#FFFFFF` light)
+                        let has_meta = !row.meta.is_empty();
+                        let card_h: f32 = if (has_meta) { 42.0 } else { 28.0 };
+                        dl.rounded_rect(
+                            [pad_x, y, content_w, card_h],
+                            5.0,
+                            CanvasShapeStyle {
+                                fill_rgba: p.bg,
+                                stroke_rgba: p.border_subtle,
+                                stroke_w: 1.0
+                            }
+                        );
+                        var cy = y + 6.0;
+                        if (has_meta) {
+                            dl.text_ex(
+                                [pad_x + 10.0, cy],
+                                row.meta.view(),
+                                9.5,
+                                p.text_muted,
+                                CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+                            );
+                            cy += 14.0;
+                        }
+                        dl.text_ex(
+                            [pad_x + 10.0, cy],
+                            row.text.view(),
+                            11.5,
+                            p.tok_string,
+                            CanvasTextOptions {
+                                family: FONT_CODE,
+                                max_width: if (content_w > 20.0) { content_w - 20.0 } else { 40.0 },
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += card_h + 8.0;
+                    } else if (row.kind == 5) {
+                        // Bullet list item
+                        dl.circle(
+                            [pad_x + 6.0, y + 7.5],
+                            2.5,
+                            CanvasShapeStyle {
+                                fill_rgba: p.accent,
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                        dl.text_ex(
+                            [pad_x + 16.0, y],
+                            row.text.view(),
+                            12.0,
+                            p.text_primary,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                max_width: if (content_w > 16.0) { content_w - 16.0 } else { 40.0 },
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 19.0;
+                    } else if (row.kind == 6) {
+                        // Blockquote
+                        dl.rect(
+                            [pad_x, y + 1.0, 2.5, 16.0],
+                            CanvasShapeStyle {
+                                fill_rgba: p.accent,
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                        dl.text_ex(
+                            [pad_x + 10.0, y],
+                            row.text.view(),
+                            12.0,
+                            p.text_secondary,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                italic: true,
+                                max_width: if (content_w > 10.0) { content_w - 10.0 } else { 40.0 },
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 20.0;
+                    } else if (row.kind == 7) {
+                        // Horizontal rule
+                        y += 6.0;
+                        dl.line(
+                            [pad_x, y],
+                            [w - pad_x, y],
+                            CanvasStroke { width: 1.0, color_rgba: p.border }
+                        );
+                        y += 10.0;
+                    } else {
+                        // Paragraph (kind == 3 or fallback)
+                        dl.text_ex(
+                            [pad_x, y],
+                            row.text.view(),
+                            12.0,
+                            p.text_secondary,
+                            CanvasTextOptions { family: FONT_UI, max_width: content_w, .. }
+                        );
+                        y += 20.0;
+                    }
+                }
+            } else {
+                dl.rounded_rect(
+                    [16.0, y, w - 32.0, 32.0],
+                    6.0,
+                    CanvasShapeStyle {
+                        fill_rgba: p.bg_card,
+                        stroke_rgba: p.border_subtle,
+                        stroke_w: 1.0
+                    }
+                );
+                dl.text_ex(
+                    [24.0, y + 8.0],
+                    self.doc_signature.view(),
+                    12.0,
+                    p.tok_function,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        weight: 600,
+                        max_width: w - 48.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 44.0;
+                dl.text_ex(
+                    [16.0, y],
+                    self.doc_body.view(),
+                    12.0,
+                    p.text_primary,
+                    CanvasTextOptions { family: FONT_UI, max_width: w - 32.0, .. }
+                );
+            }
         },
         .refactor => {
             for (i in 0..self.refactor_rows.len()) {
@@ -911,13 +2477,38 @@ pub fn RightToolModel.paint_right_tool(
                     break;
                 }
                 let r = &self.refactor_rows[i];
-                let bg: u32 = if (r.is_added) { 0x5796_5C33 } else if (r.is_removed) { 0xF754_6433 } else { p.tool_surface };
-                let max_rf = if (w > 40.0) { ((w - 40.0) / 6.5) as usize } else { 12 };
-                let rf_lbl = truncate_ellipsis(r.text.view(), max_rf);
-                dl.rect([8.0, y - 1.0, w - 16.0, 18.0], CanvasShapeStyle { fill_rgba: bg, stroke_rgba: 0, stroke_w: 0.0 });
-                dl.text_ex([12.0, y], r.prefix.view(), 11.0, p.text_muted, CanvasTextOptions { .. });
-                dl.text_ex([26.0, y], rf_lbl.view(), 11.0, p.text_primary, CanvasTextOptions { .. });
-                y += 19.0;
+                let bg: u32 = if (r.is_added) {
+                    0x1629_20FF
+                } else if (r.is_removed) {
+                    0x331A_1BFF
+                } else {
+                    p.tool_surface
+                };
+                dl.rounded_rect(
+                    [12.0, y - 1.0, w - 24.0, 20.0],
+                    3.0,
+                    CanvasShapeStyle { fill_rgba: bg, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                dl.text_ex(
+                    [18.0, y + 1.0],
+                    r.prefix.view(),
+                    11.5,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
+                dl.text_ex(
+                    [32.0, y + 1.0],
+                    r.text.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: w - 52.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 22.0;
             }
         },
     };
@@ -939,6 +2530,7 @@ pub struct TemplateChoice {
 /// Backing model for the New Project Template Wizard canvas.
 pub struct TemplateWizardModel {
     pub selected_idx: usize;
+    pub hover_idx: i32;
     pub project_name: String;
     pub project_path: String;
     pub toolchain_label: String;
@@ -948,18 +2540,68 @@ pub struct TemplateWizardModel {
 /// Creates a `TemplateWizardModel` pre-populated with all 7 Lane 6 Agni project templates.
 pub fn TemplateWizardModel::with_default_templates(): TemplateWizardModel {
     var list = ArrayList<TemplateChoice>::new();
-    list.push(TemplateChoice { id: String::from("binary"), name: String::from("Binary Application"), description: String::from("Runnable binary package with main.agni and tests"), badge: String::from("BIN") });
-    list.push(TemplateChoice { id: String::from("library"), name: String::from("Library Package"), description: String::from("Reusable Agni module library with public API"), badge: String::from("LIB") });
-    list.push(TemplateChoice { id: String::from("workspace"), name: String::from("Multi-Member Workspace"), description: String::from("Multi-package workspace with packages/core dep"), badge: String::from("WS ") });
-    list.push(TemplateChoice { id: String::from("desktop_seam_veyl"), name: String::from("Seam + Veyl Desktop App"), description: String::from("Native GPU UI with seam/veyl 0.11.0 and ui/app.uix"), badge: String::from("UIX") });
-    list.push(TemplateChoice { id: String::from("ffi_c_interop"), name: String::from("Agni + C Native FFI"), description: String::from("Mixed Agni & C helper with native debug symbols"), badge: String::from("FFI") });
-    list.push(TemplateChoice { id: String::from("cli_tool"), name: String::from("CLI Tool + Tests"), description: String::from("Argument parser, JSON output & test suite"), badge: String::from("CLI") });
-    list.push(TemplateChoice { id: String::from("bench_suite"), name: String::from("Benchmark Suite"), description: String::from("Monotonic seeded microbenchmark package"), badge: String::from("BNC") });
+    list.push(
+        TemplateChoice {
+            id: String::from("binary"),
+            name: String::from("Binary Application"),
+            description: String::from("Runnable binary package with main.agni and tests"),
+            badge: String::from("BIN")
+        }
+    );
+    list.push(
+        TemplateChoice {
+            id: String::from("library"),
+            name: String::from("Library Package"),
+            description: String::from("Reusable Agni module library with public API"),
+            badge: String::from("LIB")
+        }
+    );
+    list.push(
+        TemplateChoice {
+            id: String::from("workspace"),
+            name: String::from("Multi-Member Workspace"),
+            description: String::from("Multi-package workspace with packages/core dep"),
+            badge: String::from("WS ")
+        }
+    );
+    list.push(
+        TemplateChoice {
+            id: String::from("desktop_seam_veyl"),
+            name: String::from("Seam + Veyl Desktop App"),
+            description: String::from("Native GPU UI with seam/veyl 0.11.0 and ui/app.uix"),
+            badge: String::from("UIX")
+        }
+    );
+    list.push(
+        TemplateChoice {
+            id: String::from("ffi_c_interop"),
+            name: String::from("Agni + C Native FFI"),
+            description: String::from("Mixed Agni & C helper with native debug symbols"),
+            badge: String::from("FFI")
+        }
+    );
+    list.push(
+        TemplateChoice {
+            id: String::from("cli_tool"),
+            name: String::from("CLI Tool + Tests"),
+            description: String::from("Argument parser, JSON output & test suite"),
+            badge: String::from("CLI")
+        }
+    );
+    list.push(
+        TemplateChoice {
+            id: String::from("bench_suite"),
+            name: String::from("Benchmark Suite"),
+            description: String::from("Monotonic seeded microbenchmark package"),
+            badge: String::from("BNC")
+        }
+    );
     return TemplateWizardModel {
         selected_idx: 0,
+        hover_idx: -1,
         project_name: String::from("my_agni_app"),
         project_path: String::from("./my_agni_app"),
-        toolchain_label: String::from("agni 0.18.0"),
+        toolchain_label: String::from("Agni 0.18.0"),
         templates: move list,
     };
 }
@@ -984,13 +2626,33 @@ pub fn TemplateWizardModel.paint_wizard_modal(
     p: &StudioPalette,
 ) {
     dl.clear();
-    dl.rect([0.0, 0.0, w, h], CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: p.border, stroke_w: 1.0 });
-    dl.rect([0.0, 0.0, w, 30.0], CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: 0, stroke_w: 0.0 });
-    dl.text_ex([12.0, 8.0], "NEW AGNI PROJECT — CHOOSE TEMPLATE", 12.0, p.text_primary, CanvasTextOptions { weight: 700, .. });
-    dl.line([0.0, 30.0], [w, 30.0], CanvasStroke { width: 1.0, color_rgba: p.border });
+    dl.rect(
+        [0.0, 0.0, w, h],
+        CanvasShapeStyle { fill_rgba: p.tool_surface, stroke_rgba: p.border, stroke_w: 1.0 }
+    );
+    dl.rect(
+        [0.0, 0.0, w, 30.0],
+        CanvasShapeStyle { fill_rgba: p.bg_chrome, stroke_rgba: 0, stroke_w: 0.0 }
+    );
+    dl.text_ex(
+        [14.0, 8.0],
+        "NEW ALLOY PROJECT — CHOOSE TEMPLATE",
+        11.5,
+        p.text_primary,
+        CanvasTextOptions { family: FONT_UI, weight: 700, letter_spacing: 0.4, .. }
+    );
+    dl.line(
+        [0.0, 30.0],
+        [w, 30.0],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
 
     let split_x = w * 0.56;
-    dl.line([split_x, 30.0], [split_x, h], CanvasStroke { width: 1.0, color_rgba: p.border });
+    dl.line(
+        [split_x, 30.0],
+        [split_x, h],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
     dl.push_clip([0.0, 30.0, w, if (h > 30.0) { h - 30.0 } else { 0.0 }]);
 
     var y: f32 = 36.0;
@@ -1000,30 +2662,137 @@ pub fn TemplateWizardModel.paint_wizard_modal(
         }
         let t = &self.templates[i];
         let is_sel = i == self.selected_idx;
-        let bg = if (is_sel) { p.accent_soft } else { p.tool_surface };
-        let bdr = if (is_sel) { p.accent } else { p.border };
-        dl.rounded_rect([8.0, y, split_x - 16.0, 34.0], 4.0, CanvasShapeStyle { fill_rgba: bg, stroke_rgba: bdr, stroke_w: 1.0 });
-        draw_badge(dl, 14.0, y + 8.0, 34.0, 17.0, p.elevated, p.accent, t.badge.view());
-        let max_desc = if (split_x > 74.0) { ((split_x - 74.0) / 5.7) as usize } else { 16 };
-        let desc_lbl = truncate_ellipsis(t.description.view(), max_desc);
-        dl.text_ex([54.0, y + 5.0], t.name.view(), 12.0, p.text_primary, CanvasTextOptions { weight: 600, .. });
-        dl.text_ex([54.0, y + 19.0], desc_lbl.view(), 10.0, p.text_secondary, CanvasTextOptions { .. });
+        let is_hov = (i as i32) == self.hover_idx;
+        let bg = if (is_sel) {
+            p.accent_soft
+        } else if (is_hov) {
+            p.elevated
+        } else {
+            p.bg_card
+        };
+        let bdr = if (is_sel) {
+            p.accent
+        } else if (is_hov) {
+            p.text_muted
+        } else {
+            p.border_subtle
+        };
+        dl.rounded_rect(
+            [8.0, y, split_x - 16.0, 34.0],
+            6.0,
+            CanvasShapeStyle { fill_rgba: bg, stroke_rgba: bdr, stroke_w: 1.0 }
+        );
+        draw_badge(
+            dl,
+            14.0,
+            y + 8.0,
+            34.0,
+            17.0,
+            p.elevated,
+            p.accent_flame,
+            t.badge.view()
+        );
+        dl.text_ex(
+            [54.0, y + 4.5],
+            t.name.view(),
+            12.0,
+            p.text_primary,
+            CanvasTextOptions {
+                family: FONT_UI,
+                weight: 600,
+                max_width: split_x - 74.0,
+                ellipsis: true,
+                ..
+            }
+        );
+        dl.text_ex(
+            [54.0, y + 19.0],
+            t.description.view(),
+            10.0,
+            p.text_secondary,
+            CanvasTextOptions {
+                family: FONT_UI,
+                max_width: split_x - 74.0,
+                ellipsis: true,
+                ..
+            }
+        );
         y += 38.0;
     }
 
     // Right configuration summary
     let rx = split_x + 14.0;
     let rw = w - split_x - 28.0;
-    dl.text_ex([rx, 42.0], "Project Name", 10.5, p.text_muted, CanvasTextOptions { weight: 700, .. });
-    dl.rounded_rect([rx, 58.0, rw, 26.0], 4.0, CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: p.border, stroke_w: 1.0 });
-    dl.text_ex([rx + 8.0, 65.0], self.project_name.view(), 12.0, p.text_primary, CanvasTextOptions { .. });
+    dl.text_ex(
+        [rx, 42.0],
+        "Project Name",
+        10.5,
+        p.text_muted,
+        CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+    );
+    dl.rounded_rect(
+        [rx, 58.0, rw, 26.0],
+        5.0,
+        CanvasShapeStyle {
+            fill_rgba: p.bg_input,
+            stroke_rgba: p.border_subtle,
+            stroke_w: 1.0
+        }
+    );
+    dl.text_ex(
+        [rx + 8.0, 65.0],
+        self.project_name.view(),
+        12.0,
+        p.text_primary,
+        CanvasTextOptions { family: FONT_CODE, max_width: rw - 16.0, ellipsis: true, .. }
+    );
 
-    dl.text_ex([rx, 98.0], "Location", 10.5, p.text_muted, CanvasTextOptions { weight: 700, .. });
-    dl.rounded_rect([rx, 114.0, rw, 26.0], 4.0, CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: p.border, stroke_w: 1.0 });
-    dl.text_ex([rx + 8.0, 121.0], self.project_path.view(), 12.0, p.text_primary, CanvasTextOptions { .. });
+    dl.text_ex(
+        [rx, 98.0],
+        "Location",
+        10.5,
+        p.text_muted,
+        CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+    );
+    dl.rounded_rect(
+        [rx, 114.0, rw, 26.0],
+        5.0,
+        CanvasShapeStyle {
+            fill_rgba: p.bg_input,
+            stroke_rgba: p.border_subtle,
+            stroke_w: 1.0
+        }
+    );
+    dl.text_ex(
+        [rx + 8.0, 121.0],
+        self.project_path.view(),
+        12.0,
+        p.text_primary,
+        CanvasTextOptions { family: FONT_CODE, max_width: rw - 16.0, ellipsis: true, .. }
+    );
 
-    dl.text_ex([rx, 154.0], "Toolchain", 10.5, p.text_muted, CanvasTextOptions { weight: 700, .. });
-    dl.rounded_rect([rx, 170.0, rw, 26.0], 4.0, CanvasShapeStyle { fill_rgba: p.bg, stroke_rgba: p.border, stroke_w: 1.0 });
-    dl.text_ex([rx + 8.0, 177.0], self.toolchain_label.view(), 12.0, p.success, CanvasTextOptions { weight: 600, .. });
+    dl.text_ex(
+        [rx, 154.0],
+        "Toolchain",
+        10.5,
+        p.text_muted,
+        CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+    );
+    dl.rounded_rect(
+        [rx, 170.0, rw, 26.0],
+        5.0,
+        CanvasShapeStyle {
+            fill_rgba: p.bg_input,
+            stroke_rgba: p.border_subtle,
+            stroke_w: 1.0
+        }
+    );
+    dl.text_ex(
+        [rx + 8.0, 177.0],
+        self.toolchain_label.view(),
+        12.0,
+        p.exec_arrow,
+        CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+    );
     dl.pop_clip();
 }

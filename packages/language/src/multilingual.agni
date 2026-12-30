@@ -1,0 +1,1397 @@
+module multilingual;
+
+import context;
+import ide_lsp_service;
+import syntax;
+import std::collection::array_list::ArrayList;
+import std::ops::Eq;
+import std::process::find_program;
+import std::string::String;
+import std::string::StringView;
+
+// ------------------------------------------------------------------ Alloy P0–P3 language matrix
+
+pub enum AlloyLangId: Copy, Eq {
+    agni,
+    veyl_uix,
+    json,
+    toml,
+    yaml,
+    markdown,
+    c_lang,
+    cpp,
+    glsl,
+    hlsl,
+    wgsl,
+    slang,
+    sql,
+    powershell,
+    bash,
+    python,
+    javascript,
+    typescript,
+    html,
+    css,
+    rust,
+    go,
+    csharp,
+    java,
+    plain_text,
+}
+
+pub fn alloy_lang_id_code(id: AlloyLangId): u32 {
+    return match id {
+        .agni => 0,
+        .veyl_uix => 1,
+        .json => 2,
+        .toml => 3,
+        .yaml => 4,
+        .markdown => 5,
+        .c_lang => 6,
+        .cpp => 7,
+        .glsl => 8,
+        .hlsl => 9,
+        .wgsl => 10,
+        .slang => 11,
+        .sql => 12,
+        .powershell => 13,
+        .bash => 14,
+        .python => 15,
+        .javascript => 16,
+        .typescript => 17,
+        .html => 18,
+        .css => 19,
+        .rust => 20,
+        .go => 21,
+        .csharp => 22,
+        .java => 23,
+        .plain_text => 24,
+    };
+}
+
+pub fn AlloyLangId.eq(other: &Self): bool {
+    return alloy_lang_id_code(*self) == alloy_lang_id_code(*other);
+}
+
+pub enum AlloyTier: Copy, Eq {
+    p0,
+    p1,
+    p2,
+    p3,
+}
+
+pub fn alloy_tier_code(t: AlloyTier): u8 {
+    return match t {
+        .p0 => 0,
+        .p1 => 1,
+        .p2 => 2,
+        .p3 => 3,
+    };
+}
+
+pub fn AlloyTier.eq(other: &Self): bool {
+    return alloy_tier_code(*self) == alloy_tier_code(*other);
+}
+
+pub fn alloy_tier_name(t: AlloyTier): StringView {
+    return match t {
+        .p0 => "P0",
+        .p1 => "P1",
+        .p2 => "P2",
+        .p3 => "P3",
+    };
+}
+
+pub enum AlloySupportLevel: Copy, Eq {
+    native,
+    built_in,
+    built_in_preview,
+    deep_integration,
+    integrated_tooling,
+    standard_tooling,
+    language_server,
+}
+
+pub fn alloy_support_code(s: AlloySupportLevel): u8 {
+    return match s {
+        .native => 0,
+        .built_in => 1,
+        .built_in_preview => 2,
+        .deep_integration => 3,
+        .integrated_tooling => 4,
+        .standard_tooling => 5,
+        .language_server => 6,
+    };
+}
+
+pub fn AlloySupportLevel.eq(other: &Self): bool {
+    return alloy_support_code(*self) == alloy_support_code(*other);
+}
+
+pub fn alloy_support_level_name(s: AlloySupportLevel): StringView {
+    return match s {
+        .native => "native",
+        .built_in => "built_in",
+        .built_in_preview => "built_in_preview",
+        .deep_integration => "deep_integration",
+        .integrated_tooling => "integrated_tooling",
+        .standard_tooling => "standard_tooling",
+        .language_server => "language_server",
+    };
+}
+
+pub struct AlloyLanguageSpec {
+    pub id: AlloyLangId;
+    pub display_name: String;
+    pub tier: AlloyTier;
+    pub support_level: AlloySupportLevel;
+    pub lsp_executable: String;
+    pub lsp_args: ArrayList<String>;
+    pub read_only_default: bool;
+}
+
+pub struct ExternalLspProbe {
+    pub lang: AlloyLangId;
+    pub executable: String;
+    pub args: ArrayList<String>;
+    pub status: String;
+    pub resolved_path: String;
+}
+
+pub enum MdBlockKind: Copy, Eq {
+    h1,
+    h2,
+    h3,
+    paragraph,
+    code_block,
+    bullet,
+    quote,
+    rule,
+}
+
+pub fn md_block_kind_id(k: MdBlockKind): u8 {
+    return match k {
+        .h1 => 0,
+        .h2 => 1,
+        .h3 => 2,
+        .paragraph => 3,
+        .code_block => 4,
+        .bullet => 5,
+        .quote => 6,
+        .rule => 7,
+    };
+}
+
+pub fn MdBlockKind.eq(other: &Self): bool {
+    return md_block_kind_id(*self) == md_block_kind_id(*other);
+}
+
+pub struct MarkdownPreviewBlock {
+    pub kind: MdBlockKind;
+    pub text: String;
+    pub meta: String;
+    pub line: u32;
+}
+
+// ------------------------------------------------------------------ byte helpers (UTF-8 safe)
+
+fn ascii_lower(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + 32;
+    }
+    return b;
+}
+
+fn slice_eq_ci(a: Slice<u8>, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (a.len() != lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (ascii_lower(a[i]) != ascii_lower(lb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn slice_eq(a: Slice<u8>, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (a.len() != lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (a[i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn path_basename(path: StringView): Slice<u8> {
+    let b = path.bytes();
+    var start: usize = 0;
+    for (i in 0..b.len()) {
+        if (b[i] == b'/' || b[i] == b'\\') {
+            start = i + 1;
+        }
+    }
+    return b[start..b.len()];
+}
+
+fn basename_ext(base: Slice<u8>): Slice<u8> {
+    var dot: usize? = null;
+    for (i in 0..base.len()) {
+        if (base[i] == b'.') {
+            dot = i;
+        }
+    }
+    if let d = dot {
+        if (d + 1 < base.len()) {
+            return base[(d + 1)..base.len()];
+        }
+    }
+    return base[base.len()..base.len()];
+}
+
+fn is_alpha(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+}
+
+fn is_digit(b: u8): bool {
+    return b >= b'0' && b <= b'9';
+}
+
+fn is_alnum(b: u8): bool {
+    return is_alpha(b) || is_digit(b);
+}
+
+fn is_hex(b: u8): bool {
+    return is_digit(b) || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+}
+
+fn is_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+fn is_hws(b: u8): bool {
+    return b == b' ' || b == b'\t';
+}
+
+fn push_tok(out: &mut ArrayList<ide_lsp_service::IdeHighlightToken>, s: usize, e: usize, kind: ide_lsp_service::IdeHighlightKind) {
+    if (e > s) {
+        out.push(ide_lsp_service::IdeHighlightToken {
+            start_byte: s,
+            end_byte: e,
+            kind_id: ide_lsp_service::ide_highlight_kind_id(kind),
+        });
+    }
+}
+
+fn make_args1(a: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    if (!a.is_empty()) {
+        out.push(String::from(a));
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ detection & spec registry
+
+/// Detects an `AlloyLangId` across the full P0–P3 multilingual matrix.
+pub fn detect_alloy_language(path: StringView): AlloyLangId {
+    let base = path_basename(path);
+    if (slice_eq_ci(base, "agni.toml") || slice_eq_ci(base, "agni.lock")) {
+        return .toml;
+    }
+    let ext = basename_ext(base);
+    if (ext.len() == 0) {
+        return .plain_text;
+    }
+    // P0
+    if (slice_eq_ci(ext, "agni")) { return .agni; }
+    if (slice_eq_ci(ext, "uix")) { return .veyl_uix; }
+    if (slice_eq_ci(ext, "json")) { return .json; }
+    if (slice_eq_ci(ext, "toml") || slice_eq_ci(ext, "lock")) { return .toml; }
+    if (slice_eq_ci(ext, "yaml") || slice_eq_ci(ext, "yml")) { return .yaml; }
+    if (slice_eq_ci(ext, "md") || slice_eq_ci(ext, "markdown")) { return .markdown; }
+    // P1
+    if (slice_eq_ci(ext, "c") || slice_eq_ci(ext, "h")) { return .c_lang; }
+    if (slice_eq_ci(ext, "cpp") || slice_eq_ci(ext, "cc") || slice_eq_ci(ext, "cxx") ||
+        slice_eq_ci(ext, "hpp") || slice_eq_ci(ext, "hh")) { return .cpp; }
+    if (slice_eq_ci(ext, "glsl") || slice_eq_ci(ext, "vert") || slice_eq_ci(ext, "frag") || slice_eq_ci(ext, "comp")) { return .glsl; }
+    if (slice_eq_ci(ext, "hlsl") || slice_eq_ci(ext, "hlsli") || slice_eq_ci(ext, "fx")) { return .hlsl; }
+    if (slice_eq_ci(ext, "wgsl")) { return .wgsl; }
+    if (slice_eq_ci(ext, "slang")) { return .slang; }
+    if (slice_eq_ci(ext, "sql")) { return .sql; }
+    if (slice_eq_ci(ext, "ps1") || slice_eq_ci(ext, "psm1") || slice_eq_ci(ext, "psd1")) { return .powershell; }
+    if (slice_eq_ci(ext, "sh") || slice_eq_ci(ext, "bash") || slice_eq_ci(ext, "zsh")) { return .bash; }
+    // P2
+    if (slice_eq_ci(ext, "py") || slice_eq_ci(ext, "pyi")) { return .python; }
+    if (slice_eq_ci(ext, "js") || slice_eq_ci(ext, "mjs") || slice_eq_ci(ext, "cjs") || slice_eq_ci(ext, "jsx")) { return .javascript; }
+    if (slice_eq_ci(ext, "ts") || slice_eq_ci(ext, "mts") || slice_eq_ci(ext, "cts") || slice_eq_ci(ext, "tsx")) { return .typescript; }
+    if (slice_eq_ci(ext, "html") || slice_eq_ci(ext, "htm")) { return .html; }
+    if (slice_eq_ci(ext, "css") || slice_eq_ci(ext, "scss")) { return .css; }
+    // P3
+    if (slice_eq_ci(ext, "rs")) { return .rust; }
+    if (slice_eq_ci(ext, "go")) { return .go; }
+    if (slice_eq_ci(ext, "cs")) { return .csharp; }
+    if (slice_eq_ci(ext, "java")) { return .java; }
+    return .plain_text;
+}
+
+/// Returns display name, tier, support level, and preferred LSP server metadata.
+pub fn alloy_language_spec(id: AlloyLangId): AlloyLanguageSpec {
+    return match id {
+        .agni => AlloyLanguageSpec { id: id, display_name: String::from("Agni"), tier: .p0, support_level: .native, lsp_executable: String::from("agni"), lsp_args: make_args1("lsp"), read_only_default: false },
+        .veyl_uix => AlloyLanguageSpec { id: id, display_name: String::from("Veyl UIX"), tier: .p0, support_level: .native, lsp_executable: String::from("veyl-uix-lsp"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .json => AlloyLanguageSpec { id: id, display_name: String::from("JSON"), tier: .p0, support_level: .built_in, lsp_executable: String::new(), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .toml => AlloyLanguageSpec { id: id, display_name: String::from("TOML"), tier: .p0, support_level: .built_in, lsp_executable: String::new(), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .yaml => AlloyLanguageSpec { id: id, display_name: String::from("YAML"), tier: .p0, support_level: .built_in, lsp_executable: String::new(), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .markdown => AlloyLanguageSpec { id: id, display_name: String::from("Markdown"), tier: .p0, support_level: .built_in_preview, lsp_executable: String::new(), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .c_lang => AlloyLanguageSpec { id: id, display_name: String::from("C"), tier: .p1, support_level: .deep_integration, lsp_executable: String::from("clangd"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .cpp => AlloyLanguageSpec { id: id, display_name: String::from("C++"), tier: .p1, support_level: .deep_integration, lsp_executable: String::from("clangd"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .glsl => AlloyLanguageSpec { id: id, display_name: String::from("GLSL"), tier: .p1, support_level: .deep_integration, lsp_executable: String::from("glsl_analyzer"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .hlsl => AlloyLanguageSpec { id: id, display_name: String::from("HLSL"), tier: .p1, support_level: .deep_integration, lsp_executable: String::from("slangd"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .wgsl => AlloyLanguageSpec { id: id, display_name: String::from("WGSL"), tier: .p1, support_level: .deep_integration, lsp_executable: String::from("wgsl-analyzer"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .slang => AlloyLanguageSpec { id: id, display_name: String::from("Slang"), tier: .p1, support_level: .deep_integration, lsp_executable: String::from("slangd"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .sql => AlloyLanguageSpec { id: id, display_name: String::from("SQL"), tier: .p1, support_level: .integrated_tooling, lsp_executable: String::from("sqls"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .powershell => AlloyLanguageSpec { id: id, display_name: String::from("PowerShell"), tier: .p1, support_level: .standard_tooling, lsp_executable: String::from("pwsh"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .bash => AlloyLanguageSpec { id: id, display_name: String::from("Bash"), tier: .p1, support_level: .standard_tooling, lsp_executable: String::from("bash-language-server"), lsp_args: make_args1("start"), read_only_default: false },
+        .python => AlloyLanguageSpec { id: id, display_name: String::from("Python"), tier: .p2, support_level: .language_server, lsp_executable: String::from("pyright-langserver"), lsp_args: make_args1("--stdio"), read_only_default: false },
+        .javascript => AlloyLanguageSpec { id: id, display_name: String::from("JavaScript"), tier: .p2, support_level: .language_server, lsp_executable: String::from("typescript-language-server"), lsp_args: make_args1("--stdio"), read_only_default: false },
+        .typescript => AlloyLanguageSpec { id: id, display_name: String::from("TypeScript"), tier: .p2, support_level: .language_server, lsp_executable: String::from("typescript-language-server"), lsp_args: make_args1("--stdio"), read_only_default: false },
+        .html => AlloyLanguageSpec { id: id, display_name: String::from("HTML"), tier: .p2, support_level: .language_server, lsp_executable: String::from("vscode-html-language-server"), lsp_args: make_args1("--stdio"), read_only_default: false },
+        .css => AlloyLanguageSpec { id: id, display_name: String::from("CSS"), tier: .p2, support_level: .language_server, lsp_executable: String::from("vscode-css-language-server"), lsp_args: make_args1("--stdio"), read_only_default: false },
+        .rust => AlloyLanguageSpec { id: id, display_name: String::from("Rust"), tier: .p3, support_level: .language_server, lsp_executable: String::from("rust-analyzer"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .go => AlloyLanguageSpec { id: id, display_name: String::from("Go"), tier: .p3, support_level: .language_server, lsp_executable: String::from("gopls"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .csharp => AlloyLanguageSpec { id: id, display_name: String::from("C#"), tier: .p3, support_level: .language_server, lsp_executable: String::from("csharp-ls"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .java => AlloyLanguageSpec { id: id, display_name: String::from("Java"), tier: .p3, support_level: .language_server, lsp_executable: String::from("jdtls"), lsp_args: ArrayList<String>::new(), read_only_default: false },
+        .plain_text => AlloyLanguageSpec { id: id, display_name: String::from("Plain Text"), tier: .p3, support_level: .built_in, lsp_executable: String::new(), lsp_args: ArrayList<String>::new(), read_only_default: false },
+    };
+}
+
+/// Real host PATH discovery for a language's preferred external LSP server.
+/// Never fakes availability; returns `"available"` or `"not_installed"`.
+pub fn probe_language_server(id: AlloyLangId): ExternalLspProbe {
+    let spec = alloy_language_spec(id);
+    if (spec.lsp_executable.is_empty()) {
+        return ExternalLspProbe {
+            lang: id,
+            executable: String::new(),
+            args: ArrayList<String>::new(),
+            status: String::from("not_installed"),
+            resolved_path: String::new(),
+        };
+    }
+    var resolved = String::new();
+    var status = String::from("not_installed");
+    match find_program(spec.lsp_executable.view()) {
+        ok(path_opt) => {
+            if let p = move path_opt {
+                resolved = String::from_utf8_lossy(p.as_path_view().as_bytes());
+                status = String::from("available");
+            }
+        },
+        err(_) => {},
+    };
+    return ExternalLspProbe {
+        lang: id,
+        executable: move spec.lsp_executable,
+        args: move spec.lsp_args,
+        status: move status,
+        resolved_path: move resolved,
+    };
+}
+
+// ------------------------------------------------------------------ keyword/type classifiers
+
+fn is_common_control_kw(w: Slice<u8>): bool {
+    return slice_eq(w, "if") || slice_eq(w, "else") || slice_eq(w, "elif") ||
+        slice_eq(w, "match") || slice_eq(w, "switch") || slice_eq(w, "case") ||
+        slice_eq(w, "while") || slice_eq(w, "for") || slice_eq(w, "foreach") ||
+        slice_eq(w, "in") || slice_eq(w, "loop") || slice_eq(w, "do") ||
+        slice_eq(w, "break") || slice_eq(w, "continue") || slice_eq(w, "return") ||
+        slice_eq(w, "try") || slice_eq(w, "catch") || slice_eq(w, "finally") ||
+        slice_eq(w, "throw") || slice_eq(w, "except") || slice_eq(w, "raise") ||
+        slice_eq(w, "defer") || slice_eq(w, "await") || slice_eq(w, "yield") ||
+        slice_eq(w, "discard") || slice_eq(w, "then") || slice_eq(w, "fi") ||
+        slice_eq(w, "done") || slice_eq(w, "esac");
+}
+
+fn is_common_const_kw(w: Slice<u8>): bool {
+    return slice_eq(w, "true") || slice_eq(w, "false") || slice_eq(w, "null") ||
+        slice_eq(w, "True") || slice_eq(w, "False") || slice_eq(w, "None") ||
+        slice_eq(w, "nil") || slice_eq(w, "undefined") || slice_eq(w, "nullptr");
+}
+
+fn is_shader_type(w: Slice<u8>): bool {
+    return slice_eq(w, "vec2") || slice_eq(w, "vec3") || slice_eq(w, "vec4") ||
+        slice_eq(w, "ivec2") || slice_eq(w, "ivec3") || slice_eq(w, "ivec4") ||
+        slice_eq(w, "uvec2") || slice_eq(w, "uvec3") || slice_eq(w, "uvec4") ||
+        slice_eq(w, "mat2") || slice_eq(w, "mat3") || slice_eq(w, "mat4") ||
+        slice_eq(w, "float2") || slice_eq(w, "float3") || slice_eq(w, "float4") ||
+        slice_eq(w, "float4x4") || slice_eq(w, "int2") || slice_eq(w, "int3") || slice_eq(w, "int4") ||
+        slice_eq(w, "uint2") || slice_eq(w, "uint3") || slice_eq(w, "uint4") ||
+        slice_eq(w, "vec2f") || slice_eq(w, "vec3f") || slice_eq(w, "vec4f") ||
+        slice_eq(w, "mat4x4f") || slice_eq(w, "sampler2D") || slice_eq(w, "Texture2D") ||
+        slice_eq(w, "SV_Position") || slice_eq(w, "SV_Target");
+}
+
+fn is_lang_type(id: AlloyLangId, w: Slice<u8>): bool {
+    if (slice_eq(w, "bool") || slice_eq(w, "void") || slice_eq(w, "char") ||
+        slice_eq(w, "int") || slice_eq(w, "float") || slice_eq(w, "double") ||
+        slice_eq(w, "string") || slice_eq(w, "String") || slice_eq(w, "usize") ||
+        slice_eq(w, "isize") || slice_eq(w, "u8") || slice_eq(w, "u16") ||
+        slice_eq(w, "u32") || slice_eq(w, "u64") || slice_eq(w, "i8") ||
+        slice_eq(w, "i16") || slice_eq(w, "i32") || slice_eq(w, "i64") ||
+        slice_eq(w, "f32") || slice_eq(w, "f64") || slice_eq(w, "byte") ||
+        slice_eq(w, "uint") || slice_eq(w, "long") || slice_eq(w, "short") ||
+        slice_eq(w, "size_t") || slice_eq(w, "str") || slice_eq(w, "number") ||
+        slice_eq(w, "boolean") || slice_eq(w, "any") || slice_eq(w, "unknown") ||
+        slice_eq(w, "object") || slice_eq(w, "decimal") || slice_eq(w, "dict") ||
+        slice_eq(w, "list") || slice_eq(w, "Self") || slice_eq(w, "Option") ||
+        slice_eq(w, "Result") || slice_eq(w, "Vec") || slice_eq(w, "rune") ||
+        slice_eq(w, "error")) {
+        return true;
+    }
+    if (id == .glsl || id == .hlsl || id == .wgsl || id == .slang) {
+        return is_shader_type(w) || slice_eq(w, "half");
+    }
+    if (id == .sql) {
+        return slice_eq_ci(w, "INT") || slice_eq_ci(w, "INTEGER") || slice_eq_ci(w, "BIGINT") ||
+            slice_eq_ci(w, "TEXT") || slice_eq_ci(w, "VARCHAR") || slice_eq_ci(w, "BOOLEAN") ||
+            slice_eq_ci(w, "TIMESTAMP") || slice_eq_ci(w, "FLOAT") || slice_eq_ci(w, "DOUBLE") ||
+            slice_eq_ci(w, "BLOB") || slice_eq_ci(w, "REAL") || slice_eq_ci(w, "NUMERIC");
+    }
+    return false;
+}
+
+fn is_lang_keyword(id: AlloyLangId, w: Slice<u8>): bool {
+    if (id == .sql) {
+        return slice_eq_ci(w, "SELECT") || slice_eq_ci(w, "FROM") || slice_eq_ci(w, "WHERE") ||
+            slice_eq_ci(w, "CREATE") || slice_eq_ci(w, "TABLE") || slice_eq_ci(w, "INDEX") ||
+            slice_eq_ci(w, "VIEW") || slice_eq_ci(w, "INSERT") || slice_eq_ci(w, "INTO") ||
+            slice_eq_ci(w, "VALUES") || slice_eq_ci(w, "UPDATE") || slice_eq_ci(w, "SET") ||
+            slice_eq_ci(w, "DELETE") || slice_eq_ci(w, "JOIN") || slice_eq_ci(w, "LEFT") ||
+            slice_eq_ci(w, "RIGHT") || slice_eq_ci(w, "INNER") || slice_eq_ci(w, "ON") ||
+            slice_eq_ci(w, "GROUP") || slice_eq_ci(w, "BY") || slice_eq_ci(w, "ORDER") ||
+            slice_eq_ci(w, "PRIMARY") || slice_eq_ci(w, "KEY") || slice_eq_ci(w, "NOT") ||
+            slice_eq_ci(w, "NULL") || slice_eq_ci(w, "AND") || slice_eq_ci(w, "OR") ||
+            slice_eq_ci(w, "AS") || slice_eq_ci(w, "LIMIT") || slice_eq_ci(w, "DROP") ||
+            slice_eq_ci(w, "ALTER");
+    }
+    if (id == .python) {
+        return slice_eq(w, "def") || slice_eq(w, "class") || slice_eq(w, "import") ||
+            slice_eq(w, "from") || slice_eq(w, "as") || slice_eq(w, "with") ||
+            slice_eq(w, "lambda") || slice_eq(w, "pass") || slice_eq(w, "and") ||
+            slice_eq(w, "or") || slice_eq(w, "not") || slice_eq(w, "is") ||
+            slice_eq(w, "global") || slice_eq(w, "nonlocal") || slice_eq(w, "async") ||
+            slice_eq(w, "self");
+    }
+    if (id == .rust) {
+        return slice_eq(w, "fn") || slice_eq(w, "let") || slice_eq(w, "mut") ||
+            slice_eq(w, "pub") || slice_eq(w, "struct") || slice_eq(w, "enum") ||
+            slice_eq(w, "impl") || slice_eq(w, "trait") || slice_eq(w, "use") ||
+            slice_eq(w, "mod") || slice_eq(w, "crate") || slice_eq(w, "const") ||
+            slice_eq(w, "static") || slice_eq(w, "unsafe") || slice_eq(w, "async") ||
+            slice_eq(w, "where") || slice_eq(w, "move") || slice_eq(w, "ref") ||
+            slice_eq(w, "self") || slice_eq(w, "type");
+    }
+    if (id == .go) {
+        return slice_eq(w, "package") || slice_eq(w, "import") || slice_eq(w, "func") ||
+            slice_eq(w, "var") || slice_eq(w, "const") || slice_eq(w, "type") ||
+            slice_eq(w, "struct") || slice_eq(w, "interface") || slice_eq(w, "map") ||
+            slice_eq(w, "chan") || slice_eq(w, "go") || slice_eq(w, "select") ||
+            slice_eq(w, "range");
+    }
+    if (id == .javascript || id == .typescript) {
+        return slice_eq(w, "function") || slice_eq(w, "const") || slice_eq(w, "let") ||
+            slice_eq(w, "var") || slice_eq(w, "class") || slice_eq(w, "interface") ||
+            slice_eq(w, "type") || slice_eq(w, "enum") || slice_eq(w, "import") ||
+            slice_eq(w, "export") || slice_eq(w, "from") || slice_eq(w, "default") ||
+            slice_eq(w, "new") || slice_eq(w, "this") || slice_eq(w, "async") ||
+            slice_eq(w, "extends") || slice_eq(w, "implements") || slice_eq(w, "readonly");
+    }
+    if (id == .csharp || id == .java) {
+        return slice_eq(w, "public") || slice_eq(w, "private") || slice_eq(w, "protected") ||
+            slice_eq(w, "internal") || slice_eq(w, "static") || slice_eq(w, "class") ||
+            slice_eq(w, "struct") || slice_eq(w, "interface") || slice_eq(w, "enum") ||
+            slice_eq(w, "namespace") || slice_eq(w, "package") || slice_eq(w, "using") ||
+            slice_eq(w, "import") || slice_eq(w, "new") || slice_eq(w, "this") ||
+            slice_eq(w, "override") || slice_eq(w, "virtual") || slice_eq(w, "final") ||
+            slice_eq(w, "readonly") || slice_eq(w, "var") || slice_eq(w, "async") ||
+            slice_eq(w, "record") || slice_eq(w, "extends") || slice_eq(w, "implements");
+    }
+    if (id == .powershell || id == .bash) {
+        return slice_eq_ci(w, "function") || slice_eq_ci(w, "param") || slice_eq_ci(w, "local") ||
+            slice_eq_ci(w, "export") || slice_eq_ci(w, "readonly") || slice_eq_ci(w, "Write-Output") ||
+            slice_eq_ci(w, "Write-Host") || slice_eq_ci(w, "Get-ChildItem") || slice_eq_ci(w, "echo") ||
+            slice_eq_ci(w, "set") || slice_eq_ci(w, "unset") || slice_eq_ci(w, "source");
+    }
+    if (id == .glsl || id == .hlsl || id == .wgsl || id == .slang) {
+        return slice_eq(w, "fn") || slice_eq(w, "struct") || slice_eq(w, "uniform") ||
+            slice_eq(w, "cbuffer") || slice_eq(w, "layout") || slice_eq(w, "var") ||
+            slice_eq(w, "let") || slice_eq(w, "const") || slice_eq(w, "out") ||
+            slice_eq(w, "inout") || slice_eq(w, "import") || slice_eq(w, "export") ||
+            slice_eq(w, "public") || slice_eq(w, "static") || slice_eq(w, "technique");
+    }
+    // C / C++
+    return slice_eq(w, "struct") || slice_eq(w, "union") || slice_eq(w, "enum") ||
+        slice_eq(w, "typedef") || slice_eq(w, "const") || slice_eq(w, "static") ||
+        slice_eq(w, "extern") || slice_eq(w, "inline") || slice_eq(w, "volatile") ||
+        slice_eq(w, "sizeof") || slice_eq(w, "class") || slice_eq(w, "namespace") ||
+        slice_eq(w, "template") || slice_eq(w, "typename") || slice_eq(w, "constexpr") ||
+        slice_eq(w, "auto") || slice_eq(w, "using") || slice_eq(w, "virtual") ||
+        slice_eq(w, "override") || slice_eq(w, "public") || slice_eq(w, "private") ||
+        slice_eq(w, "protected");
+}
+
+// ------------------------------------------------------------------ specialized tokenizers
+
+fn tokenize_css_range(bytes: Slice<u8>, start: usize, end: usize, out: &mut ArrayList<ide_lsp_service::IdeHighlightToken>) {
+    var i = start;
+    while (i < end) {
+        let b = bytes[i];
+        if (is_ws(b)) { i += 1; continue; }
+        if (b == b'/' && i + 1 < end && bytes[i + 1] == b'*') {
+            let s = i;
+            i += 2;
+            while (i + 1 < end && !(bytes[i] == b'*' && bytes[i + 1] == b'/')) { i += 1; }
+            i = if (i + 2 <= end) { i + 2 } else { end };
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+        if (b == b'"' || b == b'\'') {
+            let q = b;
+            let s = i;
+            i += 1;
+            while (i < end && bytes[i] != q) {
+                if (bytes[i] == b'\\' && i + 1 < end) { i += 2; } else { i += 1; }
+            }
+            if (i < end) { i += 1; }
+            push_tok(out, s, i, .string_lit);
+            continue;
+        }
+        if (b == b'#' && i + 1 < end && is_hex(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < end && is_hex(bytes[i])) { i += 1; }
+            push_tok(out, s, i, .number_lit);
+            continue;
+        }
+        if (is_digit(b)) {
+            let s = i;
+            while (i < end && (is_alnum(bytes[i]) || bytes[i] == b'.' || bytes[i] == b'%')) { i += 1; }
+            push_tok(out, s, i, .number_lit);
+            continue;
+        }
+        if (b == b'@' && i + 1 < end && is_alpha(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < end && (is_alnum(bytes[i]) || bytes[i] == b'-')) { i += 1; }
+            push_tok(out, s, i, .annotation);
+            continue;
+        }
+        if (b == b'.' && i + 1 < end && is_alpha(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < end && (is_alnum(bytes[i]) || bytes[i] == b'-')) { i += 1; }
+            push_tok(out, s, i, .type_name);
+            continue;
+        }
+        if (is_alpha(b) || b == b'-') {
+            let s = i;
+            while (i < end && (is_alnum(bytes[i]) || bytes[i] == b'-')) { i += 1; }
+            var p = i;
+            while (p < end && is_hws(bytes[p])) { p += 1; }
+            if (p < end && bytes[p] == b':') {
+                push_tok(out, s, i, .field);
+            } else {
+                push_tok(out, s, i, .variable);
+            }
+            continue;
+        }
+        if (b >= 0x80) {
+            var step: usize = 1;
+            if (b >= 0xF0) { step = 4; }
+            else if (b >= 0xE0) { step = 3; }
+            else if (b >= 0xC0) { step = 2; }
+            if (i + step > end) { step = end - i; }
+            push_tok(out, i, i + step, .plain);
+            i += step;
+            continue;
+        }
+        push_tok(out, i, i + 1, .punctuation);
+        i += 1;
+    }
+}
+
+fn find_closing_style(bytes: Slice<u8>, from: usize): usize {
+    let n = bytes.len();
+    var i = from;
+    while (i + 8 <= n) {
+        if (bytes[i] == b'<' && bytes[i + 1] == b'/' && slice_eq_ci(bytes[(i + 2)..(i + 7)], "style")) {
+            return i;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn tokenize_markup(bytes: Slice<u8>, is_uix: bool, out: &mut ArrayList<ide_lsp_service::IdeHighlightToken>) {
+    let n = bytes.len();
+    var i: usize = 0;
+    while (i < n) {
+        let b = bytes[i];
+        if (is_ws(b)) { i += 1; continue; }
+        // Comments
+        if (b == b'<' && i + 3 < n && bytes[i + 1] == b'!' && bytes[i + 2] == b'-' && bytes[i + 3] == b'-') {
+            let s = i;
+            i += 4;
+            while (i + 2 < n && !(bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2] == b'>')) { i += 1; }
+            i = if (i + 3 <= n) { i + 3 } else { n };
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+        if (is_uix && b == b'/' && i + 1 < n && bytes[i + 1] == b'/') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+        if (is_uix && b == b'/' && i + 1 < n && bytes[i + 1] == b'*') {
+            let s = i;
+            i += 2;
+            while (i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/')) { i += 1; }
+            i = if (i + 2 <= n) { i + 2 } else { n };
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+        // UIX `@ui`, `@component`, `@state`, `@event`, etc.
+        if (is_uix && b == b'@' && i + 1 < n && is_alpha(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < n && is_alnum(bytes[i])) { i += 1; }
+            push_tok(out, s, i, .annotation);
+            continue;
+        }
+        // Tags `<tag ...>` and `<style>...</style>`
+        if (b == b'<' && i + 1 < n && (is_alpha(bytes[i + 1]) || bytes[i + 1] == b'/' || bytes[i + 1] == b'!')) {
+            let tag_open = i;
+            i += 1;
+            if (i < n && bytes[i] == b'/') { i += 1; }
+            let name_s = i;
+            while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'-' || bytes[i] == b':')) { i += 1; }
+            let name_e = i;
+            let is_style_open = name_e > name_s && bytes[tag_open + 1] != b'/' && slice_eq_ci(bytes[name_s..name_e], "style");
+            push_tok(out, tag_open, name_e, .keyword);
+            // Parse attributes until `>`
+            while (i < n && bytes[i] != b'>') {
+                if (is_ws(bytes[i])) { i += 1; continue; }
+                if (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let q = bytes[i];
+                    let s = i;
+                    i += 1;
+                    while (i < n && bytes[i] != q) {
+                        if (bytes[i] == b'\\' && i + 1 < n) { i += 2; } else { i += 1; }
+                    }
+                    if (i < n) { i += 1; }
+                    push_tok(out, s, i, .string_lit);
+                    continue;
+                }
+                if (is_alpha(bytes[i])) {
+                    let as_ = i;
+                    while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'-' || bytes[i] == b':')) { i += 1; }
+                    push_tok(out, as_, i, .field);
+                    continue;
+                }
+                push_tok(out, i, i + 1, .punctuation);
+                i += 1;
+            }
+            if (i < n && bytes[i] == b'>') {
+                push_tok(out, i, i + 1, .punctuation);
+                i += 1;
+            }
+            if (is_style_open) {
+                let css_end = find_closing_style(bytes, i);
+                tokenize_css_range(bytes, i, css_end, out);
+                i = css_end;
+            }
+            continue;
+        }
+        // Strings / numbers / identifiers outside tags
+        if (b == b'"' || b == b'\'') {
+            let q = b;
+            let s = i;
+            i += 1;
+            while (i < n && bytes[i] != q) {
+                if (bytes[i] == b'\\' && i + 1 < n) { i += 2; } else { i += 1; }
+            }
+            if (i < n) { i += 1; }
+            push_tok(out, s, i, .string_lit);
+            continue;
+        }
+        if (is_digit(b)) {
+            let s = i;
+            while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'.')) { i += 1; }
+            push_tok(out, s, i, .number_lit);
+            continue;
+        }
+        if (is_alpha(b)) {
+            let s = i;
+            while (i < n && is_alnum(bytes[i])) { i += 1; }
+            let w = bytes[s..i];
+            if (is_uix && (slice_eq(w, "fn") || slice_eq(w, "let") || slice_eq(w, "var") || slice_eq(w, "component") || slice_eq(w, "model"))) {
+                push_tok(out, s, i, .keyword);
+            } else if (is_uix && is_common_const_kw(w)) {
+                push_tok(out, s, i, .constant);
+            } else if (is_uix && is_lang_type(.agni, w)) {
+                push_tok(out, s, i, .type_name);
+            } else {
+                push_tok(out, s, i, .variable);
+            }
+            continue;
+        }
+        // Skip UTF-8 multi-byte scalar safely
+        if (b >= 0x80) {
+            var step: usize = 1;
+            if (b >= 0xF0) { step = 4; }
+            else if (b >= 0xE0) { step = 3; }
+            else if (b >= 0xC0) { step = 2; }
+            if (i + step > n) { step = n - i; }
+            push_tok(out, i, i + step, .plain);
+            i += step;
+            continue;
+        }
+        push_tok(out, i, i + 1, .punctuation);
+        i += 1;
+    }
+}
+
+fn tokenize_config(bytes: Slice<u8>, id: AlloyLangId, out: &mut ArrayList<ide_lsp_service::IdeHighlightToken>) {
+    let n = bytes.len();
+    var i: usize = 0;
+    var at_line_start = true;
+    while (i < n) {
+        let b = bytes[i];
+        if (b == b'\r' || b == b'\n') {
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+        if (is_hws(b)) { i += 1; continue; }
+        if ((id == .toml || id == .yaml) && b == b'#') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            push_tok(out, s, i, .comment);
+            at_line_start = false;
+            continue;
+        }
+        if (id == .toml && at_line_start && b == b'[') {
+            let s = i;
+            while (i < n && bytes[i] != b']' && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            if (i < n && bytes[i] == b']') { i += 1; }
+            push_tok(out, s, i, .annotation);
+            at_line_start = false;
+            continue;
+        }
+        if (b == b'"' || b == b'\'') {
+            let q = b;
+            let s = i;
+            i += 1;
+            while (i < n && bytes[i] != q) {
+                if (bytes[i] == b'\\' && i + 1 < n) { i += 2; } else { i += 1; }
+            }
+            if (i < n) { i += 1; }
+            var p = i;
+            while (p < n && is_hws(bytes[p])) { p += 1; }
+            if (id == .json && p < n && bytes[p] == b':') {
+                push_tok(out, s, i, .field);
+            } else {
+                push_tok(out, s, i, .string_lit);
+            }
+            at_line_start = false;
+            continue;
+        }
+        if (is_digit(b) || (b == b'-' && i + 1 < n && is_digit(bytes[i + 1]))) {
+            let s = i;
+            i += 1;
+            while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'.' || bytes[i] == b'-')) { i += 1; }
+            push_tok(out, s, i, .number_lit);
+            at_line_start = false;
+            continue;
+        }
+        if (is_alpha(b)) {
+            let s = i;
+            while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'-')) { i += 1; }
+            let w = bytes[s..i];
+            if (slice_eq(w, "true") || slice_eq(w, "false") || slice_eq(w, "null")) {
+                push_tok(out, s, i, .constant);
+            } else {
+                var p = i;
+                while (p < n && is_hws(bytes[p])) { p += 1; }
+                if (p < n && (bytes[p] == b'=' || bytes[p] == b':')) {
+                    push_tok(out, s, i, .field);
+                } else {
+                    push_tok(out, s, i, .variable);
+                }
+            }
+            at_line_start = false;
+            continue;
+        }
+        if (b >= 0x80) {
+            var step: usize = 1;
+            if (b >= 0xF0) { step = 4; }
+            else if (b >= 0xE0) { step = 3; }
+            else if (b >= 0xC0) { step = 2; }
+            if (i + step > n) { step = n - i; }
+            push_tok(out, i, i + step, .plain);
+            i += step;
+            at_line_start = false;
+            continue;
+        }
+        push_tok(out, i, i + 1, .punctuation);
+        i += 1;
+        at_line_start = false;
+    }
+}
+
+fn tokenize_markdown(bytes: Slice<u8>, out: &mut ArrayList<ide_lsp_service::IdeHighlightToken>) {
+    let n = bytes.len();
+    var i: usize = 0;
+    var in_fence = false;
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') { i += 1; }
+        if (i < n && bytes[i] == b'\n') { i += 1; }
+
+        var s = ls;
+        while (s < le && is_hws(bytes[s])) { s += 1; }
+        if (le - s >= 3 && bytes[s] == b'`' && bytes[s + 1] == b'`' && bytes[s + 2] == b'`') {
+            in_fence = !in_fence;
+            push_tok(out, s, le, .macro_builtin);
+            continue;
+        }
+        if (in_fence) {
+            push_tok(out, s, le, .string_lit);
+            continue;
+        }
+        if (s < le && bytes[s] == b'#') {
+            push_tok(out, s, le, .annotation);
+            continue;
+        }
+        if (s < le && bytes[s] == b'>') {
+            push_tok(out, s, le, .doc_comment);
+            continue;
+        }
+        if (le - s >= 2 && (bytes[s] == b'-' || bytes[s] == b'*') && bytes[s + 1] == b' ') {
+            push_tok(out, s, s + 1, .keyword);
+            s += 2;
+        }
+        // Inline spans: `code`, **bold**, [link](url)
+        var p = s;
+        while (p < le) {
+            if (bytes[p] == b'`') {
+                let cs = p;
+                p += 1;
+                while (p < le && bytes[p] != b'`') { p += 1; }
+                if (p < le) { p += 1; }
+                push_tok(out, cs, p, .string_lit);
+                continue;
+            }
+            if (bytes[p] == b'*' && p + 1 < le && bytes[p + 1] == b'*') {
+                let bs = p;
+                p += 2;
+                while (p + 1 < le && !(bytes[p] == b'*' && bytes[p + 1] == b'*')) { p += 1; }
+                p = if (p + 2 <= le) { p + 2 } else { le };
+                push_tok(out, bs, p, .constant);
+                continue;
+            }
+            if (bytes[p] == b'[') {
+                let lks = p;
+                p += 1;
+                while (p < le && bytes[p] != b']') { p += 1; }
+                if (p < le) { p += 1; }
+                if (p < le && bytes[p] == b'(') {
+                    while (p < le && bytes[p] != b')') { p += 1; }
+                    if (p < le) { p += 1; }
+                }
+                push_tok(out, lks, p, .type_name);
+                continue;
+            }
+            let ts = p;
+            while (p < le && bytes[p] != b'`' && bytes[p] != b'*' && bytes[p] != b'[') { p += 1; }
+            if (p == ts) {
+                p += 1;
+            }
+            push_tok(out, ts, p, .plain);
+        }
+    }
+}
+
+fn tokenize_generic_code(bytes: Slice<u8>, id: AlloyLangId, out: &mut ArrayList<ide_lsp_service::IdeHighlightToken>) {
+    let n = bytes.len();
+    var i: usize = 0;
+    let hash_comment = id == .python || id == .bash || id == .powershell;
+    let slash_comment = id != .python && id != .bash && id != .powershell;
+    let sql_comment = id == .sql;
+    let preproc = id == .c_lang || id == .cpp || id == .glsl || id == .hlsl || id == .slang || id == .csharp;
+    let backtick_str = id == .javascript || id == .typescript || id == .go || id == .sql;
+    let allow_dash = id == .powershell || id == .bash;
+
+    while (i < n) {
+        let b = bytes[i];
+        if (is_ws(b)) { i += 1; continue; }
+
+        // Comments
+        if (slash_comment && b == b'/' && i + 1 < n && bytes[i + 1] == b'/') {
+            let s = i;
+            let is_doc = i + 2 < n && bytes[i + 2] == b'/';
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            push_tok(out, s, i, if (is_doc) { .doc_comment } else { .comment });
+            continue;
+        }
+        if (slash_comment && b == b'/' && i + 1 < n && bytes[i + 1] == b'*') {
+            let s = i;
+            i += 2;
+            while (i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/')) { i += 1; }
+            i = if (i + 2 <= n) { i + 2 } else { n };
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+        if (hash_comment && b == b'#') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+        if (sql_comment && b == b'-' && i + 1 < n && bytes[i + 1] == b'-') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            push_tok(out, s, i, .comment);
+            continue;
+        }
+
+        // Preprocessor directives (`#include`, `#define`, etc.)
+        if (preproc && b == b'#') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            push_tok(out, s, i, .macro_builtin);
+            continue;
+        }
+
+        // Decorators / shader attributes (`@vertex`, `@decorator`, `@Override`)
+        if (b == b'@' && i + 1 < n && is_alpha(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < n && is_alnum(bytes[i])) { i += 1; }
+            push_tok(out, s, i, .annotation);
+            continue;
+        }
+
+        // Shell variables (`$HOME`, `$args`)
+        if ((id == .powershell || id == .bash) && b == b'$' && i + 1 < n && is_alpha(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < n && is_alnum(bytes[i])) { i += 1; }
+            push_tok(out, s, i, .variable);
+            continue;
+        }
+
+        // Rust lifetimes (`'a`, `'static`) vs char literals (`'x'`, `'\n'`)
+        if (id == .rust && b == b'\'' && i + 1 < n && is_alpha(bytes[i + 1])) {
+            var p = i + 1;
+            while (p < n && is_alnum(bytes[p])) { p += 1; }
+            if (!(p < n && bytes[p] == b'\'')) {
+                push_tok(out, i, p, .lifetime_borrow);
+                i = p;
+                continue;
+            }
+        }
+
+        // Strings
+        if (b == b'"' || b == b'\'' || (backtick_str && b == b'`')) {
+            let q = b;
+            let s = i;
+            i += 1;
+            while (i < n && bytes[i] != q) {
+                if (bytes[i] == b'\\' && i + 1 < n) { i += 2; } else { i += 1; }
+            }
+            if (i < n) { i += 1; }
+            push_tok(out, s, i, .string_lit);
+            continue;
+        }
+
+        // Numbers
+        if (is_digit(b)) {
+            let s = i;
+            while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'.')) { i += 1; }
+            push_tok(out, s, i, .number_lit);
+            continue;
+        }
+
+        // Identifiers / keywords / types / function calls
+        if (is_alpha(b)) {
+            let s = i;
+            while (i < n && (is_alnum(bytes[i]) || (allow_dash && bytes[i] == b'-'))) { i += 1; }
+            let w = bytes[s..i];
+            if (is_common_const_kw(w)) {
+                push_tok(out, s, i, .constant);
+            } else if (is_common_control_kw(w)) {
+                push_tok(out, s, i, .control_keyword);
+            } else if (is_lang_type(id, w)) {
+                push_tok(out, s, i, .type_name);
+            } else if (is_lang_keyword(id, w)) {
+                push_tok(out, s, i, .keyword);
+            } else {
+                var p = i;
+                while (p < n && is_hws(bytes[p])) { p += 1; }
+                if (p < n && bytes[p] == b'(') {
+                    push_tok(out, s, i, .function_name);
+                } else if (w[0] >= b'A' && w[0] <= b'Z') {
+                    push_tok(out, s, i, .type_name);
+                } else {
+                    push_tok(out, s, i, .variable);
+                }
+            }
+            continue;
+        }
+
+        // Operators
+        if (b == b'=' || b == b'+' || b == b'-' || b == b'*' || b == b'/' || b == b'%' ||
+            b == b'<' || b == b'>' || b == b'!' || b == b'&' || b == b'|' || b == b'^' || b == b'~' || b == b'?') {
+            let s = i;
+            i += 1;
+            if (i < n && (bytes[i] == b'=' || bytes[i] == b'>' || bytes[i] == b'<' || bytes[i] == b'&' || bytes[i] == b'|')) {
+                i += 1;
+            }
+            push_tok(out, s, i, .operator_tok);
+            continue;
+        }
+
+        // UTF-8 multi-byte scalar outside strings/comments
+        if (b >= 0x80) {
+            var step: usize = 1;
+            if (b >= 0xF0) { step = 4; }
+            else if (b >= 0xE0) { step = 3; }
+            else if (b >= 0xC0) { step = 2; }
+            if (i + step > n) { step = n - i; }
+            push_tok(out, i, i + step, .plain);
+            i += step;
+            continue;
+        }
+
+        push_tok(out, i, i + 1, .punctuation);
+        i += 1;
+    }
+}
+
+/// Real unified syntax highlighter returning non-overlapping `IdeHighlightToken` spans
+/// for every language across the Alloy P0–P3 matrix.
+pub fn highlight_any_file(path: StringView, source: StringView): ArrayList<ide_lsp_service::IdeHighlightToken> {
+    let lang = detect_alloy_language(path);
+    if (lang == .agni) {
+        let tree = syntax::AgniSyntaxEngine::full_parse(source);
+        return ide_lsp_service::map_agni_tokens(source.bytes(), &tree);
+    }
+    var out = ArrayList<ide_lsp_service::IdeHighlightToken>::new();
+    let bytes = source.bytes();
+    if (lang == .plain_text) {
+        if (bytes.len() > 0) {
+            push_tok(&mut out, 0, bytes.len(), .plain);
+        }
+        return out;
+    }
+    if (lang == .veyl_uix) {
+        tokenize_markup(bytes, true, &mut out);
+        return out;
+    }
+    if (lang == .html) {
+        tokenize_markup(bytes, false, &mut out);
+        return out;
+    }
+    if (lang == .css) {
+        tokenize_css_range(bytes, 0, bytes.len(), &mut out);
+        return out;
+    }
+    if (lang == .json || lang == .toml || lang == .yaml) {
+        tokenize_config(bytes, lang, &mut out);
+        return out;
+    }
+    if (lang == .markdown) {
+        tokenize_markdown(bytes, &mut out);
+        return out;
+    }
+    tokenize_generic_code(bytes, lang, &mut out);
+    return out;
+}
+
+// ------------------------------------------------------------------ P0 Markdown Preview AST
+
+fn is_md_rule(bytes: Slice<u8>, s: usize, e: usize): bool {
+    if (e - s < 3) {
+        return false;
+    }
+    let ch = bytes[s];
+    if (ch != b'-' && ch != b'*' && ch != b'_') {
+        return false;
+    }
+    var count: usize = 0;
+    for (i in s..e) {
+        if (bytes[i] == ch) {
+            count += 1;
+        } else if (!is_hws(bytes[i])) {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+fn trim_hws(bytes: Slice<u8>, s: usize, e: usize): (usize, usize) {
+    var a = s;
+    var b = e;
+    while (a < b && is_hws(bytes[a])) { a += 1; }
+    while (b > a && is_hws(bytes[b - 1])) { b -= 1; }
+    return (a, b);
+}
+
+fn ordered_list_content_start(bytes: Slice<u8>, s: usize, e: usize): usize? {
+    var i = s;
+    while (i < e && is_digit(bytes[i])) { i += 1; }
+    if (i > s && i + 1 < e && bytes[i] == b'.' && bytes[i + 1] == b' ') {
+        return i + 2;
+    }
+    return null;
+}
+
+/// Parses Markdown source into structured `MarkdownPreviewBlock` nodes for live P0 GPU preview.
+pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBlock> {
+    var blocks = ArrayList<MarkdownPreviewBlock>::new();
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var line_no: u32 = 1;
+
+    var in_code = false;
+    var code_lang = String::new();
+    var code_start_line: u32 = 1;
+    var code_buf = ArrayList<u8>::new();
+
+    var para_start_line: u32 = 1;
+    var para_buf = ArrayList<u8>::new();
+
+    while (i < n || (i == n && para_buf.len() > 0 && !in_code)) {
+        if (i >= n) {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            break;
+        }
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') { i += 1; }
+        if (i < n && bytes[i] == b'\n') { i += 1; }
+        let cur_line = line_no;
+        line_no += 1;
+
+        let (ts, te) = trim_hws(bytes, ls, le);
+
+        if (in_code) {
+            if (te - ts >= 3 && bytes[ts] == b'`' && bytes[ts + 1] == b'`' && bytes[ts + 2] == b'`') {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .code_block,
+                    text: String::from_utf8_lossy(code_buf.as_slice()),
+                    meta: move code_lang,
+                    line: code_start_line,
+                });
+                code_lang = String::new();
+                code_buf.clear();
+                in_code = false;
+            } else {
+                if (code_buf.len() > 0) {
+                    code_buf.push(b'\n');
+                }
+                code_buf.extend_from_slice(bytes[ls..le]);
+            }
+            continue;
+        }
+
+        if (ts == te) {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            continue;
+        }
+
+        // Fenced code block start
+        if (te - ts >= 3 && bytes[ts] == b'`' && bytes[ts + 1] == b'`' && bytes[ts + 2] == b'`') {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            let (ms, me) = trim_hws(bytes, ts + 3, te);
+            code_lang = String::from_utf8_lossy(bytes[ms..me]);
+            code_start_line = cur_line;
+            code_buf.clear();
+            in_code = true;
+            continue;
+        }
+
+        // Horizontal rule
+        if (is_md_rule(bytes, ts, te)) {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            blocks.push(MarkdownPreviewBlock {
+                kind: .rule,
+                text: String::new(),
+                meta: String::new(),
+                line: cur_line,
+            });
+            continue;
+        }
+
+        // Headings `#`, `##`, `###` (and deeper mapped to `h3`)
+        if (bytes[ts] == b'#') {
+            var hc: usize = 0;
+            while (ts + hc < te && bytes[ts + hc] == b'#') { hc += 1; }
+            if (ts + hc < te && bytes[ts + hc] == b' ') {
+                if (para_buf.len() > 0) {
+                    blocks.push(MarkdownPreviewBlock {
+                        kind: .paragraph,
+                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        meta: String::new(),
+                        line: para_start_line,
+                    });
+                    para_buf.clear();
+                }
+                let hk: MdBlockKind = if (hc == 1) { .h1 } else if (hc == 2) { .h2 } else { .h3 };
+                let (hs, he) = trim_hws(bytes, ts + hc + 1, te);
+                blocks.push(MarkdownPreviewBlock {
+                    kind: hk,
+                    text: String::from_utf8_lossy(bytes[hs..he]),
+                    meta: String::new(),
+                    line: cur_line,
+                });
+                continue;
+            }
+        }
+
+        // Blockquote `> `
+        if (bytes[ts] == b'>') {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            let qs = if (ts + 1 < te && bytes[ts + 1] == b' ') { ts + 2 } else { ts + 1 };
+            let (q2s, q2e) = trim_hws(bytes, qs, te);
+            blocks.push(MarkdownPreviewBlock {
+                kind: .quote,
+                text: String::from_utf8_lossy(bytes[q2s..q2e]),
+                meta: String::new(),
+                line: cur_line,
+            });
+            continue;
+        }
+
+        // Unordered bullet `- ` / `* `
+        if (te - ts >= 2 && (bytes[ts] == b'-' || bytes[ts] == b'*') && bytes[ts + 1] == b' ') {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            let (bs, be) = trim_hws(bytes, ts + 2, te);
+            blocks.push(MarkdownPreviewBlock {
+                kind: .bullet,
+                text: String::from_utf8_lossy(bytes[bs..be]),
+                meta: String::new(),
+                line: cur_line,
+            });
+            continue;
+        }
+
+        // Ordered list `1. `
+        if let os = ordered_list_content_start(bytes, ts, te) {
+            if (para_buf.len() > 0) {
+                blocks.push(MarkdownPreviewBlock {
+                    kind: .paragraph,
+                    text: String::from_utf8_lossy(para_buf.as_slice()),
+                    meta: String::new(),
+                    line: para_start_line,
+                });
+                para_buf.clear();
+            }
+            let (bs, be) = trim_hws(bytes, os, te);
+            blocks.push(MarkdownPreviewBlock {
+                kind: .bullet,
+                text: String::from_utf8_lossy(bytes[bs..be]),
+                meta: String::from("ordered"),
+                line: cur_line,
+            });
+            continue;
+        }
+
+        // Paragraph continuation
+        if (para_buf.len() == 0) {
+            para_start_line = cur_line;
+        } else {
+            para_buf.push(b' ');
+        }
+        para_buf.extend_from_slice(bytes[ts..te]);
+    }
+
+    if (in_code) {
+        blocks.push(MarkdownPreviewBlock {
+            kind: .code_block,
+            text: String::from_utf8_lossy(code_buf.as_slice()),
+            meta: move code_lang,
+            line: code_start_line,
+        });
+    } else if (para_buf.len() > 0) {
+        blocks.push(MarkdownPreviewBlock {
+            kind: .paragraph,
+            text: String::from_utf8_lossy(para_buf.as_slice()),
+            meta: String::new(),
+            line: para_start_line,
+        });
+    }
+
+    return blocks;
+}
