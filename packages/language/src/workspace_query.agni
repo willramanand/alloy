@@ -36,6 +36,7 @@ pub struct WorkspaceSearchQuery {
     pub query: String;
     pub case_sensitive: bool;
     pub whole_word: bool;
+    pub use_regex: bool;
     pub include_glob: String;
     pub exclude_glob: String;
     pub max_results: usize;
@@ -49,6 +50,7 @@ pub fn WorkspaceSearchQuery::simple(
         query: String::from(query),
         case_sensitive: false,
         whole_word: false,
+        use_regex: false,
         include_glob: String::new(),
         exclude_glob: String::new(),
         max_results: max_results,
@@ -61,6 +63,54 @@ pub struct WorkspaceSearchResult {
     pub truncated: bool;
     pub files_searched: usize;
     pub total_matches: usize;
+}
+
+/// Result of planning a replace-in-files transaction for one file.
+pub struct ReplaceFileResult {
+    pub rel_path: String;
+    pub new_text: String;
+    pub replacements: usize;
+}
+
+/// One whole-word identifier reference hit (comments & strings skipped).
+pub struct WorkspaceRefHit {
+    pub rel_path: String;
+    pub line_1b: u32;
+    pub col_0b: u32;
+    pub end_col_0b: u32;
+    pub preview: String;
+}
+
+/// Single planned identifier edit inside a workspace rename transaction.
+pub struct RenameFileEdit {
+    pub rel_path: String;
+    pub line_1b: u32;
+    pub before_line: String;
+    pub after_line: String;
+    pub start_byte: usize;
+    pub end_byte: usize;
+}
+
+/// Full validated workspace rename plan ready for preview & atomic apply.
+pub struct WorkspaceRenamePlan {
+    pub old_name: String;
+    pub new_name: String;
+    pub valid: bool;
+    pub error_message: String;
+    pub edits: ArrayList<RenameFileEdit>;
+    pub affected_files: usize;
+}
+
+/// Contextual quick-fix (`Alt+Enter`) action offering either a byte edit or a command ID.
+pub struct QuickFixAction {
+    pub id: String;
+    pub title: String;
+    pub detail: String;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub replacement: String;
+    pub is_command: bool;
+    pub command_id: String;
 }
 
 /// Instant local completion item extracted directly from an open `.agni` document.
@@ -876,15 +926,285 @@ fn glob_match_list(patterns: StringView, path_norm: StringView): bool {
     return false;
 }
 
+// ------------------------------------------------------------------ safe non-backtracking regex matcher
+
+/// Regex atom kind: `0=literal`, `1=dot`, `2=char_class`, `3=neg_char_class`.
+/// Quantifier kind: `0=one`, `1=star(*)`, `2=plus(+)`, `3=opt(?)`.
+struct RxToken {
+    atom_kind: u8;
+    lit: u8;
+    quant: u8;
+    class_start: usize;
+    class_len: usize;
+}
+
+struct CompiledRx {
+    anchor_start: bool;
+    anchor_end: bool;
+    tokens: ArrayList<RxToken>;
+    class_data: ArrayList<u8>;
+}
+
+fn compile_simple_regex(pattern: StringView): CompiledRx {
+    let pb = pattern.bytes();
+    var rx = CompiledRx {
+        anchor_start: false,
+        anchor_end: false,
+        tokens: ArrayList<RxToken>::new(),
+        class_data: ArrayList<u8>::new(),
+    };
+    var i: usize = 0;
+    if (i < pb.len() && pb[i] == b'^') {
+        rx.anchor_start = true;
+        i += 1;
+    }
+    var end = pb.len();
+    if (end > i && pb[end - 1] == b'$') {
+        // Count preceding backslashes to avoid treating `\$` as anchor.
+        var bs: usize = 0;
+        var k = end - 1;
+        while (k > i && pb[k - 1] == b'\\') {
+            bs += 1;
+            k -= 1;
+        }
+        if ((bs % 2) == 0) {
+            rx.anchor_end = true;
+            end -= 1;
+        }
+    }
+    while (i < end) {
+        var ak: u8 = 0;
+        var lit: u8 = pb[i];
+        var cs: usize = 0;
+        var cl: usize = 0;
+        if (pb[i] == b'\\' && i + 1 < end) {
+            lit = pb[i + 1];
+            i += 2;
+        } else if (pb[i] == b'.') {
+            ak = 1;
+            i += 1;
+        } else if (pb[i] == b'[') {
+            var p = i + 1;
+            var neg = false;
+            if (p < end && pb[p] == b'^') {
+                neg = true;
+                p += 1;
+            }
+            cs = rx.class_data.len();
+            var closed = false;
+            while (p < end) {
+                if (pb[p] == b']' && p > i + (if (neg) { 2 } else { 1 })) {
+                    closed = true;
+                    p += 1;
+                    break;
+                }
+                if (pb[p] == b'\\' && p + 1 < end) {
+                    rx.class_data.push(pb[p + 1]);
+                    rx.class_data.push(pb[p + 1]);
+                    p += 2;
+                } else if (p + 2 < end && pb[p + 1] == b'-' && pb[p + 2] != b']') {
+                    rx.class_data.push(pb[p]);
+                    rx.class_data.push(pb[p + 2]);
+                    p += 3;
+                } else {
+                    rx.class_data.push(pb[p]);
+                    rx.class_data.push(pb[p]);
+                    p += 1;
+                }
+            }
+            if (closed) {
+                ak = if (neg) { 3 } else { 2 };
+                cl = rx.class_data.len() - cs;
+                i = p;
+            } else {
+                rx.class_data.truncate(cs);
+                ak = 0;
+                lit = b'[';
+                i += 1;
+            }
+        } else {
+            ak = 0;
+            i += 1;
+        }
+        var q: u8 = 0;
+        if (i < end) {
+            if (pb[i] == b'*') {
+                q = 1;
+                i += 1;
+            } else if (pb[i] == b'+') {
+                q = 2;
+                i += 1;
+            } else if (pb[i] == b'?') {
+                q = 3;
+                i += 1;
+            }
+        }
+        rx.tokens.push(
+            RxToken { atom_kind: ak, lit: lit, quant: q, class_start: cs, class_len: cl }
+        );
+    }
+    return rx;
+}
+
+fn rx_atom_matches(rx: &CompiledRx, tok: &RxToken, b: u8, case_sensitive: bool): bool {
+    if (tok.atom_kind == 1) {
+        return true;
+    }
+    let ch = if (case_sensitive) { b } else { ascii_lower(b) };
+    if (tok.atom_kind == 0) {
+        let tgt = if (case_sensitive) { tok.lit } else { ascii_lower(tok.lit) };
+        return ch == tgt;
+    }
+    var matched = false;
+    var p = tok.class_start;
+    let end = tok.class_start + tok.class_len;
+    while (p + 1 < end) {
+        let lo = if (case_sensitive) {
+            rx.class_data[p]
+        } else {
+            ascii_lower(rx.class_data[p])
+        };
+        let hi = if (case_sensitive) {
+            rx.class_data[p + 1]
+        } else {
+            ascii_lower(rx.class_data[p + 1])
+        };
+        if (ch >= lo && ch <= hi) {
+            matched = true;
+            break;
+        }
+        p += 2;
+    }
+    return if (tok.atom_kind == 3) { !matched } else { matched };
+}
+
+/// Strict O(N * M) epsilon-closure NFA simulation anchored at `start_pos`.
+/// Returns longest matching end offset, or `null` if no match starts at `start_pos`.
+fn rx_match_at(
+    rx: &CompiledRx,
+    line: Slice<u8>,
+    start_pos: usize,
+    case_sensitive: bool
+): usize? {
+    let m = rx.tokens.len();
+    var cur = ArrayList<bool>::with_capacity(m + 1);
+    var nxt = ArrayList<bool>::with_capacity(m + 1);
+    for (i in 0..(m + 1)) {
+        cur.push(false);
+        nxt.push(false);
+    }
+    cur[0] = true;
+    // Propagate initial epsilon transitions for `*` / `?`.
+    for (s in 0..m) {
+        if (cur[s] && (rx.tokens[s].quant == 1 || rx.tokens[s].quant == 3)) {
+            cur[s + 1] = true;
+        }
+    }
+    var best_end: usize? = null;
+    if (cur[m] && (!rx.anchor_end || start_pos == line.len())) {
+        best_end = start_pos;
+    }
+    var pos = start_pos;
+    while (pos < line.len()) {
+        var any = false;
+        for (i in 0..(m + 1)) {
+            nxt[i] = false;
+        }
+        let b = line[pos];
+        for (s in 0..m) {
+            if (!cur[s]) {
+                continue;
+            }
+            let tok = &rx.tokens[s];
+            if (rx_atom_matches(rx, tok, b, case_sensitive)) {
+                if (tok.quant == 1 || tok.quant == 2) {
+                    nxt[s] = true;
+                }
+                nxt[s + 1] = true;
+                any = true;
+            }
+        }
+        if (!any) {
+            break;
+        }
+        for (s in 0..m) {
+            if (
+                nxt[s] && (rx.tokens[s].quant == 1 || rx.tokens[s].quant == 3)
+            ) {
+                nxt[s + 1] = true;
+            }
+        }
+        for (i in 0..(m + 1)) {
+            cur[i] = nxt[i];
+        }
+        pos += 1;
+        if (cur[m] && (!rx.anchor_end || pos == line.len())) {
+            best_end = pos;
+        }
+    }
+    return best_end;
+}
+
+fn find_match_in_line(
+    line_slice: Slice<u8>,
+    q: &WorkspaceSearchQuery,
+    rx: &CompiledRx,
+    from: usize
+): (usize, usize)? {
+    if (q.use_regex) {
+        var pos = from;
+        var limit = line_slice.len();
+        if (rx.anchor_start) {
+            if (from != 0) {
+                return null;
+            }
+            limit = 0;
+        }
+        while (pos <= limit) {
+            if let end_pos = rx_match_at(rx, line_slice, pos, q.case_sensitive) {
+                let mlen = end_pos - pos;
+                if (!q.whole_word || is_word_boundary_match(line_slice, pos, mlen)) {
+                    return (pos, mlen);
+                }
+            }
+            if (rx.anchor_start) {
+                break;
+            }
+            pos += 1;
+        }
+        return null;
+    }
+    let qbytes = q.query.as_bytes();
+    var cur = from;
+    while (cur + qbytes.len() <= line_slice.len()) {
+        let mopt = if (q.case_sensitive) {
+            find_exact_bytes(line_slice, qbytes, cur)
+        } else {
+            find_ci_ascii(line_slice, qbytes, cur)
+        };
+        if let match_off = mopt {
+            if (
+                !q.whole_word || is_word_boundary_match(line_slice, match_off, qbytes.len())
+            ) {
+                return (match_off, qbytes.len());
+            }
+            cur = match_off + 1;
+        } else {
+            break;
+        }
+    }
+    return null;
+}
+
 fn search_one_file_text(
     rel_path: StringView,
     text: StringView,
     q: &WorkspaceSearchQuery,
+    rx: &CompiledRx,
     hits: &mut ArrayList<WorkspaceSearchHit>,
     total_matches: &mut usize,
     truncated: &mut bool
 ) {
-    let qbytes = q.query.as_bytes();
     let bytes = text.bytes();
     if (has_nul_byte(bytes)) {
         return;
@@ -894,35 +1214,29 @@ fn search_one_file_text(
         let lr = lines[li];
         let line_slice = bytes[lr.start..lr.end];
         var from: usize = 0;
-        while (from + qbytes.len() <= line_slice.len()) {
-            let mopt = if (q.case_sensitive) {
-                find_exact_bytes(line_slice, qbytes, from)
-            } else {
-                find_ci_ascii(line_slice, qbytes, from)
-            };
-            if let match_off = mopt {
-                if (
-                    !q.whole_word ||
-                        is_word_boundary_match(line_slice, match_off, qbytes.len())
-                ) {
-                    *total_matches += 1;
-                    if (hits.len() < q.max_results) {
-                        let (ts, te) = trim_slice(bytes, lr.start, lr.end);
-                        let trimmed = truncate_utf8_safe(bytes[ts..te], 200);
-                        hits.push(
-                            WorkspaceSearchHit {
-                                rel_path: String::from(rel_path),
-                                line: (li + 1) as u32,
-                                col: (match_off + 1) as u32,
-                                preview: bytes_to_string_lossy(trimmed),
-                            }
-                        );
-                    } else {
-                        *truncated = true;
-                    }
-                    from = match_off + qbytes.len();
+        while (from <= line_slice.len()) {
+            if let m = find_match_in_line(line_slice, q, rx, from) {
+                let match_off = m.0;
+                let mlen = m.1;
+                *total_matches += 1;
+                if (hits.len() < q.max_results) {
+                    let (ts, te) = trim_slice(bytes, lr.start, lr.end);
+                    let trimmed = truncate_utf8_safe(bytes[ts..te], 200);
+                    hits.push(
+                        WorkspaceSearchHit {
+                            rel_path: String::from(rel_path),
+                            line: (li + 1) as u32,
+                            col: (match_off + 1) as u32,
+                            preview: bytes_to_string_lossy(trimmed),
+                        }
+                    );
                 } else {
+                    *truncated = true;
+                }
+                if (mlen == 0) {
                     from = match_off + 1;
+                } else {
+                    from = match_off + mlen;
                 }
             } else {
                 break;
@@ -932,8 +1246,8 @@ fn search_one_file_text(
 }
 
 /// Full workspace search over disk `files` overridden by unsaved `overlays`,
-/// supporting case-sensitive, whole-word, include/exclude globs, all text
-/// extensions (skipping binary NUL files), and accurate truncation counts.
+/// supporting case-sensitive, whole-word, safe non-backtracking regex, include/exclude
+/// globs, all text extensions (skipping binary NUL files), and accurate truncation counts.
 pub fn search_workspace_with_query(
     files: Slice<WorkspaceFileText>,
     overlays: Slice<WorkspaceFileText>,
@@ -951,6 +1265,11 @@ pub fn search_workspace_with_query(
             total_matches: 0,
         };
     }
+    let rx = if (q.use_regex) {
+        compile_simple_regex(q.query.view())
+    } else {
+        compile_simple_regex("")
+    };
 
     let has_inc = !q.include_glob.is_empty();
     let has_exc = !q.exclude_glob.is_empty();
@@ -986,7 +1305,15 @@ pub fn search_workspace_with_query(
             continue;
         }
         files_searched += 1;
-        search_one_file_text(rel, body, q, &mut hits, &mut total_matches, &mut truncated);
+        search_one_file_text(
+            rel,
+            body,
+            q,
+            &rx,
+            &mut hits,
+            &mut total_matches,
+            &mut truncated
+        );
     }
 
     // 2. Search overlay-only (unsaved/new) files not present in `files`.
@@ -1007,7 +1334,15 @@ pub fn search_workspace_with_query(
             continue;
         }
         files_searched += 1;
-        search_one_file_text(rel, body, q, &mut hits, &mut total_matches, &mut truncated);
+        search_one_file_text(
+            rel,
+            body,
+            q,
+            &rx,
+            &mut hits,
+            &mut total_matches,
+            &mut truncated
+        );
     }
 
     return WorkspaceSearchResult {
@@ -1016,6 +1351,140 @@ pub fn search_workspace_with_query(
         files_searched: files_searched,
         total_matches: total_matches,
     };
+}
+
+fn replace_one_file_text(
+    rel_path: StringView,
+    text: StringView,
+    q: &WorkspaceSearchQuery,
+    rx: &CompiledRx,
+    replacement: StringView
+): ReplaceFileResult? {
+    let bytes = text.bytes();
+    if (has_nul_byte(bytes)) {
+        return null;
+    }
+    let lines = split_line_ranges(bytes);
+    let rep_b = replacement.bytes();
+    var out = ArrayList<u8>::with_capacity(bytes.len());
+    var total_reps: usize = 0;
+    var cursor_file: usize = 0;
+
+    for (li in 0..lines.len()) {
+        let lr = lines[li];
+        // Preserve exact line endings / preceding bytes.
+        if (lr.start > cursor_file) {
+            out.extend_from_slice(bytes[cursor_file..lr.start]);
+        }
+        let line_slice = bytes[lr.start..lr.end];
+        var from: usize = 0;
+        var emitted: usize = 0;
+        while (from <= line_slice.len()) {
+            if let m = find_match_in_line(line_slice, q, rx, from) {
+                let mo = m.0;
+                let mlen = m.1;
+                if (mo > emitted) {
+                    out.extend_from_slice(line_slice[emitted..mo]);
+                }
+                out.extend_from_slice(rep_b);
+                total_reps += 1;
+                emitted = mo + mlen;
+                from = if (mlen == 0) { mo + 1 } else { mo + mlen };
+            } else {
+                break;
+            }
+        }
+        if (emitted < line_slice.len()) {
+            out.extend_from_slice(line_slice[emitted..line_slice.len()]);
+        }
+        cursor_file = lr.end;
+    }
+    if (cursor_file < bytes.len()) {
+        out.extend_from_slice(bytes[cursor_file..bytes.len()]);
+    }
+    if (total_reps == 0) {
+        return null;
+    }
+    return ReplaceFileResult {
+        rel_path: String::from(rel_path),
+        new_text: String::from_utf8_lossy(out.as_slice()),
+        replacements: total_reps,
+    };
+}
+
+/// Plans a replace-in-files transaction across disk `files` overridden by `overlays`.
+/// Returns only files with `replacements >= 1`, preserving original line endings.
+pub fn plan_workspace_replace(
+    files: Slice<WorkspaceFileText>,
+    overlays: Slice<WorkspaceFileText>,
+    query: &WorkspaceSearchQuery,
+    replacement: StringView
+): ArrayList<ReplaceFileResult> {
+    var out = ArrayList<ReplaceFileResult>::new();
+    if (query.query.is_empty()) {
+        return out;
+    }
+    let rx = if (query.use_regex) {
+        compile_simple_regex(query.query.view())
+    } else {
+        compile_simple_regex("")
+    };
+    let has_inc = !query.include_glob.is_empty();
+    let has_exc = !query.exclude_glob.is_empty();
+
+    var used_overlays = ArrayList<bool>::with_capacity(overlays.len());
+    for (oi in 0..overlays.len()) {
+        used_overlays.push(false);
+    }
+    for (fi in 0..files.len()) {
+        let rel = files[fi].rel_path.view();
+        let norm = normalize_rel_path(rel);
+        var ov_idx: usize? = null;
+        for (oi in 0..overlays.len()) {
+            if (rel_paths_equal(overlays[oi].rel_path.view(), rel)) {
+                ov_idx = oi;
+                used_overlays[oi] = true;
+                break;
+            }
+        }
+        if (has_inc && !glob_match_list(query.include_glob.view(), norm.view())) {
+            continue;
+        }
+        if (has_exc && glob_match_list(query.exclude_glob.view(), norm.view())) {
+            continue;
+        }
+        let body = if let oi = ov_idx {
+            overlays[oi].text.view()
+        } else {
+            files[fi].text.view()
+        };
+        if let res = replace_one_file_text(rel, body, query, &rx, replacement) {
+            out.push(move res);
+        }
+    }
+    for (oi in 0..overlays.len()) {
+        if (used_overlays[oi]) {
+            continue;
+        }
+        let rel = overlays[oi].rel_path.view();
+        let norm = normalize_rel_path(rel);
+        if (has_inc && !glob_match_list(query.include_glob.view(), norm.view())) {
+            continue;
+        }
+        if (has_exc && glob_match_list(query.exclude_glob.view(), norm.view())) {
+            continue;
+        }
+        if let res = replace_one_file_text(
+            rel,
+            overlays[oi].text.view(),
+            query,
+            &rx,
+            replacement
+        ) {
+            out.push(move res);
+        }
+    }
+    return out;
 }
 
 // ------------------------------------------------------------------ local identifier completion extractor
@@ -2522,4 +2991,788 @@ pub fn resolve_local_or_workspace_definition(
     }
 
     return null;
+}
+
+// ------------------------------------------------------------------ Wave 20: Workspace References + Rename Planner
+
+struct IdentOcc {
+    line_1b: u32;
+    col_0b: u32;
+    end_col_0b: u32;
+    start_byte: usize;
+    end_byte: usize;
+    line_start: usize;
+    line_end: usize;
+}
+
+fn scan_code_ident_occurrences(bytes: Slice<u8>, symbol: StringView): ArrayList<IdentOcc> {
+    var out = ArrayList<IdentOcc>::new();
+    let sb = symbol.bytes();
+    if (sb.len() == 0) {
+        return out;
+    }
+    let lines = split_line_ranges(bytes);
+    var block_cmt_depth: i32 = 0;
+
+    for (li in 0..lines.len()) {
+        let lr = lines[li];
+        var p = lr.start;
+        var in_str = false;
+        var in_chr = false;
+        while (p < lr.end) {
+            let b = bytes[p];
+            if (block_cmt_depth > 0) {
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt_depth += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    block_cmt_depth -= 1;
+                    p += 2;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_str) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                block_cmt_depth += 1;
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = true;
+                p += 1;
+                continue;
+            }
+            if (is_ident_start(b)) {
+                let is_ = p;
+                while (p < lr.end && is_ident_cont(bytes[p])) {
+                    p += 1;
+                }
+                if (
+                    p - is_ == sb.len() && contains_sub_bytes(bytes[is_..p], symbol)
+                ) {
+                    out.push(
+                        IdentOcc {
+                            line_1b: (li + 1) as u32,
+                            col_0b: (is_ - lr.start) as u32,
+                            end_col_0b: (p - lr.start) as u32,
+                            start_byte: is_,
+                            end_byte: p,
+                            line_start: lr.start,
+                            line_end: lr.end,
+                        }
+                    );
+                }
+                continue;
+            }
+            p += 1;
+        }
+    }
+    return out;
+}
+
+/// Finds whole-word identifier references across `active_source` and `workspace_files`,
+/// skipping comments (`//`, nested `/* */`), string literals, and char literals.
+pub fn find_workspace_references(
+    symbol: StringView,
+    active_path: StringView,
+    active_source: StringView,
+    workspace_files: Slice<WorkspaceFileText>,
+    max_hits: usize
+): ArrayList<WorkspaceRefHit> {
+    var hits = ArrayList<WorkspaceRefHit>::new();
+    if (symbol.is_empty() || max_hits == 0) {
+        return hits;
+    }
+    // 1. Active file first.
+    let ab = active_source.bytes();
+    let active_occs = scan_code_ident_occurrences(ab, symbol);
+    for (i in 0..active_occs.len()) {
+        if (hits.len() >= max_hits) {
+            return hits;
+        }
+        let occ = active_occs[i];
+        let (ts, te) = trim_slice(ab, occ.line_start, occ.line_end);
+        hits.push(
+            WorkspaceRefHit {
+                rel_path: String::from(active_path),
+                line_1b: occ.line_1b,
+                col_0b: occ.col_0b,
+                end_col_0b: occ.end_col_0b,
+                preview: bytes_to_string_lossy(truncate_utf8_safe(ab[ts..te], 200)),
+            }
+        );
+    }
+    // 2. Remaining workspace files.
+    for (fi in 0..workspace_files.len()) {
+        if (hits.len() >= max_hits) {
+            break;
+        }
+        let wf = &workspace_files[fi];
+        if (rel_paths_equal(wf.rel_path.view(), active_path)) {
+            continue;
+        }
+        let fb = wf.text.as_bytes();
+        let occs = scan_code_ident_occurrences(fb, symbol);
+        for (i in 0..occs.len()) {
+            if (hits.len() >= max_hits) {
+                break;
+            }
+            let occ = occs[i];
+            let (ts, te) = trim_slice(fb, occ.line_start, occ.line_end);
+            hits.push(
+                WorkspaceRefHit {
+                    rel_path: wf.rel_path.clone(),
+                    line_1b: occ.line_1b,
+                    col_0b: occ.col_0b,
+                    end_col_0b: occ.end_col_0b,
+                    preview: bytes_to_string_lossy(truncate_utf8_safe(fb[ts..te], 200)),
+                }
+            );
+        }
+    }
+    return hits;
+}
+
+fn is_valid_agni_ident(name: StringView): bool {
+    let b = name.bytes();
+    if (b.len() == 0 || !is_ident_start(b[0])) {
+        return false;
+    }
+    for (i in 1..b.len()) {
+        if (!is_ident_cont(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_agni_reserved_kw(name: StringView): bool {
+    return context::str_eq(name, "fn") || context::str_eq(name, "let") ||
+        context::str_eq(name, "var") || context::str_eq(name, "pub") ||
+        context::str_eq(name, "struct") || context::str_eq(name, "enum") ||
+        context::str_eq(name, "return") || context::str_eq(name, "if") ||
+        context::str_eq(name, "else") || context::str_eq(name, "match") ||
+        context::str_eq(name, "while") || context::str_eq(name, "for") ||
+        context::str_eq(name, "in") || context::str_eq(name, "loop") ||
+        context::str_eq(name, "break") || context::str_eq(name, "continue") ||
+        context::str_eq(name, "move") || context::str_eq(name, "true") ||
+        context::str_eq(name, "false") || context::str_eq(name, "null") ||
+        context::str_eq(name, "module") || context::str_eq(name, "import") ||
+        context::str_eq(name, "const") || context::str_eq(name, "static") ||
+        context::str_eq(name, "type") || context::str_eq(name, "unsafe") ||
+        context::str_eq(name, "extern") || context::str_eq(name, "try") ||
+        context::str_eq(name, "catch") || context::str_eq(name, "fails") ||
+        context::str_eq(name, "defer") || context::str_eq(name, "await") ||
+        context::str_eq(name, "spawn") || context::str_eq(name, "ref") ||
+        context::str_eq(name, "own") || context::str_eq(name, "as") ||
+        context::str_eq(name, "discard") || context::str_eq(name, "self") ||
+        context::str_eq(name, "Self");
+}
+
+fn build_renamed_line(bytes: Slice<u8>, occ: IdentOcc, new_name: StringView): String {
+    var out = ArrayList<u8>::with_capacity(
+        (occ.line_end - occ.line_start) + new_name.byte_len()
+    );
+    out.extend_from_slice(bytes[occ.line_start..occ.start_byte]);
+    out.extend_from_slice(new_name.bytes());
+    out.extend_from_slice(bytes[occ.end_byte..occ.line_end]);
+    return bytes_to_string_lossy(out.as_slice());
+}
+
+/// Validates `new_name` and produces an exact multi-file rename plan skipping comments/strings.
+pub fn plan_workspace_rename(
+    old_name: StringView,
+    new_name: StringView,
+    active_path: StringView,
+    active_source: StringView,
+    workspace_files: Slice<WorkspaceFileText>
+): WorkspaceRenamePlan {
+    var edits = ArrayList<RenameFileEdit>::new();
+    if (!is_valid_agni_ident(old_name)) {
+        return WorkspaceRenamePlan {
+            old_name: String::from(old_name),
+            new_name: String::from(new_name),
+            valid: false,
+            error_message: String::from("source identifier is invalid"),
+            edits: move edits,
+            affected_files: 0,
+        };
+    }
+    if (!is_valid_agni_ident(new_name)) {
+        return WorkspaceRenamePlan {
+            old_name: String::from(old_name),
+            new_name: String::from(new_name),
+            valid: false,
+            error_message: String::from("new name must be a valid identifier"),
+            edits: move edits,
+            affected_files: 0,
+        };
+    }
+    if (is_agni_reserved_kw(new_name)) {
+        return WorkspaceRenamePlan {
+            old_name: String::from(old_name),
+            new_name: String::from(new_name),
+            valid: false,
+            error_message: String::from("new name cannot be a reserved keyword"),
+            edits: move edits,
+            affected_files: 0,
+        };
+    }
+    if (context::str_eq(old_name, new_name)) {
+        return WorkspaceRenamePlan {
+            old_name: String::from(old_name),
+            new_name: String::from(new_name),
+            valid: false,
+            error_message: String::from("new name matches existing identifier"),
+            edits: move edits,
+            affected_files: 0,
+        };
+    }
+
+    var affected: usize = 0;
+    let ab = active_source.bytes();
+    let active_occs = scan_code_ident_occurrences(ab, old_name);
+    if (active_occs.len() > 0) {
+        affected += 1;
+        for (i in 0..active_occs.len()) {
+            let occ = active_occs[i];
+            edits.push(
+                RenameFileEdit {
+                    rel_path: String::from(active_path),
+                    line_1b: occ.line_1b,
+                    before_line: bytes_to_string_lossy(ab[occ.line_start..occ.line_end]),
+                    after_line: build_renamed_line(ab, occ, new_name),
+                    start_byte: occ.start_byte,
+                    end_byte: occ.end_byte,
+                }
+            );
+        }
+    }
+
+    for (fi in 0..workspace_files.len()) {
+        let wf = &workspace_files[fi];
+        if (rel_paths_equal(wf.rel_path.view(), active_path)) {
+            continue;
+        }
+        let fb = wf.text.as_bytes();
+        let occs = scan_code_ident_occurrences(fb, old_name);
+        if (occs.len() > 0) {
+            affected += 1;
+            for (i in 0..occs.len()) {
+                let occ = occs[i];
+                edits.push(
+                    RenameFileEdit {
+                        rel_path: wf.rel_path.clone(),
+                        line_1b: occ.line_1b,
+                        before_line: bytes_to_string_lossy(
+                            fb[occ.line_start..occ.line_end]
+                        ),
+                        after_line: build_renamed_line(fb, occ, new_name),
+                        start_byte: occ.start_byte,
+                        end_byte: occ.end_byte,
+                    }
+                );
+            }
+        }
+    }
+
+    return WorkspaceRenamePlan {
+        old_name: String::from(old_name),
+        new_name: String::from(new_name),
+        valid: true,
+        error_message: String::new(),
+        edits: move edits,
+        affected_files: affected,
+    };
+}
+
+// ------------------------------------------------------------------ Wave 20: Contextual Quick-Fix Extractor (`Alt+Enter`)
+
+fn find_substr_offset(hay: Slice<u8>, needle: StringView): usize? {
+    let nb = needle.bytes();
+    if (nb.len() == 0 || nb.len() > hay.len()) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + nb.len() <= hay.len()) {
+        if (contains_sub_bytes(hay[i..(i + nb.len())], needle)) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn find_code_substr_offset(line: Slice<u8>, needle: StringView): usize? {
+    let nb = needle.bytes();
+    if (nb.len() == 0 || nb.len() > line.len()) {
+        return null;
+    }
+    var p: usize = 0;
+    var in_str = false;
+    var in_chr = false;
+    while (p < line.len()) {
+        let b = line[p];
+        if (in_str) {
+            if (b == b'\\' && p + 1 < line.len()) {
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = false;
+            }
+            p += 1;
+            continue;
+        }
+        if (in_chr) {
+            if (b == b'\\' && p + 1 < line.len()) {
+                p += 2;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = false;
+            }
+            p += 1;
+            continue;
+        }
+        if (b == b'/' && p + 1 < line.len() && line[p + 1] == b'/') {
+            break;
+        }
+        if (b == b'"') {
+            in_str = true;
+            p += 1;
+            continue;
+        }
+        if (b == b'\'') {
+            in_chr = true;
+            p += 1;
+            continue;
+        }
+        if (
+            p + nb.len() <= line.len() &&
+                contains_sub_bytes(line[p..(p + nb.len())], needle)
+        ) {
+            return p;
+        }
+        p += 1;
+    }
+    return null;
+}
+
+fn find_uix_neg_class_value_span(line: Slice<u8>): (usize, usize)? {
+    var i: usize = 0;
+    while (i + 7 < line.len()) {
+        if (contains_sub_bytes(line[i..(i + 6)], "class:")) {
+            let prev_ok = i == 0 || line[i - 1] == b' ' || line[i - 1] == b'\t';
+            if (prev_ok) {
+                var p = i + 6;
+                let ns = p;
+                while (
+                    p < line.len() &&
+                        (is_ident_cont(line[p]) || line[p] == b'-' || line[p] == b':')
+                ) {
+                    p += 1;
+                }
+                if (
+                    p > ns && p + 2 < line.len() && line[p] == b'=' && line[p + 1] == b'"'
+                ) {
+                    var vs = p + 2;
+                    while (
+                        vs < line.len() && (line[vs] == b' ' || line[vs] == b'\t')
+                    ) {
+                        vs += 1;
+                    }
+                    if (vs < line.len() && line[vs] == b'!') {
+                        var ve = vs + 1;
+                        while (ve < line.len() && line[ve] != b'"') {
+                            ve += 1;
+                        }
+                        return (vs, ve);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn is_assign_op_at(line: Slice<u8>, pos: usize): bool {
+    if (pos >= line.len()) {
+        return false;
+    }
+    let ch = line[pos];
+    if (ch == b'=') {
+        return pos + 1 == line.len() || line[pos + 1] != b'=';
+    }
+    if (
+        pos + 1 < line.len() && line[pos + 1] == b'=' &&
+            (ch == b'+' || ch == b'-' || ch == b'*' || ch == b'/' || ch == b'%' || ch == b'&' ||
+                ch == b'|' || ch == b'^')
+    ) {
+        return true;
+    }
+    return false;
+}
+
+fn var_is_mutated_in_source(
+    source: StringView,
+    source_bytes: Slice<u8>,
+    ident: StringView,
+    decl_line_0b: usize
+): bool {
+    let lines = split_line_ranges(source_bytes);
+    var end_line = lines.len();
+    if let bounds = find_enclosing_fn_line_bounds(source, decl_line_0b as u32) {
+        if ((bounds.1 as usize) + 1 < end_line) {
+            end_line = (bounds.1 as usize) + 1;
+        }
+    }
+    let ib = ident.bytes();
+    var li = decl_line_0b + 1;
+    while (li < end_line) {
+        let lr = lines[li];
+        let line = source_bytes[lr.start..lr.end];
+        var p: usize = 0;
+        var in_str = false;
+        var in_chr = false;
+        while (p < line.len()) {
+            let b = line[p];
+            if (in_str) {
+                if (b == b'\\' && p + 1 < line.len()) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < line.len()) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < line.len() && line[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'"') {
+                in_str = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = true;
+                p += 1;
+                continue;
+            }
+            if (p + ib.len() <= line.len()) {
+                let left_ok = p == 0 || !is_ident_cont(line[p - 1]);
+                let right_ok = p + ib.len() == line.len() ||
+                    !is_ident_cont(line[p + ib.len()]);
+                if (
+                    left_ok && right_ok &&
+                        contains_sub_bytes(line[p..(p + ib.len())], ident)
+                ) {
+                    // Check `&mut ident` before p.
+                    var bp = p;
+                    while (bp > 0 && (line[bp - 1] == b' ' || line[bp - 1] == b'\t')) {
+                        bp -= 1;
+                    }
+                    if (bp >= 4 && contains_sub_bytes(line[(bp - 4)..bp], "&mut")) {
+                        return true;
+                    }
+                    // Walk optional `.field` / `[idx]` chain after ident for field/index assignment.
+                    var ap = p + ib.len();
+                    while (ap < line.len()) {
+                        while (
+                            ap < line.len() && (line[ap] == b' ' || line[ap] == b'\t')
+                        ) {
+                            ap += 1;
+                        }
+                        if (ap >= line.len()) {
+                            break;
+                        }
+                        if (line[ap] == b'.') {
+                            ap += 1;
+                            let ms = ap;
+                            while (ap < line.len() && is_ident_cont(line[ap])) {
+                                ap += 1;
+                            }
+                            if (ap > ms && ap < line.len() && line[ap] == b'(') {
+                                let mname = line[ms..ap];
+                                if (
+                                    contains_sub_bytes(mname, "push") ||
+                                        contains_sub_bytes(mname, "pop") ||
+                                        contains_sub_bytes(mname, "clear") ||
+                                        contains_sub_bytes(mname, "remove") ||
+                                        contains_sub_bytes(mname, "insert") ||
+                                        contains_sub_bytes(mname, "set_") ||
+                                        contains_sub_bytes(mname, "append") ||
+                                        contains_sub_bytes(mname, "extend") ||
+                                        contains_sub_bytes(mname, "truncate") ||
+                                        contains_sub_bytes(mname, "sort") ||
+                                        contains_sub_bytes(mname, "reverse") ||
+                                        contains_sub_bytes(mname, "swap") ||
+                                        contains_sub_bytes(mname, "write")
+                                ) {
+                                    return true;
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        if (line[ap] == b'[') {
+                            var bd: i32 = 1;
+                            ap += 1;
+                            while (ap < line.len() && bd > 0) {
+                                if (line[ap] == b'[') {
+                                    bd += 1;
+                                } else if (line[ap] == b']') {
+                                    bd -= 1;
+                                }
+                                ap += 1;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    while (
+                        ap < line.len() && (line[ap] == b' ' || line[ap] == b'\t')
+                    ) {
+                        ap += 1;
+                    }
+                    if (is_assign_op_at(line, ap)) {
+                        return true;
+                    }
+                    p += ib.len();
+                    continue;
+                }
+            }
+            p += 1;
+        }
+        li += 1;
+    }
+    return false;
+}
+
+/// Extracts actionable contextual quick-fixes (`Alt+Enter`) on `line_1b` (1-based).
+pub fn extract_quick_fixes_at_line(
+    source: StringView,
+    lang: multilingual::AlloyLangId,
+    line_1b: u32,
+    struct_name: StringView,
+    savable_pad_bytes: u64,
+    can_safely_opt_pad: bool
+): ArrayList<QuickFixAction> {
+    var out = ArrayList<QuickFixAction>::new();
+    let bytes = source.bytes();
+    let lines = split_line_ranges(bytes);
+    if (line_1b == 0 || (line_1b as usize) > lines.len()) {
+        return out;
+    }
+    let li = (line_1b - 1) as usize;
+    let lr = lines[li];
+    let line = bytes[lr.start..lr.end];
+    let (ts, te) = trim_slice(bytes, lr.start, lr.end);
+    let trimmed = bytes[ts..te];
+
+    if (lang == .agni) {
+        // (a) `var x = ...` never mutated -> `Change 'var' to 'let'`
+        if (trimmed.len() >= 5 && contains_sub_bytes(trimmed[0..4], "var ")) {
+            var p: usize = 4;
+            while (p < trimmed.len() && (trimmed[p] == b' ' || trimmed[p] == b'\t')) {
+                p += 1;
+            }
+            let ns = p;
+            while (p < trimmed.len() && is_ident_cont(trimmed[p])) {
+                p += 1;
+            }
+            if (p > ns) {
+                let ident = String::from_utf8_lossy(trimmed[ns..p]);
+                if (!var_is_mutated_in_source(source, bytes, ident.view(), li)) {
+                    var title = String::from("Change 'var ");
+                    title.push_str(ident.view());
+                    title.push_str("' to 'let'");
+                    out.push(
+                        QuickFixAction {
+                            id: String::from("var_to_let"),
+                            title: move title,
+                            detail: String::from(
+                                "Binding is never reassigned or mutably borrowed"
+                            ),
+                            start_byte: ts,
+                            end_byte: ts + 3,
+                            replacement: String::from("let"),
+                            is_command: false,
+                            command_id: String::new(),
+                        }
+                    );
+                }
+            }
+        }
+
+        // (b) redundant `.clone()` removal suggestion (only outside strings/comments)
+        if let coff = find_code_substr_offset(line, ".clone()") {
+            let abs_s = lr.start + coff;
+            out.push(
+                QuickFixAction {
+                    id: String::from("remove_clone"),
+                    title: String::from("Remove '.clone()'"),
+                    detail: String::from("Avoid unnecessary clone or use move"),
+                    start_byte: abs_s,
+                    end_byte: abs_s + 8,
+                    replacement: String::new(),
+                    is_command: false,
+                    command_id: String::new(),
+                }
+            );
+        }
+
+        // (d) missing trailing `;` on simple `let`/`var`/`return` statement
+        var code_end = te;
+        var q = ts;
+        var in_s = false;
+        while (q < te) {
+            if (in_s) {
+                if (bytes[q] == b'\\' && q + 1 < te) {
+                    q += 2;
+                    continue;
+                }
+                if (bytes[q] == b'"') {
+                    in_s = false;
+                }
+            } else {
+                if (bytes[q] == b'"') {
+                    in_s = true;
+                } else if (bytes[q] == b'/' && q + 1 < te && bytes[q + 1] == b'/') {
+                    code_end = q;
+                    break;
+                }
+            }
+            q += 1;
+        }
+        let (cs, ce) = trim_slice(bytes, ts, code_end);
+        let code_t = bytes[cs..ce];
+        if (code_t.len() >= 4) {
+            let is_stmt = (code_t.len() >= 4 && contains_sub_bytes(code_t[0..4], "let ")) ||
+                (code_t.len() >= 4 && contains_sub_bytes(code_t[0..4], "var ")) ||
+                (code_t.len() >= 7 && contains_sub_bytes(code_t[0..7], "return "));
+            let last_ch = code_t[code_t.len() - 1];
+            let is_cont = last_ch == b';' || last_ch == b'{' || last_ch == b'}' ||
+                last_ch == b',' || last_ch == b'(' || last_ch == b'[' || last_ch == b'=' ||
+                last_ch == b'&' || last_ch == b'|' || last_ch == b'+' || last_ch == b'-' ||
+                last_ch == b'*' || last_ch == b'/' || last_ch == b':' || last_ch == b'?' ||
+                last_ch == b'.';
+            if (is_stmt && !is_cont) {
+                out.push(
+                    QuickFixAction {
+                        id: String::from("insert_semi"),
+                        title: String::from("Insert ';'"),
+                        detail: String::from("Add missing statement terminator"),
+                        start_byte: ce,
+                        end_byte: ce,
+                        replacement: String::from(";"),
+                        is_command: false,
+                        command_id: String::new(),
+                    }
+                );
+            }
+        }
+
+        // (e) Struct padding optimization command when safe & saves bytes
+        if (can_safely_opt_pad && savable_pad_bytes > 0) {
+            var title = String::from("Optimize struct padding");
+            if (!struct_name.is_empty()) {
+                title.push_str(" on ");
+                title.push_str(struct_name);
+            }
+            out.push(
+                QuickFixAction {
+                    id: String::from("optimize_padding"),
+                    title: move title,
+                    detail: String::from("Reorder fields to eliminate padding waste"),
+                    start_byte: lr.start,
+                    end_byte: lr.start,
+                    replacement: String::new(),
+                    is_command: true,
+                    command_id: String::from("studio.advisor.optimize_padding"),
+                }
+            );
+        }
+
+        // (f) Dry-run compiler fixes
+        out.push(
+            QuickFixAction {
+                id: String::from("fix_dry_run"),
+                title: String::from("Run agni fix --dry-run"),
+                detail: String::from("Preview compiler-suggested fixes without mutating disk"),
+                start_byte: lr.start,
+                end_byte: lr.start,
+                replacement: String::new(),
+                is_command: true,
+                command_id: String::from("studio.build.fix_preview"),
+            }
+        );
+    } else if (lang == .veyl_uix) {
+        // (c) negated UIX `class:<name>="!bar"` fix suggestion only
+        if let vspan = find_uix_neg_class_value_span(line) {
+            let abs_s = lr.start + vspan.0;
+            let abs_e = lr.start + vspan.1;
+            out.push(
+                QuickFixAction {
+                    id: String::from("uix_remove_neg_class"),
+                    title: String::from("Replace negated class binding with positive @state"),
+                    detail: String::from("Veyl UIX forbids '!' in class:... bindings"),
+                    start_byte: abs_s,
+                    end_byte: abs_e,
+                    replacement: String::from("positive_state"),
+                    is_command: false,
+                    command_id: String::new(),
+                }
+            );
+        }
+    }
+
+    return out;
 }

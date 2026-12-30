@@ -1,0 +1,170 @@
+/// Tests for Wave-20 pure-TOML/lockfile package discovery and atomic manifest dependency mutations.
+module manifest_packages_test;
+
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_build_test::discovery;
+
+fn write_text(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing temp fixture file");
+}
+
+fn find_pkg(pkgs: Slice<discovery::ManifestPackageInfo>, name: StringView): usize? {
+    var i: usize = 0;
+    while (i < pkgs.len()) {
+        if (pkgs[i].name.view() == name) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(root.view());
+    let ws_core = rpv.join("packages").as_path_view().join("core");
+    discard fs::create_dir_all(&ws_core.as_path_view().join("src"));
+    write_text(
+        &ws_core.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"demo_core\"\nversion = \"0.1.0\"\n"
+    );
+
+    // 1. Discover registry + path + workspace deps with agni.lock single-quoted resolution
+    write_text(
+        &rpv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\nentry = \"src/main.agni\"\n\n[dependencies]\nseam = \"^0.12\"\nlocal_util = { path = \"../local_util\" }\n"
+    );
+    write_text(
+        &rpv.join("agni.lock").as_path_view(),
+        "format_version = 4\n\n[[packages]]\nname = 'seam'\nsource = 'registry'\nversion = '0.12.1'\n\n[[packages]]\nname = 'demo_core'\nsource = 'path'\nversion = '0.1.0'\n"
+    );
+
+    let pkgs = discovery::discover_manifest_packages(root.view());
+    let ps = pkgs.as_slice();
+    let i_seam = find_pkg(ps, "seam");
+    let i_util = find_pkg(ps, "local_util");
+    let i_core = find_pkg(ps, "demo_core");
+    assert(i_seam != null && i_util != null && i_core != null, "must discover all 3 packages");
+    assert(
+        ps[i_seam ?? 0].source_kind.view() == "registry" && ps[i_seam ?? 0].version.view() == "0.12.1",
+        "seam must resolve lockfile version 0.12.1 as registry"
+    );
+    assert(
+        ps[i_util ?? 0].source_kind.view() == "path" && ps[i_util ?? 0].local_path.view() == "../local_util",
+        "local_util must be path dep"
+    );
+    assert(
+        ps[i_core ?? 0].source_kind.view() == "workspace" && ps[i_core ?? 0].version.view() == "0.1.0",
+        "demo_core must be workspace member with lock version"
+    );
+
+    // 2. Atomic add_dependency_to_manifest: valid add, duplicate reject, unsafe input reject
+    assert(
+        !discovery::add_dependency_to_manifest(root.view(), "", "1.0.0"),
+        "empty pkg name must reject"
+    );
+    assert(
+        !discovery::add_dependency_to_manifest(root.view(), "../evil", "1.0.0"),
+        "traversal pkg name must reject"
+    );
+    assert(
+        !discovery::add_dependency_to_manifest(root.view(), "bad pkg", "1.0.0"),
+        "space in pkg name must reject"
+    );
+    assert(
+        !discovery::add_dependency_to_manifest(root.view(), "good_pkg", "1.0\"\n[evil]"),
+        "injected newline/quote version must reject"
+    );
+    assert(
+        !discovery::add_dependency_to_manifest(root.view(), "seam", "0.13.0"),
+        "duplicate existing dependency must reject"
+    );
+    assert(
+        discovery::add_dependency_to_manifest(root.view(), "veyl", "0.12.1"),
+        "adding new dependency must succeed"
+    );
+    let after_add = discovery::discover_manifest_packages(root.view());
+    let i_veyl = find_pkg(after_add.as_slice(), "veyl");
+    assert(
+        i_veyl != null && after_add.as_slice()[i_veyl ?? 0].version.view() == "0.12.1",
+        "newly added veyl must appear immediately"
+    );
+
+    // 3. Atomic remove_dependency_from_manifest: valid remove + missing/invalid reject
+    assert(
+        !discovery::remove_dependency_from_manifest(root.view(), "missing_pkg"),
+        "removing missing dep must return false"
+    );
+    assert(
+        !discovery::remove_dependency_from_manifest(root.view(), "bad/name"),
+        "removing invalid name must return false"
+    );
+    assert(
+        discovery::remove_dependency_from_manifest(root.view(), "veyl"),
+        "removing existing veyl must succeed"
+    );
+    let after_rm = discovery::discover_manifest_packages(root.view());
+    assert(
+        find_pkg(after_rm.as_slice(), "veyl") == null,
+        "veyl must be gone after removal"
+    );
+    assert(
+        find_pkg(after_rm.as_slice(), "seam") != null,
+        "unrelated seam dep must remain intact"
+    );
+
+    // 4. Adding to a manifest with NO [dependencies] section creates it cleanly + preserves CRLF
+    let crlf_dir = rpv.join("crlf_pkg");
+    discard fs::create_dir_all(&crlf_dir);
+    write_text(
+        &crlf_dir.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\r\nname = \"crlf_pkg\"\r\nversion = \"0.1.0\"\r\n"
+    );
+    assert(
+        discovery::add_dependency_to_manifest(
+            crlf_dir.as_path_view().to_string_lossy().view(),
+            "demo_dep",
+            "1.2.3"
+        ),
+        "must create [dependencies] section when missing"
+    );
+    let crlf_raw = match fs::read_to_string(
+        &crlf_dir.as_path_view().join("agni.toml").as_path_view()
+    ) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    assert(
+        crlf_raw.view().contains("\r\n[dependencies]\r\ndemo_dep = \"1.2.3\"\r\n"),
+        "must preserve CRLF line endings when creating [dependencies]"
+    );
+
+    // 5. Live scan of real agni-studio repo
+    let has_rel = match fs::exists("../../packages") {
+        ok(b) => b,
+        err(_) => false,
+    };
+    let repo_root: StringView = if (has_rel) { "../.." } else { "c:/repos/agni-studio" };
+    let studio_pkgs = discovery::discover_manifest_packages(repo_root);
+    let sps = studio_pkgs.as_slice();
+    assert(find_pkg(sps, "seam") != null, "real agni-studio must list seam");
+    assert(find_pkg(sps, "veyl") != null, "real agni-studio must list veyl");
+    assert(
+        find_pkg(sps, "studio_build_test") != null,
+        "real agni-studio must list studio_build_test"
+    );
+}

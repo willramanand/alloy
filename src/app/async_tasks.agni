@@ -113,6 +113,8 @@ pub struct AsyncStartupDiscoveryResult {
     pub test_discovery_error: String;
     pub agni_version_label: String;
     pub run_targets: ArrayList<studio_build_test::RunnableTarget>;
+    pub packages: ArrayList<studio_build_test::ManifestPackageInfo>;
+    pub duration_ms: u32;
 }
 
 /// Result from asynchronous multi-source Agni toolchain scan (`W19.7`).
@@ -857,6 +859,52 @@ pub fn spawn_async_git_remote_op(
     return rx;
 }
 
+/// Spawns a non-blocking Git discard (`git checkout -- <file>`) + status refresh (`W22`).
+pub fn spawn_async_git_discard(
+    repo_dir: StringView,
+    rel_path: StringView,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let rel = inspectors::clone_str(rel_path);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move rel, move op_id, move ws_gen]() {
+            var ok_op = false;
+            var summary = String::new();
+            match studio_workflows::git_discard_file(
+                PathView::new(repo.view()),
+                rel.view(),
+            ) {
+                ok(msg) => {
+                    ok_op = true;
+                    summary = if (msg.view().bytes().is_empty()) {
+                        String::from("Discarded git changes")
+                    } else {
+                        move msg
+                    };
+                },
+                err(_) => {
+                    summary = String::from("Failed to discard git changes");
+                },
+            };
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                move summary,
+                ok_op,
+                true,
+            );
+            discard tx.send(move res);
+        }
+    );
+    return rx;
+}
+
 fn append_added_untracked_rows(
     proj: StringView,
     rpath: StringView,
@@ -1107,6 +1155,7 @@ pub fn spawn_async_startup_discovery(
 
     let _worker = thread::start_void(
         fn [move tx, move proj, move bin, move ws_gen]() {
+            let t0 = Instant::now();
             let max_entries: usize = 4000;
             let tree = studio_platform::scan_project_tree(
                 PathView::new(proj.view()),
@@ -1142,6 +1191,8 @@ pub fn spawn_async_startup_discovery(
             };
 
             let run_targets = studio_build_test::discover_runnable_targets(proj.view());
+            let packages = studio_build_test::discover_manifest_packages(proj.view());
+            let dur = t0.elapsed().as_millis() as u32;
 
             discard tx.send(
                 AsyncStartupDiscoveryResult {
@@ -1155,6 +1206,8 @@ pub fn spawn_async_startup_discovery(
                     test_discovery_error: move ws_disc.discovery_error,
                     agni_version_label: move ver_label,
                     run_targets: move run_targets,
+                    packages: move packages,
+                    duration_ms: if (dur > 0) { dur } else { 1 },
                 }
             );
         }
@@ -1271,10 +1324,14 @@ fn collect_search_files(
     }
 }
 
-/// Spawns an off-thread full-workspace search across ALL text files plus unsaved `overlays` (P05).
+/// Spawns an off-thread full-workspace search across ALL text files plus unsaved `overlays`
+/// honoring `case_sensitive`, `whole_word`, and Thompson-NFA `use_regex` (`P05`, `W22.3`).
 pub fn spawn_async_workspace_search(
     project_dir: StringView,
     query: StringView,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
     overlays: ArrayList<studio_language::WorkspaceFileText>,
     op_id: u64,
     ws_gen: u64,
@@ -1286,7 +1343,7 @@ pub fn spawn_async_workspace_search(
     let q_str = inspectors::clone_str(query);
 
     let _worker = thread::start_void(
-        fn [move tx, move proj, move q_str, move overlays, move op_id, move ws_gen]() {
+        fn [move tx, move proj, move q_str, move case_sensitive, move whole_word, move use_regex, move overlays, move op_id, move ws_gen]() {
             var disk_files = ArrayList<studio_language::WorkspaceFileText>::new();
             var walk_truncated = false;
             collect_search_files(
@@ -1296,10 +1353,13 @@ pub fn spawn_async_workspace_search(
                 &mut disk_files,
                 &mut walk_truncated
             );
-            let q = studio_language::WorkspaceSearchQuery::simple(
+            var q = studio_language::WorkspaceSearchQuery::simple(
                 q_str.view(),
                 MAX_SEARCH_RESULTS,
             );
+            q.case_sensitive = case_sensitive;
+            q.whole_word = whole_word;
+            q.use_regex = use_regex;
             let res = studio_language::search_workspace_with_query(
                 disk_files.as_slice(),
                 overlays.as_slice(),
@@ -1333,6 +1393,16 @@ pub fn spawn_async_workspace_search(
         }
     );
     return rx;
+}
+
+/// Collects searchable text files from `project_dir` (capped) for workspace replace/refactor/refs.
+pub fn collect_workspace_text_files(
+    project_dir: StringView,
+): ArrayList<studio_language::WorkspaceFileText> {
+    var disk_files = ArrayList<studio_language::WorkspaceFileText>::new();
+    var walk_truncated = false;
+    collect_search_files(project_dir, "", 0, &mut disk_files, &mut walk_truncated);
+    return disk_files;
 }
 
 /// Spawns a cancellable command for a discovered `RunnableTarget`, honoring `package_dir`,

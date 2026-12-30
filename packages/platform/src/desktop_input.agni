@@ -2,10 +2,15 @@
 /// (Wave 12). POSIX targets return explicit `null` / `false`.
 module desktop_input;
 
+import file_io;
 import std::collection::array_list::ArrayList;
+import std::fs;
 @target::os("windows")
 import std::memory::core as memory;
 import std::ops;
+import std::path::PathView;
+import std::process::Command;
+import std::process::Stdio;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf16;
@@ -101,6 +106,49 @@ extern C fn LoadCursorW(h_inst: c_size, cursor_name: (const u16*)?): c_size;
 @target::os("windows")
 @link::library("user32")
 extern C fn SetCursor(h_cursor: c_size): c_size;
+
+@target::os("windows")
+c struct OpenFileNameW {
+    l_struct_size: u32;
+    pad0: u32;
+    hwnd_owner: c_size;
+    h_instance: c_size;
+    lpstr_filter: (const u16*)?;
+    lpstr_custom_filter: u16*?;
+    n_max_cust_filter: u32;
+    n_filter_index: u32;
+    lpstr_file: u16*;
+    n_max_file: u32;
+    pad1: u32;
+    lpstr_file_title: u16*?;
+    n_max_file_title: u32;
+    pad2: u32;
+    lpstr_initial_dir: (const u16*)?;
+    lpstr_title: (const u16*)?;
+    flags: u32;
+    n_file_offset: u16;
+    n_file_extension: u16;
+    lpstr_def_ext: (const u16*)?;
+    l_cust_data: isize;
+    lpfn_hook: c_size;
+    lp_template_name: (const u16*)?;
+    pv_reserved: c_size;
+    dw_reserved: u32;
+    flags_ex: u32;
+}
+
+@target::os("windows")
+@link::library("comdlg32")
+extern C fn GetSaveFileNameW(ofn: OpenFileNameW*): c_int;
+
+@target::os("windows")
+const OFN_OVERWRITEPROMPT: u32 = 0x00000002;
+@target::os("windows")
+const OFN_NOCHANGEDIR: u32 = 0x00000008;
+@target::os("windows")
+const OFN_PATHMUSTEXIST: u32 = 0x00000800;
+@target::os("windows")
+const OFN_EXPLORER: u32 = 0x00080000;
 
 /// Native OS cursor shape identifier.
 pub enum NativeCursorKind: Copy, ops::Eq {
@@ -351,6 +399,142 @@ pub fn set_native_cursor(kind: NativeCursorKind) {
     }
 }
 
+/// Opens the native Win32 Save-As file dialog (`comdlg32::GetSaveFileNameW`) with UTF-16LE
+/// buffers and `OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER`.
+/// Returns chosen UTF-8 path, or `null` when cancelled or on invalid input.
+@target::os("windows")
+pub fn pick_save_file_dialog(
+    title: StringView,
+    default_name: StringView,
+    initial_dir: StringView
+): String? {
+    var title_w = ArrayList<u16>::new();
+    var has_title = false;
+    if (!title.is_empty()) {
+        if let tw = utf8_to_utf16le_nul(title) {
+            title_w = move tw;
+            has_title = true;
+        } else {
+            return null;
+        }
+    }
+    var dir_w = ArrayList<u16>::new();
+    var has_dir = false;
+    if (!initial_dir.is_empty()) {
+        if let dw = utf8_to_utf16le_nul(initial_dir) {
+            dir_w = move dw;
+            has_dir = true;
+        } else {
+            return null;
+        }
+    }
+    var file_buf: u16[1024] = [0; 1024];
+    if (!default_name.is_empty()) {
+        let def_w = utf8_to_utf16le_nul(default_name) ?? return null;
+        let ds = def_w.as_slice();
+        var copy_len = ds.len();
+        if (copy_len > 1023) {
+            copy_len = 1023;
+        }
+        var k: usize = 0;
+        while (k < copy_len) {
+            file_buf[k] = ds[k];
+            k += 1;
+        }
+        file_buf[copy_len] = 0;
+    }
+    let title_slice = title_w.as_slice();
+    let dir_slice = dir_w.as_slice();
+    var ok_save = false;
+    var out_len: usize = 0;
+    /// SAFETY(ffi): `OpenFileNameW` matches Win32 x64 ABI (152 bytes via `size_of`), all non-null UTF-16LE pointers are NUL-terminated and live for the duration of `GetSaveFileNameW`, and `file_buf` holds 1024 `u16` units.
+    unsafe {
+        let title_ptr: (const u16*)? = if (has_title) { &raw title_slice[0] } else { null };
+        let dir_ptr: (const u16*)? = if (has_dir) { &raw dir_slice[0] } else { null };
+        var ofn = OpenFileNameW {
+            l_struct_size: memory::size_of<OpenFileNameW>() as u32,
+            pad0: 0,
+            hwnd_owner: GetActiveWindow(),
+            h_instance: 0,
+            lpstr_filter: null,
+            lpstr_custom_filter: null,
+            n_max_cust_filter: 0,
+            n_filter_index: 0,
+            lpstr_file: &raw mut file_buf[0],
+            n_max_file: 1024,
+            pad1: 0,
+            lpstr_file_title: null,
+            n_max_file_title: 0,
+            pad2: 0,
+            lpstr_initial_dir: dir_ptr,
+            lpstr_title: title_ptr,
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: null,
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: null,
+            pv_reserved: 0,
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        if (GetSaveFileNameW(&raw mut ofn) != 0) {
+            while (out_len < 1024 && file_buf[out_len] != 0) {
+                out_len += 1;
+            }
+            ok_save = true;
+        }
+    }
+    if (!ok_save) {
+        return null;
+    }
+    let out_slice: Slice<u16> = file_buf[0..out_len];
+    return utf16le_to_utf8(out_slice);
+}
+
+fn path_has_nul(bytes: Slice<u8>): bool {
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Reveals an existing file or folder in Windows File Explorer (`explorer.exe /select,<abs_path>`).
+/// Validates non-empty, NUL-free, existing path and returns immediately without blocking.
+@target::os("windows")
+pub fn reveal_in_file_explorer(path: StringView): bool {
+    let pb = path.bytes();
+    if (pb.len() == 0 || path_has_nul(pb)) {
+        return false;
+    }
+    let pv = PathView::new(path);
+    let exists = match fs::exists(pv) {
+        ok(b) => b,
+        err(_e) => false,
+    };
+    if (!exists) {
+        return false;
+    }
+    let abs_path = match fs::canonical(pv) {
+        ok(cp) => file_io::strip_verbatim_prefix(
+            &String::from_utf8_lossy(cp.as_bytes())
+        ),
+        err(_e) => String::from(path),
+    };
+    var select_arg = String::from("/select,");
+    select_arg.push_str(&abs_path);
+    let cmd = Command::new(
+        "explorer.exe"
+    ).arg(&select_arg).stdin(Stdio::null_io).stdout(Stdio::null_io).stderr(Stdio::null_io);
+    return match cmd.start() {
+        ok(_child) => true,
+        err(_e) => false,
+    };
+}
+
 // ---- Non-Windows explicit stubs ----
 
 @target::family("posix")
@@ -359,6 +543,20 @@ pub fn set_native_cursor(_kind: NativeCursorKind) {}
 @target::family("posix")
 pub fn pick_folder_dialog(_title: StringView): String? {
     return null;
+}
+
+@target::family("posix")
+pub fn pick_save_file_dialog(
+    _title: StringView,
+    _default_name: StringView,
+    _initial_dir: StringView
+): String? {
+    return null;
+}
+
+@target::family("posix")
+pub fn reveal_in_file_explorer(_path: StringView): bool {
+    return false;
 }
 
 @target::family("posix")

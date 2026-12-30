@@ -10,6 +10,7 @@ import std::json;
 import std::path::PathView;
 import std::string::String;
 import std::string::StringView;
+import toolchain_paths;
 
 /// Current session JSON schema version.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -326,4 +327,169 @@ pub fn load_session_state(path: PathView): AlloySessionState? {
         }
     }
     return move state;
+}
+
+/// Persisted Alloy user preferences stored in `<user_config_dir>/settings.json`.
+pub struct AlloyUserSettings {
+    pub schema_version: u32;
+    pub font_size: u32;
+    pub tab_size: u32;
+    pub insert_spaces: bool;
+    pub is_light_theme: bool;
+    pub word_wrap: bool;
+    pub format_on_save: bool;
+    pub external_reload_mode: String;
+    pub preferred_shell: String;
+}
+
+/// Returns default user settings (`font_size=14`, `tab_size=4`, `insert_spaces=true`,
+/// dark theme, `word_wrap=false`, `format_on_save=false`, `external_reload_mode="prompt"`,
+/// `preferred_shell="pwsh"`).
+pub fn AlloyUserSettings::defaults(): AlloyUserSettings {
+    return AlloyUserSettings {
+        schema_version: SESSION_SCHEMA_VERSION,
+        font_size: 14,
+        tab_size: 4,
+        insert_spaces: true,
+        is_light_theme: false,
+        word_wrap: false,
+        format_on_save: false,
+        external_reload_mode: String::from("prompt"),
+        preferred_shell: String::from("pwsh"),
+    };
+}
+
+/// Returns the user settings JSON file path (`<user_config_dir>/settings.json`).
+pub fn settings_file_path(): String {
+    let dir = toolchain_paths::resolve_user_config_dir();
+    let joined = PathView::new(&dir).join(PathView::new("settings.json"));
+    return file_io::strip_verbatim_prefix(&String::from_utf8_lossy(joined.as_bytes()));
+}
+
+/// Encodes `s` as UTF-8 safe JSON with clamped `font_size` (`10..28`) and `tab_size` (`2..8`),
+/// and writes it atomically to `path`.
+pub fn save_user_settings_at(path: PathView, s: &AlloyUserSettings): bool {
+    if (path.as_bytes().is_empty()) {
+        return false;
+    }
+    if let parent = path.parent() {
+        match fs::create_dir_all(parent) {
+            ok() => {},
+            err(_e) => {
+                // Non-fatal: write_atomic_durable below will report any real I/O failure.
+            },
+        }
+    }
+    let ver = if (s.schema_version == 0) { SESSION_SCHEMA_VERSION } else { s.schema_version };
+    let fsz = clamp_u32(s.font_size, 10, 28, 14);
+    let tsz = clamp_u32(s.tab_size, 2, 8, 4);
+    let reload_mode = if (s.external_reload_mode.is_empty()) {
+        "prompt"
+    } else {
+        s.external_reload_mode.view()
+    };
+    let shell_name = if (s.preferred_shell.is_empty()) {
+        "pwsh"
+    } else {
+        s.preferred_shell.view()
+    };
+    var buf = ArrayList<u8>::new();
+    buf.extend_from_slice("{\"schema_version\":".bytes());
+    push_u64(&mut buf, ver as u64);
+    buf.extend_from_slice(",\"font_size\":".bytes());
+    push_u64(&mut buf, fsz as u64);
+    buf.extend_from_slice(",\"tab_size\":".bytes());
+    push_u64(&mut buf, tsz as u64);
+    buf.extend_from_slice(",\"insert_spaces\":".bytes());
+    push_bool(&mut buf, s.insert_spaces);
+    buf.extend_from_slice(",\"is_light_theme\":".bytes());
+    push_bool(&mut buf, s.is_light_theme);
+    buf.extend_from_slice(",\"word_wrap\":".bytes());
+    push_bool(&mut buf, s.word_wrap);
+    buf.extend_from_slice(",\"format_on_save\":".bytes());
+    push_bool(&mut buf, s.format_on_save);
+    buf.extend_from_slice(",\"external_reload_mode\":".bytes());
+    push_json_str_utf8(&mut buf, reload_mode);
+    buf.extend_from_slice(",\"preferred_shell\":".bytes());
+    push_json_str_utf8(&mut buf, shell_name);
+    buf.extend_from_slice("}\n".bytes());
+    return match fs::write_atomic_durable(path, buf.as_slice()) {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+/// Loads `AlloyUserSettings` from `path`, returning defaults on missing/corrupt JSON
+/// and clamping `font_size` (`10..28`) and `tab_size` (`2..8`).
+pub fn load_user_settings_at(path: PathView): AlloyUserSettings {
+    if (path.as_bytes().is_empty()) {
+        return AlloyUserSettings::defaults();
+    }
+    let text = match fs::read_to_string(path) {
+        ok(s) => move s,
+        err(_e) => {
+            return AlloyUserSettings::defaults();
+        },
+    };
+    let doc = match json::parse(&text) {
+        ok(d) => move d,
+        err(_e) => {
+            return AlloyUserSettings::defaults();
+        },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        return AlloyUserSettings::defaults();
+    }
+    var s = AlloyUserSettings::defaults();
+    if let sv = root.get("schema_version").as_u64() {
+        if (sv > 0 && sv <= 0xFFFFFFFF) {
+            s.schema_version = sv as u32;
+        }
+    }
+    if let v = root.get("font_size").as_u64() {
+        if (v <= 0xFFFFFFFF) {
+            s.font_size = clamp_u32(v as u32, 10, 28, 14);
+        }
+    }
+    if let v = root.get("tab_size").as_u64() {
+        if (v <= 0xFFFFFFFF) {
+            s.tab_size = clamp_u32(v as u32, 2, 8, 4);
+        }
+    }
+    if let v = root.get("insert_spaces").as_bool() {
+        s.insert_spaces = v;
+    }
+    if let v = root.get("is_light_theme").as_bool() {
+        s.is_light_theme = v;
+    }
+    if let v = root.get("word_wrap").as_bool() {
+        s.word_wrap = v;
+    }
+    if let v = root.get("format_on_save").as_bool() {
+        s.format_on_save = v;
+    }
+    if let v = root.get("external_reload_mode").as_str() {
+        if (!v.is_empty()) {
+            s.external_reload_mode = String::from(v);
+        }
+    }
+    if let v = root.get("preferred_shell").as_str() {
+        if (!v.is_empty()) {
+            s.preferred_shell = String::from(v);
+        }
+    }
+    return s;
+}
+
+/// Loads user settings from `settings_file_path()`.
+pub fn load_user_settings(): AlloyUserSettings {
+    let p = settings_file_path();
+    return load_user_settings_at(PathView::new(&p));
+}
+
+/// Saves user settings atomically to `settings_file_path()`.
+pub fn save_user_settings(s: &AlloyUserSettings): bool {
+    let p = settings_file_path();
+    return save_user_settings_at(PathView::new(&p), s);
 }

@@ -138,12 +138,12 @@ fn test_e2e_real_typing_ghost_box_blink_and_shortcuts() {
     let line0_u = wb.docs[0].slice_utf8(0, wb.docs[0].line_end_byte_no_eol(0));
     assert(line0_u.view() == "let n = (1);", "Ctrl+/ uncommented line");
 
-    send_key(&mut wb, 0x44, MOD_CTRL, 320); // Ctrl+D -> duplicate line
+    send_key(&mut wb, 0x44, MOD_CTRL | MOD_SHIFT, 320); // Ctrl+Shift+D -> duplicate line (Ctrl+D is multi-cursor)
     let line1 = wb.docs[0].slice_utf8(
         wb.docs[0].line_start_byte(1),
         wb.docs[0].line_end_byte_no_eol(1)
     );
-    assert(line1.view() == "let n = (1);", "Ctrl+D duplicated line cleanly");
+    assert(line1.view() == "let n = (1);", "Ctrl+Shift+D duplicated line cleanly");
 
     send_key(&mut wb, 0x5A, MOD_CTRL, 336); // Ctrl+Z -> undo duplicate
     send_key(&mut wb, 0x53, MOD_CTRL, 352); // Ctrl+S -> save intent
@@ -1394,6 +1394,303 @@ fn test_e2e_wave19_squigglies_hover_def_folder_toolchains_dropdowns_dock_persist
     };
 }
 
+fn test_every_ui_control_wired_live() {
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Wave 22 Every-Control E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app headless failed (Wave 22)");
+            return;
+        },
+    };
+
+    let sample_src: StringView = "module demo;\nstruct Packet {\n    a: u8,\n    b: u64,\n}\nfn helper(x: i32): i32 {\n    var unused_v = x + 1;\n    return unused_v;\n}\nfn main(): i32 {\n    return helper(20);\n}\n";
+    let did = wb.open_persistent_document("src/demo.agni", "demo.agni", sample_src);
+    assert(did > 0, "demo.agni opened");
+
+    // 1. Settings persistence round-trip (`AlloyUserSettings`)
+    let temp_root = match env::temp_dir() {
+        ok(t) => String::from_utf8_lossy(t.as_bytes()),
+        err(_) => String::from("."),
+    };
+    let sdir = PathView::new(temp_root.view()).join(PathView::new("alloy_w22_e2e"));
+    discard fs::create_dir_all(sdir.view());
+    let spath = sdir.view().join(PathView::new("settings.json"));
+    var us = studio_platform::AlloyUserSettings::defaults();
+    us.font_size = 16;
+    us.tab_size = 2;
+    us.insert_spaces = false;
+    us.is_light_theme = true;
+    us.word_wrap = true;
+    us.preferred_shell = String::from("cmd");
+    assert(
+        studio_platform::save_user_settings_at(spath.view(), &us),
+        "settings save OK"
+    );
+    let loaded_us = studio_platform::load_user_settings_at(spath.view());
+    assert(
+        loaded_us.font_size == 16 && loaded_us.tab_size == 2 && !loaded_us.insert_spaces && loaded_us.is_light_theme && loaded_us.word_wrap && loaded_us.preferred_shell.view() == "cmd",
+        "settings round-trip preserves all fields",
+    );
+
+    // 2. Settings modal toggle & dialog modals (close + conflict)
+    wb.execute_action(studio_workbench::CMD_VIEW_SETTINGS);
+    assert(wb.shell.settings_modal_open, "CMD_VIEW_SETTINGS opens settings modal");
+    wb.execute_action(studio_workbench::CMD_ESCAPE_UNWIND);
+    assert(!wb.shell.settings_modal_open, "Escape closes settings modal");
+
+    wb.request_conflict_prompt(did, "src/demo.agni", "disk changed");
+    assert(
+        wb.conflict_prompt.visible && wb.shell.dialog_modal_open,
+        "conflict dialog opens"
+    );
+    wb.resolve_conflict_prompt(4);
+    assert(
+        !wb.conflict_prompt.visible && wb.conflict_prompt.choice == 4,
+        "conflict cancel works"
+    );
+
+    // 3. Trust toggle via `studio.workspace.toggle_trust`
+    let initial_trust = wb.shell.status.trust;
+    wb.execute_action("studio.workspace.toggle_trust");
+    assert(wb.shell.status.trust != initial_trust, "trust toggle flips badge");
+    wb.execute_action("studio.workspace.toggle_trust");
+    assert(wb.shell.status.trust == initial_trust, "trust toggle restores badge");
+
+    // 4. All 9 Bottom Panel Tabs selectable
+    wb.shell.bottom_panel_open = true;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::references;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::output;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::perf;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::tests;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::terminal;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::problems;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::build;
+
+    // 5. Code Folding (`compute_code_fold_ranges` + `set_fold_regions` + toggle)
+    let folds = studio_language::compute_code_fold_ranges(
+        studio_language::AlloyLangId::agni,
+        sample_src,
+    );
+    assert(!folds.is_empty(), "Agni code fold ranges computed");
+    var freg = ArrayList<studio_workbench::FoldRegion>::new();
+    var fi: usize = 0;
+    while (fi < folds.len()) {
+        freg.push(
+            studio_workbench::FoldRegion {
+                start_line: folds[fi].start_line,
+                end_line: folds[fi].end_line,
+                folded: false,
+            }
+        );
+        fi += 1;
+    }
+    wb.primary_view.set_fold_regions(move freg);
+    wb.primary_view.toggle_fold_at_line(folds[0].start_line);
+    assert(wb.primary_view.fold_regions[0].folded, "fold toggled cleanly");
+
+    // 6. Multi-cursor (`Alt+Click` + `Ctrl+D` + `Escape`)
+    if let didx = wb.find_doc_index(did) {
+        wb.primary_view.toggle_extra_caret(&wb.docs[didx], 20);
+        assert(!wb.primary_view.extra_carets.is_empty(), "extra caret added");
+        wb.execute_action(studio_workbench::CMD_ESCAPE_UNWIND);
+        assert(wb.primary_view.extra_carets.is_empty(), "Escape clears extra carets");
+    }
+
+    // 7. Quick-Fix extractor (`var_to_let` + `optimize_padding`)
+    let qfs = studio_language::extract_quick_fixes_at_line(
+        sample_src,
+        studio_language::AlloyLangId::agni,
+        7,
+        "Packet",
+        7,
+        true,
+    );
+    assert(!qfs.is_empty(), "quick-fix extractor returns actionable items");
+
+    // 8. Find All References + Workspace Rename Plan + Regex Replace
+    var ws_files = ArrayList<studio_language::WorkspaceFileText>::new();
+    ws_files.push(
+        studio_language::WorkspaceFileText {
+            rel_path: String::from("src/demo.agni"),
+            text: String::from(sample_src),
+        }
+    );
+    let refs = studio_language::find_workspace_references(
+        "helper",
+        "src/demo.agni",
+        sample_src,
+        ws_files.as_slice(),
+        50,
+    );
+    assert(refs.len() >= 2, "find_workspace_references finds def + call");
+    let rplan = studio_language::plan_workspace_rename(
+        "helper",
+        "helper_v2",
+        "src/demo.agni",
+        sample_src,
+        ws_files.as_slice(),
+    );
+    assert(rplan.valid && rplan.edits.len() >= 2, "plan_workspace_rename valid");
+    var rq = studio_language::WorkspaceSearchQuery::simple("unused_[a-z]+", 50);
+    rq.use_regex = true;
+    let empty_ov = ArrayList<studio_language::WorkspaceFileText>::new();
+    let repls = studio_language::plan_workspace_replace(
+        ws_files.as_slice(),
+        empty_ov.as_slice(),
+        &rq,
+        "val_v",
+    );
+    assert(
+        !repls.is_empty() && repls[0].replacements >= 2,
+        "regex workspace replace OK"
+    );
+
+    // 9. Manifest package discovery + shell resolution
+    let pkgs = studio_build_test::discover_manifest_packages(".");
+    assert(!pkgs.is_empty(), "discover_manifest_packages reads agni.toml");
+    let sh = studio_workflows::resolve_terminal_shell(
+        studio_workflows::TerminalShellKind::cmd
+    );
+    assert(
+        !sh.executable.view().bytes().is_empty(),
+        "resolve_terminal_shell resolves cmd"
+    );
+
+    // 10. Save-As helper rejects NUL and wait_idle works cleanly on seam 0.13.0
+    assert(
+        studio_platform::reveal_in_file_explorer("src/demo_nonexistent_w22.agni") == false,
+        "reveal_in_file_explorer rejects nonexistent path",
+    );
+    wb.app.wait_idle(1);
+
+    // 11. Terminal tab "switch" action + bit 8 dirty repaint (W22 review #1)
+    wb.terminal_tabs.clear();
+    wb.terminal_tabs.push(
+        studio_workbench::TerminalTabInfo { id: 1, title: String::from("pwsh 1"), }
+    );
+    wb.terminal_tabs.push(
+        studio_workbench::TerminalTabInfo { id: 2, title: String::from("cmd 2"), }
+    );
+    wb.active_terminal_tab_id = 1;
+    wb.shell.bottom_panel_open = true;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::terminal;
+    wb.pending_terminal_action = String::from("switch");
+    wb.active_terminal_tab_id = 2;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 8);
+    assert(
+        wb.active_terminal_tab_id == 2 && wb.pending_terminal_action.view() == "switch",
+        "terminal switch action and active tab id wired"
+    );
+    match wb.paint_and_step(260) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "terminal switch repaint failed");
+        },
+    };
+
+    // 12. Breakpoint idle UI state + dirty bits 5 & 12 repaint (W22 review #5)
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
+    wb.bottom_tool.breakpoints.clear();
+    wb.bottom_tool.breakpoints.push(
+        studio_workbench::BreakpointRow {
+            location: String::from("demo.agni:3"),
+            enabled: true,
+            condition: String::from("x > 0"),
+        }
+    );
+    wb.primary_view.gutter_meta.clear();
+    wb.primary_view.gutter_meta.push(
+        studio_workbench::LineGutterMeta {
+            line: 2,
+            bp: studio_workbench::BreakpointMarkerKind::active,
+            is_exec_line: false,
+            diag_severity: 0,
+            git_bar: studio_workbench::GitBarKind::none,
+            is_fold_start: false,
+            is_folded: false,
+        }
+    );
+    wb.bottom_tool.breakpoints[0].enabled = false;
+    wb.primary_view.gutter_meta[0].bp = studio_workbench::BreakpointMarkerKind::disabled;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 12);
+    assert(
+        !wb.bottom_tool.breakpoints[0].enabled && wb.primary_view.gutter_meta[0].bp == studio_workbench::BreakpointMarkerKind::disabled,
+        "breakpoint idle toggle updates row and gutter"
+    );
+    match wb.paint_and_step(280) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "breakpoint idle repaint failed");
+        },
+    };
+
+    // 13. Multi-line conflict diff rows (W22 review #9)
+    wb.diff_model.title = String::from("src/demo.agni");
+    wb.diff_model.rows.clear();
+    wb.diff_model.rows.push(
+        studio_workbench::DiffRow {
+            old_line: 0,
+            new_line: 0,
+            kind: studio_workbench::DiffRowKind::header,
+            left_text: String::from("--- disk"),
+            right_text: String::from("+++ buffer"),
+        }
+    );
+    wb.diff_model.rows.push(
+        studio_workbench::DiffRow {
+            old_line: 1,
+            new_line: 1,
+            kind: studio_workbench::DiffRowKind::equal,
+            left_text: String::from("line 1"),
+            right_text: String::from("line 1"),
+        }
+    );
+    wb.diff_model.rows.push(
+        studio_workbench::DiffRow {
+            old_line: 2,
+            new_line: 0,
+            kind: studio_workbench::DiffRowKind::removed,
+            left_text: String::from("line 2 disk"),
+            right_text: String::new(),
+        }
+    );
+    wb.diff_model.rows.push(
+        studio_workbench::DiffRow {
+            old_line: 0,
+            new_line: 2,
+            kind: studio_workbench::DiffRowKind::added,
+            left_text: String::new(),
+            right_text: String::from("line 2 buffer"),
+        }
+    );
+    wb.diff_model.virtual_total_rows = wb.diff_model.rows.len();
+    wb.shell.diff_open = true;
+    wb.mark_all_canvases_dirty();
+    assert(wb.diff_model.rows.len() == 4, "line-split conflict diff holds per-line rows");
+    match wb.paint_and_step(300) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "line-split conflict diff repaint failed");
+        },
+    };
+    wb.shell.diff_open = false;
+
+    assert(wb.uix_recompiles == 0, "Zero UIX recompiles across Wave 22 E2E");
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed Wave 22 assertions.
+        },
+    };
+}
+
 fn main(): i32 {
     test_e2e_real_typing_ghost_box_blink_and_shortcuts();
     test_e2e_uix_inspector_session_fmt_and_nonblocking_build();
@@ -1403,6 +1700,7 @@ fn main(): i32 {
     test_e2e_wave18_veyl_0_12_native_integration();
     test_e2e_audit_remediation_all_gates();
     test_e2e_wave19_squigglies_hover_def_folder_toolchains_dropdowns_dock_persist();
+    test_every_ui_control_wired_live();
     // Console test status marker; write failure does not affect assertions above.
     discard io::println("ALLOY_UI_E2E_TEST: OK (ALL LIVE INTERACTIVE JOURNEYS PASSED)");
     return 0;

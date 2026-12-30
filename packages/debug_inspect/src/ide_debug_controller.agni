@@ -736,6 +736,107 @@ pub mut fn IdeDebugController.sync_breakpoints(
     );
 }
 
+/// Wave 20: Updates logical breakpoints for `file_path` with `condition`, `log_message`, and
+/// `enabled` flags, and synchronizes enabled entries live via `DapSession.set_breakpoints_detailed_specs`
+/// when a session is active.
+pub mut fn IdeDebugController.set_breakpoints_detailed(
+    file_path: StringView,
+    specs: Slice<dap_client::BreakpointRequestSpec>,
+    timeout_ms: u64
+) fails dap_client::DapError {
+    var ri: usize = 0;
+    while (ri < self.breakpoints.items.len()) {
+        if (source_paths_match(
+            self.breakpoints.items[ri].file_path.view(),
+            file_path
+        )) {
+            discard self.breakpoints.items.remove(ri);
+        } else {
+            ri += 1;
+        }
+    }
+    for (i in 0..specs.len()) {
+        let sp = &specs[i];
+        let id = self.breakpoints.add_full(
+            file_path,
+            sp.line as i64,
+            sp.condition.view(),
+            "",
+            sp.log_message.view()
+        );
+        discard self.breakpoints.set_enabled(id, sp.enabled);
+    }
+
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        var res_err: dap_client::DapError? = null;
+        match sess.set_breakpoints_detailed_specs(file_path, specs, timeout_ms) {
+            ok(records) => {
+                self.breakpoints.apply_verified_records(file_path, records.as_slice());
+            },
+            err(e) => {
+                res_err = move e;
+            },
+        }
+        self.session = move sess;
+        if let e = move res_err {
+            return err(move e);
+        }
+    }
+    return ok();
+}
+
+/// Fetches child variables for an expandable struct/array/slice variable reference.
+pub mut fn IdeDebugController.expand_variable(
+    variables_reference: u64,
+    timeout_ms: u64
+): ArrayList<dap_client::DapVariable> {
+    if (!self.is_paused || variables_reference == 0) {
+        return ArrayList<dap_client::DapVariable>::new();
+    }
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        let out = match sess.variables_for_ref(variables_reference, timeout_ms) {
+            ok(vars) => move vars,
+            // Expansion error returns empty list without tearing down the debug session.
+            err(_e) => ArrayList<dap_client::DapVariable>::new(),
+        };
+        self.session = move sess;
+        return move out;
+    }
+    return ArrayList<dap_client::DapVariable>::new();
+}
+
+/// Safely evaluates a hover expression in DAP `"hover"` context for `frame_id` (or active frame when 0).
+pub mut fn IdeDebugController.eval_hover(
+    expr: StringView,
+    frame_id: u64,
+    timeout_ms: u64
+): String? {
+    if (!self.is_paused || expr.trim().is_empty()) {
+        return null;
+    }
+    var target_fid = frame_id;
+    if (target_fid == 0 && self.active_frame_idx < self.frames.len()) {
+        let raw_fid = self.frames[self.active_frame_idx].frame_handle.raw_id;
+        // Clamped: valid DAP frame IDs fit in positive u64.
+        target_fid = if (raw_fid > 0) { raw_fid as u64 } else { 0 };
+    }
+    if (target_fid == 0) {
+        return null;
+    }
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        let res = sess.evaluate_hover(expr, target_fid, timeout_ms);
+        self.session = move sess;
+        return move res;
+    }
+    return null;
+}
+
 /// Switches the active stack frame, loads its bounded locals page (100-item cap),
 /// re-evaluates watches, refreshes inline debug values (only when source matches),
 /// propagates adapter/session errors, and returns `(file_path, line)`.

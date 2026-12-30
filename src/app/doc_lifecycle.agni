@@ -1248,3 +1248,196 @@ pub mut fn DocLifecycleManager.evict_clean_closed_buffers(
         i += 1;
     }
 }
+
+fn clamp_caret_for_bytes(nb: Slice<u8>, target: usize): usize {
+    let new_len = nb.len();
+    var clamped = if (target > new_len) { new_len } else { target };
+    while (clamped > 0 && clamped < new_len && (nb[clamped] & 0xC0) == 0x80) {
+        clamped -= 1;
+    }
+    if (
+        clamped > 0 && clamped < new_len && nb[clamped - 1] == b'\r' && nb[clamped] == b'\n'
+    ) {
+        clamped -= 1;
+    }
+    return clamped;
+}
+
+/// Reloads `doc_id` from disk unconditionally, clearing dirty state and refreshing baseline (`W22.1`).
+pub mut fn DocLifecycleManager.reload_from_disk(
+    wb: &mut StudioWorkbench,
+    doc_id: u64,
+): (bool, String) {
+    let didx = wb.find_doc_index(doc_id) ?? return (
+        false,
+        String::from("document not open")
+    );
+    let ri_opt = self.find_record_by_doc(doc_id);
+    let abs_path = if let ri = ri_opt {
+        self.records[ri].abs_path.clone()
+    } else {
+        resolve_abs_path(&self.workspace_root, &wb.docs[didx].path)
+    };
+    let pv = PathView::new(&abs_path);
+    var raw_opt: ArrayList<u8>? = null;
+    match fs::read_file(pv) {
+        ok(b) => {
+            raw_opt = move b;
+        },
+        err(e) => {
+            return (false, String::from(e.description()));
+        },
+    };
+    let raw = move raw_opt ?? return (false, String::from("read returned no data"));
+    let new_text = match String::from_utf8(move raw) {
+        ok(s) => move s,
+        err(_e) => {
+            return (false, String::from("file on disk is not valid UTF-8"));
+        },
+    };
+    let old_len = wb.docs[didx].byte_len();
+    wb.docs[didx].apply_single_change(
+        0,
+        old_len,
+        &new_text,
+        EditOrigin::external_reload,
+        0,
+    );
+    wb.docs[didx].mark_external_reload_checkpoint();
+    wb.docs[didx].line_ending = detect_eol_mode(new_text.as_bytes());
+    wb.docs[didx].saved_line_ending = wb.docs[didx].line_ending;
+    if (wb.primary_view.doc_id == doc_id) {
+        let clamped = clamp_caret_for_bytes(
+            new_text.as_bytes(),
+            wb.primary_view.caret_byte,
+        );
+        wb.primary_view.set_caret(&wb.docs[didx], clamped);
+    }
+    if (wb.secondary_view.doc_id == doc_id) {
+        let clamped_s = clamp_caret_for_bytes(
+            new_text.as_bytes(),
+            wb.secondary_view.caret_byte,
+        );
+        wb.secondary_view.set_caret(&wb.docs[didx], clamped_s);
+    }
+    let ckey = if (!wb.docs[didx].canonical_key.is_empty()) {
+        wb.docs[didx].canonical_key.clone()
+    } else {
+        canonical_file_key(&abs_path)
+    };
+    let had_lease = if let ri = ri_opt { self.records[ri].has_lease } else { false };
+    var new_base: FileBaseline? = null;
+    match capture_baseline(pv) {
+        ok(nb) => {
+            new_base = move nb;
+        },
+        err(_e) => {
+            // Non-fatal: baseline will be re-checked on next save.
+        },
+    };
+    self.upsert_record(doc_id, &ckey, &abs_path, move new_base, had_lease);
+    wb.sync_all_tab_dirty_badges();
+    wb.dirty_canvases = 0x7FFFF;
+    return (true, move new_text);
+}
+
+/// Force-saves `doc_id` over disk regardless of stale baseline (user chose "Keep Mine", `W22.1`).
+pub mut fn DocLifecycleManager.force_save_document(
+    wb: &mut StudioWorkbench,
+    doc_id: u64,
+): DocSaveResult {
+    let didx = wb.find_doc_index(
+        doc_id
+    ) ?? return DocSaveResult {
+        kind: .not_found,
+        doc_id: doc_id,
+        saved_state_id: 0,
+        message: String::from("document not open"),
+        canonical_key: String::new(),
+    };
+    let ri_opt = self.find_record_by_doc(doc_id);
+    let abs_path = if let ri = ri_opt {
+        self.records[ri].abs_path.clone()
+    } else {
+        resolve_abs_path(&self.workspace_root, &wb.docs[didx].path)
+    };
+    let ckey = if (!wb.docs[didx].canonical_key.is_empty()) {
+        wb.docs[didx].canonical_key.clone()
+    } else {
+        canonical_file_key(&abs_path)
+    };
+    if (wb.docs[didx].is_read_only()) {
+        return DocSaveResult {
+            kind: .read_only_refused,
+            doc_id: doc_id,
+            saved_state_id: 0,
+            message: wb.docs[didx].read_only_reason.clone(),
+            canonical_key: move ckey,
+        };
+    }
+    if (wb.docs[didx].is_untitled || abs_path.is_empty()) {
+        return DocSaveResult {
+            kind: .untitled_needs_path,
+            doc_id: doc_id,
+            saved_state_id: 0,
+            message: String::from("untitled document requires Save As path"),
+            canonical_key: move ckey,
+        };
+    }
+    let state_id = wb.docs[didx].current_state_id();
+    let cur_rev = wb.docs[didx].revision;
+    let doc_text = wb.docs[didx].serialize_full_for_io();
+    let pv = PathView::new(&abs_path);
+    match fs::write_atomic_durable(pv, doc_text.as_bytes()) {
+        ok() => {
+            wb.docs[didx].mark_saved_at_state(state_id);
+            wb.docs[didx].break_undo_group();
+            wb.sync_all_tab_dirty_badges();
+            var new_base: FileBaseline? = null;
+            var after_hex = String::new();
+            match capture_baseline(pv) {
+                ok(nb) => {
+                    after_hex = nb.digest.to_hex();
+                    new_base = move nb;
+                },
+                err(_e) => {
+                    // File is already written durably; baseline refresh best-effort.
+                },
+            };
+            let had_lease = if let ri = ri_opt { self.records[ri].has_lease } else { false };
+            self.upsert_record(doc_id, &ckey, &abs_path, move new_base, had_lease);
+            if let j = &mut self.journal {
+                let empty = ArrayList<u8>::new();
+                match j.append(
+                    .commit_save,
+                    &ckey,
+                    cur_rev,
+                    "",
+                    &after_hex,
+                    empty.as_slice()
+                ) {
+                    ok(_seq) => {},
+                    err(_e) => {
+                        // File is already durably written; journal append failure is non-fatal.
+                    },
+                };
+            }
+            return DocSaveResult {
+                kind: .saved,
+                doc_id: doc_id,
+                saved_state_id: state_id,
+                message: String::from("force saved"),
+                canonical_key: move ckey,
+            };
+        },
+        err(e) => {
+            return DocSaveResult {
+                kind: .write_failed,
+                doc_id: doc_id,
+                saved_state_id: 0,
+                message: String::from(e.description()),
+                canonical_key: move ckey,
+            };
+        },
+    };
+}

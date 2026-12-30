@@ -2068,3 +2068,679 @@ pub fn discover_runnable_targets(root_dir: StringView): ArrayList<RunnableTarget
 
     return targets;
 }
+
+/// One dependency/package record parsed purely from `agni.toml` and optional `agni.lock`.
+pub struct ManifestPackageInfo {
+    pub name: String;
+    pub version: String;
+    pub source_kind: String;
+    pub local_path: String;
+}
+
+fn is_safe_dep_name(name: StringView): bool {
+    let b = name.bytes();
+    if (b.len() == 0 || b.len() > 128) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        let ok_ch = (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') ||
+            (ch >= b'0' && ch <= b'9') || ch == b'_' || ch == b'-';
+        if (!ok_ch) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn is_safe_version_spec(spec: StringView): bool {
+    let b = spec.bytes();
+    if (b.len() == 0 || b.len() > 128) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 0x20 || ch > 0x7E || ch == b'"' || ch == b'\'' || ch == b'\\') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn parse_any_quoted(bytes: Slice<u8>, start: usize): (usize, String, bool) {
+    if (start >= bytes.len()) {
+        return (start, String::new(), false);
+    }
+    let quote = bytes[start];
+    if (quote == b'"') {
+        return skip_string_literal(bytes, start);
+    }
+    if (quote == b'\'') {
+        var i = start + 1;
+        while (i < bytes.len() && bytes[i] != b'\'') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\'') {
+            return (i + 1, slice_to_string_lossy(bytes[start + 1..i]), true);
+        }
+        return (i, String::new(), false);
+    }
+    return (start, String::new(), false);
+}
+
+fn extract_toml_field_value(val: StringView, field_name: StringView): String {
+    let bytes = val.bytes();
+    let fb = field_name.bytes();
+    if (fb.len() == 0) {
+        return String::new();
+    }
+    var i: usize = 0;
+    while (i + fb.len() < bytes.len()) {
+        var matched = true;
+        if (i > 0 && is_ident_char(bytes[i - 1])) {
+            matched = false;
+        }
+        if (matched) {
+            var j: usize = 0;
+            while (j < fb.len()) {
+                if (bytes[i + j] != fb[j]) {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if (matched) {
+            var p = i + fb.len();
+            while (p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t')) {
+                p += 1;
+            }
+            if (p < bytes.len() && bytes[p] == b'=') {
+                p += 1;
+                while (p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t')) {
+                    p += 1;
+                }
+                let (_, v, ok_q) = parse_any_quoted(bytes, p);
+                if (ok_q) {
+                    return move v;
+                }
+            }
+        }
+        i += 1;
+    }
+    return String::new();
+}
+
+fn parse_lockfile_versions(root_dir: StringView): Map<String, String> {
+    var map = Map<String, String>::new();
+    let lock_path = PathView::new(root_dir).join("agni.lock");
+    var bytes = ArrayList<u8>::new();
+    match fs::read_file(&lock_path) {
+        ok(b) => {
+            bytes = move b;
+        },
+        err(_) => {
+            return map;
+        },
+    }
+    let bs = bytes.as_slice();
+    var in_pkg_table = false;
+    var cur_name = String::new();
+    var cur_ver = String::new();
+    var pos: usize = 0;
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..end]);
+        let trimmed = line_s.view().trim();
+        if (trimmed.bytes().len() > 0 && !trimmed.starts_with("#")) {
+            if (trimmed.starts_with("[")) {
+                if (in_pkg_table && cur_name.len() > 0 && cur_ver.len() > 0) {
+                    discard map.insert(move cur_name, move cur_ver);
+                    cur_name = String::new();
+                    cur_ver = String::new();
+                }
+                if (trimmed == "[[packages]]" || trimmed == "[[package]]") {
+                    in_pkg_table = true;
+                    cur_name = String::new();
+                    cur_ver = String::new();
+                } else if (
+                    trimmed.starts_with("[packages.") || trimmed.starts_with("[package.")
+                ) {
+                    in_pkg_table = false;
+                } else {
+                    in_pkg_table = false;
+                }
+            } else if (in_pkg_table) {
+                if (trimmed.starts_with("name")) {
+                    let v = extract_toml_field_value(trimmed, "name");
+                    if (v.len() > 0) {
+                        cur_name = move v;
+                    }
+                } else if (trimmed.starts_with("version")) {
+                    let v = extract_toml_field_value(trimmed, "version");
+                    if (v.len() > 0) {
+                        cur_ver = move v;
+                    }
+                }
+            }
+        }
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    if (in_pkg_table && cur_name.len() > 0 && cur_ver.len() > 0) {
+        discard map.insert(move cur_name, move cur_ver);
+    }
+    return map;
+}
+
+fn split_toml_key_val(trimmed: StringView): (String, String, bool) {
+    let tb = trimmed.bytes();
+    var eq: usize = 0;
+    while (eq < tb.len()) {
+        if (tb[eq] == b'=') {
+            let k = slice_to_string_lossy(tb[0..eq]);
+            let v = slice_to_string_lossy(tb[eq + 1..tb.len()]);
+            return (
+                String::from(k.view().trim()),
+                String::from(v.view().trim()),
+                true
+            );
+        }
+        eq += 1;
+    }
+    return (String::new(), String::new(), false);
+}
+
+fn list_has_string(list: &ArrayList<String>, needle: StringView): bool {
+    let s = list.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        if (s[i].view() == needle) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Discovers direct dependencies and workspace members purely from `agni.toml` and optional
+/// `agni.lock` with zero compiler subprocess spawns.
+pub fn discover_manifest_packages(root_dir: StringView): ArrayList<ManifestPackageInfo> {
+    var out = ArrayList<ManifestPackageInfo>::new();
+    let manifest_path = PathView::new(root_dir).join("agni.toml");
+    var mbytes = ArrayList<u8>::new();
+    match fs::read_file(&manifest_path) {
+        ok(b) => {
+            mbytes = move b;
+        },
+        err(_) => {
+            return out;
+        },
+    }
+    let mtext = slice_to_string_lossy(mbytes.as_slice());
+    let lock_vers = parse_lockfile_versions(root_dir);
+    let ws_members = parse_manifest_path_deps(mtext.view());
+    var seen_names = Map<String, bool>::new();
+
+    let bs = mtext.view().bytes();
+    var in_deps = false;
+    var dotted_name = String::new();
+    var dotted_ver = String::new();
+    var dotted_path = String::new();
+    var pos: usize = 0;
+
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..end]);
+        let trimmed = line_s.view().trim();
+        if (trimmed.bytes().len() > 0 && !trimmed.starts_with("#")) {
+            if (trimmed.starts_with("[")) {
+                if (
+                    dotted_name.len() > 0 && !seen_names.contains_str(dotted_name.view())
+                ) {
+                    var resolved_v = dotted_ver.clone();
+                    if let lv = lock_vers.get_str(dotted_name.view()) {
+                        resolved_v = lv.clone();
+                    }
+                    let sk: StringView = if (dotted_path.len() > 0 &&
+                        list_has_string(&ws_members, dotted_path.view()) &&
+                        dotted_path.view().starts_with("packages/")) {
+                        "workspace"
+                    } else if (dotted_path.len() > 0) {
+                        "path"
+                    } else {
+                        "registry"
+                    };
+                    discard seen_names.insert(dotted_name.clone(), true);
+                    out.push(
+                        ManifestPackageInfo {
+                            name: move dotted_name,
+                            version: move resolved_v,
+                            source_kind: String::from(sk),
+                            local_path: move dotted_path,
+                        }
+                    );
+                    dotted_name = String::new();
+                    dotted_ver = String::new();
+                    dotted_path = String::new();
+                }
+                if (trimmed == "[dependencies]" || trimmed.starts_with("[dependencies] ")) {
+                    in_deps = true;
+                    dotted_name = String::new();
+                } else if (trimmed.starts_with("[dependencies.")) {
+                    in_deps = false;
+                    var close_idx: usize = 14;
+                    let tb = trimmed.bytes();
+                    while (close_idx < tb.len() && tb[close_idx] != b']') {
+                        close_idx += 1;
+                    }
+                    let dname = slice_to_string_lossy(tb[14..close_idx]);
+                    dotted_name = String::from(dname.view().trim());
+                    dotted_ver = String::new();
+                    dotted_path = String::new();
+                } else {
+                    in_deps = false;
+                    dotted_name = String::new();
+                }
+            } else if (in_deps) {
+                let (key, val, ok_kv) = split_toml_key_val(trimmed);
+                if (ok_kv && key.len() > 0 && !seen_names.contains_str(key.view())) {
+                    var ver = String::new();
+                    var lpath = String::new();
+                    if (val.view().starts_with("{")) {
+                        ver = extract_toml_field_value(val.view(), "version");
+                        lpath = extract_toml_field_value(val.view(), "path");
+                    } else {
+                        let (_, qv, ok_q) = parse_any_quoted(val.view().bytes(), 0);
+                        if (ok_q) {
+                            ver = move qv;
+                        }
+                    }
+                    if let lv = lock_vers.get_str(key.view()) {
+                        ver = lv.clone();
+                    }
+                    let sk = if (lpath.len() > 0) { "path" } else { "registry" };
+                    discard seen_names.insert(key.clone(), true);
+                    out.push(
+                        ManifestPackageInfo {
+                            name: move key,
+                            version: move ver,
+                            source_kind: String::from(sk),
+                            local_path: normalize_rel_path(lpath.view()),
+                        }
+                    );
+                }
+            } else if (dotted_name.len() > 0) {
+                let (key, val, ok_kv) = split_toml_key_val(trimmed);
+                if (ok_kv) {
+                    if (key.view() == "version") {
+                        let (_, qv, ok_q) = parse_any_quoted(val.view().bytes(), 0);
+                        if (ok_q) {
+                            dotted_ver = move qv;
+                        }
+                    } else if (key.view() == "path") {
+                        let (_, qp, ok_q) = parse_any_quoted(val.view().bytes(), 0);
+                        if (ok_q) {
+                            dotted_path = normalize_rel_path(qp.view());
+                        }
+                    }
+                }
+            }
+        }
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+
+    if (dotted_name.len() > 0 && !seen_names.contains_str(dotted_name.view())) {
+        var resolved_v = dotted_ver.clone();
+        if let lv = lock_vers.get_str(dotted_name.view()) {
+            resolved_v = lv.clone();
+        }
+        let sk = if (dotted_path.len() > 0) { "path" } else { "registry" };
+        discard seen_names.insert(dotted_name.clone(), true);
+        out.push(
+            ManifestPackageInfo {
+                name: move dotted_name,
+                version: move resolved_v,
+                source_kind: String::from(sk),
+                local_path: move dotted_path,
+            }
+        );
+    }
+
+    // Also include direct `<root_dir>/packages/*/agni.toml` workspace members not already listed.
+    let ws_dir = PathView::new(root_dir).join("packages");
+    let has_ws = match fs::exists(&ws_dir) {
+        ok(b) => b,
+        err(_) => false,
+    };
+    if (has_ws) {
+        var child_dirs = ArrayList<String>::new();
+        match fs::read_dir(&ws_dir) {
+            ok(entries) => {
+                let es = entries.as_slice();
+                var i: usize = 0;
+                while (i < es.len()) {
+                    let is_dir = match es[i].kind {
+                        .directory => true,
+                        _ => false,
+                    };
+                    if (is_dir) {
+                        let dname = es[i].name.to_string_lossy();
+                        let mpath = ws_dir.as_path_view().join(
+                            dname.view()
+                        ).as_path_view().join("agni.toml");
+                        let has_m = match fs::exists(&mpath) {
+                            ok(b) => b,
+                            err(_) => false,
+                        };
+                        if (has_m) {
+                            child_dirs.push(move dname);
+                        }
+                    }
+                    i += 1;
+                }
+            },
+            err(_) => {},
+        }
+        sort_strings(&mut child_dirs);
+        var ci: usize = 0;
+        while (ci < child_dirs.len()) {
+            let dname = child_dirs.as_slice()[ci].view();
+            let mpath = ws_dir.as_path_view().join(dname).as_path_view().join("agni.toml");
+            match fs::read_file(&mpath) {
+                ok(b) => {
+                    let sub_text = slice_to_string_lossy(b.as_slice());
+                    let pname = parse_manifest_package_name(sub_text.view());
+                    if (!seen_names.contains_str(pname.view())) {
+                        var ver = String::new();
+                        if let lv = lock_vers.get_str(pname.view()) {
+                            ver = lv.clone();
+                        }
+                        var rel_p = String::from("packages/");
+                        rel_p.push_str(dname);
+                        discard seen_names.insert(pname.clone(), true);
+                        out.push(
+                            ManifestPackageInfo {
+                                name: move pname,
+                                version: move ver,
+                                source_kind: String::from("workspace"),
+                                local_path: move rel_p,
+                            }
+                        );
+                    }
+                },
+                err(_) => {},
+            }
+            ci += 1;
+        }
+    }
+
+    return out;
+}
+
+fn detect_eol(bytes: Slice<u8>): StringView {
+    var i: usize = 0;
+    while (i + 1 < bytes.len()) {
+        if (bytes[i] == b'\r' && bytes[i + 1] == b'\n') {
+            return "\r\n";
+        }
+        i += 1;
+    }
+    return "\n";
+}
+
+/// Validates and atomically adds `pkg_name = "version_spec"` under `[dependencies]` in
+/// `<root_dir>/agni.toml` (creating `[dependencies]` if missing; rejecting duplicates or unsafe input).
+pub fn add_dependency_to_manifest(
+    root_dir: StringView,
+    pkg_name: StringView,
+    version_spec: StringView
+): bool {
+    if (!is_safe_dep_name(pkg_name) || !is_safe_version_spec(version_spec)) {
+        return false;
+    }
+    let manifest_path = PathView::new(root_dir).join("agni.toml");
+    var mbytes = ArrayList<u8>::new();
+    match fs::read_file(&manifest_path) {
+        ok(b) => {
+            mbytes = move b;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    let bs = mbytes.as_slice();
+    let eol = detect_eol(bs);
+    let mtext = slice_to_string_lossy(bs);
+
+    var lines = ArrayList<String>::new();
+    var pos: usize = 0;
+    var deps_header_idx: usize? = null;
+    var deps_insert_idx: usize = 0;
+    var in_deps = false;
+    var dotted_target = String::from("[dependencies.");
+    dotted_target.push_str(pkg_name);
+    dotted_target.push_byte(b']');
+
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        var line_end = end;
+        if (line_end > pos && bs[line_end - 1] == b'\r') {
+            line_end -= 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..line_end]);
+        let trimmed = line_s.view().trim();
+        let line_idx = lines.len();
+        if (trimmed.starts_with("[")) {
+            if (in_deps) {
+                deps_insert_idx = line_idx;
+                in_deps = false;
+            }
+            if (trimmed == "[dependencies]" || trimmed.starts_with("[dependencies] ")) {
+                deps_header_idx = line_idx;
+                deps_insert_idx = line_idx + 1;
+                in_deps = true;
+            } else if (trimmed == dotted_target.view()) {
+                return false;
+            }
+        } else if (
+            in_deps && trimmed.bytes().len() > 0 && !trimmed.starts_with("#")
+        ) {
+            let (key, _, ok_kv) = split_toml_key_val(trimmed);
+            if (ok_kv && key.view() == pkg_name) {
+                return false;
+            }
+            deps_insert_idx = line_idx + 1;
+        }
+        lines.push(move line_s);
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+
+    // Drop trailing empty split element when file ended with newline
+    if (
+        lines.len() > 0 && lines.as_slice()[lines.len() - 1].len() == 0 && bs.len() > 0 &&
+            bs[bs.len() - 1] == b'\n'
+    ) {
+        discard lines.pop();
+        if (deps_insert_idx > lines.len()) {
+            deps_insert_idx = lines.len();
+        }
+    }
+
+    var new_entry = String::from(pkg_name);
+    new_entry.push_str(" = \"");
+    new_entry.push_str(version_spec);
+    new_entry.push_byte(b'"');
+
+    var out = String::with_capacity(mtext.len() + new_entry.len() + 32);
+    if (deps_header_idx != null) {
+        // Insert directly at `deps_insert_idx` (before next section header if any).
+        let ls = lines.as_slice();
+        var i: usize = 0;
+        var inserted = false;
+        while (i < ls.len()) {
+            if (i == deps_insert_idx && !inserted) {
+                out.push_str(new_entry.view());
+                out.push_str(eol);
+                inserted = true;
+            }
+            out.push_str(ls[i].view());
+            out.push_str(eol);
+            i += 1;
+        }
+        if (!inserted) {
+            out.push_str(new_entry.view());
+            out.push_str(eol);
+        }
+    } else {
+        let ls = lines.as_slice();
+        var i: usize = 0;
+        while (i < ls.len()) {
+            out.push_str(ls[i].view());
+            out.push_str(eol);
+            i += 1;
+        }
+        if (ls.len() > 0 && ls[ls.len() - 1].len() > 0) {
+            out.push_str(eol);
+        }
+        out.push_str("[dependencies]");
+        out.push_str(eol);
+        out.push_str(new_entry.view());
+        out.push_str(eol);
+    }
+
+    match fs::write_atomic_durable(&manifest_path, out.view().bytes()) {
+        ok() => {
+            return true;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+}
+
+/// Atomically removes `pkg_name` from `[dependencies]` (or its `[dependencies.<pkg_name>]` table)
+/// in `<root_dir>/agni.toml`. Returns `false` if not found or invalid.
+pub fn remove_dependency_from_manifest(root_dir: StringView, pkg_name: StringView): bool {
+    if (!is_safe_dep_name(pkg_name)) {
+        return false;
+    }
+    let manifest_path = PathView::new(root_dir).join("agni.toml");
+    var mbytes = ArrayList<u8>::new();
+    match fs::read_file(&manifest_path) {
+        ok(b) => {
+            mbytes = move b;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    let bs = mbytes.as_slice();
+    let eol = detect_eol(bs);
+    let had_trailing_nl = bs.len() > 0 && bs[bs.len() - 1] == b'\n';
+
+    var dotted_target = String::from("[dependencies.");
+    dotted_target.push_str(pkg_name);
+    dotted_target.push_byte(b']');
+
+    var kept = ArrayList<String>::new();
+    var in_deps = false;
+    var skipping_dotted = false;
+    var removed = false;
+    var pos: usize = 0;
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        var line_end = end;
+        if (line_end > pos && bs[line_end - 1] == b'\r') {
+            line_end -= 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..line_end]);
+        let trimmed = line_s.view().trim();
+        if (end >= bs.len() && line_s.len() == 0 && had_trailing_nl) {
+            break;
+        }
+        if (trimmed.starts_with("[")) {
+            in_deps = trimmed == "[dependencies]" || trimmed.starts_with("[dependencies] ");
+            if (trimmed == dotted_target.view()) {
+                skipping_dotted = true;
+                removed = true;
+                if (end >= bs.len()) {
+                    break;
+                }
+                pos = end + 1;
+                continue;
+            } else {
+                skipping_dotted = false;
+            }
+        } else if (skipping_dotted) {
+            if (end >= bs.len()) {
+                break;
+            }
+            pos = end + 1;
+            continue;
+        } else if (
+            in_deps && trimmed.bytes().len() > 0 && !trimmed.starts_with("#")
+        ) {
+            let (key, _, ok_kv) = split_toml_key_val(trimmed);
+            if (ok_kv && key.view() == pkg_name) {
+                removed = true;
+                if (end >= bs.len()) {
+                    break;
+                }
+                pos = end + 1;
+                continue;
+            }
+        }
+        kept.push(move line_s);
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+
+    if (!removed) {
+        return false;
+    }
+    var out = String::with_capacity(bs.len());
+    let ks = kept.as_slice();
+    var i: usize = 0;
+    while (i < ks.len()) {
+        out.push_str(ks[i].view());
+        if (i + 1 < ks.len() || had_trailing_nl) {
+            out.push_str(eol);
+        }
+        i += 1;
+    }
+    match fs::write_atomic_durable(&manifest_path, out.view().bytes()) {
+        ok() => {
+            return true;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+}

@@ -1,0 +1,315 @@
+module test_wave20_language;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import studio_language::context::str_eq;
+import studio_language::multilingual::CodeFoldRange;
+import studio_language::multilingual::compute_code_fold_ranges;
+import studio_language::workspace_query::QuickFixAction;
+import studio_language::workspace_query::WorkspaceFileText;
+import studio_language::workspace_query::WorkspaceSearchQuery;
+import studio_language::workspace_query::extract_quick_fixes_at_line;
+import studio_language::workspace_query::find_workspace_references;
+import studio_language::workspace_query::plan_workspace_rename;
+import studio_language::workspace_query::plan_workspace_replace;
+import studio_language::workspace_query::search_workspace_with_query;
+
+fn has_fold(folds: &ArrayList<CodeFoldRange>, start_line: usize, kind: u8): bool {
+    for (i in 0..folds.len()) {
+        if (folds[i].start_line == start_line && folds[i].kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn assert_folds_valid(folds: &ArrayList<CodeFoldRange>, max_lines: usize) {
+    for (i in 0..folds.len()) {
+        assert(folds[i].end_line > folds[i].start_line, "fold end must exceed start");
+        assert(folds[i].end_line < max_lines, "fold end must stay within line count");
+        if (i > 0) {
+            assert(
+                folds[i].start_line > folds[i - 1].start_line,
+                "folds must be strictly sorted with unique start_line"
+            );
+        }
+    }
+}
+
+fn has_fix_id(fixes: &ArrayList<QuickFixAction>, id: StringView): bool {
+    for (i in 0..fixes.len()) {
+        if (str_eq(fixes[i].id.view(), id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn main() {
+    // ------------------------------------------------------------------ 1. P0 Code Folding Engine
+    let agni_src = "module fold_demo;\nimport a;\nimport b;\nimport c;\n/*\n * block comment\n */\npub fn calc(x: i32): i32 {\n    return x + 1;\n}\n";
+    let agni_folds = compute_code_fold_ranges(.agni, agni_src);
+    assert_folds_valid(&agni_folds, 10);
+    assert(has_fold(&agni_folds, 1, 2), "Agni must fold >=3 contiguous imports (line 1)");
+    assert(has_fold(&agni_folds, 4, 1), "Agni must fold multiline block comment (line 4)");
+    assert(has_fold(&agni_folds, 7, 0), "Agni must fold fn brace block (line 7)");
+
+    let uix_src = "@ui 1\n<column id=\"root\">\n  <text>Hello</text>\n</column>\n<style>\n.a { color: red; }\n</style>\n";
+    let uix_folds = compute_code_fold_ranges(.veyl_uix, uix_src);
+    assert_folds_valid(&uix_folds, 7);
+    assert(has_fold(&uix_folds, 1, 3), "UIX must fold multi-line <column>");
+    assert(has_fold(&uix_folds, 4, 3), "UIX must fold multi-line <style>");
+
+    let json_src = "{\n  \"items\": [\n    1,\n    2\n  ]\n}\n";
+    let json_folds = compute_code_fold_ranges(.json, json_src);
+    assert_folds_valid(&json_folds, 6);
+    assert(has_fold(&json_folds, 0, 0), "JSON must fold outer object");
+    assert(has_fold(&json_folds, 1, 0), "JSON must fold inner array");
+
+    let toml_src = "[package]\nname = \"demo\"\nversion = \"1.0\"\n[dependencies]\na = \"0.1\"\n";
+    let toml_folds = compute_code_fold_ranges(.toml, toml_src);
+    assert_folds_valid(&toml_folds, 5);
+    assert(has_fold(&toml_folds, 0, 3), "TOML must fold [package] section");
+    assert(has_fold(&toml_folds, 3, 3), "TOML must fold [dependencies] section");
+
+    let yaml_src = "jobs:\n  build:\n    runs-on: windows\n  test:\n    runs-on: ubuntu\n";
+    let yaml_folds = compute_code_fold_ranges(.yaml, yaml_src);
+    assert_folds_valid(&yaml_folds, 5);
+    assert(has_fold(&yaml_folds, 0, 3), "YAML must fold parent key 'jobs:'");
+    assert(has_fold(&yaml_folds, 1, 3), "YAML must fold nested key 'build:'");
+
+    let md_src = "# Title\nIntro\n## Sub\nText\n```agni\nlet x = 1;\n```\n# Next\nEnd\n";
+    let md_folds = compute_code_fold_ranges(.markdown, md_src);
+    assert_folds_valid(&md_folds, 9);
+    assert(has_fold(&md_folds, 0, 3), "MD must fold # Title section");
+    assert(has_fold(&md_folds, 2, 3), "MD must fold ## Sub section");
+    assert(has_fold(&md_folds, 4, 0), "MD must fold fenced code block");
+
+    // ------------------------------------------------------------------ 2. Workspace References & Rename Planner
+    let active_src = "module app;\n// compute_score comment ignored\npub fn compute_score(v: i32): i32 {\n    let s = \"compute_score string ignored\";\n    let _ = s;\n    return v + 1;\n}\n";
+    var ws_files = ArrayList<WorkspaceFileText>::new();
+    ws_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/caller.agni"),
+            text: String::from(
+                "module caller;\nimport app::compute_score;\npub fn run(): i32 {\n    return compute_score(4) + compute_score_other(1);\n}\n"
+            ),
+        }
+    );
+
+    let refs = find_workspace_references(
+        "compute_score",
+        "src/app.agni",
+        active_src,
+        ws_files.as_slice(),
+        20
+    );
+    assert(
+        refs.len() == 3,
+        "must find 3 real code refs (skipping comment, string, and compute_score_other)"
+    );
+
+    // Invalid rename targets rejected cleanly
+    let bad_kw = plan_workspace_rename(
+        "compute_score",
+        "return",
+        "src/app.agni",
+        active_src,
+        ws_files.as_slice()
+    );
+    assert(!bad_kw.valid, "keyword rename must be rejected");
+    let bad_same = plan_workspace_rename(
+        "compute_score",
+        "compute_score",
+        "src/app.agni",
+        active_src,
+        ws_files.as_slice()
+    );
+    assert(!bad_same.valid, "same-name rename must be rejected");
+    let bad_ident = plan_workspace_rename(
+        "compute_score",
+        "123bad",
+        "src/app.agni",
+        active_src,
+        ws_files.as_slice()
+    );
+    assert(!bad_ident.valid, "invalid identifier rename must be rejected");
+
+    // Valid rename plan across 2 files
+    let rplan = plan_workspace_rename(
+        "compute_score",
+        "calc_score",
+        "src/app.agni",
+        active_src,
+        ws_files.as_slice()
+    );
+    assert(
+        rplan.valid && rplan.affected_files == 2 && rplan.edits.len() == 3,
+        "rename plan must affect 2 files with 3 exact edits"
+    );
+    assert(
+        rplan.edits[0].before_line.view().contains(
+            "compute_score"
+        ) && rplan.edits[0].after_line.view().contains("calc_score"),
+        "rename edit must include accurate before/after preview"
+    );
+
+    // ------------------------------------------------------------------ 3. Regex Search + Replace-in-Files Planner
+    var rx_files = ArrayList<WorkspaceFileText>::new();
+    rx_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/a.agni"),
+            text: String::from("let item_1 = 1;\r\nlet item_23 = 2;\r\nlet other = 3;\r\n"),
+        }
+    );
+    rx_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/b.agni"),
+            text: String::from("let nope = 0;\n"),
+        }
+    );
+    let empty_ov = ArrayList<WorkspaceFileText>::new();
+    let rx_q = WorkspaceSearchQuery {
+        query: String::from("item_[0-9]+"),
+        case_sensitive: true,
+        whole_word: true,
+        use_regex: true,
+        include_glob: String::from("*.agni"),
+        exclude_glob: String::new(),
+        max_results: 20,
+    };
+    let rx_res = search_workspace_with_query(
+        rx_files.as_slice(),
+        empty_ov.as_slice(),
+        &rx_q
+    );
+    assert(
+        rx_res.total_matches == 2 && rx_res.hits.len() == 2,
+        "regex must match item_1 & item_23"
+    );
+
+    // Non-backtracking stress test on pathological pattern
+    var evil_files = ArrayList<WorkspaceFileText>::new();
+    evil_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("evil.txt"),
+            text: String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"),
+        }
+    );
+    let evil_q = WorkspaceSearchQuery {
+        query: String::from("a+a+a+c"),
+        case_sensitive: true,
+        whole_word: false,
+        use_regex: true,
+        include_glob: String::new(),
+        exclude_glob: String::new(),
+        max_results: 5,
+    };
+    let evil_res = search_workspace_with_query(
+        evil_files.as_slice(),
+        empty_ov.as_slice(),
+        &evil_q
+    );
+    assert(
+        evil_res.total_matches == 0,
+        "non-backtracking regex must finish fast with 0 matches"
+    );
+
+    // Replace-in-files preserves CRLF and skips untouched files
+    let reps = plan_workspace_replace(
+        rx_files.as_slice(),
+        empty_ov.as_slice(),
+        &rx_q,
+        "entry"
+    );
+    assert(
+        reps.len() == 1 && reps[0].replacements == 2 && reps[0].new_text.view().contains(
+            "let entry = 1;\r\nlet entry = 2;\r\n"
+        ),
+        "replace-in-files must update only matching file and preserve CRLF"
+    );
+
+    // ------------------------------------------------------------------ 4. Contextual Quick-Fix Extractor (`Alt+Enter`)
+    let qf_src = "module qf;\npub fn demo(x: i32): i32 {\n    var unused_mut = x.clone()\n    return unused_mut;\n}\n";
+    let fixes = extract_quick_fixes_at_line(qf_src, .agni, 3, "Demo", 8, true);
+    assert(has_fix_id(&fixes, "var_to_let"), "must suggest changing unmutated var to let");
+    assert(has_fix_id(&fixes, "remove_clone"), "must suggest removing '.clone()'");
+    assert(has_fix_id(&fixes, "insert_semi"), "must suggest inserting missing ';'");
+    assert(has_fix_id(&fixes, "optimize_padding"), "must offer optimize_padding command");
+    assert(has_fix_id(&fixes, "fix_dry_run"), "must offer agni fix --dry-run command");
+
+    let uix_qf = "<box class:is-hidden=\"!open\"/>\n";
+    let uix_fixes = extract_quick_fixes_at_line(uix_qf, .veyl_uix, 1, "", 0, false);
+    assert(
+        has_fix_id(&uix_fixes, "uix_remove_neg_class"),
+        "UIX must suggest replacing negated class binding"
+    );
+
+    // ------------------------------------------------------------------ 5. Wave 20 Review Round 2 regressions
+    // (1) Cross-fn var_to_let must NOT be suppressed by another fn mutating same name;
+    //     field/index/push_str mutations INSIDE enclosing fn DO suppress var_to_let.
+    let cross_fn_src = "fn first(): i32 {\n    var acc = 1;\n    return acc;\n}\nfn second(): i32 {\n    var acc = 2;\n    acc = 3;\n    return acc;\n}\n";
+    let qf_first = extract_quick_fixes_at_line(cross_fn_src, .agni, 2, "", 0, false);
+    assert(
+        has_fix_id(&qf_first, "var_to_let"),
+        "cross-fn mutation of same name must NOT suppress var_to_let in first()"
+    );
+    let mut_field_src = "fn f(p: &mut Pt): void {\n    var cur = p;\n    cur.x = 5;\n}\n";
+    assert(
+        !has_fix_id(
+            &extract_quick_fixes_at_line(mut_field_src, .agni, 2, "", 0, false),
+            "var_to_let"
+        ),
+        "field assignment cur.x = 5 must suppress var_to_let"
+    );
+    let mut_str_src = "fn g(): void {\n    var buf = String::new();\n    buf.push_str(\"hi\");\n}\n";
+    assert(
+        !has_fix_id(
+            &extract_quick_fixes_at_line(mut_str_src, .agni, 2, "", 0, false),
+            "var_to_let"
+        ),
+        "push_str mutation must suppress var_to_let"
+    );
+
+    // (2) remove_clone skips strings/comments; insert_semi skips multi-line `let x =` & handles `\"`
+    let str_clone_src = "fn h(): void {\n    let s = \"a.clone() // x\";\n    let y =\n        1;\n}\n";
+    let qf_str = extract_quick_fixes_at_line(str_clone_src, .agni, 2, "", 0, false);
+    assert(
+        !has_fix_id(&qf_str, "remove_clone"),
+        "remove_clone must ignore .clone() inside string literal"
+    );
+    assert(
+        !has_fix_id(&qf_str, "insert_semi"),
+        "complete statement with // inside string must not trigger insert_semi"
+    );
+    let qf_ml = extract_quick_fixes_at_line(str_clone_src, .agni, 3, "", 0, false);
+    assert(
+        !has_fix_id(&qf_ml, "insert_semi"),
+        "multi-line `let y =` must not trigger insert_semi"
+    );
+
+    // (3) UIX `aria-label="!hi"` must NOT trigger uix_remove_neg_class
+    assert(
+        !has_fix_id(
+            &extract_quick_fixes_at_line(
+                "<text aria-label=\"!hi\"/>\n",
+                .veyl_uix,
+                1,
+                "",
+                0,
+                false
+            ),
+            "uix_remove_neg_class"
+        ),
+        "non-class attribute with '!' must not trigger uix_remove_neg_class"
+    );
+
+    // (4) Nested multi-line TOML array must NOT split [section] fold
+    let toml_nested = "[matrix]\nrows = [\n  [1, 2],\n  [3, 4],\n]\n";
+    let t_folds = compute_code_fold_ranges(.toml, toml_nested);
+    assert(
+        t_folds.len() == 1 && t_folds[0].start_line == 0 && t_folds[0].end_line == 4,
+        "nested TOML array must stay inside single [matrix] section fold"
+    );
+}

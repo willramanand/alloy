@@ -1,0 +1,324 @@
+/// Wave 20 tests for DAP conditional breakpoints, logpoints, nested variable expansion,
+/// and hover evaluation (`dap_client` + `ide_debug_controller`).
+module wave20_dap_features_test;
+
+import studio_debug_inspect::BreakpointRequestSpec;
+import studio_debug_inspect::IdeDebugController;
+import studio_debug_inspect::encode_set_breakpoints_request_json;
+import studio_debug_inspect::parse_dap_evaluate_result_json;
+import studio_debug_inspect::parse_dap_variables_json;
+import studio_debug_inspect::resolve_default_agni_exe;
+import studio_debug_inspect::resolve_default_lldb_dap_path;
+
+import std::fs;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+
+fn join_path(dir: StringView, leaf: StringView): String {
+    var p = String::from(dir);
+    p.push_str("\\");
+    p.push_str(leaf);
+    return p;
+}
+
+fn test_encode_breakpoints_and_filters(): i32 {
+    let specs = [
+        BreakpointRequestSpec {
+            line: 10,
+            condition: String::from("i == 3"),
+            log_message: String::new(),
+            enabled: true,
+        },
+        BreakpointRequestSpec {
+            line: 20,
+            condition: String::from("never == 1"),
+            log_message: String::from("should be omitted"),
+            enabled: false,
+        },
+        BreakpointRequestSpec {
+            line: 30,
+            condition: String::new(),
+            log_message: String::from("hit {x}"),
+            enabled: true,
+        },
+    ];
+
+    let full_json = match encode_set_breakpoints_request_json(
+        7,
+        "C:\\proj\\main.agni",
+        specs[0..3],
+        true,
+        true
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return 1;
+        },
+    };
+    let fv = full_json.view();
+    if (!fv.contains("\"line\":10") || !fv.contains("\"condition\":\"i == 3\"")) {
+        return 2;
+    }
+    if (!fv.contains("\"line\":30") || !fv.contains("\"logMessage\":\"hit {x}\"")) {
+        return 3;
+    }
+    // Disabled breakpoint at line 20 must be strictly omitted.
+    if (
+        fv.contains("\"line\":20") || fv.contains("never == 1") || fv.contains("should be omitted")
+    ) {
+        return 4;
+    }
+
+    // Capability gating strips unsupported fields cleanly.
+    let gated_json = match encode_set_breakpoints_request_json(
+        8,
+        "C:\\proj\\main.agni",
+        specs[0..3],
+        false,
+        false
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return 5;
+        },
+    };
+    let gv = gated_json.view();
+    if (gv.contains("\"condition\"") || gv.contains("\"logMessage\"")) {
+        return 6;
+    }
+    if (!gv.contains("\"line\":10") || !gv.contains("\"line\":30")) {
+        return 7;
+    }
+    return 0;
+}
+
+fn test_parse_variables_and_eval_json(): i32 {
+    let vars_json: StringView = "{\"seq\":1,\"type\":\"response\",\"command\":\"variables\",\"success\":true,\"body\":{\"variables\":[{\"name\":\"pt\",\"type\":\"Pair\",\"value\":\"Pair { x: 42, y: 99 }\",\"variablesReference\":12},{\"name\":\"count\",\"type\":\"i32\",\"value\":\"42\",\"variablesReference\":0}]}}";
+    let vars = match parse_dap_variables_json(vars_json) {
+        ok(v) => move v,
+        err(_e) => {
+            return 10;
+        },
+    };
+    if (vars.len() != 2) {
+        return 11;
+    }
+    if (vars[0].name.view() != "pt" || vars[0].variables_reference != 12) {
+        return 12;
+    }
+    if (
+        vars[1].name.view() != "count" || vars[1].variables_reference != 0 ||
+            vars[1].value.view() != "42"
+    ) {
+        return 13;
+    }
+
+    // Invalid JSON must return err.
+    match parse_dap_variables_json("{not valid") {
+        ok(_v) => {
+            return 14;
+        },
+        // Expected parse error on malformed JSON.
+        err(_e) => {},
+    }
+
+    let eval_ok: StringView = "{\"success\":true,\"body\":{\"result\":\"42\",\"type\":\"i32\",\"variablesReference\":0}}";
+    if let ev = parse_dap_evaluate_result_json(eval_ok) {
+        if (ev.view() != "42") {
+            return 15;
+        }
+    } else {
+        return 16;
+    }
+
+    let eval_fail: StringView = "{\"success\":false,\"message\":\"not found\"}";
+    if (parse_dap_evaluate_result_json(eval_fail) != null) {
+        return 17;
+    }
+    if (parse_dap_evaluate_result_json("{bad") != null) {
+        return 18;
+    }
+    return 0;
+}
+
+fn test_controller_prelaunch_and_live_expand_hover(): i32 {
+    var ctrl = IdeDebugController::new();
+    let specs = [
+        BreakpointRequestSpec {
+            line: 7,
+            condition: String::from("n == 2"),
+            log_message: String::new(),
+            enabled: true,
+        },
+        BreakpointRequestSpec {
+            line: 99,
+            condition: String::new(),
+            log_message: String::from("skip me"),
+            enabled: false,
+        },
+    ];
+    match ctrl.set_breakpoints_detailed("sample.agni", specs[0..2], 1000) {
+        ok() => {},
+        err(_e) => {
+            return 20;
+        },
+    }
+    if (ctrl.breakpoints.items.len() != 2) {
+        return 21;
+    }
+    if (
+        !ctrl.breakpoints.items[0].enabled ||
+            ctrl.breakpoints.items[0].condition.view() != "n == 2"
+    ) {
+        return 22;
+    }
+    if (
+        ctrl.breakpoints.items[1].enabled ||
+            ctrl.breakpoints.items[1].log_message.view() != "skip me"
+    ) {
+        return 23;
+    }
+    if (ctrl.expand_variable(0, 1000).len() != 0) {
+        return 24;
+    }
+    if (ctrl.eval_hover("n", 0, 1000) != null) {
+        return 25;
+    }
+
+    // Real live lldb-dap test: struct local expansion + safe hover eval.
+    let dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => {
+            return 30;
+        },
+    };
+    let work_dir = String::from_utf8_lossy(dir.path().as_bytes());
+    let src_path = join_path(work_dir.view(), "w20_dbg.agni");
+    let exe_path = join_path(work_dir.view(), "w20_dbg.exe");
+    let fixture_src: StringView = "module w20_dbg;\nstruct Pair { x: i64; y: i64; }\nfn main(): i32 {\n    let pt = Pair { x: 42, y: 99 };\n    let total = pt.x + pt.y;\n    return (total as i32) - 141;\n}\n";
+    match fs::write_file(src_path.view(), fixture_src.bytes()) {
+        ok() => {},
+        err(_e) => {
+            return 31;
+        },
+    }
+    let agni_bin = resolve_default_agni_exe();
+    let dap_bin = resolve_default_lldb_dap_path();
+    let bout = match Command::new(
+        agni_bin.view()
+    ).arg(
+        "build"
+    ).arg(
+        src_path.view()
+    ).arg(
+        "--debug=full"
+    ).arg("-o").arg(exe_path.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => move o,
+        err(_e) => {
+            return 32;
+        },
+    };
+    if (!bout.status.success()) {
+        return 33;
+    }
+
+    var live = IdeDebugController::new();
+    let live_specs = [
+        BreakpointRequestSpec {
+            line: 5,
+            condition: String::new(),
+            log_message: String::new(),
+            enabled: true,
+        },
+    ];
+    match live.set_breakpoints_detailed(src_path.view(), live_specs[0..1], 5000) {
+        ok() => {},
+        err(_e) => {
+            return 34;
+        },
+    }
+    match live.start_debug(
+        dap_bin.view(),
+        exe_path.view(),
+        work_dir.view(),
+        src_path.view(),
+        fixture_src,
+        false,
+        12000
+    ) {
+        ok() => {},
+        err(_e) => {
+            return 35;
+        },
+    }
+    match live.wait_for_pause(12000) {
+        ok(_ev) => {},
+        err(_e) => {
+            live.stop_session(1500);
+            return 36;
+        },
+    }
+
+    var pt_vref: u64 = 0;
+    for (i in 0..live.active_locals.len()) {
+        if (
+            live.active_locals[i].name.view() == "pt" && live.active_locals[i].variables_ref > 0
+        ) {
+            pt_vref = live.active_locals[i].variables_ref as u64;
+            break;
+        }
+    }
+    if (pt_vref == 0) {
+        live.stop_session(1500);
+        return 37;
+    }
+    let children = live.expand_variable(pt_vref, 5000);
+    var saw_x = false;
+    var saw_y = false;
+    for (ci in 0..children.len()) {
+        if (
+            children[ci].name.view() == "x" && children[ci].value.view().contains("42")
+        ) {
+            saw_x = true;
+        }
+        if (
+            children[ci].name.view() == "y" && children[ci].value.view().contains("99")
+        ) {
+            saw_y = true;
+        }
+    }
+    if (!saw_x || !saw_y) {
+        live.stop_session(1500);
+        return 38;
+    }
+
+    if let hv = live.eval_hover("pt.x", 0, 5000) {
+        if (!hv.view().contains("42")) {
+            live.stop_session(1500);
+            return 39;
+        }
+    } else {
+        live.stop_session(1500);
+        return 40;
+    }
+
+    live.stop_session(1500);
+    return 0;
+}
+
+fn main(): i32 {
+    let r1 = test_encode_breakpoints_and_filters();
+    if (r1 != 0) {
+        return r1;
+    }
+    let r2 = test_parse_variables_and_eval_json();
+    if (r2 != 0) {
+        return r2;
+    }
+    let r3 = test_controller_prelaunch_and_live_expand_hover();
+    if (r3 != 0) {
+        return r3;
+    }
+    return 0;
+}

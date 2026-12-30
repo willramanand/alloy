@@ -87,6 +87,12 @@ pub enum DebugWorkerReq {
     select_frame { pub frame_idx: usize, },
     eval_expr { pub expr: String, pub add_watch: bool, },
     sync_file_bps { pub abs_path: String, pub lines: ArrayList<u32>, },
+    sync_file_bps_detailed {
+        pub abs_path: String,
+        pub specs: ArrayList<studio_debug_inspect::BreakpointRequestSpec>,
+    },
+    expand_variable { pub var_ref: u64, },
+    eval_hover { pub expr: String, pub frame_id: u64, },
     stop_session,
     shutdown,
 }
@@ -106,6 +112,9 @@ pub struct DebugLocalSnap {
     pub value_text: String;
     pub optimized_out: bool;
     pub expandable: bool;
+    pub expanded: bool;
+    pub variables_reference: u64;
+    pub depth: u8;
 }
 
 /// Plain owned watch expression snapshot safe to transfer across threads.
@@ -198,7 +207,8 @@ fn build_snapshot_from_controller(
     }
     for (vi in 0..ctrl.active_locals.len()) {
         let v = &ctrl.active_locals[vi];
-        let is_exp = v.kind == studio_debug_inspect::DecodedKind::struct_val ||
+        let vref: u64 = if (v.variables_ref > 0) { v.variables_ref as u64 } else { 0 };
+        let is_exp = vref > 0 || v.kind == studio_debug_inspect::DecodedKind::struct_val ||
             v.kind == studio_debug_inspect::DecodedKind::slice ||
             v.kind == studio_debug_inspect::DecodedKind::collection ||
             v.kind == studio_debug_inspect::DecodedKind::array_list;
@@ -209,6 +219,9 @@ fn build_snapshot_from_controller(
                 value_text: v.display_value.clone(),
                 optimized_out: v.state == studio_debug_inspect::ValueState::optimized_out,
                 expandable: is_exp,
+                expanded: false,
+                variables_reference: vref,
+                depth: 0,
             }
         );
     }
@@ -818,7 +831,8 @@ fn run_debug_worker_loop(
                     }
                 },
                 .sync_file_bps { abs_path, lines } => {
-                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
                     if let c_val = move c_in {
                         var ctrl = move c_val;
                         replace_file_breakpoints(
@@ -855,6 +869,134 @@ fn run_debug_worker_loop(
                                 last_eval_line.view(),
                             ),
                         );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .sync_file_bps_detailed { abs_path, specs } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        discard ctrl.set_breakpoints_detailed(
+                            abs_path.view(),
+                            specs.as_slice(),
+                            DEBUG_OP_TIMEOUT_MS,
+                        );
+                        let st = if (ctrl.is_paused) {
+                            DebugWorkerState::stopped
+                        } else if (ctrl.is_running) {
+                            DebugWorkerState::running
+                        } else {
+                            DebugWorkerState::idle
+                        };
+                        let label = if (ctrl.is_paused) {
+                            format_pause_status(&ctrl)
+                        } else {
+                            String::from(debug_worker_state_label(st))
+                        };
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                st,
+                                label.view(),
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .expand_variable { var_ref } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let children = ctrl.expand_variable(var_ref, DEBUG_OP_TIMEOUT_MS);
+                        var snap = build_snapshot_from_controller(
+                            &ctrl,
+                            if (ctrl.is_paused) {
+                                DebugWorkerState::stopped
+                            } else {
+                                DebugWorkerState::running
+                            },
+                            format_pause_status(&ctrl).view(),
+                            last_build_log.view(),
+                            last_eval_line.view(),
+                        );
+                        var parent_idx: usize = 0;
+                        var found_parent = false;
+                        while (parent_idx < snap.locals.len()) {
+                            if (snap.locals[parent_idx].variables_reference == var_ref) {
+                                found_parent = true;
+                                break;
+                            }
+                            parent_idx += 1;
+                        }
+                        var child_depth: u8 = 1;
+                        var tail = ArrayList<DebugLocalSnap>::new();
+                        if (found_parent) {
+                            snap.locals[parent_idx].expanded = true;
+                            child_depth = if (snap.locals[parent_idx].depth < 255) {
+                                snap.locals[parent_idx].depth + 1
+                            } else {
+                                255
+                            };
+                            let insert_pos = parent_idx + 1;
+                            while (snap.locals.len() > insert_pos) {
+                                tail.push(snap.locals.remove(snap.locals.len() - 1));
+                            }
+                        }
+                        var ci: usize = 0;
+                        while (ci < children.len()) {
+                            let ch = &children[ci];
+                            snap.locals.push(
+                                DebugLocalSnap {
+                                    name: ch.name.clone(),
+                                    type_name: ch.type_name.clone(),
+                                    value_text: ch.value.clone(),
+                                    optimized_out: false,
+                                    expandable: ch.variables_reference > 0,
+                                    expanded: false,
+                                    variables_reference: ch.variables_reference,
+                                    depth: child_depth,
+                                }
+                            );
+                            ci += 1;
+                        }
+                        while (!tail.is_empty()) {
+                            snap.locals.push(tail.remove(tail.len() - 1));
+                        }
+                        emit_snapshot(&resp_tx, move snap);
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .eval_hover { expr, frame_id } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        if let val = ctrl.eval_hover(
+                            expr.view(),
+                            frame_id,
+                            DEBUG_OP_TIMEOUT_MS,
+                        ) {
+                            var line = String::from("> [hover] ");
+                            line.push_str(expr.view());
+                            line.push_str("  =>  ");
+                            line.push_str(val.view());
+                            last_eval_line = move line;
+                            emit_snapshot(
+                                &resp_tx,
+                                build_snapshot_from_controller(
+                                    &ctrl,
+                                    DebugWorkerState::stopped,
+                                    format_pause_status(&ctrl).view(),
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                ),
+                            );
+                        }
                         ctrl_opt = move ctrl;
                     }
                 },

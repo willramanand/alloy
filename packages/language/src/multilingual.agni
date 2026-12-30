@@ -3414,3 +3414,701 @@ pub fn validate_p0_document(
     };
     return out;
 }
+
+// ------------------------------------------------------------------ Wave 20: real P0 code folding engine
+
+/// Foldable line range (0-based inclusive indices; `end_line > start_line`).
+/// `kind`: `0 = block/fn/struct`, `1 = comment/doc`, `2 = imports`, `3 = section/tag`.
+pub struct CodeFoldRange: Copy {
+    pub start_line: usize;
+    pub end_line: usize;
+    pub kind: u8;
+}
+
+struct FoldStackEntry {
+    start_line: usize;
+    kind: u8;
+    tag: String;
+    level: u32;
+}
+
+fn count_source_lines(bytes: Slice<u8>): usize {
+    if (bytes.len() == 0) {
+        return 0;
+    }
+    var count: usize = 1;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (bytes[i] == b'\r') {
+            count += 1;
+            if (i + 1 < bytes.len() && bytes[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if (bytes[i] == b'\n') {
+            count += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if (bytes[bytes.len() - 1] == b'\n' || bytes[bytes.len() - 1] == b'\r') {
+        if (count > 1) {
+            count -= 1;
+        }
+    }
+    return count;
+}
+
+fn normalize_folds(
+    raw: &mut ArrayList<CodeFoldRange>,
+    line_count: usize
+): ArrayList<CodeFoldRange> {
+    var kept = ArrayList<CodeFoldRange>::new();
+    if (line_count < 2) {
+        return kept;
+    }
+    for (i in 0..raw.len()) {
+        let f = raw[i];
+        var e = f.end_line;
+        if (e >= line_count) {
+            e = line_count - 1;
+        }
+        if (e > f.start_line) {
+            kept.push(
+                CodeFoldRange { start_line: f.start_line, end_line: e, kind: f.kind }
+            );
+        }
+    }
+    // Insertion sort ascending by start_line, longer span first on tie.
+    var i: usize = 1;
+    while (i < kept.len()) {
+        let key = kept[i];
+        var j = i;
+        while (j > 0) {
+            let prev = kept[j - 1];
+            let swap_needed = prev.start_line > key.start_line ||
+                (prev.start_line == key.start_line && prev.end_line < key.end_line);
+            if (!swap_needed) {
+                break;
+            }
+            kept[j] = prev;
+            j -= 1;
+        }
+        kept[j] = key;
+        i += 1;
+    }
+    // Deduplicate identical start_line (keeping longest range).
+    var out = ArrayList<CodeFoldRange>::new();
+    for (k in 0..kept.len()) {
+        if (
+            out.len() > 0 && out[out.len() - 1].start_line == kept[k].start_line
+        ) {
+            continue;
+        }
+        out.push(kept[k]);
+    }
+    return out;
+}
+
+fn fold_agni_p0(source: StringView, out: &mut ArrayList<CodeFoldRange>) {
+    let tree = syntax::AgniSyntaxEngine::full_parse(source);
+    for (i in 0..tree.folds.len()) {
+        let f = tree.folds[i];
+        let fk: u8 = match f.kind {
+            .comment => 1,
+            _ => 0,
+        };
+        if (f.end_line > f.start_line) {
+            out.push(
+                CodeFoldRange {
+                    start_line: f.start_line as usize,
+                    end_line: f.end_line as usize,
+                    kind: fk,
+                }
+            );
+        }
+    }
+    // Fold contiguous runs of >= 3 `import` lines.
+    let bytes = source.bytes();
+    var i: usize = 0;
+    var ln: usize = 0;
+    var imp_start: usize = 0;
+    var imp_end: usize = 0;
+    var imp_count: usize = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let (ts, te) = trim_hws(bytes, ls, le);
+        let is_imp = te - ts >= 7 && slice_starts_with(bytes, ts, te, "import ");
+        if (is_imp) {
+            if (imp_count == 0) {
+                imp_start = ln;
+            }
+            imp_end = ln;
+            imp_count += 1;
+        } else {
+            if (imp_count >= 3 && imp_end > imp_start) {
+                out.push(CodeFoldRange { start_line: imp_start, end_line: imp_end, kind: 2 });
+            }
+            imp_count = 0;
+        }
+        ln += 1;
+    }
+    if (imp_count >= 3 && imp_end > imp_start) {
+        out.push(CodeFoldRange { start_line: imp_start, end_line: imp_end, kind: 2 });
+    }
+}
+
+fn fold_uix_p0(source: StringView, out: &mut ArrayList<CodeFoldRange>) {
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var ln: usize = 0;
+    var stack = ArrayList<FoldStackEntry>::new();
+    var in_style = false;
+    var style_start: usize = 0;
+    var has_pending = false;
+    var pending_tag = String::new();
+    var pending_line: usize = 0;
+    var pending_in_q = false;
+
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < n && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (ts == te) {
+            ln += 1;
+            continue;
+        }
+        if (in_style) {
+            var sp = ts;
+            while (sp + 7 <= te) {
+                if (slice_starts_with(bytes, sp, te, "</style")) {
+                    if (ln > style_start) {
+                        out.push(
+                            CodeFoldRange { start_line: style_start, end_line: ln, kind: 3 }
+                        );
+                    }
+                    in_style = false;
+                    break;
+                }
+                sp += 1;
+            }
+            ln += 1;
+            continue;
+        }
+        if (slice_starts_with(bytes, ts, te, "//")) {
+            ln += 1;
+            continue;
+        }
+        var pos = ts;
+        if (has_pending) {
+            var found_gt = false;
+            while (pos < te) {
+                if (bytes[pos] == b'"') {
+                    pending_in_q = !pending_in_q;
+                } else if (bytes[pos] == b'>' && !pending_in_q) {
+                    found_gt = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if (!found_gt) {
+                ln += 1;
+                continue;
+            }
+            let sc = pos > ts && bytes[pos - 1] == b'/';
+            if (!sc && !is_uix_void_tag(pending_tag.view())) {
+                stack.push(
+                    FoldStackEntry {
+                        start_line: pending_line,
+                        kind: 3,
+                        tag: move pending_tag,
+                        level: 0,
+                    }
+                );
+            }
+            pending_tag = String::new();
+            has_pending = false;
+            pos += 1;
+        }
+        while (pos < te) {
+            if (bytes[pos] == b'<') {
+                if (pos + 1 < te && bytes[pos + 1] == b'/') {
+                    let ns = pos + 2;
+                    var ne = ns;
+                    while (
+                        ne < te &&
+                            (is_ident_cont(bytes[ne]) || bytes[ne] == b'-' || bytes[ne] == b'_')
+                    ) {
+                        ne += 1;
+                    }
+                    let cname = String::from_utf8_lossy(bytes[ns..ne]);
+                    var k = stack.len();
+                    while (k > 0) {
+                        k -= 1;
+                        if (context::str_eq(stack[k].tag.view(), cname.view())) {
+                            let st = stack[k].start_line;
+                            if (ln > st) {
+                                out.push(
+                                    CodeFoldRange { start_line: st, end_line: ln, kind: 3 }
+                                );
+                            }
+                            while (stack.len() > k) {
+                                discard stack.pop();
+                            }
+                            break;
+                        }
+                    }
+                    pos = ne + 1;
+                    continue;
+                }
+                if (pos + 1 < te && is_alpha(bytes[pos + 1])) {
+                    let ns = pos + 1;
+                    var ne = ns;
+                    while (
+                        ne < te &&
+                            (is_ident_cont(bytes[ne]) || bytes[ne] == b'-' || bytes[ne] == b'_')
+                    ) {
+                        ne += 1;
+                    }
+                    let tname = String::from_utf8_lossy(bytes[ns..ne]);
+                    if (context::str_eq(tname.view(), "style")) {
+                        var closed_inline = false;
+                        var sp = ne;
+                        while (sp + 7 <= te) {
+                            if (slice_starts_with(bytes, sp, te, "</style")) {
+                                closed_inline = true;
+                                break;
+                            }
+                            sp += 1;
+                        }
+                        if (!closed_inline) {
+                            in_style = true;
+                            style_start = ln;
+                        }
+                        break;
+                    }
+                    var close_gt = ne;
+                    var in_q = false;
+                    var found_gt = false;
+                    while (close_gt < te) {
+                        if (bytes[close_gt] == b'"') {
+                            in_q = !in_q;
+                        } else if (bytes[close_gt] == b'>' && !in_q) {
+                            found_gt = true;
+                            break;
+                        }
+                        close_gt += 1;
+                    }
+                    if (!found_gt) {
+                        has_pending = true;
+                        pending_tag = move tname;
+                        pending_line = ln;
+                        pending_in_q = in_q;
+                        break;
+                    }
+                    let sc = close_gt > pos && bytes[close_gt - 1] == b'/';
+                    if (!sc && !is_uix_void_tag(tname.view())) {
+                        stack.push(
+                            FoldStackEntry {
+                                start_line: ln,
+                                kind: 3,
+                                tag: move tname,
+                                level: 0,
+                            }
+                        );
+                    }
+                    pos = close_gt + 1;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        ln += 1;
+    }
+}
+
+fn fold_json_p0(source: StringView, out: &mut ArrayList<CodeFoldRange>) {
+    let bytes = source.bytes();
+    var i: usize = 0;
+    var ln: usize = 0;
+    var in_str = false;
+    var stack = ArrayList<FoldStackEntry>::new();
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (in_str) {
+            if (b == b'\\' && i + 1 < bytes.len()) {
+                if (bytes[i + 1] == b'\n') {
+                    ln += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = false;
+            } else if (b == b'\n') {
+                ln += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == b'\r') {
+            ln += 1;
+            if (i + 1 < bytes.len() && bytes[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'\n') {
+            ln += 1;
+        } else if (b == b'"') {
+            in_str = true;
+        } else if (b == b'{' || b == b'[') {
+            stack.push(
+                FoldStackEntry {
+                    start_line: ln,
+                    kind: 0,
+                    tag: String::new(),
+                    level: if (b == b'{') { 1 } else { 2 },
+                }
+            );
+        } else if (b == b'}' || b == b']') {
+            let want: u32 = if (b == b'}') { 1 } else { 2 };
+            if (stack.len() > 0 && stack[stack.len() - 1].level == want) {
+                if let top = stack.pop() {
+                    if (ln > top.start_line) {
+                        out.push(
+                            CodeFoldRange {
+                                start_line: top.start_line,
+                                end_line: ln,
+                                kind: 0
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn fold_toml_p0(source: StringView, out: &mut ArrayList<CodeFoldRange>) {
+    let bytes = source.bytes();
+    var i: usize = 0;
+    var ln: usize = 0;
+    var has_sec = false;
+    var sec_start: usize = 0;
+    var last_content_line: usize = 0;
+    var in_multi_dq = false;
+    var in_multi_sq = false;
+    var array_depth: i32 = 0;
+
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (
+            array_depth == 0 && !in_multi_dq && !in_multi_sq && ts < te && bytes[ts] == b'['
+        ) {
+            if (has_sec && last_content_line > sec_start) {
+                out.push(
+                    CodeFoldRange {
+                        start_line: sec_start,
+                        end_line: last_content_line,
+                        kind: 3
+                    }
+                );
+            }
+            has_sec = true;
+            sec_start = ln;
+            last_content_line = ln;
+        } else if (ts < te) {
+            last_content_line = ln;
+        }
+        var in_dq = false;
+        var in_sq = false;
+        var p = ts;
+        while (p < te) {
+            if (in_multi_dq) {
+                if (
+                    p + 2 < te && bytes[p] == b'"' && bytes[p + 1] == b'"' && bytes[p + 2] == b'"'
+                ) {
+                    in_multi_dq = false;
+                    p += 3;
+                    continue;
+                }
+            } else if (in_multi_sq) {
+                if (
+                    p + 2 < te && bytes[p] == b'\'' && bytes[p + 1] == b'\'' &&
+                        bytes[p + 2] == b'\''
+                ) {
+                    in_multi_sq = false;
+                    p += 3;
+                    continue;
+                }
+            } else if (in_dq) {
+                if (bytes[p] == b'\\' && p + 1 < te) {
+                    p += 2;
+                    continue;
+                }
+                if (bytes[p] == b'"') {
+                    in_dq = false;
+                }
+            } else if (in_sq) {
+                if (bytes[p] == b'\'') {
+                    in_sq = false;
+                }
+            } else {
+                if (bytes[p] == b'#') {
+                    break;
+                }
+                if (
+                    p + 2 < te && bytes[p] == b'"' && bytes[p + 1] == b'"' && bytes[p + 2] == b'"'
+                ) {
+                    in_multi_dq = true;
+                    p += 3;
+                    continue;
+                }
+                if (
+                    p + 2 < te && bytes[p] == b'\'' && bytes[p + 1] == b'\'' &&
+                        bytes[p + 2] == b'\''
+                ) {
+                    in_multi_sq = true;
+                    p += 3;
+                    continue;
+                }
+                if (bytes[p] == b'"') {
+                    in_dq = true;
+                } else if (bytes[p] == b'\'') {
+                    in_sq = true;
+                } else if (bytes[p] == b'[') {
+                    array_depth += 1;
+                } else if (bytes[p] == b']' && array_depth > 0) {
+                    array_depth -= 1;
+                }
+            }
+            p += 1;
+        }
+        ln += 1;
+    }
+    if (has_sec && last_content_line > sec_start) {
+        out.push(
+            CodeFoldRange { start_line: sec_start, end_line: last_content_line, kind: 3 }
+        );
+    }
+}
+
+fn fold_yaml_p0(source: StringView, out: &mut ArrayList<CodeFoldRange>) {
+    let bytes = source.bytes();
+    var indents = ArrayList<i32>::new();
+    var is_content = ArrayList<bool>::new();
+    var has_key_colon = ArrayList<bool>::new();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        var ind: i32 = 0;
+        var p = ls;
+        while (p < le && bytes[p] == b' ') {
+            ind += 1;
+            p += 1;
+        }
+        let (ts, te) = trim_hws(bytes, p, le);
+        let content = ts < te && bytes[ts] != b'#';
+        var key_end = false;
+        if (content) {
+            // Strip trailing `# comment`.
+            var end_c = te;
+            var q = ts;
+            while (q < te) {
+                if (bytes[q] == b'#' && (q == ts || is_hws(bytes[q - 1]))) {
+                    end_c = q;
+                    break;
+                }
+                q += 1;
+            }
+            let (ks, ke) = trim_hws(bytes, ts, end_c);
+            if (ke > ks) {
+                let last_b = bytes[ke - 1];
+                key_end = last_b == b':' || is_yaml_block_scalar_end(bytes, ks, ke);
+            }
+        }
+        indents.push(ind);
+        is_content.push(content);
+        has_key_colon.push(key_end);
+    }
+
+    let n_lines = indents.len();
+    for (li in 0..n_lines) {
+        if (!has_key_colon[li]) {
+            continue;
+        }
+        let base_ind = indents[li];
+        var last_child = li;
+        var j = li + 1;
+        while (j < n_lines) {
+            if (is_content[j]) {
+                if (indents[j] > base_ind) {
+                    last_child = j;
+                } else {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if (last_child > li) {
+            out.push(CodeFoldRange { start_line: li, end_line: last_child, kind: 3 });
+        }
+    }
+}
+
+fn fold_markdown_p0(source: StringView, out: &mut ArrayList<CodeFoldRange>) {
+    let bytes = source.bytes();
+    var i: usize = 0;
+    var ln: usize = 0;
+    var in_fence = false;
+    var fence_start: usize = 0;
+    var headings = ArrayList<FoldStackEntry>::new();
+
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (
+            te - ts >= 3 && bytes[ts] == b'`' && bytes[ts + 1] == b'`' && bytes[ts + 2] == b'`'
+        ) {
+            if (!in_fence) {
+                in_fence = true;
+                fence_start = ln;
+            } else {
+                if (ln > fence_start) {
+                    out.push(
+                        CodeFoldRange { start_line: fence_start, end_line: ln, kind: 0 }
+                    );
+                }
+                in_fence = false;
+            }
+            ln += 1;
+            continue;
+        }
+        if (!in_fence && ts < te && bytes[ts] == b'#') {
+            var hc: u32 = 0;
+            while (ts + (hc as usize) < te && bytes[ts + (hc as usize)] == b'#') {
+                hc += 1;
+            }
+            if (
+                hc >= 1 && hc <= 6 && ts + (hc as usize) < te &&
+                    bytes[ts + (hc as usize)] == b' '
+            ) {
+                while (
+                    headings.len() > 0 && headings[headings.len() - 1].level >= hc
+                ) {
+                    if let h = headings.pop() {
+                        if (ln > 0 && ln - 1 > h.start_line) {
+                            out.push(
+                                CodeFoldRange {
+                                    start_line: h.start_line,
+                                    end_line: ln - 1,
+                                    kind: 3,
+                                }
+                            );
+                        }
+                    }
+                }
+                headings.push(
+                    FoldStackEntry {
+                        start_line: ln,
+                        kind: 3,
+                        tag: String::new(),
+                        level: hc,
+                    }
+                );
+            }
+        }
+        ln += 1;
+    }
+    if (in_fence && ln > 0 && ln - 1 > fence_start) {
+        out.push(CodeFoldRange { start_line: fence_start, end_line: ln - 1, kind: 0 });
+    }
+    while (headings.len() > 0) {
+        if let h = headings.pop() {
+            if (ln > 0 && ln - 1 > h.start_line) {
+                out.push(
+                    CodeFoldRange { start_line: h.start_line, end_line: ln - 1, kind: 3, }
+                );
+            }
+        }
+    }
+}
+
+/// Computes sorted, bounded, non-duplicate-start foldable line ranges for all P0 Alloy languages.
+pub fn compute_code_fold_ranges(
+    lang: AlloyLangId,
+    source: StringView
+): ArrayList<CodeFoldRange> {
+    var raw = ArrayList<CodeFoldRange>::new();
+    let line_count = count_source_lines(source.bytes());
+    if (line_count < 2) {
+        return raw;
+    }
+    match lang {
+        .agni => fold_agni_p0(source, &mut raw),
+        .veyl_uix => fold_uix_p0(source, &mut raw),
+        .json => fold_json_p0(source, &mut raw),
+        .toml => fold_toml_p0(source, &mut raw),
+        .yaml => fold_yaml_p0(source, &mut raw),
+        .markdown => fold_markdown_p0(source, &mut raw),
+        _ => {},
+    };
+    return normalize_folds(&mut raw, line_count);
+}

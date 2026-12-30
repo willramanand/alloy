@@ -187,6 +187,75 @@ pub struct PopupItem {
     pub replace_end_col: i32;
 }
 
+/// Collapsible code fold region (`start_line` is the visible header line, `end_line` inclusive interior end).
+pub struct FoldRegion: Copy {
+    pub start_line: usize;
+    pub end_line: usize;
+    pub folded: bool;
+}
+
+/// Single quick-fix / code-action entry rendered inside the `Alt+Enter` floating overlay.
+pub struct QuickFixOverlayItem {
+    pub id: String;
+    pub title: String;
+    pub detail: String;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub replacement: String;
+    pub is_command: bool;
+    pub command_id: String;
+}
+
+/// Floating Quick-Fix / Code Action overlay (`Alt+Enter` or gutter lightbulb click).
+pub struct QuickFixOverlay {
+    pub visible: bool;
+    pub anchor_line: usize;
+    pub anchor_col: usize;
+    pub selected_idx: usize;
+    pub items: ArrayList<QuickFixOverlayItem>;
+}
+
+/// Creates a hidden empty `QuickFixOverlay`.
+pub fn QuickFixOverlay::empty(): QuickFixOverlay {
+    return QuickFixOverlay {
+        visible: false,
+        anchor_line: 0,
+        anchor_col: 0,
+        selected_idx: 0,
+        items: ArrayList<QuickFixOverlayItem>::new(),
+    };
+}
+
+/// Hit-tests local `(x, y)` inside the floating quick-fix popup menu.
+pub fn QuickFixOverlay.hit_test(
+    local_x: f32,
+    local_y: f32,
+    gutter_width: f32,
+    font_size: f32,
+    line_height: f32,
+    scroll_line: usize,
+    scroll_x: f32,
+): usize? {
+    if (!self.visible || self.items.is_empty()) {
+        return null;
+    }
+    let lh = if (line_height > 1.0) { line_height } else { 20.0 };
+    let px = gutter_width + 12.0 + (self.anchor_col as f32) * (font_size * 0.58) - scroll_x;
+    let py = ((self.anchor_line as i64 - scroll_line as i64 + 1) as f32) * lh;
+    let vis_items = if (self.items.len() > 8) { 8 } else { self.items.len() };
+    let pw: f32 = 340.0;
+    let ph = (vis_items as f32) * 24.0 + 8.0;
+    if (local_x < px || local_x > px + pw || local_y < py || local_y > py + ph) {
+        return null;
+    }
+    let ry = local_y - py - 4.0;
+    if (ry < 0.0) {
+        return null;
+    }
+    let idx = (ry / 24.0) as usize;
+    return if (idx < vis_items) { idx } else { null };
+}
+
 /// Floating autocomplete popup state attached to an `EditorViewport`.
 pub struct CompletionOverlay {
     pub visible: bool;
@@ -496,14 +565,14 @@ pub fn ContextMenuState::empty(): ContextMenuState {
     return ContextMenuState { visible: false, x: 0.0, y: 0.0, hovered_idx: null };
 }
 
-/// Hit-tests local coordinates against the 6-item right-click context menu.
-/// Returns `0=Go to Def, 1=Toggle BP, 2=Cut, 3=Copy, 4=Paste, 5=Find & Replace`.
+/// Hit-tests local coordinates against the 7-item right-click context menu.
+/// Returns `0=Go to Def, 1=Find All References, 2=Toggle BP, 3=Cut, 4=Copy, 5=Paste, 6=Find & Replace`.
 pub fn ContextMenuState.hit_test(local_x: f32, local_y: f32): usize? {
     if (!self.visible) {
         return null;
     }
-    let mw: f32 = 172.0;
-    let mh: f32 = 6.0 * 24.0 + 8.0;
+    let mw: f32 = 184.0;
+    let mh: f32 = 7.0 * 24.0 + 8.0;
     if (
         local_x < self.x || local_x > self.x + mw || local_y < self.y || local_y > self.y + mh
     ) {
@@ -514,7 +583,7 @@ pub fn ContextMenuState.hit_test(local_x: f32, local_y: f32): usize? {
         return null;
     }
     let idx = (ry / 24.0) as usize;
-    return if (idx < 6) { idx } else { null };
+    return if (idx < 7) { idx } else { null };
 }
 
 /// Creates a hidden empty `CompletionOverlay`.
@@ -578,6 +647,8 @@ pub struct EditorDocument {
     pub encoding: String;
     /// Detected or selected line ending mode.
     pub line_ending: LineEndingMode;
+    /// Line ending mode at last save/load checkpoint (tracks EOL-only dirty state).
+    pub saved_line_ending: LineEndingMode;
     /// Syntax token overlay spans.
     pub tokens: ArrayList<TokenSpan>;
     /// Canonical normalized filesystem key for duplicate-buffer prevention.
@@ -627,6 +698,7 @@ pub fn EditorDocument::new(
         path: String::from(path),
         encoding: String::from("UTF-8"),
         line_ending: ending,
+        saved_line_ending: ending,
         tokens: ArrayList<TokenSpan>::new(),
         canonical_key: String::from(path),
         is_untitled: path.is_empty(),
@@ -717,7 +789,7 @@ fn count_lf_bytes(text: StringView): i64 {
 
 mut fn EditorDocument.sync_meta() {
     self.revision = self.buffer.revision();
-    self.dirty = self.buffer.is_dirty();
+    self.dirty = self.buffer.is_dirty() || self.line_ending != self.saved_line_ending;
 }
 
 /// Synchronizes `self.dirty` and `self.revision` strictly from `DocumentBuffer`.
@@ -879,6 +951,7 @@ pub mut fn EditorDocument.mark_saved(saved_rev: u64) {
     self.saved_revision = saved_rev;
     if (saved_rev == self.buffer.revision()) {
         self.buffer.mark_saved();
+        self.saved_line_ending = self.line_ending;
     } else {
         self.buffer.break_undo_group();
     }
@@ -890,6 +963,7 @@ pub mut fn EditorDocument.mark_saved_at_state(state_id: u64) {
     self.buffer.mark_saved_at_state(state_id);
     if (self.buffer.current_state_id() == state_id) {
         self.saved_revision = self.buffer.revision();
+        self.saved_line_ending = self.line_ending;
     }
     self.sync_meta();
 }
@@ -898,6 +972,7 @@ pub mut fn EditorDocument.mark_saved_at_state(state_id: u64) {
 pub mut fn EditorDocument.mark_external_reload_checkpoint() {
     self.buffer.mark_external_reload_checkpoint();
     self.saved_revision = self.buffer.revision();
+    self.saved_line_ending = self.line_ending;
     self.sync_meta();
 }
 
@@ -1339,6 +1414,8 @@ pub struct EditorViewport {
     pub wrap_enabled: bool;
     /// Gutter width reserved for line numbers in logical pixels.
     pub gutter_width: f32;
+    /// Top inset reserved for an in-editor banner (e.g. 28px Untrusted Workspace strip).
+    pub top_banner_h: f32;
     /// Number of overscan lines shaped above/below the visible range.
     pub overscan_lines: usize;
     /// Maximum bytes sliced per line (guards 1 MiB+ unbroken lines).
@@ -1373,6 +1450,12 @@ pub struct EditorViewport {
     pub inline_pills: ArrayList<InlinePill>;
     /// Wave 4 floating autocomplete popup overlay.
     pub completion_popup: CompletionOverlay;
+    /// Wave 21 floating quick-fix / code-action popup overlay (`Alt+Enter`).
+    pub quick_fix_popup: QuickFixOverlay;
+    /// Wave 21 collapsible code fold regions.
+    pub fold_regions: ArrayList<FoldRegion>;
+    /// Wave 21 secondary carets for real atomic multi-cursor editing (`Alt+Click`, `Ctrl+D`).
+    pub extra_carets: ArrayList<Caret>;
     /// Wave 4 floating hover tooltip card overlay.
     pub hover_tooltip: HoverOverlay;
     /// Monospace font family used for crisp pixel-aligned syntax highlighting.
@@ -1443,6 +1526,7 @@ pub fn EditorViewport::new(
         tab_width: 4,
         wrap_enabled: false,
         gutter_width: 60.0,
+        top_banner_h: 0.0,
         overscan_lines: DEFAULT_OVERSCAN_LINES,
         max_line_window_bytes: MAX_UNBROKEN_LINE_WINDOW_BYTES,
         scroll_line: 0,
@@ -1460,6 +1544,9 @@ pub fn EditorViewport::new(
         gutter_meta: ArrayList<LineGutterMeta>::new(),
         inline_pills: ArrayList<InlinePill>::new(),
         completion_popup: CompletionOverlay::empty(),
+        quick_fix_popup: QuickFixOverlay::empty(),
+        fold_regions: ArrayList<FoldRegion>::new(),
+        extra_carets: ArrayList<Caret>::new(),
         hover_tooltip: HoverOverlay::empty(),
         mono_font_family: String::from(FONT_CODE),
         cached_mono_advance: 0.0,
@@ -1564,6 +1651,389 @@ pub mut fn EditorViewport.toggle_breakpoint_on_line(line: usize): bool {
     return true;
 }
 
+/// Replaces `fold_regions` preserving existing folded states by `start_line` and syncing `gutter_meta`.
+pub mut fn EditorViewport.set_fold_regions(raw_regions: ArrayList<FoldRegion>) {
+    var regions = move raw_regions;
+    for (i in 0..regions.len()) {
+        for (j in 0..self.fold_regions.len()) {
+            if (self.fold_regions[j].start_line == regions[i].start_line) {
+                regions[i].folded = self.fold_regions[j].folded;
+                break;
+            }
+        }
+    }
+    for (gi in 0..self.gutter_meta.len()) {
+        self.gutter_meta[gi].is_fold_start = false;
+        self.gutter_meta[gi].is_folded = false;
+    }
+    for (i in 0..regions.len()) {
+        let sl = regions[i].start_line;
+        let is_f = regions[i].folded;
+        var found = false;
+        for (gi in 0..self.gutter_meta.len()) {
+            if (self.gutter_meta[gi].line == sl) {
+                self.gutter_meta[gi].is_fold_start = true;
+                self.gutter_meta[gi].is_folded = is_f;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            self.gutter_meta.push(
+                LineGutterMeta {
+                    line: sl,
+                    bp: BreakpointMarkerKind::none,
+                    is_exec_line: false,
+                    diag_severity: 0,
+                    git_bar: GitBarKind::none,
+                    is_fold_start: true,
+                    is_folded: is_f,
+                }
+            );
+        }
+    }
+    self.fold_regions = move regions;
+}
+
+/// Syncs `gutter_meta.is_folded` for `start_line`.
+mut fn EditorViewport.sync_fold_gutter_flag(start_line: usize, folded: bool) {
+    for (gi in 0..self.gutter_meta.len()) {
+        if (self.gutter_meta[gi].line == start_line) {
+            self.gutter_meta[gi].is_fold_start = true;
+            self.gutter_meta[gi].is_folded = folded;
+            return;
+        }
+    }
+}
+
+/// Toggles the fold region starting at (or enclosing) `line`. Returns true if a region toggled.
+pub mut fn EditorViewport.toggle_fold_at_line(line: usize): bool {
+    for (i in 0..self.fold_regions.len()) {
+        if (self.fold_regions[i].start_line == line) {
+            let nf = !self.fold_regions[i].folded;
+            self.fold_regions[i].folded = nf;
+            self.sync_fold_gutter_flag(line, nf);
+            return true;
+        }
+    }
+    // Enclosing fold fallback (deepest region containing `line`).
+    var best_idx: i32 = -1;
+    var best_start: usize = 0;
+    for (i in 0..self.fold_regions.len()) {
+        let r = self.fold_regions[i];
+        if (line > r.start_line && line <= r.end_line) {
+            if (best_idx < 0 || r.start_line >= best_start) {
+                best_idx = i as i32;
+                best_start = r.start_line;
+            }
+        }
+    }
+    if (best_idx >= 0) {
+        let bi = best_idx as usize;
+        let nf = !self.fold_regions[bi].folded;
+        self.fold_regions[bi].folded = nf;
+        self.sync_fold_gutter_flag(self.fold_regions[bi].start_line, nf);
+        return true;
+    }
+    return false;
+}
+
+/// Sets folded state at `line` explicitly (`folded = true` to fold, `false` to unfold).
+pub mut fn EditorViewport.set_fold_state_at_line(line: usize, folded: bool): bool {
+    var best_idx: i32 = -1;
+    var best_start: usize = 0;
+    for (i in 0..self.fold_regions.len()) {
+        let r = self.fold_regions[i];
+        if (r.start_line == line) {
+            self.fold_regions[i].folded = folded;
+            self.sync_fold_gutter_flag(line, folded);
+            return true;
+        }
+        if (line > r.start_line && line <= r.end_line) {
+            if (best_idx < 0 || r.start_line >= best_start) {
+                best_idx = i as i32;
+                best_start = r.start_line;
+            }
+        }
+    }
+    if (best_idx >= 0) {
+        let bi = best_idx as usize;
+        self.fold_regions[bi].folded = folded;
+        self.sync_fold_gutter_flag(self.fold_regions[bi].start_line, folded);
+        return true;
+    }
+    return false;
+}
+
+/// Collapses all fold regions.
+pub mut fn EditorViewport.fold_all() {
+    for (i in 0..self.fold_regions.len()) {
+        self.fold_regions[i].folded = true;
+        self.sync_fold_gutter_flag(self.fold_regions[i].start_line, true);
+    }
+}
+
+/// Expands all fold regions.
+pub mut fn EditorViewport.unfold_all() {
+    for (i in 0..self.fold_regions.len()) {
+        self.fold_regions[i].folded = false;
+        self.sync_fold_gutter_flag(self.fold_regions[i].start_line, false);
+    }
+}
+
+/// Returns true if `line` lies strictly inside any folded region.
+pub fn EditorViewport.is_line_hidden_by_fold(line: usize): bool {
+    for (i in 0..self.fold_regions.len()) {
+        let r = self.fold_regions[i];
+        if (r.folded && line > r.start_line && line <= r.end_line) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns the number of hidden lines if `start_line` is a folded header line, else `0`.
+pub fn EditorViewport.folded_line_count_at(start_line: usize): usize {
+    for (i in 0..self.fold_regions.len()) {
+        let r = self.fold_regions[i];
+        if (r.folded && r.start_line == start_line && r.end_line > r.start_line) {
+            return r.end_line - r.start_line;
+        }
+    }
+    return 0;
+}
+
+/// Maps a visible screen row offset from `self.scroll_line` to a logical line skipping folded lines.
+pub fn EditorViewport.visible_row_to_doc_line(doc: &EditorDocument, row: usize): usize {
+    let lc = doc.line_count();
+    if (lc == 0) {
+        return 0;
+    }
+    var cur = if (self.scroll_line >= lc) { lc - 1 } else { self.scroll_line };
+    var seen: usize = 0;
+    while (cur + 1 < lc) {
+        if (!self.is_line_hidden_by_fold(cur)) {
+            if (seen == row) {
+                return cur;
+            }
+            seen += 1;
+        }
+        cur += 1;
+    }
+    return cur;
+}
+
+/// Toggles an extra multi-cursor caret at `byte_off` (`Alt+Click`).
+pub mut fn EditorViewport.toggle_extra_caret(doc: &EditorDocument, byte_off: usize) {
+    let lim = doc.byte_len();
+    let clamped = if (byte_off > lim) { lim } else { byte_off };
+    if (clamped == self.caret_byte && self.sel_anchor_byte == self.caret_byte) {
+        return;
+    }
+    for (i in 0..self.extra_carets.len()) {
+        if (self.extra_carets[i].head == clamped) {
+            discard self.extra_carets.remove(i);
+            return;
+        }
+    }
+    self.extra_carets.push(Caret { anchor: clamped, head: clamped });
+}
+
+/// Clears all secondary multi-cursor carets.
+pub mut fn EditorViewport.clear_extra_carets() {
+    self.extra_carets.clear();
+}
+
+/// `Ctrl+D`: selects the word under primary caret if collapsed, else finds the next occurrence
+/// of the current selection and appends it as a secondary caret.
+pub mut fn EditorViewport.add_next_occurrence(doc: &EditorDocument): bool {
+    let sel = self.selected_range();
+    if (sel[0] == sel[1]) {
+        self.select_word_at_caret(doc);
+        let ns = self.selected_range();
+        return ns[0] < ns[1];
+    }
+    let needle = doc.slice_utf8(sel[0], sel[1]);
+    let nb = needle.view().bytes();
+    if (nb.is_empty()) {
+        return false;
+    }
+    var search_from = sel[1];
+    for (i in 0..self.extra_carets.len()) {
+        let e_max = if (self.extra_carets[i].head > self.extra_carets[i].anchor) {
+            self.extra_carets[i].head
+        } else {
+            self.extra_carets[i].anchor
+        };
+        if (e_max > search_from) {
+            search_from = e_max;
+        }
+    }
+    let doc_len = doc.byte_len();
+    let nlen = nb.len();
+    // Search forward from `search_from` then wrap from 0.
+    for (var pass: usize = 0; pass < 2; pass += 1) {
+        let s_start: usize = if (pass == 0) { search_from } else { 0 };
+        let s_end: usize = if (pass == 0) { doc_len } else { sel[0] };
+        if (s_end < s_start + nlen) {
+            continue;
+        }
+        let chunk = doc.slice_utf8(s_start, s_end);
+        let cb = chunk.view().bytes();
+        var off: usize = 0;
+        while (off + nlen <= cb.len()) {
+            var ok_m = true;
+            for (k in 0..nlen) {
+                if (cb[off + k] != nb[k]) {
+                    ok_m = false;
+                    break;
+                }
+            }
+            if (ok_m) {
+                let abs_s = s_start + off;
+                let abs_e = abs_s + nlen;
+                var dup = abs_s == sel[0] && abs_e == sel[1];
+                for (ei in 0..self.extra_carets.len()) {
+                    let cs = if (self.extra_carets[ei].anchor < self.extra_carets[ei].head) {
+                        self.extra_carets[ei].anchor
+                    } else {
+                        self.extra_carets[ei].head
+                    };
+                    let ce = if (self.extra_carets[ei].anchor > self.extra_carets[ei].head) {
+                        self.extra_carets[ei].anchor
+                    } else {
+                        self.extra_carets[ei].head
+                    };
+                    if (cs == abs_s && ce == abs_e) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    self.extra_carets.push(Caret { anchor: abs_s, head: abs_e });
+                    return true;
+                }
+                off += nlen;
+                continue;
+            }
+            off += 1;
+        }
+    }
+    return false;
+}
+
+/// Applies an atomic multi-cursor edit across primary + all `extra_carets` in ONE undo entry.
+/// `mode`: `0=insert/replace with text`, `1=backspace`, `2=delete_forward`.
+pub mut fn EditorViewport.apply_multi_cursor_edit(
+    doc: &mut EditorDocument,
+    text: StringView,
+    mode: u8,
+    origin: EditOrigin,
+): bool {
+    if (self.extra_carets.is_empty() || doc.is_read_only()) {
+        return false;
+    }
+    // Collect all carets (0=primary, 1..=extra).
+    var all_s = ArrayList<usize>::new();
+    var all_e = ArrayList<usize>::new();
+    var all_primary = ArrayList<bool>::new();
+    let psel = self.selected_range();
+    all_s.push(psel[0]);
+    all_e.push(psel[1]);
+    all_primary.push(true);
+    for (i in 0..self.extra_carets.len()) {
+        let c = self.extra_carets[i];
+        let cs = if (c.anchor < c.head) { c.anchor } else { c.head };
+        let ce = if (c.anchor > c.head) { c.anchor } else { c.head };
+        all_s.push(cs);
+        all_e.push(ce);
+        all_primary.push(false);
+    }
+    // Sort ascending by start byte.
+    let n = all_s.len();
+    for (var i: usize = 1; i < n; i += 1) {
+        var j = i;
+        while (j > 0 && all_s[j - 1] > all_s[j]) {
+            let ts = all_s[j];
+            all_s[j] = all_s[j - 1];
+            all_s[j - 1] = ts;
+            let te = all_e[j];
+            all_e[j] = all_e[j - 1];
+            all_e[j - 1] = te;
+            let tp = all_primary[j];
+            all_primary[j] = all_primary[j - 1];
+            all_primary[j - 1] = tp;
+            j -= 1;
+        }
+    }
+    let lim = doc.byte_len();
+    let ins_s = if (mode == 0) { text } else { "" };
+    let ins_len = ins_s.bytes().len();
+    var changes = ArrayList<TextChange>::new();
+    var new_pos = ArrayList<usize>::new();
+    var new_is_p = ArrayList<bool>::new();
+    var delta_acc: i64 = 0;
+    var last_end: usize = 0;
+    for (var i: usize = 0; i < n; i += 1) {
+        var cs = if (all_s[i] > lim) { lim } else { all_s[i] };
+        var ce = if (all_e[i] > lim) { lim } else { all_e[i] };
+        if (cs == ce) {
+            if (mode == 1 && cs > 0) {
+                cs = prev_cursor_step(doc.studio_doc(), cs);
+            } else if (mode == 2 && ce < lim) {
+                ce = next_cursor_step(doc.studio_doc(), ce, lim);
+            }
+        }
+        if (i > 0 && cs < last_end) {
+            continue;
+        }
+        if (mode != 0 && cs == ce) {
+            new_pos.push(((cs as i64) + delta_acc) as usize);
+            new_is_p.push(all_primary[i]);
+            continue;
+        }
+        changes.push(
+            TextChange {
+                start_byte: cs,
+                end_byte_exclusive: ce,
+                inserted: String::from(ins_s),
+            }
+        );
+        let after_off = (((cs as i64) + delta_acc) as usize) + ins_len;
+        delta_acc += (ins_len as i64) - ((ce - cs) as i64);
+        last_end = ce;
+        new_pos.push(after_off);
+        new_is_p.push(all_primary[i]);
+    }
+    if (changes.is_empty()) {
+        return false;
+    }
+    var primary_after = new_pos[0];
+    for (i in 0..new_pos.len()) {
+        if (new_is_p[i]) {
+            primary_after = new_pos[i];
+            break;
+        }
+    }
+    if (!doc.apply_multi_changes(move changes, origin, primary_after)) {
+        return false;
+    }
+    let post_lim = doc.byte_len();
+    self.caret_byte = if (primary_after > post_lim) { post_lim } else { primary_after };
+    self.sel_anchor_byte = self.caret_byte;
+    self.extra_carets.clear();
+    for (i in 0..new_pos.len()) {
+        if (!new_is_p[i]) {
+            let p = if (new_pos[i] > post_lim) { post_lim } else { new_pos[i] };
+            self.extra_carets.push(Caret { anchor: p, head: p });
+        }
+    }
+    self.counters.committed_inputs += 1;
+    self.bump_query_gens();
+    self.refresh_preferred_visual_col(doc);
+    return true;
+}
+
 /// Reports whether an active breakpoint marker exists on 0-based `line`.
 pub fn EditorViewport.has_breakpoint_on_line(line: usize): bool {
     for (i in 0..self.gutter_meta.len()) {
@@ -1658,11 +2128,16 @@ pub mut fn EditorViewport.handle_pointer_down_at<B: TextBackend>(
     backend: &mut B,
 ): CanvasClickAction {
     let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    let avail_h = if (self.viewport_h > top_y) { self.viewport_h - top_y } else { lh };
+    if (ev.local_y < top_y) {
+        return CanvasClickAction::none;
+    }
     let lc = doc.line_count();
     let vis_cap = self.visible_line_capacity();
     // Right-edge scrollbar track click/drag
-    if (ev.local_x >= self.viewport_w - 14.0 && lc > vis_cap && self.viewport_h > 20.0) {
-        var ratio = ev.local_y / self.viewport_h;
+    if (ev.local_x >= self.viewport_w - 14.0 && lc > vis_cap && avail_h > 20.0) {
+        var ratio = (ev.local_y - top_y) / avail_h;
         if (ratio < 0.0) {
             ratio = 0.0;
         }
@@ -1675,16 +2150,23 @@ pub mut fn EditorViewport.handle_pointer_down_at<B: TextBackend>(
         self.is_dragging_scrollbar = true;
         return CanvasClickAction::scrolled { delta_lines: 0 };
     }
-    var line = self.scroll_line + (((if (ev.local_y > 0.0) { ev.local_y } else { 0.0 }) + self.scroll_sub_y) / lh) as usize;
-    if (lc > 0 && line >= lc) {
-        line = lc - 1;
-    }
+    let row_hit = (((if (ev.local_y > top_y) { ev.local_y - top_y } else { 0.0 }) + self.scroll_sub_y) / lh) as usize;
+    let line = self.visible_row_to_doc_line(doc, row_hit);
     if (ev.local_x < self.gutter_width) {
+        if (ev.local_x >= self.gutter_width - 14.0 && self.toggle_fold_at_line(line)) {
+            return CanvasClickAction::none;
+        }
         discard self.toggle_breakpoint_on_line(line);
         self.counters.gutter_clicks += 1;
         return CanvasClickAction::toggle_breakpoint { line: line };
     }
     let hit_b = self.hit_test_point<B>(doc, ev.local_x, ev.local_y, backend);
+    // Alt+Click (`mods & 4`) adds/toggles a secondary multi-cursor caret.
+    if ((ev.mods & 4) != 0) {
+        self.toggle_extra_caret(doc, hit_b);
+        return CanvasClickAction::move_caret { byte_off: hit_b };
+    }
+    self.extra_carets.clear();
     let dx = if (ev.local_x > self.last_click_x) {
         ev.local_x - self.last_click_x
     } else {
@@ -1742,8 +2224,14 @@ pub mut fn EditorViewport.handle_canvas_event<B: TextBackend>(
             if (self.is_dragging_scrollbar) {
                 let lc = doc.line_count();
                 let vis_cap = self.visible_line_capacity();
-                if (lc > vis_cap && self.viewport_h > 20.0) {
-                    var ratio = ev.local_y / self.viewport_h;
+                let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+                let avail_h = if (self.viewport_h > top_y) {
+                    self.viewport_h - top_y
+                } else {
+                    0.0
+                };
+                if (lc > vis_cap && avail_h > 20.0) {
+                    var ratio = (ev.local_y - top_y) / avail_h;
                     if (ratio < 0.0) {
                         ratio = 0.0;
                     }
@@ -2022,10 +2510,12 @@ pub mut fn EditorViewport.resize(width: f32, height: f32, dpi_scale: f32) {
     self.dpi_scale = new_dpi;
 }
 
-/// Returns the number of visible lines that fit inside `viewport_h`.
+/// Returns the number of visible lines that fit inside `viewport_h - top_banner_h`.
 pub fn EditorViewport.visible_line_capacity(): usize {
     let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
-    let rows = (self.viewport_h / lh) as usize;
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    let avail_h = if (self.viewport_h > top_y) { self.viewport_h - top_y } else { lh };
+    let rows = (avail_h / lh) as usize;
     return if (rows == 0) { 1 } else { rows + 1 };
 }
 
@@ -3232,15 +3722,13 @@ pub mut fn EditorViewport.hit_test_point<B: TextBackend>(
         return 0;
     }
     let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
-    var y = local_y + self.scroll_sub_y;
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    var y = local_y - top_y + self.scroll_sub_y;
     if (y < 0.0) {
         y = 0.0;
     }
     let row = (y / lh) as usize;
-    var line = self.scroll_line + row;
-    if (line >= lc) {
-        line = lc - 1;
-    }
+    let line = self.visible_row_to_doc_line(doc, row);
     var rel_x = local_x - self.gutter_width - 10.0 + self.scroll_x;
     if (rel_x < 0.0) {
         rel_x = 0.0;
@@ -3441,7 +3929,7 @@ pub fn EditorViewport.hit_test_find_bar(local_x: f32, local_y: f32): u8 {
     let fw: f32 = 280.0;
     let fh: f32 = if (self.find_bar.replace_mode) { 72.0 } else { 36.0 };
     let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
-    let fy: f32 = 10.0;
+    let fy: f32 = (if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 }) + 10.0;
     if (local_x < fx || local_x > fx + fw || local_y < fy || local_y > fy + fh) {
         return 0;
     }
@@ -3719,9 +4207,17 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
 
     var scratch_para = ShapedParagraph::new();
     var line_num_buf = String::with_capacity(16);
-    var cur_y: f32 = ((range[0] as i64) - (self.scroll_line as i64)) as f32 * lh - self.scroll_sub_y;
-    let first_win_byte = if (range[0] < range[1]) {
-        doc.line_start_byte(range[0])
+    let doc_line_cnt = doc.line_count();
+    let max_paint_y = self.viewport_h + (self.overscan_lines as f32) * lh;
+    let first_vis_start = if (self.scroll_line < doc_line_cnt) {
+        self.scroll_line
+    } else if (doc_line_cnt > 0) {
+        doc_line_cnt - 1
+    } else {
+        0
+    };
+    let first_win_byte = if (doc_line_cnt > 0) {
+        doc.line_start_byte(first_vis_start)
     } else {
         0
     };
@@ -3741,12 +4237,21 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     );
     var gutter_ys = ArrayList<f32>::new();
     var gutter_hs = ArrayList<f32>::new();
-    let has_outer_code_clip = code_clip_w > 0.0;
+    var gutter_lines = ArrayList<usize>::new();
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    let body_h = if (self.viewport_h > top_y) { self.viewport_h - top_y } else { 0.0 };
+    let has_outer_code_clip = code_clip_w > 0.0 && body_h > 0.0;
     if (has_outer_code_clip) {
-        dl.push_clip([self.gutter_width + 1.0, 0.0, code_clip_w, self.viewport_h]);
+        dl.push_clip([self.gutter_width + 1.0, top_y, code_clip_w, body_h]);
     }
 
-    for (var line = range[0]; line < range[1]; line += 1) {
+    var cur_y: f32 = top_y - self.scroll_sub_y;
+    var painted_last: usize = first_vis_start;
+    for (var line = first_vis_start; line < doc_line_cnt && cur_y < max_paint_y; line += 1) {
+        if (self.is_line_hidden_by_fold(line)) {
+            continue;
+        }
+        painted_last = line + 1;
         let focus_b = if (line == caret_line) {
             self.caret_byte
         } else {
@@ -3796,6 +4301,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         let para_h = (vis_lines as f32) * lh;
         gutter_ys.push(cur_y);
         gutter_hs.push(para_h);
+        gutter_lines.push(line);
         let gmeta_opt = find_gutter_meta(self.gutter_meta.as_slice(), line);
         var is_exec = false;
         if let gm = gmeta_opt {
@@ -3944,6 +4450,30 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             let sw = ((sc1 - sc0) as f32) * mono_adv;
             dl.rect([sx, cur_y, if (sw > 4.0) { sw } else { 4.0 }, lh], sel_style);
             self.counters.draw_calls += 1;
+        }
+        // Multi-cursor secondary selections on this line
+        for (ei in 0..self.extra_carets.len()) {
+            let ec = self.extra_carets[ei];
+            let es0 = if (ec.anchor < ec.head) { ec.anchor } else { ec.head };
+            let es1 = if (ec.anchor > ec.head) { ec.anchor } else { ec.head };
+            if (es0 < es1 && es1 > win.window_start_byte && es0 < win.window_end_byte) {
+                let rs0 = if (es0 > win.window_start_byte) {
+                    es0 - win.window_start_byte
+                } else {
+                    0
+                };
+                let rs1 = if (es1 < win.window_end_byte) {
+                    es1 - win.window_start_byte
+                } else {
+                    wbytes.len()
+                };
+                let ec0 = count_utf8_chars(wbytes, 0, rs0);
+                let ec1 = count_utf8_chars(wbytes, 0, rs1);
+                let ex = text_origin_x + (ec0 as f32) * mono_adv;
+                let ew = ((ec1 - ec0) as f32) * mono_adv;
+                dl.rect([ex, cur_y, if (ew > 4.0) { ew } else { 4.0 }, lh], sel_style);
+                self.counters.draw_calls += 1;
+            }
         }
 
         // Pixel-accurate monospace syntax highlighting emitting EVERY gap and token in exact char-column order.
@@ -4221,6 +4751,31 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         // Inline debug value pills & borrow/type inlay hints at end-of-line (aligned strictly past line char count).
         let line_end_chars = count_utf8_chars(wbytes, 0, wbytes.len());
         var pill_x = text_origin_x + ((line_end_chars as f32) + 2.0) * mono_adv;
+        let hidden_n = self.folded_line_count_at(line);
+        if (hidden_n > 0) {
+            var fbuf = String::from("... ");
+            append_usize_dec(&mut fbuf, hidden_n);
+            fbuf.push_str(" lines");
+            let fw = (fbuf.view().bytes().len() as f32) * (mono_adv * 0.88) + 12.0;
+            dl.rounded_rect(
+                [pill_x, cur_y + 2.0, fw, lh - 4.0],
+                3.0,
+                CanvasShapeStyle {
+                    fill_rgba: pal.elevated,
+                    stroke_rgba: pal.border_subtle,
+                    stroke_w: 1.0,
+                }
+            );
+            dl.text_ex(
+                [pill_x + 6.0, cur_y + 3.0],
+                fbuf.view(),
+                self.font_size - 2.0,
+                pal.text_secondary,
+                CanvasTextOptions { family: mono_fam, .. }
+            );
+            pill_x += fw + 6.0;
+            self.counters.draw_calls += 2;
+        }
         for (pi in 0..self.inline_pills.len()) {
             let pill = &self.inline_pills[pi];
             if (pill.line == line && !pill.text.is_empty()) {
@@ -4291,16 +4846,33 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 self.counters.draw_calls += 1;
             }
         }
+        // Multi-cursor secondary blinking caret bars on this line
+        if (self.caret_visible) {
+            for (ei in 0..self.extra_carets.len()) {
+                let eh = self.extra_carets[ei].head;
+                if (eh >= win.window_start_byte && eh <= win.window_end_byte) {
+                    let ecc = count_utf8_chars(wbytes, 0, eh - win.window_start_byte);
+                    let ecx = text_origin_x + (ecc as f32) * mono_adv;
+                    dl.rect([ecx, cur_y + 2.0, 2.0, lh - 4.0], caret_style);
+                    self.counters.draw_calls += 1;
+                }
+            }
+        }
 
         cur_y += para_h;
     }
     if (has_outer_code_clip) {
         dl.pop_clip();
     }
+    self.first_visible_line = first_vis_start;
+    self.last_visible_line = painted_last;
 
-    // Pass 2 (outside outer code clip): gutter markers & right-aligned line numbers.
+    // Pass 2 (outside outer code clip, clipped below top_banner_h): gutter markers & right-aligned line numbers.
+    if (body_h > 0.0) {
+        dl.push_clip([0.0, top_y, self.gutter_width + 1.0, body_h]);
+    }
     for (var gi: usize = 0; gi < gutter_ys.len(); gi += 1) {
-        let gline = range[0] + gi;
+        let gline = gutter_lines[gi];
         let gy = gutter_ys[gi];
         let gh = gutter_hs[gi];
         let gm_opt = find_gutter_meta(self.gutter_meta.as_slice(), gline);
@@ -4426,14 +4998,17 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         );
         self.counters.draw_calls += 1;
     }
+    if (body_h > 0.0) {
+        dl.pop_clip();
+    }
 
     // Crisp vertical scrollbar thumb on the right edge of the editor canvas.
     let total_lines = doc.line_count();
     let vis_cap = self.visible_line_capacity();
-    if (total_lines > vis_cap && self.viewport_w > 120.0 && self.viewport_h > 40.0) {
+    if (total_lines > vis_cap && self.viewport_w > 120.0 && body_h > 40.0) {
         let track_x = self.viewport_w - 8.0;
         let thumb_col: u32 = if (pal.is_dark) { 0x4E51_57AA } else { 0xC4C7_CECC };
-        var thumb_h = (self.viewport_h * (vis_cap as f32)) / (total_lines as f32);
+        var thumb_h = (body_h * (vis_cap as f32)) / (total_lines as f32);
         if (thumb_h < 24.0) {
             thumb_h = 24.0;
         }
@@ -4442,7 +5017,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         if (ratio > 1.0) {
             ratio = 1.0;
         }
-        let thumb_y = ratio * (self.viewport_h - thumb_h);
+        let thumb_y = top_y + ratio * (body_h - thumb_h);
         dl.rounded_rect(
             [track_x, thumb_y + 2.0, 5.0, thumb_h - 4.0],
             2.5,
@@ -4454,7 +5029,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     // Floating Autocomplete Popup overlay
     if (self.completion_popup.visible && !self.completion_popup.items.is_empty()) {
         let px = self.gutter_width + 12.0 + (self.completion_popup.anchor_col as f32) * (self.font_size * 0.58) - self.scroll_x;
-        let py = ((self.completion_popup.anchor_line as i64 - self.scroll_line as i64 + 1) as f32) * lh;
+        let py = top_y + ((self.completion_popup.anchor_line as i64 - self.scroll_line as i64 + 1) as f32) * lh;
         var vis_items = self.completion_popup.items.len();
         if (vis_items > 8) {
             vis_items = 8;
@@ -4530,12 +5105,76 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.counters.draw_calls += 1 + (vis_items as u64) * 5;
     }
 
+    // Floating Quick-Fix / Code Action Overlay (`Alt+Enter`)
+    if (self.quick_fix_popup.visible && !self.quick_fix_popup.items.is_empty()) {
+        let qx = self.gutter_width + 12.0 + (self.quick_fix_popup.anchor_col as f32) * (self.font_size * 0.58) - self.scroll_x;
+        let qy = top_y + ((self.quick_fix_popup.anchor_line as i64 - self.scroll_line as i64 + 1) as f32) * lh;
+        let vis_q = if (self.quick_fix_popup.items.len() > 8) {
+            8
+        } else {
+            self.quick_fix_popup.items.len()
+        };
+        let qw: f32 = 340.0;
+        let qh = (vis_q as f32) * 24.0 + 8.0;
+        dl.rounded_rect(
+            [qx, qy, qw, qh],
+            5.0,
+            CanvasShapeStyle {
+                fill_rgba: pal.popup_bg,
+                stroke_rgba: pal.accent,
+                stroke_w: 1.0,
+            }
+        );
+        for (qi in 0..vis_q) {
+            let item = &self.quick_fix_popup.items[qi];
+            let ry = qy + 4.0 + (qi as f32) * 24.0;
+            if (qi == self.quick_fix_popup.selected_idx) {
+                dl.rect(
+                    [qx + 2.0, ry, qw - 4.0, 23.0],
+                    CanvasShapeStyle {
+                        fill_rgba: pal.popup_selected,
+                        stroke_rgba: 0,
+                        stroke_w: 0.0,
+                    }
+                );
+            }
+            dl.text_ex(
+                [qx + 10.0, ry + 5.0],
+                item.title.view(),
+                11.5,
+                pal.text_primary,
+                CanvasTextOptions {
+                    family: FONT_UI,
+                    weight: if (qi == self.quick_fix_popup.selected_idx) { 600 } else { 400 },
+                    max_width: qw - 92.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            if (!item.detail.is_empty()) {
+                dl.text_ex(
+                    [qx + qw - 76.0, ry + 6.0],
+                    item.detail.view(),
+                    10.0,
+                    pal.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 68.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+            }
+        }
+        self.counters.draw_calls += 1 + (vis_q as u64) * 3;
+    }
+
     // Floating Hover Tooltip Card overlay
     if (self.hover_tooltip.visible && !self.hover_tooltip.signature.is_empty()) {
         let hx = self.gutter_width + 12.0 + (self.hover_tooltip.anchor_col as f32) * (self.font_size * 0.58) - self.scroll_x;
-        var hy = ((self.hover_tooltip.anchor_line as i64 - self.scroll_line as i64) as f32) * lh - 58.0;
-        if (hy < 4.0) {
-            hy = 4.0;
+        var hy = top_y + ((self.hover_tooltip.anchor_line as i64 - self.scroll_line as i64) as f32) * lh - 58.0;
+        if (hy < top_y + 4.0) {
+            hy = top_y + 4.0;
         }
         let hw: f32 = 380.0;
         let hh: f32 = 54.0;
@@ -4581,7 +5220,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         let fw: f32 = 280.0;
         let fh: f32 = if (self.find_bar.replace_mode) { 72.0 } else { 36.0 };
         let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
-        let fy: f32 = 10.0;
+        let fy: f32 = top_y + 10.0;
         dl.rounded_rect(
             [fx, fy, fw, fh],
             6.0,
@@ -4934,10 +5573,10 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.counters.draw_calls += 3 + (hdr.len() as u64) + (bdy.len() as u64) + (own_n as u64) + (diag_n as u64);
     }
 
-    // Right-click 6-item Context Menu
+    // Right-click 7-item Context Menu
     if (self.context_menu.visible) {
-        let mw: f32 = 172.0;
-        let mh: f32 = 6.0 * 24.0 + 8.0;
+        let mw: f32 = 184.0;
+        let mh: f32 = 7.0 * 24.0 + 8.0;
         let mx = self.context_menu.x;
         let my = self.context_menu.y;
         dl.rounded_rect(
@@ -4945,15 +5584,16 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0x3034_3CFF, stroke_w: 1.0 }
         );
-        let labels: StringView[6] = [
+        let labels: StringView[7] = [
             "Go to Definition",
+            "Find All References",
             "Toggle Breakpoint",
             "Cut",
             "Copy",
             "Paste",
             "Find & Replace",
         ];
-        for (ci in 0..6) {
+        for (ci in 0..7) {
             let cy = my + 4.0 + (ci as f32) * 24.0;
             if let hov = self.context_menu.hovered_idx {
                 if (hov == ci) {
@@ -4998,14 +5638,14 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         gl_inp.sel_anchor = self.goto_line_input.sel_anchor;
         gl_inp.focused = true;
         dl.rounded_rect(
-            [gx, 10.0, gw, 34.0],
+            [gx, top_y + 10.0, gw, 34.0],
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
         );
         paint_single_line_input(
             dl,
             gx + 5.0,
-            15.0,
+            top_y + 15.0,
             gw - 10.0,
             24.0,
             &gl_inp,
@@ -5036,7 +5676,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         rn_inp.sel_anchor = self.rename_input.sel_anchor;
         rn_inp.focused = true;
         dl.rounded_rect(
-            [rx, 10.0, rw, 52.0],
+            [rx, top_y + 10.0, rw, 52.0],
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
         );
@@ -5044,7 +5684,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         rn_hdr.push_str(self.rename_old_sym.view());
         rn_hdr.push('\'');
         dl.text_ex(
-            [rx + 10.0, 14.0],
+            [rx + 10.0, top_y + 14.0],
             rn_hdr.view(),
             10.5,
             pal.text_secondary,
@@ -5053,7 +5693,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         paint_single_line_input(
             dl,
             rx + 6.0,
-            32.0,
+            top_y + 32.0,
             rw - 12.0,
             24.0,
             &rn_inp,
