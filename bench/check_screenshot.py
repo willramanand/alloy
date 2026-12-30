@@ -124,7 +124,7 @@ def decode_png(data: bytes) -> tuple[int, int, int, bytes]:
     return width, height, bpp, bytes(out)
 
 
-def analyze_image(width: int, height: int, bpp: int, pixels: bytes, min_w: int, min_h: int) -> dict:
+def analyze_image(width: int, height: int, bpp: int, pixels: bytes, min_w: int, min_h: int, theme: str = "auto") -> dict:
     errors: list[str] = []
     if width < min_w or height < min_h:
         errors.append(f"dimensions {width}x{height} below minimum {min_w}x{min_h}")
@@ -139,8 +139,11 @@ def analyze_image(width: int, height: int, bpp: int, pixels: bytes, min_w: int, 
     white_cnt = 0
     magenta_cnt = 0
     accent_or_syntax_cnt = 0
+    vivid_chroma_cnt = 0
     bg_cnt = 0
     surface_cnt = 0
+    light_bg_cnt = 0
+    dark_text_cnt = 0
     lum_sum = 0.0
     color_counts: collections.Counter[tuple[int, int, int]] = collections.Counter()
     lum_hist: collections.Counter[int] = collections.Counter()
@@ -172,6 +175,12 @@ def analyze_image(width: int, height: int, bpp: int, pixels: bytes, min_w: int, 
                 bg_cnt += 1
             elif 45 < lum <= 85 and chroma <= 20:
                 surface_cnt += 1
+            if lum >= 200 and chroma <= 24:
+                light_bg_cnt += 1
+            if lum <= 110:
+                dark_text_cnt += 1
+            if chroma >= 45:
+                vivid_chroma_cnt += 1
             if chroma >= 45 or lum >= 150:
                 accent_or_syntax_cnt += 1
 
@@ -184,6 +193,7 @@ def analyze_image(width: int, height: int, bpp: int, pixels: bytes, min_w: int, 
     black_frac = black_cnt / sampled
     white_frac = white_cnt / sampled
     magenta_frac = magenta_cnt / sampled
+    mean_lum = lum_sum / sampled
     distinct_colors = len(color_counts)
 
     if black_frac >= 0.98:
@@ -197,29 +207,52 @@ def analyze_image(width: int, height: int, bpp: int, pixels: bytes, min_w: int, 
     if distinct_colors < 4:
         errors.append(f"too few distinct UI colors ({distinct_colors} < 4)")
 
-    has_bg_or_light = (bg_cnt / sampled) >= 0.05 or (lum_sum / sampled) >= 160.0
-    has_surface = (surface_cnt / sampled) >= 0.02 or distinct_colors >= 6
-    has_accent_or_syntax = (accent_or_syntax_cnt / sampled) >= 0.005
-    if not (has_bg_or_light and has_surface and has_accent_or_syntax):
-        errors.append(
-            f"missing distinct IDE regions (bg_ok={has_bg_or_light}, surface_ok={has_surface}, accent_syntax_ok={has_accent_or_syntax})"
-        )
+    if theme == "light":
+        has_bg_or_light = mean_lum >= 160.0 and (light_bg_cnt / sampled) >= 0.25
+        has_surface = distinct_colors >= 6 and (dark_text_cnt / sampled) >= 0.005
+        has_accent_or_syntax = (vivid_chroma_cnt / sampled) >= 0.005
+        if not has_bg_or_light:
+            errors.append(f"light theme frame lacks bright background (mean_lum={mean_lum:.1f}, light_bg={light_bg_cnt / sampled:.1%})")
+        if not (has_surface and has_accent_or_syntax):
+            errors.append(
+                f"light theme missing contrast/syntax regions (dark_text={dark_text_cnt / sampled:.3%}, vivid_chroma={vivid_chroma_cnt / sampled:.3%})"
+            )
+    elif theme == "dark":
+        has_bg_or_light = (bg_cnt / sampled) >= 0.05 and mean_lum < 160.0
+        has_surface = (surface_cnt / sampled) >= 0.02 or distinct_colors >= 6
+        has_accent_or_syntax = (accent_or_syntax_cnt / sampled) >= 0.005
+        if not (has_bg_or_light and has_surface and has_accent_or_syntax):
+            errors.append(
+                f"dark theme missing distinct regions (mean_lum={mean_lum:.1f}, bg_ok={has_bg_or_light}, surface_ok={has_surface}, accent_syntax_ok={has_accent_or_syntax})"
+            )
+    else:
+        has_bg_or_light = (bg_cnt / sampled) >= 0.05 or mean_lum >= 160.0
+        has_surface = (surface_cnt / sampled) >= 0.02 or distinct_colors >= 6
+        has_accent_or_syntax = (accent_or_syntax_cnt / sampled) >= 0.005
+        if not (has_bg_or_light and has_surface and has_accent_or_syntax):
+            errors.append(
+                f"missing distinct IDE regions (bg_ok={has_bg_or_light}, surface_ok={has_surface}, accent_syntax_ok={has_accent_or_syntax})"
+            )
 
     return {
         "status": "PASS" if not errors else "FAIL",
+        "theme": theme,
         "width": width,
         "height": height,
         "channels": bpp,
         "sampled_pixels": sampled,
         "entropy_bits": round(entropy, 4),
         "distinct_quantized_colors": distinct_colors,
-        "mean_luminance": round(lum_sum / sampled, 2),
+        "mean_luminance": round(mean_lum, 2),
         "fractions": {
             "black": round(black_frac, 4),
             "white": round(white_frac, 4),
             "magenta": round(magenta_frac, 4),
             "dark_bg": round(bg_cnt / sampled, 4),
+            "light_bg": round(light_bg_cnt / sampled, 4),
+            "dark_text": round(dark_text_cnt / sampled, 4),
             "tool_surface": round(surface_cnt / sampled, 4),
+            "vivid_chroma": round(vivid_chroma_cnt / sampled, 4),
             "accent_or_syntax": round(accent_or_syntax_cnt / sampled, 4),
         },
         "errors": errors,
@@ -273,6 +306,31 @@ def _ide_mock_rgba(w: int, h: int) -> bytes:
     return bytes(out)
 
 
+def _ide_light_mock_rgba(w: int, h: int) -> bytes:
+    """Synthetic multi-region Enterprise Light IDE frame solely for checker self-test."""
+    row_bg = bytearray(bytes([0xFF, 0xFF, 0xFF, 255]) * w)
+    out = bytearray(row_bg * h)
+    stride = w * 4
+
+    def fill_rect(x0: int, y0: int, x1: int, y1: int, r: int, g: int, b: int) -> None:
+        seg = bytes([r, g, b, 255]) * (x1 - x0)
+        for y in range(y0, y1):
+            base = y * stride + x0 * 4
+            out[base : base + len(seg)] = seg
+
+    fill_rect(0, 0, w, 40, 0xF7, 0xF8, 0xFA)          # light top toolbar
+    fill_rect(0, 40, 260, h, 0xF2, 0xF3, 0xF5)        # light left tool window
+    fill_rect(260, 40, w, 72, 0xEB, 0xED, 0xF0)       # elevated tab bar
+    fill_rect(260, h - 180, w, h, 0xF2, 0xF3, 0xF5)   # bottom panel
+    fill_rect(900, 8, 990, 32, 0x35, 0x74, 0xF0)      # accent Run button
+    # Dark text + vivid syntax tokens
+    for row_i, col in enumerate([(0x00, 0x33, 0xB3), (0x06, 0x7D, 0x17), (0x17, 0x50, 0xEB), (0x87, 0x10, 0x94)]):
+        y = 100 + row_i * 40
+        fill_rect(340, y, 620, y + 16, *col)
+        fill_rect(640, y, 860, y + 16, 0x20, 0x23, 0x2A)
+    return bytes(out)
+
+
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
@@ -309,10 +367,40 @@ def run_self_test() -> int:
         good_path = root / "valid_ide.png"
         good_path.write_bytes(good_bytes)
         g_w, g_h, g_c, g_px = decode_png(good_path.read_bytes())
-        res_g = analyze_image(g_w, g_h, g_c, g_px, 1280, 720)
+        res_g = analyze_image(g_w, g_h, g_c, g_px, 1280, 720, theme="dark")
         assert res_g["status"] == "PASS", f"valid IDE PNG failed: {res_g}"
 
-    print(json.dumps({"status": "PASS", "self_test_cases": 6, "sample_valid_metrics": res_g}, indent=2))
+        # 7. Valid multi-region Enterprise Light IDE PNG passes (and dark PNG fails --theme light)
+        light_bytes = encode_rgba_png(1280, 720, _ide_light_mock_rgba(1280, 720))
+        l_w, l_h, l_c, l_px = decode_png(light_bytes)
+        res_l = analyze_image(l_w, l_h, l_c, l_px, 1280, 720, theme="light")
+        assert res_l["status"] == "PASS", f"valid light IDE PNG failed: {res_l}"
+        assert analyze_image(g_w, g_h, g_c, g_px, 1280, 720, theme="light")["status"] == "FAIL"
+
+        # 8. Light IDE PNG MUST fail --theme dark
+        res_ld = analyze_image(l_w, l_h, l_c, l_px, 1280, 720, theme="dark")
+        assert res_ld["status"] == "FAIL" and any("dark theme" in e for e in res_ld["errors"]), f"light PNG passed dark: {res_ld}"
+
+        # 9. Monochrome light-gray + dark-gray multi-region frame (zero vivid chroma) MUST fail --theme light
+        mono_w, mono_h = 1280, 720
+        mono_bg = bytearray(bytes([0xF5, 0xF5, 0xF5, 255]) * (mono_w * mono_h))
+        for y in range(0, 60):
+            mono_bg[y * mono_w * 4 : (y + 1) * mono_w * 4] = bytes([0xD8, 0xD8, 0xD8, 255]) * mono_w
+        for y in range(100, 140):
+            mono_bg[y * mono_w * 4 : (y + 1) * mono_w * 4] = bytes([0x22, 0x22, 0x22, 255]) * mono_w
+        for y in range(160, 200):
+            mono_bg[y * mono_w * 4 : (y + 1) * mono_w * 4] = bytes([0x66, 0x66, 0x66, 255]) * mono_w
+        for y in range(220, 260):
+            mono_bg[y * mono_w * 4 : (y + 1) * mono_w * 4] = bytes([0x99, 0x99, 0x99, 255]) * mono_w
+        for y in range(280, 320):
+            mono_bg[y * mono_w * 4 : (y + 1) * mono_w * 4] = bytes([0xBB, 0xBB, 0xBB, 255]) * mono_w
+        for y in range(340, 380):
+            mono_bg[y * mono_w * 4 : (y + 1) * mono_w * 4] = bytes([0x44, 0x44, 0x44, 255]) * mono_w
+        mw, mh, mc, mpx = decode_png(encode_rgba_png(mono_w, mono_h, bytes(mono_bg)))
+        res_mono = analyze_image(mw, mh, mc, mpx, 1280, 720, theme="light")
+        assert res_mono["status"] == "FAIL" and any("vivid_chroma" in e for e in res_mono["errors"]), f"mono passed light: {res_mono}"
+
+    print(json.dumps({"status": "PASS", "self_test_cases": 9, "sample_valid_metrics": res_g, "sample_light_metrics": res_l}, indent=2))
     return 0
 
 
@@ -321,6 +409,7 @@ def main() -> int:
     ap.add_argument("image", nargs="?", help="Path to PNG screenshot to inspect")
     ap.add_argument("--min-width", type=int, default=1280)
     ap.add_argument("--min-height", type=int, default=720)
+    ap.add_argument("--theme", choices=["auto", "dark", "light"], default="auto")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -338,7 +427,7 @@ def main() -> int:
     except Exception as exc:
         print(json.dumps({"status": "FAIL", "errors": [f"decode failed: {exc}"]}))
         return 1
-    report = analyze_image(w, h, bpp, px, args.min_width, args.min_height)
+    report = analyze_image(w, h, bpp, px, args.min_width, args.min_height, theme=args.theme)
     report["path"] = path.name
     print(json.dumps(report, indent=2))
     return 0 if report["status"] == "PASS" else 1

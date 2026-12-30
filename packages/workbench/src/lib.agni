@@ -139,6 +139,7 @@ pub import tool_views::TemplateWizardModel;
 pub import tool_views::TestResultRow;
 pub import tool_views::TestRowStatus;
 pub import tool_views::VariableRow;
+pub import tool_views::truncate_ellipsis;
 
 import seam::AppBuilder;
 import seam::BackendPreference;
@@ -298,6 +299,14 @@ pub struct StudioWorkbench {
     pub missed_inputs: u64;
     /// Last action ID dispatched through UI events or keyboard chords (for observability/tests).
     pub last_action_id: String;
+    /// Relative path requested by user clicking a file in the Explorer or Search results (`""` = none).
+    pub pending_open_explorer_path: String;
+    /// 1-based line jump requested by clicking an Outline symbol or Search hit (`0` = none).
+    pub pending_jump_line: u32;
+    /// Call-stack frame index selected by clicking inside Debug pane 0 (`-1` = none).
+    pub pending_select_frame: i32;
+    /// 0-based line requested for breakpoint toggle by clicking the editor gutter (`-1` = none).
+    pub pending_toggle_bp_line: i32;
 }
 
 fn open_studio_seam_app(builder: AppBuilder, headless: bool): SeamApp fails SeamError {
@@ -368,7 +377,7 @@ pub fn build_studio_app(
         sc.set_canvas_a11y(wizard_cid, "New project template wizard", ROLE_CANVAS);
     }
 
-    let editor_w = if (width > 540) { (width - 512) as f32 } else { 400.0 };
+    let editor_w = if (width > 640) { (width - 610) as f32 } else { 400.0 };
     let editor_h = if (height > 160) { (height - 114) as f32 } else { 300.0 };
 
     var wb = StudioWorkbench {
@@ -406,6 +415,10 @@ pub fn build_studio_app(
         committed_inputs: 0,
         missed_inputs: 0,
         last_action_id: String::new(),
+        pending_open_explorer_path: String::new(),
+        pending_jump_line: 0,
+        pending_select_frame: -1,
+        pending_toggle_bp_line: -1,
     };
     wb.shell.sync_to_host(&mut wb.app.host);
     return ok(wb);
@@ -834,11 +847,17 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
         if (!ev_buf.is_empty()) {
             if let pidx = self.find_doc_index(self.primary_view.doc_id) {
                 for (i in 0..ev_buf.len()) {
-                    discard self.primary_view.handle_canvas_event<StudioTextBackend>(
+                    let act = self.primary_view.handle_canvas_event<StudioTextBackend>(
                         &self.docs[pidx],
                         &ev_buf[i],
                         &mut self.text_backend,
                     );
+                    match act {
+                        .toggle_breakpoint { line } => {
+                            self.pending_toggle_bp_line = line as i32;
+                        },
+                        _ => {},
+                    };
                 }
                 self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
             }
@@ -852,6 +871,21 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                 .pointer_down => {
                     if let row = self.left_tool.hit_test_left_row(ev_buf[i].local_y) {
                         self.left_tool.selected_idx = row;
+                        match self.left_tool.mode {
+                            .project => {
+                                if (!self.left_tool.explorer[row].is_dir) {
+                                    self.pending_open_explorer_path = String::from(self.left_tool.explorer[row].rel_path.view());
+                                }
+                            },
+                            .outline => {
+                                self.pending_jump_line = self.left_tool.outline[row].line;
+                            },
+                            .search => {
+                                self.pending_open_explorer_path = String::from(self.left_tool.search_hits[row].file.view());
+                                self.pending_jump_line = self.left_tool.search_hits[row].line;
+                            },
+                            _ => {},
+                        };
                         self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
                     }
                 },
@@ -861,7 +895,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
     }
     // Bottom tool window canvas
     if (self.bottom_tool_canvas.is_valid()) {
-        let bw = canvas_extent(self.app.host.scene(), self.bottom_tool_canvas, 780.0, 164.0).0;
+        let bw = canvas_extent(self.app.host.scene(), self.bottom_tool_canvas, 780.0, 206.0).0;
         self.app.host.scene_mut().drain_canvas_events(self.bottom_tool_canvas, &mut ev_buf);
         for (i in 0..ev_buf.len()) {
             match ev_buf[i].kind {
@@ -869,6 +903,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                     if let hit = self.bottom_tool.hit_test_bottom_row(ev_buf[i].local_x, ev_buf[i].local_y, bw) {
                         if (self.bottom_tool.mode == BottomToolViewMode::debug && hit.0 == 0) {
                             self.bottom_tool.selected_frame_idx = hit.1;
+                            self.pending_select_frame = hit.1 as i32;
                         } else if (self.bottom_tool.mode == BottomToolViewMode::problems) {
                             self.bottom_tool.selected_problem_idx = hit.1;
                         }
@@ -965,8 +1000,9 @@ pub mut fn StudioWorkbench.drain_shell_events() {
 /// drains custom UIX/command events, and verifies scene root identity.
 /// @fails Propagates `SeamError` from `SeamApp.step_frame`.
 pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
+    self.shell.sync_to_host(&mut self.app.host);
     let win_m = self.app.metrics();
-    let fallback_ew = if (win_m.logical_width > 540) { (win_m.logical_width - 512) as f32 } else { 400.0 };
+    let fallback_ew = if (win_m.logical_width > 640) { (win_m.logical_width - 610) as f32 } else { 400.0 };
     let fallback_eh = if (win_m.logical_height > 160) { (win_m.logical_height - 114) as f32 } else { 300.0 };
 
     if let pidx = self.find_doc_index(self.primary_view.doc_id) {
@@ -1031,7 +1067,7 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
     }
     if (self.shell.right_dock_open && self.right_tool_canvas.is_valid()) {
         let sc = self.app.host.scene_mut();
-        let ext = canvas_extent(sc, self.right_tool_canvas, 250.0, fallback_eh);
+        let ext = canvas_extent(sc, self.right_tool_canvas, 304.0, fallback_eh);
         if let dl = sc.canvas_draw_list_mut(self.right_tool_canvas) {
             self.right_tool.paint_right_tool(dl, ext.0, ext.1, &self.palette);
         }
@@ -1048,7 +1084,7 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
             }
         } else if (self.bottom_tool_canvas.is_valid()) {
             let sc = self.app.host.scene_mut();
-            let ext = canvas_extent(sc, self.bottom_tool_canvas, fallback_ew, 164.0);
+            let ext = canvas_extent(sc, self.bottom_tool_canvas, fallback_ew, 206.0);
             if let dl = sc.canvas_draw_list_mut(self.bottom_tool_canvas) {
                 self.bottom_tool.paint_bottom_tool(dl, ext.0, ext.1, &self.palette);
             }

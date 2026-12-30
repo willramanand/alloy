@@ -52,7 +52,7 @@ $stJson = if ($stExit -eq 0) { $stRaw | ConvertFrom-Json } else { $null }
 
 # 3. Screenshot capture QA (supports both pre-wire and post-wire `--capture-screenshot`)
 $supportsCapture = (Test-Path $mainSrc) -and ((Get-Content $mainSrc -Raw) -match "--capture-screenshot")
-$demoStates = @("coding", "debug", "wizard", "diff_term")
+$demoStates = @("coding", "debug", "wizard", "diff_term", "light_theme")
 $shotResults = @()
 $shotStatus = "pending_coordinator_wire"
 
@@ -70,7 +70,8 @@ if ($supportsCapture) {
             $shotResults += [ordered]@{ state = $state; status = "FAIL"; capture_exit = $capExit; output = $capOut }
             continue
         }
-        $chkOut = (& python $checkerPy $pngPath 2>&1 | Out-String).Trim()
+        $themeArg = if ($state -eq "light_theme") { "light" } else { "dark" }
+        $chkOut = (& python $checkerPy $pngPath --theme $themeArg 2>&1 | Out-String).Trim()
         $chkExit = $LASTEXITCODE
         $chkObj = try { $chkOut | ConvertFrom-Json } catch { $null }
         if ($chkExit -ne 0) { $allShotsPass = $false }
