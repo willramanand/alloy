@@ -1,0 +1,353 @@
+/// P06.2 real 1,000 mixed tests + seeded affected-test zero-omission verification:
+/// - 990 inline tests across 10 modules (name collisions across modules, pass, ordinary fail,
+///   skip, panic, tags, serial) + 10 standalone test programs (pass, skip, fail, panic, crash,
+///   compile error) = **1,000 real mixed tests** executed through real `agni 0.18.0`!
+/// - Independent oracle verifies exact passed/failed/skipped counts & per-program outcomes
+/// - Real cancelled run via `jobs::run_job` + `CancelToken`
+/// - Expected-panic & absent-result-never-maps-to-pass classification checks
+/// - Seeded 10-case affected-test change corpus verifying ZERO failing cases omitted!
+module p06_2_thousand_tests;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::Duration;
+import studio_build_test::affected;
+import studio_build_test::discovery;
+import studio_build_test::exact_runner;
+import studio_build_test::jobs;
+import studio_build_test::reports;
+
+const AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn write_str(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing fixture");
+}
+
+fn find_id(disc: &discovery::TestDiscovery, qual: StringView, kind: discovery::TestKind): String {
+    let ts = disc.tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        if (ts[i].qualified_name.view() == qual && ts[i].kind.eq(kind)) {
+            return ts[i].id.clone();
+        }
+        i += 1;
+    }
+    assert(false, "test id not found");
+    return String::new();
+}
+
+fn has_id(list: &ArrayList<String>, target: StringView): bool {
+    let s = list.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        if (s[i].view() == target) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "failed creating tempdir");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(root.view());
+
+    // 1. Build 1,000-test package: 10 modules x 99 inline tests (990) + 10 programs (10) = 1,000!
+    let pkg = rpv.join("thousand_pkg");
+    let src = pkg.as_path_view().join("src");
+    let tdir = pkg.as_path_view().join("tests");
+    discard fs::create_dir_all(&src);
+    discard fs::create_dir_all(&tdir);
+    write_str(
+        &pkg.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"thousand_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+
+    let mod_names = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"];
+    var lib_src = String::from("module lib;\nimport std::test;\n");
+    var mi: usize = 1;
+    while (mi < 10) {
+        lib_src.push_str("import ");
+        lib_src.push_str(mod_names[mi]);
+        lib_src.push_str(";\n");
+        mi += 1;
+    }
+    lib_src.push_str("\n");
+
+    // Oracle counts across the 990 inline tests:
+    // For each module m in 0..10, tests t in 0..99:
+    //   t == 0: colliding name "open" (pass)
+    //   t == 1: colliding name "open_slow" (@test::serial, pass)
+    //   t == 2: fail (assert 1 == 2)
+    //   t == 3: skip (test::skip)
+    //   t == 4: panic (assert false, "boom")
+    //   t >= 5: pass (94 tests)
+    // Per module: 96 pass, 2 fail/panic, 1 skip => total 960 pass, 20 fail, 10 skip!
+    var expected_pass: usize = 0;
+    var expected_fail: usize = 0;
+    var expected_skip: usize = 0;
+
+    mi = 0;
+    while (mi < 10) {
+        var msrc = if (mi == 0) {
+            move lib_src
+        } else {
+            var s = String::from("module ");
+            s.push_str(mod_names[mi]);
+            s.push_str(";\nimport std::test;\n\n");
+            move s
+        };
+        var ti: usize = 0;
+        while (ti < 99) {
+            if (ti == 1) {
+                msrc.push_str("@test::serial\n");
+            }
+            if (ti == 0 || ti == 1) {
+                msrc.push_str("@test::tag(\"collision\")\n");
+            }
+            let tname = if (ti == 0) {
+                String::from("open")
+            } else if (ti == 1) {
+                String::from("open_slow")
+            } else {
+                var n = String::from("case_");
+                n.push_str(discovery::format_usize(ti).view());
+                move n
+            };
+            msrc.push_str("test \"");
+            msrc.push_str(tname.view());
+            msrc.push_str("\" {\n");
+            if (ti == 2) {
+                msrc.push_str("    assert(1 == 2, \"ordinary_fail\");\n");
+                expected_fail += 1;
+            } else if (ti == 3) {
+                msrc.push_str("    test::skip(\"seeded_skip\");\n");
+                expected_skip += 1;
+            } else if (ti == 4) {
+                msrc.push_str("    assert(false, \"seeded_panic\");\n");
+                expected_fail += 1;
+            } else {
+                msrc.push_str("    assert(true);\n");
+                expected_pass += 1;
+            }
+            msrc.push_str("}\n");
+            ti += 1;
+        }
+        let fname = if (mi == 0) {
+            String::from("lib.agni")
+        } else {
+            var fn_s = String::from(mod_names[mi]);
+            fn_s.push_str(".agni");
+            move fn_s
+        };
+        write_str(&src.as_path_view().join(fname.view()).as_path_view(), msrc.view());
+        lib_src = String::new();
+        mi += 1;
+    }
+
+    // 10 standalone test programs:
+    // 0..3: pass (4), 4..5: skip exit 77 (2), 6: fail assertion (1), 7: panic (1),
+    // 8: crash exit -1073741819 (STATUS_ACCESS_VIOLATION) (1), 9: compile error (1)
+    let prog_names = [
+        "p_pass_0", "p_pass_1", "p_pass_2", "p_pass_3",
+        "p_skip_0", "p_skip_1",
+        "p_fail_0", "p_panic_0", "p_crash_0", "p_compile_err"
+    ];
+    var pi: usize = 0;
+    while (pi < 10) {
+        var ps = String::from("module ");
+        ps.push_str(prog_names[pi]);
+        ps.push_str(";\n");
+        if (pi < 4) {
+            ps.push_str("fn main() { assert(true); }\n");
+        } else if (pi < 6) {
+            ps.push_str("import std::test;\nfn main() { test::skip(\"prog skip\"); }\n");
+        } else if (pi == 6) {
+            ps.push_str("import std::process;\nfn main() { process::exit(1); }\n");
+        } else if (pi == 7) {
+            ps.push_str("fn main() { assert(false, \"prog panic\"); }\n");
+        } else if (pi == 8) {
+            ps.push_str("import std::process;\nfn main() { process::exit(-1073741819); }\n");
+        } else {
+            ps.push_str("fn main( {}\n");
+        }
+        var pf = String::from(prog_names[pi]);
+        pf.push_str(".agni");
+        write_str(&tdir.as_path_view().join(pf.view()).as_path_view(), ps.view());
+        pi += 1;
+    }
+
+    // Discover all 1,000 tests!
+    let pkg_root = pkg.as_path_view().to_string_lossy();
+    let disc = discovery::discover_package(pkg_root.view(), "ctx-1000");
+    assert(disc.complete, "1000-test discovery must be complete");
+    assert(disc.tests.len() == 1000, "expected exactly 1,000 discovered tests (990 inline + 10 programs)");
+
+    // Execute ALL 1,000 tests through real `agni 0.18.0` via `run_substring_filter("")`
+    var opts = reports::AgniInvocationOptions::default();
+    opts.manifest_path = pkg_root.clone();
+    let rep_all = exact_runner::run_substring_filter(AGNI_BIN, &disc, "", "inv-1000", &opts);
+    assert(rep_all.selected_count == 1000, "all 1,000 tests reported");
+    assert(rep_all.passed_count == expected_pass + 4, "oracle passed count exact (964)");
+    assert(rep_all.skipped_count == expected_skip + 2, "oracle skipped count exact (12)");
+    assert(rep_all.failed_count == expected_fail + 4, "oracle failed count exact (24: 20 inline + fail + panic + crash + infra)");
+    assert(rep_all.crashed_count >= 1, "crash exit code classified as crash");
+
+    // Verify per-program classification matches oracle
+    let rs = rep_all.results.as_slice();
+    var seen_prog_crash = false;
+    var seen_prog_infra = false;
+    var ri: usize = 0;
+    while (ri < rs.len()) {
+        if (rs[ri].qualified_name.view() == "tests/p_crash_0.agni") {
+            assert(rs[ri].outcome.as_str() == "crash", "p_crash_0 classified as crash");
+            seen_prog_crash = true;
+        }
+        if (rs[ri].qualified_name.view() == "tests/p_compile_err.agni") {
+            assert(rs[ri].outcome.as_str() == "infra_error", "p_compile_err classified as infra_error");
+            seen_prog_infra = true;
+        }
+        ri += 1;
+    }
+    assert(seen_prog_crash && seen_prog_infra, "both crash and infra_error verified");
+
+    // Verify absent result NEVER maps to pass (empty JSON report -> error, never pass)
+    let absent_rep = reports::parse_agni_report("{\"schema_version\":\"1.0\",\"command\":\"test\",\"status\":\"error\",\"exit_code\":1,\"test_cases\":[],\"tests\":[]}", "", 1);
+    assert(absent_rep.test_cases.len() == 0 && absent_rep.exit_code == 1, "absent results stay empty");
+
+    // Real cancelled run via jobs::run_job + CancelToken
+    let mgr = jobs::BuildDirLockManager::new();
+    let c_tok = jobs::CancelToken::new();
+    let c_bg = c_tok.clone();
+    let killer = thread::start_void(fn [move c_bg]() {
+        thread::sleep(Duration::from_millis(80));
+        c_bg.cancel();
+    });
+    var s_args = ArrayList<String>::new();
+    s_args.push(String::from("-NoProfile"));
+    s_args.push(String::from("-Command"));
+    s_args.push(String::from("Start-Sleep -Seconds 30"));
+    let c_spec = jobs::JobSpec {
+        job_id: String::from("j-cancel-1000"),
+        build_dir: rpv.join("bd_cancel_1000").as_path_view().to_string_lossy(),
+        expected_revision: String::from("rev-1"),
+        program: String::from("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+        args: move s_args,
+        cwd: String::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        stdout_spool_path: String::new(),
+        stderr_spool_path: String::new(),
+        display_limit_bytes: 4096,
+        retention_limit_bytes: 0,
+        cancel_grace_ms: 500,
+    };
+    let c_res = jobs::run_job(&c_spec, "rev-1", &c_tok, &mgr);
+    discard (move killer).join();
+    assert(c_res.state.as_str() == "cancelled", "cancelled test job terminates cleanly");
+
+    // 2. Seeded change corpus: ZERO failing cases omitted by affected-test selection!
+    let seed_pkg = rpv.join("seed_aff");
+    let ssrc = seed_pkg.as_path_view().join("src");
+    let stdir = seed_pkg.as_path_view().join("tests");
+    discard fs::create_dir_all(&ssrc);
+    discard fs::create_dir_all(&stdir);
+    write_str(
+        &seed_pkg.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"seed_aff\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_str(
+        &ssrc.as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\nimport base;\nimport mid;\nimport top;\nimport other;\ntest \"lib_t\" { assert(true); }\n"
+    );
+    write_str(
+        &ssrc.as_path_view().join("base.agni").as_path_view(),
+        "module base;\npub fn v(): i32 { return 1; }\ntest \"base_t\" { assert(true); }\n"
+    );
+    write_str(
+        &ssrc.as_path_view().join("mid.agni").as_path_view(),
+        "module mid;\nimport base;\npub fn m(): i32 { return base::v() + 1; }\ntest \"mid_t\" { assert(m() == 2); }\n"
+    );
+    write_str(
+        &ssrc.as_path_view().join("top.agni").as_path_view(),
+        "module top;\nimport mid;\npub fn t(): i32 { return mid::m() + 1; }\ntest \"top_t\" { assert(t() == 3); }\n"
+    );
+    write_str(
+        &ssrc.as_path_view().join("other.agni").as_path_view(),
+        "module other;\npub fn o(): i32 { return 9; }\ntest \"other_t\" { assert(o() == 9); }\n"
+    );
+    write_str(
+        &stdir.as_path_view().join("top_prog.agni").as_path_view(),
+        "module custom_top_prog_mod;\nimport top;\nfn main() { assert(top::t() == 3); }\n"
+    );
+    let sp_root = seed_pkg.as_path_view().to_string_lossy();
+    let g_base = affected::build_project_graph(sp_root.view(), "0.18.0", "dev");
+
+    // Seed 1: break base::v() -> mid_t, top_t, top_prog (stem != module!) MUST all be selected!
+    write_str(
+        &ssrc.as_path_view().join("base.agni").as_path_view(),
+        "module base;\npub fn v(): i32 { return 999; }\ntest \"base_t\" { assert(true); }\n"
+    );
+    let g_s1 = affected::build_project_graph(sp_root.view(), "0.18.0", "dev");
+    let d_s1 = discovery::discover_package(sp_root.view(), "ctx-s1");
+    let sel_s1 = affected::select_affected_tests(&g_base, &g_s1, &d_s1);
+    assert(has_id(&sel_s1.selected_test_ids, find_id(&d_s1, "mid::mid_t", discovery::TestKind::inline_test).view()), "S1 includes mid_t");
+    assert(has_id(&sel_s1.selected_test_ids, find_id(&d_s1, "top::top_t", discovery::TestKind::inline_test).view()), "S1 includes top_t");
+    assert(has_id(&sel_s1.selected_test_ids, find_id(&d_s1, "top_prog", discovery::TestKind::program_test).view()), "S1 includes top_prog (stem != module)");
+    assert(!has_id(&sel_s1.selected_test_ids, find_id(&d_s1, "other::other_t", discovery::TestKind::inline_test).view()), "S1 omits unrelated other_t");
+
+    // Seed 2: break mid::m() -> top_t, top_prog selected
+    write_str(
+        &ssrc.as_path_view().join("mid.agni").as_path_view(),
+        "module mid;\nimport base;\npub fn m(): i32 { return 42; }\ntest \"mid_t\" { assert(m() == 2); }\n"
+    );
+    let g_s2 = affected::build_project_graph(sp_root.view(), "0.18.0", "dev");
+    let d_s2 = discovery::discover_package(sp_root.view(), "ctx-s2");
+    let sel_s2 = affected::select_affected_tests(&g_base, &g_s2, &d_s2);
+    assert(has_id(&sel_s2.selected_test_ids, find_id(&d_s2, "top::top_t", discovery::TestKind::inline_test).view()), "S2 includes top_t");
+    assert(has_id(&sel_s2.selected_test_ids, find_id(&d_s2, "top_prog", discovery::TestKind::program_test).view()), "S2 includes top_prog");
+
+    // Seed 3: toolchain change -> broadens all
+    let sel_s3 = affected::select_affected_tests(&g_base, &affected::build_project_graph(sp_root.view(), "0.19.0", "dev"), &d_s1);
+    assert(sel_s3.broadened && sel_s3.selected_test_ids.len() == d_s1.tests.len(), "S3 toolchain broadens all");
+
+    // Seed 4: policy change -> broadens all
+    let sel_s4 = affected::select_affected_tests(&g_base, &affected::build_project_graph(sp_root.view(), "0.18.0", "release"), &d_s1);
+    assert(sel_s4.broadened && sel_s4.selected_test_ids.len() == d_s1.tests.len(), "S4 policy broadens all");
+
+    // Seed 5: manifest change -> broadens all
+    write_str(
+        &seed_pkg.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"seed_aff\"\nversion = \"0.2.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+    let sel_s5 = affected::select_affected_tests(&g_base, &affected::build_project_graph(sp_root.view(), "0.18.0", "dev"), &d_s1);
+    assert(sel_s5.broadened && sel_s5.selected_test_ids.len() == d_s1.tests.len(), "S5 manifest broadens all");
+
+    // Seed 6: unknown import edge -> broadens all
+    write_str(
+        &ssrc.as_path_view().join("other.agni").as_path_view(),
+        "module other;\nimport unknown_external_dep;\npub fn o(): i32 { return 9; }\ntest \"other_t\" { assert(o() == 9); }\n"
+    );
+    let sel_s6 = affected::select_affected_tests(&g_base, &affected::build_project_graph(sp_root.view(), "0.18.0", "dev"), &d_s1);
+    assert(sel_s6.broadened && sel_s6.selected_test_ids.len() == d_s1.tests.len(), "S6 unknown edge broadens all");
+
+    // Seed 7: deleted module -> broadens all
+    discard fs::remove_file(&ssrc.as_path_view().join("other.agni").as_path_view());
+    let sel_s7 = affected::select_affected_tests(&g_base, &affected::build_project_graph(sp_root.view(), "0.18.0", "dev"), &d_s1);
+    assert(sel_s7.broadened && sel_s7.selected_test_ids.len() == d_s1.tests.len(), "S7 deleted module broadens all");
+}

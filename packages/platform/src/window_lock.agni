@@ -1,0 +1,358 @@
+/// Multi-window authoritative file-writer coordinator (P12.4 / Section 6.4).
+///
+/// Keyed by canonical `FileIdentity` (`volume_id`, `file_id`) so even path aliases or
+/// hardlinks targeting the same underlying file object cannot acquire dual writers.
+/// Enforces ONE authoritative writer per file identity: secondary windows open read-only
+/// and can request a live coordinated handoff when the primary releases its lease.
+/// Backed optionally by a real OS advisory exclusive file lock (`File.try_lock()`).
+module window_lock;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::OpenOptions;
+import std::path::Path;
+import std::path::PathView;
+import std::process;
+import std::string::String;
+import std::string::StringView;
+
+/// Canonical identity key for coordinating writers across windows and path aliases.
+pub struct FileLockKey: Copy {
+    pub volume_id: u64;
+    pub file_id: u64;
+    pub path_digest_prefix: u64;
+}
+
+/// Equality check across `FileLockKey`.
+pub fn FileLockKey.eq(other: &FileLockKey): bool {
+    if (self.volume_id != 0 || self.file_id != 0 || other.volume_id != 0 || other.file_id != 0) {
+        return self.volume_id == other.volume_id && self.file_id == other.file_id;
+    }
+    return self.path_digest_prefix == other.path_digest_prefix;
+}
+
+/// Compact deterministic hex representation of `FileLockKey` for lockfile naming.
+pub fn FileLockKey.to_hex(): String {
+    var s = file_io::format_u64(self.volume_id);
+    s.push_byte(45); // '-'
+    s.push_str(&file_io::format_u64(self.file_id));
+    s.push_byte(45); // '-'
+    s.push_str(&file_io::format_u64(self.path_digest_prefix));
+    return s;
+}
+
+fn u64_from_digest_prefix(d: &file_io::ContentDigest): u64 {
+    return (d.bytes[0] as u64) |
+        ((d.bytes[1] as u64) << 8) |
+        ((d.bytes[2] as u64) << 16) |
+        ((d.bytes[3] as u64) << 24) |
+        ((d.bytes[4] as u64) << 32) |
+        ((d.bytes[5] as u64) << 40) |
+        ((d.bytes[6] as u64) << 48) |
+        ((d.bytes[7] as u64) << 56);
+}
+
+/// Computes a canonical `FileLockKey` by canonicalizing `path` FIRST (so file symlinks
+/// map to their real target's identity), probing OS `FileIdentity` on the canonical path,
+/// and rejecting directories. Fails closed if canonicalization or identity probe fails.
+pub fn key_for_path(path: PathView): FileLockKey fails file_io::PlatformError {
+    let canon = match fs::canonical(path) {
+        ok(p) => move p,
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    };
+    let id = try file_io::probe_file_identity(canon.view());
+    if (id.is_dir) {
+        return err(
+            file_io::PlatformError::new(
+                -1,
+                "cannot acquire authoritative file writer lock on a directory"
+            )
+        );
+    }
+    let canon_s = file_io::strip_verbatim_prefix(&String::from_utf8_lossy(canon.as_bytes()));
+    let dig = file_io::sha256_bytes(canon_s.as_bytes());
+    return ok(
+        FileLockKey {
+            volume_id: id.volume_id,
+            file_id: id.file_id,
+            path_digest_prefix: u64_from_digest_prefix(&dig),
+        }
+    );
+}
+
+/// Mode granted to a window opening a file.
+pub enum LockMode: Copy {
+    authoritative_writer,
+    read_only,
+}
+
+/// Active authoritative writer lease held by one window.
+pub struct WriterLease: Copy {
+    pub key: FileLockKey;
+    pub window_id: u64;
+    pub pid: u32;
+    pub lease_epoch: u64;
+    pub acquired_at_ms: u64;
+}
+
+/// Result of attempting to open a file for writing.
+pub enum AcquireOutcome {
+    granted { pub lease: WriterLease, },
+    read_only {
+        pub key: FileLockKey,
+        pub owner_window_id: u64,
+        pub owner_pid: u32,
+        pub owner_epoch: u64,
+        pub reason: String,
+    },
+}
+
+/// Result of releasing or handing off an authoritative writer lease.
+pub enum HandoffOutcome {
+    released,
+    handed_off { pub new_lease: WriterLease, },
+    not_owner,
+}
+
+struct LockSlot {
+    key: FileLockKey;
+    owner_window_id: u64;
+    owner_pid: u32;
+    lease_epoch: u64;
+    acquired_at_ms: u64;
+    pending_handoff_queue: ArrayList<u64>;
+    os_lock_file: fs::File?;
+}
+
+/// Multi-window authoritative writer coordinator keyed by canonical `FileIdentity`.
+pub struct FileWriterLock {
+    lock_dir: Path?;
+    next_epoch: u64;
+    slots: ArrayList<LockSlot>;
+}
+
+/// Creates a `FileWriterLock` coordinator. When `os_lock_dir` is provided, also acquires
+/// a real OS exclusive advisory file lock (`File.try_lock()`) per file identity so separate
+/// Studio processes cannot both become authoritative writers.
+pub fn FileWriterLock::new(os_lock_dir: PathView?): Self {
+    var ld: Path? = null;
+    if let dir = os_lock_dir {
+        discard fs::create_dir_all(dir);
+        ld = dir.to_path();
+    }
+    return FileWriterLock {
+        lock_dir: move ld,
+        next_epoch: 1,
+        slots: ArrayList<LockSlot>::new(),
+    };
+}
+
+fn FileWriterLock.find_slot(key: &FileLockKey): usize? {
+    for (i in 0..self.slots.len()) {
+        if (self.slots[i].key.eq(key)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn try_acquire_os_lock(dir: &Path, key: &FileLockKey): (bool, fs::File?) {
+    let fname = key.to_hex();
+    var name_buf = String::from(&fname);
+    name_buf.push_str(".wlock");
+    let lpath = dir.view().join(PathView::new(&name_buf));
+    var opts = OpenOptions::new();
+    opts.read = true;
+    opts.write = true;
+    opts.create = true;
+    match fs::File::open_with(lpath.view(), &opts) {
+        ok(file) => {
+            match file.try_lock() {
+                ok(locked) => {
+                    if (locked) {
+                        return (true, move file);
+                    }
+                    return (false, null);
+                },
+                err(_e) => {
+                    return (false, null);
+                },
+            }
+        },
+        err(_e) => {
+            return (false, null);
+        },
+    }
+}
+
+/// Attempts to acquire the authoritative writer lease for `key` on behalf of `window_id`.
+/// Rejects reserved `window_id == 0`. If another window (or OS process) holds the writer lease,
+/// returns `.read_only` cleanly.
+pub mut fn FileWriterLock.acquire(key: FileLockKey, window_id: u64): AcquireOutcome {
+    if (window_id == 0) {
+        return .read_only {
+            key: key,
+            owner_window_id: 0,
+            owner_pid: 0,
+            owner_epoch: 0,
+            reason: String::from("window_id 0 is reserved and cannot acquire a writer lease"),
+        };
+    }
+    if let idx = self.find_slot(&key) {
+        let slot = &self.slots[idx];
+        if (slot.owner_window_id == window_id) {
+            return .granted {
+                lease: WriterLease {
+                    key: slot.key,
+                    window_id: slot.owner_window_id,
+                    pid: slot.owner_pid,
+                    lease_epoch: slot.lease_epoch,
+                    acquired_at_ms: slot.acquired_at_ms,
+                },
+            };
+        }
+        return .read_only {
+            key: key,
+            owner_window_id: slot.owner_window_id,
+            owner_pid: slot.owner_pid,
+            owner_epoch: slot.lease_epoch,
+            reason: String::from(
+                "file identity already has an authoritative writer window; opened read-only"
+            ),
+        };
+    }
+    // Check cross-process OS advisory lock when configured.
+    var os_res: (bool, fs::File?) = (true, null);
+    if let d = &self.lock_dir {
+        os_res = try_acquire_os_lock(d, &key);
+    }
+    if (!os_res.0) {
+        return .read_only {
+            key: key,
+            owner_window_id: 0,
+            owner_pid: 0,
+            owner_epoch: 0,
+            reason: String::from(
+                "file identity is locked by another Studio process; opened read-only"
+            ),
+        };
+    }
+    let epoch = self.next_epoch;
+    self.next_epoch += 1;
+    let now = file_io::now_unix_ms();
+    let pid = process::id();
+    self.slots.push(
+        LockSlot {
+            key: key,
+            owner_window_id: window_id,
+            owner_pid: pid,
+            lease_epoch: epoch,
+            acquired_at_ms: now,
+            pending_handoff_queue: ArrayList<u64>::new(),
+            os_lock_file: move os_res.1,
+        }
+    );
+    return .granted {
+        lease: WriterLease {
+            key: key,
+            window_id: window_id,
+            pid: pid,
+            lease_epoch: epoch,
+            acquired_at_ms: now,
+        },
+    };
+}
+
+/// Validates that `(window_id, lease_epoch)` is still the sole active writer for `key`.
+pub fn FileWriterLock.validate_lease(
+    key: &FileLockKey,
+    window_id: u64,
+    lease_epoch: u64
+): bool {
+    if let idx = self.find_slot(key) {
+        let s = &self.slots[idx];
+        return s.owner_window_id == window_id && s.lease_epoch == lease_epoch;
+    }
+    return false;
+}
+
+/// Records a pending live handoff request from a read-only secondary window in FIFO order.
+/// Rejects `requester_window_id == 0`, the current owner, and preserves earlier queued requests.
+pub mut fn FileWriterLock.request_handoff(key: &FileLockKey, requester_window_id: u64): bool {
+    if (requester_window_id == 0) {
+        return false;
+    }
+    if let idx = self.find_slot(key) {
+        let slot = &mut self.slots[idx];
+        if (slot.owner_window_id == requester_window_id) {
+            return false;
+        }
+        for (i in 0..slot.pending_handoff_queue.len()) {
+            if (slot.pending_handoff_queue[i] == requester_window_id) {
+                return true;
+            }
+        }
+        slot.pending_handoff_queue.push(requester_window_id);
+        return true;
+    }
+    return false;
+}
+
+/// Returns the next pending handoff requester window ID for `key` (FIFO head), if any.
+pub fn FileWriterLock.pending_handoff(key: &FileLockKey): u64? {
+    if let idx = self.find_slot(key) {
+        if (self.slots[idx].pending_handoff_queue.len() > 0) {
+            return self.slots[idx].pending_handoff_queue[0];
+        }
+    }
+    return null;
+}
+
+/// Releases the authoritative writer lease held by `window_id`.
+/// If other windows have pending handoff requests, atomically transfers ownership to the
+/// FIFO head and bumps `lease_epoch` so the former writer's lease is immediately invalidated.
+pub mut fn FileWriterLock.release(key: &FileLockKey, window_id: u64): HandoffOutcome {
+    if (window_id == 0) {
+        return .not_owner;
+    }
+    let idx = if let i = self.find_slot(key) {
+        i
+    } else {
+        return .not_owner;
+    };
+    if (self.slots[idx].owner_window_id != window_id) {
+        return .not_owner;
+    }
+    if (self.slots[idx].pending_handoff_queue.len() > 0) {
+        let next_win = self.slots[idx].pending_handoff_queue.remove(0);
+        let new_epoch = self.next_epoch;
+        self.next_epoch += 1;
+        let now = file_io::now_unix_ms();
+        let pid = process::id();
+        let slot = &mut self.slots[idx];
+        slot.owner_window_id = next_win;
+        slot.owner_pid = pid;
+        slot.lease_epoch = new_epoch;
+        slot.acquired_at_ms = now;
+        return .handed_off {
+            new_lease: WriterLease {
+                key: slot.key,
+                window_id: next_win,
+                pid: pid,
+                lease_epoch: new_epoch,
+                acquired_at_ms: now,
+            },
+        };
+    }
+    // No handoff waiting: drop OS lock file and remove slot.
+    discard self.slots.remove(idx);
+    return .released;
+}
+
+/// Number of currently active authoritative writer leases.
+pub fn FileWriterLock.active_count(): usize {
+    return self.slots.len();
+}

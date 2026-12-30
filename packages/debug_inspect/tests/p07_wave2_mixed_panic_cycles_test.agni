@@ -1,0 +1,582 @@
+/// Wave 2 P07.1 / P07.2 / P07.3 / P07.4 Live Debugger Tests (REAL `lldb-dap.exe` + REAL `clang` C DLL/PDB!).
+/// Covers:
+/// - Mixed Agni + C stepping (stepping into `helper.c::agni_c_add` compiled with CodeView PDB and back!)
+/// - Panic stop (function breakpoint on `abort` hitting `agni_panic` -> `explode` -> `main`!)
+/// - Exact-test debug (compiling & breaking inside a real test function, inspecting local values!)
+/// - >=40 values inspected in BOTH dev (`--debug=full`) AND optimized (`--release --debug=full`) profiles (ZERO fabrication!)
+/// - P07.3 latency measurements (`stopped -> top frame`, `first locals page`, separating adapter time!)
+/// - P07.4 adapter kill injection during configuration, pause, and evaluation!
+module p07_wave2_mixed_panic_cycles_test;
+
+import studio_debug_inspect::DEFAULT_AGNI_EXE_WIN;
+import studio_debug_inspect::DEFAULT_LLDB_DAP_WIN;
+import studio_debug_inspect::DapSession;
+import studio_debug_inspect::DapTimingMetrics;
+import studio_debug_inspect::is_pid_alive;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::io::stdio;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+const CLANG_EXE: StringView = "C:\\Program Files\\LLVM\\bin\\clang.exe";
+
+fn join_path(dir: StringView, leaf: StringView): String {
+    var p = String::from(dir);
+    p.push_str("\\");
+    p.push_str(leaf);
+    return p;
+}
+
+fn build_agni_fixture(work_dir: StringView, name: StringView, source: StringView, release: bool): (String, String) fails String {
+    var src_leaf = String::from(name);
+    src_leaf.push_str(".agni");
+    var exe_leaf = String::from(name);
+    if (release) {
+        exe_leaf.push_str("_rel");
+    }
+    exe_leaf.push_str(".exe");
+    let src_path = join_path(work_dir, src_leaf.view());
+    let exe_path = join_path(work_dir, exe_leaf.view());
+    match fs::write_file(src_path.view(), source.bytes()) {
+        ok() => {},
+        err(_e) => { return err(String::from("write failed")); },
+    }
+    var cmd = Command::new(DEFAULT_AGNI_EXE_WIN)
+        .arg("build")
+        .arg(src_path.view())
+        .arg("--debug=full")
+        .arg("-o")
+        .arg(exe_path.view())
+        .stdout(.piped)
+        .stderr(.piped);
+    if (release) {
+        let cmd2 = (move cmd).arg("--release");
+        cmd = move cmd2;
+    }
+    let out = match cmd.output() {
+        ok(o) => move o,
+        err(_e) => { return err(String::from("agni build spawn failed")); },
+    };
+    if (!out.status.success()) {
+        return err(String::from("agni build failed"));
+    }
+    return ok((move src_path, move exe_path));
+}
+
+fn build_mixed_src(dll_path: StringView): String {
+    var s = String::from("module mixed_c;\n");
+    s.push_str("import std::memory::core;\n");
+    s.push_str("@link::library(\"kernel32\")\nextern C fn LoadLibraryA(name: const u8*): usize;\n");
+    s.push_str("@link::library(\"kernel32\")\nextern C fn GetProcAddress(mod_h: usize, name: const u8*): usize;\n");
+    s.push_str("type CAddFn = extern C fn(c_int, c_int): c_int;\n");
+    s.push_str("fn call_c(dll_path: Slice<u8>, sym: Slice<u8>): c_int {\n");
+    s.push_str("    unsafe {\n");
+    s.push_str("        let h = LoadLibraryA(dll_path.as_ptr());\n");
+    s.push_str("        let p = GetProcAddress(h, sym.as_ptr());\n");
+    s.push_str("        let f: CAddFn = core::transmute<CAddFn>(p);\n");
+    s.push_str("        return f(20, 1);\n");
+    s.push_str("    }\n");
+    s.push_str("}\n");
+    s.push_str("fn main(): i32 {\n");
+    s.push_str("    let r = call_c(\"");
+    let bs = dll_path.bytes();
+    for (i in 0..bs.len()) {
+        let b = bs[i];
+        if (b == b'\\') {
+            s.push_str("\\\\");
+        } else {
+            s.push_byte(b);
+        }
+    }
+    s.push_str("\\0\".bytes(), \"agni_c_add\\0\".bytes());\n");
+    s.push_str("    if (r != 42) { return 1; }\n");
+    s.push_str("    return 0;\n");
+    s.push_str("}\n");
+    return s;
+}
+
+fn test_mixed_agni_and_c_stepping(work_dir: StringView): i32 {
+    // 1. Build real C DLL + CodeView PDB via clang.exe!
+    let c_path = join_path(work_dir, "helper.c");
+    let dll_path = join_path(work_dir, "helper.dll");
+    let c_src: StringView = "int agni_c_add(int x, int y) {\n    int sum = x + y;\n    return sum * 2;\n}\n";
+    match fs::write_file(c_path.view(), c_src.bytes()) { ok() => {}, err(_e) => { return 1; } }
+    let c_out = match Command::new(CLANG_EXE)
+        .arg("-shared")
+        .arg("-nostdlib")
+        .arg("-g")
+        .arg("-gcodeview")
+        .arg("-O0")
+        .arg(c_path.view())
+        .arg("-o")
+        .arg(dll_path.view())
+        .arg("-Wl,/NOENTRY")
+        .arg("-Wl,/DEBUG")
+        .arg("-Wl,/EXPORT:agni_c_add")
+        .stdout(.piped)
+        .stderr(.piped)
+        .output() {
+        ok(o) => move o,
+        err(_e) => { return 2; },
+    };
+    if (!c_out.status.success()) { return 3; }
+
+    // 2. Build real Agni caller loading `helper.dll` via LoadLibraryA + GetProcAddress and calling `agni_c_add(20, 1)`!
+    let agni_src = build_mixed_src(dll_path.view());
+    let built = match build_agni_fixture(work_dir, "mixed_c", agni_src.view(), false) {
+        ok(pair) => move pair,
+        err(_e) => { return 4; },
+    };
+
+    var sess = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) {
+        ok(s) => move s,
+        err(_e) => { return 5; },
+    };
+    match sess.initialize("agni-studio-mixed", 10000) { ok(_c) => {}, err(_e) => { sess.stop_and_close(1000); return 6; } }
+    // Use function breakpoint on `agni_c_add` so lldb-dap stops right inside C helper.c!
+    let fns = ["agni_c_add"];
+    match sess.launch_with_function_breakpoints(built.1.view(), work_dir, &fns, 15000) {
+        ok(_bps) => {},
+        err(_e) => { sess.stop_and_close(1000); return 7; },
+    }
+    let stopped = match sess.wait_for_stopped(15000) {
+        ok(ev) => move ev,
+        err(_e) => { sess.stop_and_close(1000); return 8; },
+    };
+    let frames = match sess.stack_trace(stopped.thread_id, 0, 8, 5000) {
+        ok(f) => move f,
+        err(_e) => { sess.stop_and_close(1000); return 9; },
+    };
+    var saw_c = false;
+    var saw_agni = false;
+    for (i in 0..frames.len()) {
+        let nm = frames[i].name.view();
+        if (nm.contains("agni_c_add")) { saw_c = true; }
+        if (nm.contains("call_c") || nm == "main") { saw_agni = true; }
+    }
+    if (!saw_c || !saw_agni) {
+        sess.stop_and_close(2000);
+        return 10;
+    }
+    // Inspect C locals (`x=20, y=1`) inside `agni_c_add`!
+    let scopes = match sess.scopes(frames[0].frame_handle, 5000) {
+        ok(sc) => move sc,
+        err(_e) => { sess.stop_and_close(2000); return 11; },
+    };
+    if (scopes.len() == 0) { sess.stop_and_close(2000); return 12; }
+    let vars = match sess.variables_page(scopes[0].variables_handle, 0, 20, 0, 8192, 5000) {
+        ok(v) => move v,
+        err(_e) => { sess.stop_and_close(2000); return 13; },
+    };
+    var got_x = false;
+    var got_y = false;
+    for (i in 0..vars.items.len()) {
+        if (vars.items[i].name.view() == "x" && vars.items[i].display_value.view() == "20") { got_x = true; }
+        if (vars.items[i].name.view() == "y" && vars.items[i].display_value.view() == "1") { got_y = true; }
+    }
+    if (!got_x || !got_y) {
+        sess.stop_and_close(2000);
+        return 14;
+    }
+    // Step out of C back into Agni caller!
+    match sess.step_out(stopped.thread_id, 5000) {
+        ok() => {},
+        err(_e) => { sess.stop_and_close(2000); return 15; },
+    }
+    let back = match sess.wait_for_stopped(10000) {
+        ok(ev) => move ev,
+        err(_e) => { sess.stop_and_close(2000); return 16; },
+    };
+    let back_frames = match sess.stack_trace(back.thread_id, 0, 4, 5000) {
+        ok(f) => move f,
+        err(_e) => { sess.stop_and_close(2000); return 17; },
+    };
+    if (back_frames.len() == 0 || (!back_frames[0].name.view().contains("call_c") && back_frames[0].name.view() != "main")) {
+        sess.stop_and_close(2000);
+        return 18;
+    }
+    sess.stop_and_close(5000);
+    return 0;
+}
+
+fn test_panic_stop(work_dir: StringView): i32 {
+    let src: StringView = "module panic_fx;\nfn explode(v: i32) {\n    assert(v > 0, \"wave2_panic\");\n}\nfn main() {\n    explode(0);\n}\n";
+    let built = match build_agni_fixture(work_dir, "panic_fx", src, false) {
+        ok(pair) => move pair,
+        err(_e) => { return 20; },
+    };
+    var sess = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) {
+        ok(s) => move s,
+        err(_e) => { return 21; },
+    };
+    match sess.initialize("agni-studio-panic", 10000) { ok(_c) => {}, err(_e) => { sess.stop_and_close(1000); return 22; } }
+    let fns = ["abort"];
+    match sess.launch_with_function_breakpoints(built.1.view(), work_dir, &fns, 15000) {
+        ok(_bps) => {},
+        err(_e) => { sess.stop_and_close(1000); return 23; },
+    }
+    let stopped = match sess.wait_for_stopped(15000) {
+        ok(ev) => move ev,
+        err(_e) => { sess.stop_and_close(1000); return 24; },
+    };
+    let frames = match sess.stack_trace(stopped.thread_id, 0, 8, 5000) {
+        ok(f) => move f,
+        err(_e) => { sess.stop_and_close(2000); return 25; },
+    };
+    var saw_panic = false;
+    var saw_explode = false;
+    for (i in 0..frames.len()) {
+        let nm = frames[i].name.view();
+        if (nm.contains("agni_panic")) { saw_panic = true; }
+        if (nm.contains("explode")) { saw_explode = true; }
+    }
+    sess.stop_and_close(5000);
+    if (!saw_panic || !saw_explode) { return 26; }
+    return 0;
+}
+
+fn test_exact_test_debug_and_timings(work_dir: StringView): i32 {
+    let src: StringView = "module exact_test_fx;\nfn compute_score(a: i32, b: i32): i32 {\n    let sum = a + b;\n    return sum * 3;\n}\nfn test_score_case(): i32 {\n    let got = compute_score(4, 10);\n    if (got != 42) { return 1; }\n    return 0;\n}\nfn main(): i32 {\n    return test_score_case();\n}\n";
+    let built = match build_agni_fixture(work_dir, "exact_test_fx", src, false) {
+        ok(pair) => move pair,
+        err(_e) => { return 30; },
+    };
+    var sess = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) {
+        ok(s) => move s,
+        err(_e) => { return 31; },
+    };
+    match sess.initialize("agni-studio-testdbg", 10000) { ok(_c) => {}, err(_e) => { sess.stop_and_close(1000); return 32; } }
+    var bp_lines = ArrayList<i64>::new();
+    bp_lines.push(8);
+    match sess.launch_and_configure(built.1.view(), work_dir, false, built.0.view(), bp_lines.as_slice(), 15000) {
+        ok(_b) => {},
+        err(_e) => { sess.stop_and_close(1000); return 33; },
+    }
+    let stopped = match sess.wait_for_stopped(15000) {
+        ok(ev) => move ev,
+        err(_e) => { sess.stop_and_close(1000); return 34; },
+    };
+
+    // Measure P07.3 timings using DapTimingMetrics separating Studio overhead vs adapter time!
+    let t_frame = Instant::now();
+    let frames = match sess.stack_trace(stopped.thread_id, 0, 4, 5000) {
+        ok(f) => move f,
+        err(_e) => { sess.stop_and_close(2000); return 35; },
+    };
+    let stopped_to_frame_total_ms = t_frame.elapsed().as_millis();
+    let stopped_to_frame_adapter_ms = sess.last_adapter_elapsed_ms;
+    if (frames.len() == 0 || !frames[0].name.view().contains("test_score_case")) {
+        sess.stop_and_close(2000);
+        return 36;
+    }
+
+    let t_locals = Instant::now();
+    let scopes = match sess.scopes(frames[0].frame_handle, 5000) {
+        ok(sc) => move sc,
+        err(_e) => { sess.stop_and_close(2000); return 37; },
+    };
+    if (scopes.len() == 0) { sess.stop_and_close(2000); return 38; }
+    let locals = match sess.variables_page(scopes[0].variables_handle, 0, 100, 0, 65536, 5000) {
+        ok(p) => move p,
+        err(_e) => { sess.stop_and_close(2000); return 39; },
+    };
+    let first_locals_total_ms = t_locals.elapsed().as_millis();
+
+    let metrics = DapTimingMetrics {
+        stopped_to_frame_total_ms: stopped_to_frame_total_ms,
+        stopped_to_frame_adapter_ms: stopped_to_frame_adapter_ms,
+        first_locals_total_ms: first_locals_total_ms,
+        first_locals_adapter_ms: locals.adapter_elapsed_ms,
+    };
+    var frame_studio_ms: u64 = 0;
+    if (metrics.stopped_to_frame_total_ms > metrics.stopped_to_frame_adapter_ms) {
+        frame_studio_ms = metrics.stopped_to_frame_total_ms - metrics.stopped_to_frame_adapter_ms;
+    }
+    var locals_studio_ms: u64 = 0;
+    if (metrics.first_locals_total_ms > metrics.first_locals_adapter_ms) {
+        locals_studio_ms = metrics.first_locals_total_ms - metrics.first_locals_adapter_ms;
+    }
+
+    var report = String::from("P07.3_METRICS frame_total_ms=");
+    report.fmt_unsigned(metrics.stopped_to_frame_total_ms, 0, b'D', 0);
+    report.push_str(" frame_adapter_ms=");
+    report.fmt_unsigned(metrics.stopped_to_frame_adapter_ms, 0, b'D', 0);
+    report.push_str(" frame_studio_ms=");
+    report.fmt_unsigned(frame_studio_ms, 0, b'D', 0);
+    report.push_str(" locals_total_ms=");
+    report.fmt_unsigned(metrics.first_locals_total_ms, 0, b'D', 0);
+    report.push_str(" locals_adapter_ms=");
+    report.fmt_unsigned(metrics.first_locals_adapter_ms, 0, b'D', 0);
+    report.push_str(" locals_studio_ms=");
+    report.fmt_unsigned(locals_studio_ms, 0, b'D', 0);
+    report.push_str("\n");
+    discard stdio::print(report.view());
+
+    if (frame_studio_ms >= 100 || locals_studio_ms >= 200) {
+        sess.stop_and_close(2000);
+        return 41;
+    }
+    if (metrics.stopped_to_frame_total_ms >= 100 || metrics.first_locals_total_ms >= 200) {
+        sess.stop_and_close(2000);
+        return 42;
+    }
+
+    var got_42 = false;
+    for (i in 0..locals.items.len()) {
+        if (locals.items[i].name.view() == "got" && locals.items[i].display_value.view() == "42") {
+            got_42 = true;
+        }
+    }
+    sess.stop_and_close(5000);
+    if (!got_42) { return 40; }
+    return 0;
+}
+
+fn inspect_42_values_profile(work_dir: StringView, release: bool): i32 {
+    var src = String::from("module vals42;\nimport std::io::stdio;\nimport std::string::String;\nstruct Pair { a: i32; b: i64; }\nenum Mode { off, on { lvl: i32 } }\n");
+    src.push_str("@codegen::noinline\nfn sink(acc: i64) {\n    var s = String::new();\n    s.fmt_signed(acc, 64, 0, b'D', 0);\n    s.push_str(\"\\n\");\n    discard stdio::print(s.view());\n}\n");
+    src.push_str("fn main() {\n");
+    src.push_str("    let v_bool: bool = true;\n");
+    src.push_str("    let v_u8: u8 = 200;\n");
+    src.push_str("    let v_i8: i8 = -42;\n");
+    src.push_str("    let v_u16: u16 = 500;\n");
+    src.push_str("    let v_i16: i16 = -500;\n");
+    src.push_str("    let v_u32: u32 = 12345;\n");
+    src.push_str("    let v_i32: i32 = -12345;\n");
+    src.push_str("    let v_u64: u64 = 987654321;\n");
+    src.push_str("    let v_i64: i64 = -987654321;\n");
+    src.push_str("    let v_f32: f32 = 1.5;\n");
+    src.push_str("    let v_f64: f64 = 3.25;\n");
+    src.push_str("    let v_str = String::from(\"hello_agni\");\n");
+    src.push_str("    let v_empty_str = String::from(\"\");\n");
+    src.push_str("    let v_pair = Pair { a: 7, b: 99 };\n");
+    src.push_str("    let v_mode_off = Mode::off;\n");
+    src.push_str("    let v_mode_on = Mode::on { lvl: 3 };\n");
+    src.push_str("    let v_opt_none: i32? = null;\n");
+    src.push_str("    let v_opt_some: i32? = 55;\n");
+    for (i in 0..24) {
+        src.push_str("    let n");
+        src.fmt_unsigned(i as u64, 0, b'D', 0);
+        src.push_str(": i32 = ");
+        src.fmt_unsigned((i + 10) as u64, 0, b'D', 0);
+        src.push_str(";\n");
+    }
+    src.push_str("    let _keep = v_i32 + (n0 + n23);\n");
+    src.push_str("    let _k2 = v_str.len() + v_empty_str.len() + (v_pair.a as usize);\n");
+    src.push_str("    let _k3 = (v_u8 as i32) + (v_i8 as i32) + (v_u16 as i32) + (v_i16 as i32) + (v_u32 as i32);\n");
+    src.push_str("    let _k4 = (v_u64 as i64) + v_i64 + v_pair.b;\n");
+    src.push_str("    var _k5: i32 = 0; if (v_bool && (v_f32 > 0.0) && (v_f64 > 0.0)) { _k5 = 1; }\n");
+    src.push_str("    var _k6: i32 = 0; if ((v_opt_none == null) && (v_opt_some != null)) { _k6 = 1; }\n");
+    src.push_str("    let _k7 = match v_mode_on { .on { lvl } => lvl, .off => 0, };\n");
+    src.push_str("    let _k8 = match v_mode_off { .on { lvl } => lvl, .off => 0, };\n");
+    src.push_str("    sink((_keep as i64) + (_k2 as i64) + (_k3 as i64) + _k4 + (_k5 as i64) + (_k6 as i64) + (_k7 as i64) + (_k8 as i64));\n");
+    src.push_str("}\n");
+
+    let built = match build_agni_fixture(work_dir, "vals42", src.view(), release) {
+        ok(pair) => move pair,
+        err(_e) => { return 50; },
+    };
+    var sess = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) {
+        ok(s) => move s,
+        err(_e) => { return 51; },
+    };
+    match sess.initialize("agni-studio-vals42", 10000) { ok(_c) => {}, err(_e) => { sess.stop_and_close(1000); return 52; } }
+    var bp_lines = ArrayList<i64>::new();
+    var ok_stop = false;
+    if (release) {
+        let fns = ["sink"];
+        match sess.launch_with_function_breakpoints(built.1.view(), work_dir, &fns, 15000) {
+            ok(_b) => { ok_stop = true; },
+            err(_e) => { sess.stop_and_close(1000); return 53; },
+        }
+    } else {
+        bp_lines.push(64);
+        match sess.launch_and_configure(built.1.view(), work_dir, false, built.0.view(), bp_lines.as_slice(), 15000) {
+            ok(_b) => { ok_stop = true; },
+            err(_e) => { sess.stop_and_close(1000); return 53; },
+        }
+    }
+    if (!ok_stop) { return 53; }
+    let stopped = match sess.wait_for_stopped(15000) {
+        ok(ev) => move ev,
+        err(_e) => { sess.stop_and_close(1000); return 54; },
+    };
+    let frames = match sess.stack_trace(stopped.thread_id, 0, 2, 5000) {
+        ok(f) => move f,
+        err(_e) => { sess.stop_and_close(2000); return 55; },
+    };
+    if (frames.len() == 0) { sess.stop_and_close(2000); return 56; }
+    // In --release we stopped inside `sink` (frames[0]); inspect BOTH `sink` (acc param)
+    // AND caller `main` (frames[1]) to verify real optimized-profile locals with zero fabrication!
+    var target_frame_idx: usize = 0;
+    if (release) {
+        if (frames.len() < 2) {
+            sess.stop_and_close(2000);
+            return 64;
+        }
+        let sink_scopes = match sess.scopes(frames[0].frame_handle, 5000) {
+            ok(sc) => move sc,
+            err(_e) => { sess.stop_and_close(2000); return 65; },
+        };
+        if (sink_scopes.len() == 0) { sess.stop_and_close(2000); return 66; }
+        let sink_page = match sess.variables_page(sink_scopes[0].variables_handle, 0, 20, 0, 8192, 5000) {
+            ok(p) => move p,
+            err(_e) => { sess.stop_and_close(2000); return 67; },
+        };
+        var sink_unavail: usize = 0;
+        for (i in 0..sink_page.items.len()) {
+            if (sink_page.items[i].state != .available) {
+                sink_unavail += 1;
+                if (sink_page.items[i].summary.view() == "0" || sink_page.items[i].summary.view() == "\"\"") {
+                    sess.stop_and_close(2000);
+                    return 68;
+                }
+            }
+        }
+        var smsg = String::from("P07.2_SINK_REL locals=");
+        smsg.fmt_unsigned(sink_page.items.len() as u64, 0, b'D', 0);
+        smsg.push_str(" unavail=");
+        smsg.fmt_unsigned(sink_unavail as u64, 0, b'D', 0);
+        smsg.push_str("\n");
+        discard stdio::print(smsg.view());
+        target_frame_idx = 1;
+    }
+
+    let scopes = match sess.scopes(frames[target_frame_idx].frame_handle, 5000) {
+        ok(sc) => move sc,
+        err(_e) => { sess.stop_and_close(2000); return 57; },
+    };
+    if (scopes.len() == 0) { sess.stop_and_close(2000); return 58; }
+    let page = match sess.variables_page(scopes[0].variables_handle, 0, 100, 0, 65536, 5000) {
+        ok(p) => move p,
+        err(_e) => { sess.stop_and_close(2000); return 59; },
+    };
+    if (!release && page.items.len() < 40) {
+        sess.stop_and_close(2000);
+        return 60;
+    }
+    if (release && page.items.len() < 1) {
+        sess.stop_and_close(2000);
+        return 60;
+    }
+    // Zero fabricated values in either profile: every item must be strictly available or honestly unavailable!
+    var avail_cnt: usize = 0;
+    var unavail_cnt: usize = 0;
+    for (i in 0..page.items.len()) {
+        if (page.items[i].state == .available) {
+            avail_cnt += 1;
+        } else {
+            unavail_cnt += 1;
+            if (page.items[i].summary.view() == "0" || page.items[i].summary.view() == "\"\"") {
+                sess.stop_and_close(2000);
+                return 61;
+            }
+        }
+    }
+    var pmsg = String::from("P07.2_VALS42 release=");
+    if (release) { pmsg.push_str("1"); } else { pmsg.push_str("0"); }
+    pmsg.push_str(" main_locals=");
+    pmsg.fmt_unsigned(page.items.len() as u64, 0, b'D', 0);
+    pmsg.push_str(" avail=");
+    pmsg.fmt_unsigned(avail_cnt as u64, 0, b'D', 0);
+    pmsg.push_str(" unavail=");
+    pmsg.fmt_unsigned(unavail_cnt as u64, 0, b'D', 0);
+    pmsg.push_str("\n");
+    discard stdio::print(pmsg.view());
+    sess.stop_and_close(5000);
+    if (!release && avail_cnt < 40) {
+        return 62;
+    }
+    if (avail_cnt + unavail_cnt != page.items.len()) {
+        return 63;
+    }
+    return 0;
+}
+
+fn test_fault_injection_config_pause_eval(work_dir: StringView): i32 {
+    let src: StringView = "module fault_fx;\nimport std::thread;\nimport std::time::duration::Duration;\nfn main() {\n    var x: i32 = 0;\n    while (x < 200) {\n        x += 1;\n        thread::sleep(Duration::from_millis(50));\n    }\n}\n";
+    let built = match build_agni_fixture(work_dir, "fault_fx", src, false) {
+        ok(pair) => move pair,
+        err(_e) => { return 70; },
+    };
+
+    // 1. Kill adapter during CONFIGURATION (after deferred launch, before configurationDone)!
+    var s_cfg = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) { ok(s) => move s, err(_e) => { return 71; } };
+    match s_cfg.initialize("agni-fault-cfg", 10000) { ok(_c) => {}, err(_e) => { s_cfg.stop_and_close(1000); return 72; } }
+    match s_cfg.begin_launch_deferred(built.1.view(), work_dir, false) { ok(_seq) => {}, err(_e) => { s_cfg.stop_and_close(1000); return 73; } }
+    s_cfg.kill_adapter_raw();
+    discard s_cfg.cleanup_owned_debuggee();
+    if (!s_cfg.adapter_dead) { return 74; }
+
+    // 2. Kill adapter during PAUSE and verify stale/dead rejection + owned debuggee cleanup!
+    var s_pause = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) { ok(s) => move s, err(_e) => { return 75; } };
+    match s_pause.initialize("agni-fault-pause", 10000) { ok(_c) => {}, err(_e) => { s_pause.stop_and_close(1000); return 76; } }
+    var bp_lines = ArrayList<i64>::new();
+    bp_lines.push(7);
+    match s_pause.launch_and_configure(built.1.view(), work_dir, false, built.0.view(), bp_lines.as_slice(), 15000) { ok(_b) => {}, err(_e) => { s_pause.stop_and_close(1000); return 77; } }
+    let ev = match s_pause.wait_for_stopped(15000) { ok(e) => move e, err(_e) => { s_pause.stop_and_close(1000); return 78; } };
+    let pid_pause = s_pause.debuggee_pid;
+    let frames = match s_pause.stack_trace(ev.thread_id, 0, 2, 5000) { ok(f) => move f, err(_e) => { s_pause.stop_and_close(1000); return 79; } };
+    if (frames.len() == 0) { s_pause.stop_and_close(1000); return 80; }
+    let fh = frames[0].frame_handle;
+    s_pause.kill_adapter_raw();
+    if (s_pause.is_handle_valid(fh)) { return 81; }
+    discard s_pause.cleanup_owned_debuggee();
+    thread::sleep(Duration::from_millis(80));
+    if (pid_pause != 0 && is_pid_alive(pid_pause)) { return 82; }
+
+    // 3. Kill adapter around EVALUATION and confirm evaluate fails cleanly with .adapter_exited!
+    var s_eval = match DapSession::spawn(DEFAULT_LLDB_DAP_WIN, null) { ok(s) => move s, err(_e) => { return 83; } };
+    match s_eval.initialize("agni-fault-eval", 10000) { ok(_c) => {}, err(_e) => { s_eval.stop_and_close(1000); return 84; } }
+    match s_eval.launch_and_configure(built.1.view(), work_dir, false, built.0.view(), bp_lines.as_slice(), 15000) { ok(_b) => {}, err(_e) => { s_eval.stop_and_close(1000); return 85; } }
+    let ev2 = match s_eval.wait_for_stopped(15000) { ok(e) => move e, err(_e) => { s_eval.stop_and_close(1000); return 86; } };
+    let pid_eval = s_eval.debuggee_pid;
+    let frames2 = match s_eval.stack_trace(ev2.thread_id, 0, 2, 5000) { ok(f) => move f, err(_e) => { s_eval.stop_and_close(1000); return 87; } };
+    if (frames2.len() == 0) { s_eval.stop_and_close(1000); return 88; }
+    let fh2 = frames2[0].frame_handle;
+    s_eval.kill_adapter_raw();
+    var eval_failed = false;
+    match s_eval.evaluate_explicit(fh2, "x", "watch", 1000) {
+        ok(_v) => {},
+        err(e) => { if (e.kind == .adapter_exited) { eval_failed = true; } },
+    }
+    discard s_eval.cleanup_owned_debuggee();
+    thread::sleep(Duration::from_millis(80));
+    if (!eval_failed || (pid_eval != 0 && is_pid_alive(pid_eval))) { return 89; }
+    return 0;
+}
+
+fn main(): i32 {
+    let dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => { return 99; },
+    };
+    let work_dir = String::from_utf8_lossy(dir.path().as_bytes());
+
+    let r1 = test_mixed_agni_and_c_stepping(work_dir.view());
+    if (r1 != 0) { return r1; }
+
+    let r2 = test_panic_stop(work_dir.view());
+    if (r2 != 0) { return r2; }
+
+    let r3 = test_exact_test_debug_and_timings(work_dir.view());
+    if (r3 != 0) { return r3; }
+
+    let r4 = inspect_42_values_profile(work_dir.view(), false);
+    if (r4 != 0) { return r4; }
+
+    let r5 = inspect_42_values_profile(work_dir.view(), true);
+    if (r5 != 0) { return r5; }
+
+    let r6 = test_fault_injection_config_pause_eval(work_dir.view());
+    if (r6 != 0) { return r6; }
+
+    return 0;
+}

@@ -1,5 +1,6 @@
-/// Native Veyl editor surface backed by `veyl::TextDocument` with bounded viewport
-/// slicing, `ShapedLineCache` (retaining shaped cluster geometry), huge single-line
+/// Native Veyl editor surface backed by `studio_editor_model::DocumentBuffer`
+/// (Candidate C AVL indexed piece tree + grouped undo/redo + anchors) with bounded
+/// viewport slicing, `ShapedLineCache` (retaining shaped cluster geometry), huge single-line
 /// UTF-8 scalar-aligned windowing, multi-pane shared document support, scroll anchoring,
 /// mouse hit-testing, and instrumentation counters.
 module surface;
@@ -7,6 +8,13 @@ module surface;
 import std::collection::ArrayList;
 import std::string::String;
 import std::string::StringView;
+import std::string::utf8;
+import studio_editor_model::Caret;
+import studio_editor_model::DocumentBuffer;
+import studio_editor_model::DocumentKey;
+import studio_editor_model::EditOrigin;
+import studio_editor_model::StudioDocument;
+import studio_editor_model::TextChange;
 import veyl::CanvasDrawList;
 import veyl::CanvasShapeStyle;
 import veyl::CanvasStroke;
@@ -17,7 +25,6 @@ import veyl::ShapedGlyph;
 import veyl::ShapedLine;
 import veyl::ShapedParagraph;
 import veyl::TextBackend;
-import veyl::TextDocument;
 import veyl::TokenSpan;
 import veyl::text::backend::decode_utf8_at;
 
@@ -44,7 +51,7 @@ pub fn LineEndingMode.label(): StringView {
 
 /// Explicit surface and layout telemetry counters for P03/P04 verification.
 pub struct SurfaceCounters: Copy {
-    /// Total UTF-8 bytes sliced from `TextDocument` during viewport painting/hit-testing.
+    /// Total UTF-8 bytes sliced from `StudioDocument` during viewport painting/hit-testing.
     pub bytes_sliced: u64;
     /// Total paragraph shaping runs executed on cache misses.
     pub runs_shaped: u64;
@@ -88,29 +95,34 @@ pub mut fn SurfaceCounters.reset() {
     self.frames_painted = 0;
 }
 
-/// Stable shared document container owning a `veyl::TextDocument` and identity metadata.
-/// Multiple `EditorViewport` instances share one `EditorDocument` with independent state.
+/// Single mutable document owner wrapping `studio_editor_model::DocumentBuffer`
+/// (AVL indexed piece tree, anchors, grouped undo/redo, revision monotonicity).
+/// ZERO duplicate full-text copies are maintained.
 pub struct EditorDocument {
     /// Logical document identifier within the session.
     pub doc_id: u64;
     /// Monotonic generation bumped on reopen of the same path.
     pub open_generation: u64;
-    /// Monotonic content revision bumped once per committed mutation.
+    /// Monotonic content revision mirroring `buffer.revision()`.
     pub revision: u64;
     /// Revision last acknowledged as saved.
     pub saved_revision: u64;
-    /// True when `revision != saved_revision`.
+    /// True when content state differs from last saved state.
     pub dirty: bool;
-    /// Underlying Veyl piece-table text document.
-    pub doc: TextDocument;
+    /// Single backing `studio_editor_model::DocumentBuffer` owning `StudioDocument`.
+    pub buffer: DocumentBuffer;
     /// Display path or untitled name.
     pub path: String;
     /// Display encoding label (default `"UTF-8"`).
     pub encoding: String;
     /// Detected or selected line ending mode.
     pub line_ending: LineEndingMode;
+    /// Syntax token overlay spans.
+    pub tokens: ArrayList<TokenSpan>;
     /// Count of explicit full-document reads (never incremented by paint).
     pub full_doc_serializations: u64;
+    /// Monotonic timestamp counter for deterministic undo coalescing.
+    next_ts_ms: u64;
 }
 
 fn detect_line_ending(b: Slice<u8>): LineEndingMode {
@@ -123,7 +135,7 @@ fn detect_line_ending(b: Slice<u8>): LineEndingMode {
     return LineEndingMode::lf;
 }
 
-/// Creates a new `EditorDocument` initialized with `initial_text`.
+/// Creates a new `EditorDocument` initialized with `initial_text` backed by `StudioDocument`.
 pub fn EditorDocument::new(
     doc_id: u64,
     open_generation: u64,
@@ -131,49 +143,92 @@ pub fn EditorDocument::new(
     initial_text: StringView,
 ): EditorDocument {
     let ending = detect_line_ending(initial_text.bytes());
+    let key = DocumentKey {
+        workspace_id: 1,
+        file_id: doc_id,
+        open_generation: open_generation,
+    };
+    let buf = DocumentBuffer::from_str(key, initial_text);
+    let rev = buf.revision();
     return EditorDocument {
         doc_id: doc_id,
         open_generation: open_generation,
-        revision: 1,
-        saved_revision: 1,
+        revision: rev,
+        saved_revision: rev,
         dirty: false,
-        doc: TextDocument::from_str(initial_text),
+        buffer: move buf,
         path: String::from(path),
         encoding: String::from("UTF-8"),
         line_ending: ending,
+        tokens: ArrayList<TokenSpan>::new(),
         full_doc_serializations: 0,
+        next_ts_ms: 1,
     };
 }
 
+/// Borrows the underlying `studio_editor_model::StudioDocument`.
+pub fn EditorDocument.studio_doc(): &StudioDocument => &self.buffer.doc;
+
 /// Returns total byte length without flattening pieces.
-pub fn EditorDocument.byte_len(): usize => self.doc.byte_len();
+pub fn EditorDocument.byte_len(): usize => self.buffer.doc.byte_len();
 
 /// Returns total line count (1-based count of logical lines).
-pub fn EditorDocument.line_count(): usize => self.doc.line_count();
+pub fn EditorDocument.line_count(): usize => self.buffer.doc.line_count();
+
+/// Returns current piece count inside the AVL indexed piece tree.
+pub fn EditorDocument.piece_count(): usize => self.buffer.doc.piece_count();
+
+/// Returns current AVL tree height.
+pub fn EditorDocument.tree_height(): u32 => self.buffer.doc.tree_height();
+
+/// Verifies internal `StudioDocument` tree and metric invariants.
+pub fn EditorDocument.check_invariants(): bool => self.buffer.doc.check_invariants();
 
 /// Returns the starting byte offset of 0-based `line`.
-pub fn EditorDocument.line_start_byte(line: usize): usize => self.doc.line_start_byte(line);
+pub fn EditorDocument.line_start_byte(line: usize): usize => self.buffer.doc.line_start_byte(line);
 
 /// Returns the exclusive end byte offset of 0-based `line` (excluding trailing LF/CRLF).
 pub fn EditorDocument.line_end_byte_no_eol(line: usize): usize {
-    let lc = self.doc.line_count();
-    let start = self.doc.line_start_byte(line);
-    var raw_end = self.doc.byte_len();
+    let lc = self.buffer.doc.line_count();
+    let start = self.buffer.doc.line_start_byte(line);
+    var raw_end = self.buffer.doc.byte_len();
     if (line + 1 < lc) {
-        let next_start = self.doc.line_start_byte(line + 1);
+        let next_start = self.buffer.doc.line_start_byte(line + 1);
         if (next_start > start) {
             raw_end = next_start - 1;
         } else {
             raw_end = start;
         }
     }
-    if (raw_end > start) {
-        let tail = self.doc.slice_range(raw_end - 1, raw_end);
-        if (tail.view().bytes().len() == 1 && tail.view().bytes()[0] == b'\r') {
-            raw_end -= 1;
-        }
+    if (raw_end > start && self.buffer.doc.byte_at(raw_end - 1) == b'\r') {
+        raw_end -= 1;
     }
     return raw_end;
+}
+
+/// Converts a byte offset to 0-based `[line, utf8_byte_col]` using the O(log P) piece index.
+pub fn EditorDocument.byte_to_line_col(byte_off: usize): usize[2] {
+    let lim = self.byte_len();
+    let clamped = if (byte_off > lim) { lim } else { byte_off };
+    let pos = self.buffer.doc.byte_to_line_col(clamped);
+    return [pos.line, pos.col];
+}
+
+/// Slices a validated UTF-8 half-open byte range `[start, end)` from `StudioDocument`.
+pub fn EditorDocument.slice_utf8(start: usize, end: usize): String {
+    if (start >= end || start >= self.byte_len()) {
+        return String::new();
+    }
+    let lim = self.byte_len();
+    let clamped_e = if (end > lim) { lim } else { end };
+    match self.buffer.doc.slice_range(start, clamped_e) {
+        ok(s) => {
+            return s;
+        },
+        err(_) => {
+            return String::new();
+        },
+    };
 }
 
 /// Counts LF bytes inside `text`.
@@ -188,142 +243,162 @@ fn count_lf_bytes(text: StringView): i64 {
     return c;
 }
 
+mut fn EditorDocument.sync_meta() {
+    self.revision = self.buffer.revision();
+    self.dirty = self.buffer.is_dirty();
+}
+
+/// Applies a single validated `TextChange` transaction through `DocumentBuffer`.
+pub mut fn EditorDocument.apply_single_change(
+    start: usize,
+    end: usize,
+    inserted: StringView,
+    origin: EditOrigin,
+    after_caret: usize,
+): bool {
+    var changes = ArrayList<TextChange>::new();
+    changes.push(
+        TextChange {
+            start_byte: start,
+            end_byte_exclusive: end,
+            inserted: String::from(inserted),
+        },
+    );
+    var before_c = ArrayList<Caret>::new();
+    before_c.push(Caret { anchor: start, head: end });
+    var after_c = ArrayList<Caret>::new();
+    after_c.push(Caret { anchor: after_caret, head: after_caret });
+    let ts = self.next_ts_ms;
+    self.next_ts_ms += 1;
+    let tx = self.buffer.make_tx(origin, move changes, move before_c, move after_c, ts);
+    match self.buffer.apply(move tx) {
+        ok(_) => {
+            self.sync_meta();
+            return true;
+        },
+        err(_) => {
+            return false;
+        },
+    };
+}
+
 /// Inserts `text` at `byte_off`, incrementing `revision` once and marking `dirty`.
 pub mut fn EditorDocument.insert(byte_off: usize, text: StringView): bool {
-    let ok = self.doc.insert(byte_off, text);
-    if (ok) {
-        self.revision += 1;
-        self.dirty = self.revision != self.saved_revision;
+    if (text.bytes().is_empty()) {
+        return false;
     }
-    return ok;
+    return self.apply_single_change(
+        byte_off,
+        byte_off,
+        text,
+        EditOrigin::user_typing,
+        byte_off + text.bytes().len(),
+    );
 }
 
 /// Deletes half-open byte range `[start, end)`, incrementing `revision` once.
 pub mut fn EditorDocument.delete(start: usize, end: usize): bool {
-    let ok = self.doc.delete(start, end);
-    if (ok) {
-        self.revision += 1;
-        self.dirty = self.revision != self.saved_revision;
+    if (start >= end || start >= self.byte_len()) {
+        return false;
     }
-    return ok;
+    return self.apply_single_change(start, end, "", EditOrigin::user_delete, start);
 }
 
-/// Undoes the latest edit, incrementing `revision` so consumers observe a fresh revision.
+/// Undoes the latest edit group, incrementing `revision` so consumers observe a fresh revision.
 pub mut fn EditorDocument.undo(): bool {
-    let ok = self.doc.undo();
-    if (ok) {
-        self.revision += 1;
-        self.dirty = self.revision != self.saved_revision;
+    if let _carets = self.buffer.undo() {
+        self.sync_meta();
+        return true;
     }
-    return ok;
+    return false;
 }
 
-/// Redoes the latest undone edit, incrementing `revision`.
+/// Redoes the latest undone edit group, incrementing `revision`.
 pub mut fn EditorDocument.redo(): bool {
-    let ok = self.doc.redo();
-    if (ok) {
-        self.revision += 1;
-        self.dirty = self.revision != self.saved_revision;
+    if let _carets = self.buffer.redo() {
+        self.sync_meta();
+        return true;
     }
-    return ok;
+    return false;
+}
+
+/// Ends the active undo coalescing window (call on navigation, focus change, save).
+pub mut fn EditorDocument.break_undo_group() {
+    self.buffer.break_undo_group();
 }
 
 /// Marks the specified `saved_rev` as durable. Preserves `dirty` if newer edits exist.
 pub mut fn EditorDocument.mark_saved(saved_rev: u64) {
     self.saved_revision = saved_rev;
-    self.dirty = self.revision != self.saved_revision;
+    if (saved_rev == self.buffer.revision()) {
+        self.buffer.mark_saved();
+    }
+    self.sync_meta();
 }
 
 /// Explicit full-document export (for save/tests only). Increments `full_doc_serializations`.
 pub mut fn EditorDocument.serialize_full_for_io(): String {
     self.full_doc_serializations += 1;
-    return self.doc.text();
+    return self.buffer.doc.text();
 }
 
 /// Replaces syntax token overlays without mutating text revision.
 pub mut fn EditorDocument.set_tokens(toks: ArrayList<TokenSpan>) {
-    self.doc.set_tokens(move toks);
+    self.tokens = move toks;
 }
 
-/// Probes `doc` forward from `offset` (up to 4 bytes) to read the next complete valid UTF-8 scalar.
-/// Because `TextDocument.slice_range` drops invalid partial fragments, probing `len = 1..=4`
-/// finds the exact scalar boundary at `[offset, offset + len)` without returning empty on multi-byte chars.
-fn probe_next_scalar_len(doc: &TextDocument, offset: usize, limit: usize): usize {
-    if (offset >= limit) {
-        return 0;
-    }
-    for (var k: usize = 1; k <= 4; k += 1) {
-        if (offset + k > limit) {
-            break;
-        }
-        let s = doc.slice_range(offset, offset + k);
-        if (s.view().bytes().len() == k) {
-            return k;
-        }
-    }
-    return 1;
-}
-
-/// Probes `doc` backward from `offset` (up to 4 bytes) to find the previous complete valid UTF-8 scalar.
-fn probe_prev_scalar_len(doc: &TextDocument, offset: usize, floor: usize): usize {
-    if (offset <= floor) {
-        return 0;
-    }
-    for (var k: usize = 1; k <= 4; k += 1) {
-        if (offset < floor + k) {
-            break;
-        }
-        let s = doc.slice_range(offset - k, offset);
-        if (s.view().bytes().len() == k) {
-            return k;
-        }
-    }
-    return 1;
-}
-
-/// Finds a scalar-aligned start offset >= `target` (never moving past `limit`).
-fn align_start_forward(doc: &TextDocument, target: usize, floor: usize, limit: usize): usize {
+/// Finds a scalar-aligned start offset >= `target` using O(log P) `StudioDocument.is_utf8_scalar_boundary`.
+fn align_start_forward(doc: &StudioDocument, target: usize, floor: usize, limit: usize): usize {
     if (target <= floor) {
         return floor;
     }
-    for (var fwd: usize = 0; fwd <= 3; fwd += 1) {
-        let cand = target + fwd;
-        if (cand >= limit) {
-            return limit;
-        }
-        let step = probe_next_scalar_len(doc, cand, limit);
-        if (step > 0) {
-            let s = doc.slice_range(cand, cand + step);
-            if (s.view().bytes().len() == step) {
-                return cand;
-            }
-        }
+    var cur = target;
+    while (cur < limit && !doc.is_utf8_scalar_boundary(cur)) {
+        cur += 1;
     }
-    return target;
+    return cur;
 }
 
-/// Finds a scalar-aligned end offset <= `target` (never retreating below `floor`).
-fn align_end_backward(doc: &TextDocument, target: usize, floor: usize, limit: usize): usize {
+/// Finds a scalar-aligned end offset <= `target` using O(log P) `StudioDocument.is_utf8_scalar_boundary`.
+fn align_end_backward(doc: &StudioDocument, target: usize, floor: usize, limit: usize): usize {
     if (target >= limit) {
         return limit;
     }
-    for (var back: usize = 0; back <= 3; back += 1) {
-        if (target < floor + back) {
-            return floor;
-        }
-        let cand = target - back;
-        if (cand <= floor) {
-            return floor;
-        }
-        let step = probe_prev_scalar_len(doc, cand, floor);
-        if (step > 0) {
-            let s = doc.slice_range(cand - step, cand);
-            if (s.view().bytes().len() == step) {
-                return cand;
-            }
-        }
+    var cur = target;
+    while (cur > floor && !doc.is_utf8_scalar_boundary(cur)) {
+        cur -= 1;
     }
-    return floor;
+    return cur;
+}
+
+/// Computes previous UTF-8 scalar step size ending at `offset` (respecting CRLF atomically).
+fn prev_cursor_step(doc: &StudioDocument, offset: usize): usize {
+    if (offset == 0) {
+        return 0;
+    }
+    var cur = offset - 1;
+    while (cur > 0 && !doc.is_utf8_scalar_boundary(cur)) {
+        cur -= 1;
+    }
+    if (cur > 0 && doc.is_mid_crlf(cur)) {
+        cur -= 1;
+    }
+    return offset - cur;
+}
+
+/// Computes next UTF-8 scalar step size starting at `offset` (respecting CRLF atomically).
+fn next_cursor_step(doc: &StudioDocument, offset: usize, limit: usize): usize {
+    if (offset >= limit) {
+        return 0;
+    }
+    var cur = offset + 1;
+    while (cur < limit && !doc.is_utf8_scalar_boundary(cur)) {
+        cur += 1;
+    }
+    if (cur < limit && doc.is_mid_crlf(cur)) {
+        cur += 1;
+    }
+    return cur - offset;
 }
 
 /// Slices a bounded byte window of a logical line aligned to UTF-8 scalar boundaries.
@@ -363,7 +438,7 @@ pub fn slice_bounded_line_window(
 
     let cap = if (max_bytes < 64) { 64 } else { max_bytes };
     if (line_len <= cap) {
-        let sliced = doc.doc.slice_range(ls, le);
+        let sliced = doc.slice_utf8(ls, le);
         return LineWindow {
             line: safe_line,
             line_start_byte: ls,
@@ -375,7 +450,6 @@ pub fn slice_bounded_line_window(
         };
     }
 
-    // Line exceeds cap (e.g. 1 MiB unbroken line): center window near `focus_byte`.
     var clamped_focus = focus_byte;
     if (clamped_focus < ls) {
         clamped_focus = ls;
@@ -397,11 +471,11 @@ pub fn slice_bounded_line_window(
         we = le;
     }
 
-    let exact_s = align_start_forward(&doc.doc, ws, ls, le);
-    let exact_e = align_end_backward(&doc.doc, we, exact_s, le);
+    let exact_s = align_start_forward(&doc.buffer.doc, ws, ls, le);
+    let exact_e = align_end_backward(&doc.buffer.doc, we, exact_s, le);
     var win_text = String::new();
     if (exact_e > exact_s) {
-        win_text = doc.doc.slice_range(exact_s, exact_e);
+        win_text = doc.slice_utf8(exact_s, exact_e);
     }
     return LineWindow {
         line: safe_line,
@@ -668,6 +742,8 @@ pub struct EditDelta: Copy {
 pub struct EditorViewport {
     /// Stable pane identifier.
     pub pane_id: u64;
+    /// Monotonic view generation bumped across GPU device/surface recovery.
+    pub view_generation: u64;
     /// Logical document ID currently displayed in this pane.
     pub doc_id: u64;
     /// Viewport logical width in DIPs.
@@ -723,6 +799,7 @@ pub fn EditorViewport::new(
 ): EditorViewport {
     return EditorViewport {
         pane_id: pane_id,
+        view_generation: 1,
         doc_id: doc_id,
         viewport_w: if (viewport_w > 1.0) { viewport_w } else { 800.0 },
         viewport_h: if (viewport_h > 1.0) { viewport_h } else { 600.0 },
@@ -746,6 +823,15 @@ pub fn EditorViewport::new(
         line_cache: ShapedLineCache::new(DEFAULT_LINE_CACHE_CAPACITY),
         counters: SurfaceCounters::zero(),
     };
+}
+
+/// Invalidates GPU-bound layout caches and bumps `view_generation` after device/surface loss.
+pub mut fn EditorViewport.invalidate_for_gpu_recovery(new_dpi_scale: f32) {
+    self.view_generation += 1;
+    if (new_dpi_scale > 0.0) {
+        self.dpi_scale = new_dpi_scale;
+    }
+    self.line_cache.clear();
 }
 
 /// Updates viewport size and clears stale geometry only when width changes under wrap or DPI changes.
@@ -862,7 +948,7 @@ pub mut fn EditorViewport.adjust_for_edit(
 }
 
 mut fn EditorViewport.refresh_preferred_visual_col(doc: &EditorDocument) {
-    let lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let lc = doc.byte_to_line_col(self.caret_byte);
     let win = slice_bounded_line_window(doc, lc[0], self.caret_byte, self.max_line_window_bytes);
     let rel = if (self.caret_byte >= win.window_start_byte) {
         self.caret_byte - win.window_start_byte
@@ -901,7 +987,7 @@ pub fn EditorViewport.selected_range(): usize[2] {
 
 /// Ensures the caret's logical line falls inside the visible viewport.
 pub mut fn EditorViewport.ensure_caret_visible(doc: &EditorDocument) {
-    let lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let lc = doc.byte_to_line_col(self.caret_byte);
     let caret_line = lc[0];
     let cap = self.visible_line_capacity();
     if (caret_line < self.scroll_line) {
@@ -916,7 +1002,7 @@ pub mut fn EditorViewport.ensure_caret_visible(doc: &EditorDocument) {
 
 /// Moves caret vertically by `dir` (`-1` up, `+1` down) preserving `preferred_visual_col`.
 pub mut fn EditorViewport.move_vertical(doc: &EditorDocument, dir: i64, extend_selection: bool) {
-    let lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let lc = doc.byte_to_line_col(self.caret_byte);
     let line_count = doc.line_count();
     if (line_count == 0) {
         return;
@@ -952,15 +1038,7 @@ pub mut fn EditorViewport.move_left(doc: &EditorDocument, extend_selection: bool
         }
         return;
     }
-    var step = probe_prev_scalar_len(&doc.doc, self.caret_byte, 0);
-    // Avoid landing between CR and LF.
-    if (step == 1 && self.caret_byte >= 2) {
-        let cur_b = doc.doc.slice_range(self.caret_byte - 1, self.caret_byte);
-        let prev_b = doc.doc.slice_range(self.caret_byte - 2, self.caret_byte - 1);
-        if (cur_b.view() == "\n" && prev_b.view() == "\r") {
-            step = 2;
-        }
-    }
+    let step = prev_cursor_step(&doc.buffer.doc, self.caret_byte);
     let next_caret = if (self.caret_byte > step) { self.caret_byte - step } else { 0 };
     self.caret_byte = next_caret;
     if (!extend_selection) {
@@ -979,15 +1057,7 @@ pub mut fn EditorViewport.move_right(doc: &EditorDocument, extend_selection: boo
         }
         return;
     }
-    var step = probe_next_scalar_len(&doc.doc, self.caret_byte, lim);
-    // Step over CRLF atomically.
-    if (step == 1 && self.caret_byte + 2 <= lim) {
-        let cur_b = doc.doc.slice_range(self.caret_byte, self.caret_byte + 1);
-        let next_b = doc.doc.slice_range(self.caret_byte + 1, self.caret_byte + 2);
-        if (cur_b.view() == "\r" && next_b.view() == "\n") {
-            step = 2;
-        }
-    }
+    let step = next_cursor_step(&doc.buffer.doc, self.caret_byte, lim);
     let next_caret = self.caret_byte + step;
     self.caret_byte = if (next_caret > lim) { lim } else { next_caret };
     if (!extend_selection) {
@@ -1049,11 +1119,20 @@ pub mut fn EditorViewport.hit_test_point<B: TextBackend>(
     return win.window_start_byte + clamped;
 }
 
-/// Commits an insertion into `doc` through this viewport, replacing any active selection,
-/// and returns an `EditDelta` so sibling panes sharing `doc` stay anchored.
+/// Commits an insertion into `doc` as ONE atomic `DocumentBuffer` transaction,
+/// replacing any active selection, and returns an `EditDelta` for sibling panes.
 pub mut fn EditorViewport.commit_insert_with_delta(
     doc: &mut EditorDocument,
     text: StringView,
+): EditDelta? {
+    return self.commit_insert_with_origin(doc, text, EditOrigin::user_typing);
+}
+
+/// Commits an insertion with explicit `EditOrigin` (e.g. `ime_commit` vs `user_typing`).
+pub mut fn EditorViewport.commit_insert_with_origin(
+    doc: &mut EditorDocument,
+    text: StringView,
+    origin: EditOrigin,
 ): EditDelta? {
     let sel = self.selected_range();
     let has_sel = sel[0] < sel[1];
@@ -1062,22 +1141,23 @@ pub mut fn EditorViewport.commit_insert_with_delta(
         return null;
     }
     let at = if (sel[0] > doc.byte_len()) { doc.byte_len() } else { sel[0] };
-    let old_len = if (has_sel) { sel[1] - sel[0] } else { 0 };
-    let old_lc = doc.doc.byte_to_line_col(at);
+    var end = at;
+    if (has_sel) {
+        end = sel[1];
+        if (end > doc.byte_len()) {
+            end = doc.byte_len();
+        }
+    }
+    let old_len = end - at;
+    let old_lc = doc.byte_to_line_col(at);
     var del_lfs: i64 = 0;
     if (has_sel) {
-        let deleted_txt = doc.doc.slice_range(sel[0], sel[1]);
+        let deleted_txt = doc.slice_utf8(at, end);
         del_lfs = count_lf_bytes(deleted_txt.view());
-        discard doc.delete(sel[0], sel[1]);
-        self.caret_byte = sel[0];
-        self.sel_anchor_byte = sel[0];
     }
-    var added_lfs: i64 = 0;
-    if (ins_len > 0) {
-        added_lfs = count_lf_bytes(text);
-        if (!doc.insert(at, text)) {
-            return null;
-        }
+    let added_lfs = count_lf_bytes(text);
+    if (!doc.apply_single_change(at, end, text, origin, at + ins_len)) {
+        return null;
     }
     let line_delta = added_lfs - del_lfs;
     self.counters.committed_inputs += 1;
@@ -1105,7 +1185,7 @@ pub mut fn EditorViewport.commit_insert(doc: &mut EditorDocument, text: StringVi
 /// Paints ONLY visible lines + bounded overscan into `dl` using `ShapedLineCache`.
 /// Caret, selection, and preedit X coordinates are derived from shaped glyph cluster advances,
 /// and wrapped paragraphs advance vertically by `visual_lines * line_height`.
-/// NEVER calls `doc.doc.text()` or serializes the full document.
+/// NEVER calls `doc.buffer.doc.text()` or serializes the full document.
 pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
     doc: &EditorDocument,
     dl: &mut CanvasDrawList,
@@ -1134,7 +1214,7 @@ pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
     self.last_visible_line = range[1];
     self.last_frame_degraded_wrap = false;
 
-    let caret_lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let caret_lc = doc.byte_to_line_col(self.caret_byte);
     let caret_line = caret_lc[0];
     let sel = self.selected_range();
     let has_sel = sel[0] < sel[1];
@@ -1192,7 +1272,6 @@ pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
             self.counters.draw_calls += 1;
         }
 
-        // Line number in gutter
         line_num_buf.clear();
         append_usize_dec(&mut line_num_buf, line + 1);
         dl.text_ex(
@@ -1204,7 +1283,6 @@ pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
         );
         self.counters.draw_calls += 1;
 
-        // Selection highlight computed from shaped cluster advances per visual line.
         if (has_sel && sel[1] > win.window_start_byte && sel[0] < win.window_end_byte) {
             let s0 = if (sel[0] > win.window_start_byte) { sel[0] - win.window_start_byte } else { 0 };
             let s1 = if (sel[1] < win.window_end_byte) { sel[1] - win.window_start_byte } else { win.text.view().bytes().len() };
@@ -1227,7 +1305,6 @@ pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
             }
         }
 
-        // Draw each shaped visual line segment cleanly under wrap.
         if (!win.text.is_empty()) {
             let tlen = win.text.view().bytes().len();
             if (self.wrap_enabled && cached.lines.len() > 1) {
@@ -1258,7 +1335,6 @@ pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
             }
         }
 
-        // Caret & view-local IME preedit overlay derived from shaped cluster advances.
         if (line == caret_line && self.caret_byte >= win.window_start_byte && self.caret_byte <= win.window_end_byte) {
             let rel_c = self.caret_byte - win.window_start_byte;
             let cpos = cached.caret_pos(rel_c);

@@ -1,0 +1,248 @@
+/// Wave 2 tests for `editing` (all commands, single-tx undo/redo, bracket matching,
+/// streaming search/replace) and `large_file` (B06 10 MiB warm open + 100 MiB bounded log viewer).
+module main;
+
+import std::collection::ArrayList;
+import std::fs;
+import std::io;
+import std::io::stream::SeekFrom;
+import std::option;
+import std::path::Path;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+import studio_editor_model as em;
+
+fn push_u64(out: &mut String, val: u64) {
+    if (val == 0) {
+        out.push_str("0");
+        return;
+    }
+    var digits: u8[24] = [0; 24];
+    var len: usize = 0;
+    var v = val;
+    while (v > 0) {
+        digits[len] = (48 + (v % 10)) as u8;
+        v /= 10;
+        len += 1;
+    }
+    var rev: u8[24] = [0; 24];
+    var i: usize = 0;
+    while (i < len) {
+        rev[i] = digits[len - 1 - i];
+        i += 1;
+    }
+    out.push_str(String::from_utf8_lossy(rev[0..len]).view());
+}
+
+fn make_key(id: u64): em::DocumentKey {
+    return em::DocumentKey { workspace_id: 1, file_id: id, open_generation: 1 };
+}
+
+fn test_rectangular_selection_and_word_line_motion() {
+    let text: StringView = "alpha beta\r\na\u{1F600}b cd\r\nhi\r\nend";
+    let doc = em::StudioDocument::from_str(text);
+
+    // Rectangular selection across lines 0..2 at byte columns 2..4 (snaps safely off mid-emoji!).
+    let rect = em::rectangular_selection_carets(&doc, 0, 2, 2, 4);
+    assert(rect.len() == 3, "3 rectangular carets");
+    assert(doc.is_cursor_boundary(rect[1].anchor) && doc.is_cursor_boundary(rect[1].head), "UTF-8 safe rect caret");
+
+    // Word motion across ASCII and emoji.
+    assert(em::move_word_right(&doc, 0) == 6, "word right past 'alpha '");
+    assert(em::move_word_left(&doc, 10) == 6, "word left to 'beta'");
+    assert(em::move_line_start(&doc, 7) == 0, "line start");
+    assert(em::move_line_end(&doc, 0) == 10, "line end excludes CRLF");
+
+    // Smart Home toggle.
+    let ind_doc = em::StudioDocument::from_str("    let x = 1;");
+    assert(em::smart_home(&ind_doc, 10) == 4, "smart home lands on first non-ws");
+    assert(em::smart_home(&ind_doc, 4) == 0, "smart home toggles to col 0");
+    assert(em::smart_home(&ind_doc, 0) == 4, "smart home toggles back to first non-ws");
+}
+
+fn test_indent_dedent_duplicate_move_and_comment_toggle() {
+    var buf = em::DocumentBuffer::from_str(make_key(10), "line0\n  line1\nline2");
+    var sel = ArrayList<em::Caret>::new();
+    sel.push(em::Caret { anchor: 0, head: 13 }); // lines 0 and 1
+
+    // Indent.
+    discard em::tx_indent_lines(&mut buf, sel.as_slice(), "  ", 100).expect("indent");
+    assert(buf.doc.text() == "  line0\n    line1\nline2", "indented lines 0 & 1");
+
+    // Dedent.
+    discard em::tx_dedent_lines(&mut buf, sel.as_slice(), 2, 200).expect("dedent");
+    assert(buf.doc.text() == "line0\n  line1\nline2", "dedented lines 0 & 1");
+
+    // Toggle comments on (uncommented -> comment at min indent 0).
+    discard em::tx_toggle_line_comments(&mut buf, sel.as_slice(), 300).expect("comment on");
+    assert(buf.doc.text() == "// line0\n//   line1\nline2", "commented at min indent");
+
+    // Toggle comments off (all commented -> remove '// ').
+    var sel_c = ArrayList<em::Caret>::new();
+    sel_c.push(em::Caret { anchor: 0, head: 19 });
+    discard em::tx_toggle_line_comments(&mut buf, sel_c.as_slice(), 400).expect("comment off");
+    assert(buf.doc.text() == "line0\n  line1\nline2", "uncommented");
+
+    // Duplicate line 0 down.
+    var c0: em::Caret[1] = [em::Caret { anchor: 0, head: 0 }];
+    discard em::tx_duplicate_lines(&mut buf, c0[0..1], false, 500).expect("dup down");
+    assert(buf.doc.text() == "line0\nline0\n  line1\nline2", "duplicated line 0 down");
+
+    // Duplicate EOF line without trailing LF up!
+    let eof_pos = buf.doc.byte_len();
+    var ceof: em::Caret[1] = [em::Caret { anchor: eof_pos, head: eof_pos }];
+    discard em::tx_duplicate_lines(&mut buf, ceof[0..1], true, 600).expect("dup eof up");
+    assert(buf.doc.text() == "line0\nline0\n  line1\nline2\nline2", "duplicated EOF line up");
+
+    // Move line 0 down.
+    var buf2 = em::DocumentBuffer::from_str(make_key(11), "A\nB\nC");
+    var m0: em::Caret[1] = [em::Caret { anchor: 0, head: 0 }];
+    discard em::tx_move_lines_down(&mut buf2, m0[0..1], 10).expect("move down");
+    assert(buf2.doc.text() == "B\nA\nC", "moved A down past B");
+
+    // Move EOF line C (no trailing LF!) up!
+    var m2: em::Caret[1] = [em::Caret { anchor: 4, head: 4 }];
+    discard em::tx_move_lines_up(&mut buf2, m2[0..1], 20).expect("move up");
+    assert(buf2.doc.text() == "B\nC\nA", "moved C up above A");
+    discard buf2.undo().expect("undo move up");
+    assert(buf2.doc.text() == "B\nA\nC", "single undo restored move up");
+}
+
+fn test_bracket_matching_and_streaming_search_replace() {
+    let code: StringView = "fn f() { let s = \"}\"; // )\n /* /* ( */ ) */ return [1, (2 + 3)]; }";
+    let doc = em::StudioDocument::from_str(code);
+    // Matching '{' at byte 7 must skip '}' in string and ')' in comments!
+    let close_brace = em::find_matching_bracket(&doc, 7).expect("match {");
+    assert(close_brace == code.bytes().len() - 1, "matched outer }");
+    assert(em::find_matching_bracket(&doc, close_brace).expect("match }") == 7, "reverse matched outer {");
+    // Bracket inside string literal returns null.
+    assert(em::find_matching_bracket(&doc, 18).is_none(), "bracket inside string ignored");
+
+    // Streaming search across a >32 KiB piece (crosses 16 KiB chunk boundary!).
+    var big = String::new();
+    var i: usize = 0;
+    while (i < 1024) {
+        big.push_str("0123456789abcdef0123456789abcdef\n");
+        i += 1;
+    }
+    big.push_str("NeedLE_at_END\n");
+    var buf = em::DocumentBuffer::from_str(make_key(12), big.view());
+    let needle_pos: usize = 16384 - 3; // straddles 16 KiB streaming chunk seam!
+    var ch = ArrayList<em::TextChange>::new();
+    ch.push(em::TextChange {
+        start_byte: needle_pos,
+        end_byte_exclusive: needle_pos,
+        inserted: String::from("needle_at_seam"),
+    });
+    let tx = buf.make_tx(.command, move ch, ArrayList<em::Caret>::new(), ArrayList<em::Caret>::new(), 10);
+    discard buf.apply(move tx).expect("insert seam needle");
+
+    let opts = em::SearchOptions { case_sensitive: false, max_matches: 10 };
+    let matches = em::search_matches(&buf.doc, "NEEDLE_", opts);
+    assert(matches.len() == 2, "found both seam and EOF matches case-insensitively");
+    assert(matches[0].start == needle_pos, "seam match exact offset");
+
+    let preview = em::preview_replace_all(&buf.doc, "NEEDLE_", "HIT_", opts);
+    assert(preview.match_count == 2 && !preview.truncated, "replace preview exact");
+    discard em::tx_replace_all(&mut buf, "NEEDLE_", "HIT_", opts, 20).expect("replace all");
+    assert(em::search_matches(&buf.doc, "HIT_", opts).len() == 2, "2 replacements applied");
+    discard buf.undo().expect("undo replace all");
+    assert(em::search_matches(&buf.doc, "NEEDLE_", opts).len() == 2, "single undo restored both matches");
+}
+
+fn test_b06_10mib_warm_open_and_100mib_paged_log() {
+    let tmp_dir = fs::TempDir::new().expect("temp dir");
+    let base_s = tmp_dir.path().to_string_lossy();
+    var path_10m = Path::from(base_s.view());
+    path_10m.push("fixture_10mib.agni");
+    var path_100m = Path::from(base_s.view());
+    path_100m.push("fixture_100mib.log");
+
+    // Build exact 10 MiB valid UTF-8 source file on disk.
+    {
+        var line64 = String::from("let alpha = 123456; // line payload for B06 warm viewport test!\n");
+        assert(line64.view().bytes().len() == 64, "64B line");
+        var chunk64k = String::new();
+        chunk64k.reserve(65536);
+        var c: usize = 0;
+        while (c < 1024) {
+            chunk64k.push_str(line64.view());
+            c += 1;
+        }
+        var f10 = fs::File::create(path_10m.as_path_view()).expect("create 10MiB");
+        var w: usize = 0;
+        while (w < 160) {
+            discard f10.write(chunk64k.view().bytes()).expect("write 64KiB");
+            w += 1;
+        }
+        f10.flush().expect("flush 10MiB");
+    }
+
+    // Warm pass (first call primes OS page cache, second measures warm B06!).
+    discard em::open_editable_file(make_key(200), path_10m.as_path_view(), em::DEFAULT_MAX_EDITABLE_BYTES, 60).expect("prime 10MiB");
+    let res = em::open_editable_file(make_key(201), path_10m.as_path_view(), em::DEFAULT_MAX_EDITABLE_BYTES, 60).expect("warm 10MiB");
+    assert(res.mode == .editable, "10 MiB file is editable");
+    assert(res.total_bytes == 10485760, "exact 10 MiB");
+    assert(res.first_viewport_bytes == 60 * 64, "exact first 60-line viewport sliced");
+    assert(em::guard_full_save(res.mode).expect("editable save allowed"), "save guard passes");
+
+    let total_us = res.read_elapsed_us + res.ready_elapsed_us;
+    var msg = String::from("B06_10MIB read_us=");
+    push_u64(&mut msg, res.read_elapsed_us);
+    msg.push_str(" ready_us=");
+    push_u64(&mut msg, res.ready_elapsed_us);
+    msg.push_str(" total_us=");
+    push_u64(&mut msg, total_us);
+    msg.push_str("\n");
+    discard io::stdout().write_str(msg.view());
+    assert(total_us < 250000, "B06: 10 MiB warm first editable viewport < 250 ms");
+
+    // Verify 100 MiB read-only log file: sparse write + needle planted at ~73 MiB!
+    let target_needle_off: u64 = 76546048; // ~73 MiB
+    {
+        var f100 = fs::File::create(path_100m.as_path_view()).expect("create 100MiB");
+        f100.set_len(104857600).expect("sparse 100MiB");
+        discard f100.seek(SeekFrom::start { offset: target_needle_off }).expect("seek 73MiB");
+        let marker: StringView = "ERROR_NEEDLE_AT_73MIB\n";
+        discard f100.write(marker.bytes()).expect("write marker");
+        f100.flush().expect("flush 100MiB");
+    }
+
+    // Opening 100 MiB via `open_editable_file` refuses full load & returns read_only_oversize!
+    let oversize = em::open_editable_file(make_key(202), path_100m.as_path_view(), em::DEFAULT_MAX_EDITABLE_BYTES, 60).expect("oversize open");
+    assert(oversize.mode == .read_only_oversize, "100 MiB routed to read_only_oversize");
+    match em::guard_full_save(oversize.mode) {
+        ok(_) => {
+            assert(false, "oversize save must fail");
+        },
+        err(e) => {
+            assert(e == .read_only_oversize, "read_only_oversize error");
+        },
+    };
+
+    // PagedLogViewer keeps <= 64 KiB resident and finds marker at ~73 MiB!
+    var viewer = em::PagedLogViewer::open(path_100m.as_path_view(), em::DEFAULT_LOG_WINDOW_BYTES).expect("open paged viewer");
+    assert(viewer.total_bytes() == 104857600, "exact 100 MiB size");
+    match viewer.guard_save() {
+        ok(_) => {
+            assert(false, "paged viewport save must be blocked");
+        },
+        err(e) => {
+            assert(e == .read_only_viewport, "read_only_viewport error");
+        },
+    };
+    let w_mid = viewer.read_window(target_needle_off).expect("read 73MiB window");
+    assert(w_mid.bytes_in_memory <= em::DEFAULT_LOG_WINDOW_BYTES, "bounded <= 64 KiB in RAM");
+    assert(w_mid.has_prev && w_mid.has_next, "middle window has prev & next");
+    let found = viewer.find_next("ERROR_NEEDLE_AT_73MIB", target_needle_off - 100000, true, 500000).expect("found 73MiB needle");
+    assert(found == target_needle_off, "exact needle offset located via bounded streaming scan");
+}
+
+fn main() {
+    test_rectangular_selection_and_word_line_motion();
+    test_indent_dedent_duplicate_move_and_comment_toggle();
+    test_bracket_matching_and_streaming_search_replace();
+    test_b06_10mib_warm_open_and_100mib_paged_log();
+}

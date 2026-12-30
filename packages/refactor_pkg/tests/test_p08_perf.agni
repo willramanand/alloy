@@ -1,0 +1,93 @@
+/// P08.4 benchmark: >=100-reference cross-file M-style rename preview (<500ms),
+/// first diff page (<100ms), and cancellable progress (<100ms).
+module test_p08_perf;
+
+import refactor;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::string::String;
+import std::string::StringView;
+import tx_journal;
+
+fn join_p(base: StringView, child: StringView): String {
+    var out = String::from(base);
+    if (!base.ends_with("/") && !base.ends_with("\\")) {
+        out.push('/');
+    }
+    out.push_str(child);
+    return out;
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_) => { assert(false, "tmpdir failed"); return; } };
+    let root = tmp.path().to_string_lossy();
+    let src_dir = join_p(root.view(), "src");
+    discard fs::create_dir_all(src_dir.view());
+
+    // Build a 25-file M-style package with 5 references per file = 125 indexed references!
+    var files = ArrayList<String>::new();
+    var fi: usize = 0;
+    while (fi < 25) {
+        var name = String::from("mod_");
+        name.push_str(tx_journal::fmt_usize(fi).view());
+        name.push_str(".agni");
+        let fp = join_p(src_dir.view(), name.view());
+        var body = String::from("module mod_");
+        body.push_str(tx_journal::fmt_usize(fi).view());
+        body.push_str(";\n");
+        if (fi == 0) {
+            body.push_str("pub fn shared_metric(x: i64): i64 { return x + 1; }\n");
+        }
+        var ri: usize = 0;
+        while (ri < 5) {
+            body.push_str("pub fn call_");
+            body.push_str(tx_journal::fmt_usize(ri).view());
+            body.push_str("(v: i64): i64 { return shared_metric(v); }\n");
+            ri = ri + 1;
+        }
+        discard fs::write_atomic_durable(fp.view(), body.as_bytes());
+        files.push(move fp);
+        fi = fi + 1;
+    }
+
+    let empty_ov = ArrayList<refactor::OverlayEntry>::new();
+
+    // Full preview (126 refs across 25 files): <500ms total, <100ms first progress!
+    let prog = refactor::plan_rename_with_progress(
+        root.view(),
+        &files,
+        &empty_ov,
+        "shared_metric",
+        "renamed_metric",
+        "windows",
+        0
+    );
+    assert(!prog.cancelled, "full preview not cancelled");
+    assert(prog.plan.status == .planned, "preview planned cleanly");
+    assert(prog.refs_found >= 100, "at least 100 references indexed");
+    assert(prog.first_progress_micros < 100000, "first progress update must arrive <100ms");
+    assert(prog.total_micros < 500000, "100+ ref preview must finish <500ms before full validation");
+
+    // First diff page (<100ms, bounded & truncated)!
+    let page = refactor::first_diff_page(&prog.plan, 30);
+    assert(page.returned_lines == 30, "first diff page capped to 30 lines");
+    assert(page.total_lines > 30, "full diff spans >30 lines");
+    assert(page.truncated, "first page reports truncated=true");
+    assert(page.elapsed_micros < 100000, "first diff page must render <100ms");
+
+    // Cancellable progress stops cleanly at requested file limit within <100ms!
+    let cancelled = refactor::plan_rename_with_progress(
+        root.view(),
+        &files,
+        &empty_ov,
+        "shared_metric",
+        "renamed_metric",
+        "windows",
+        3
+    );
+    assert(cancelled.cancelled, "cancellation flag set");
+    assert(cancelled.files_processed == 3, "stopped after exactly 3 files");
+    assert(cancelled.refs_found > 0, "real refs accumulated before cancellation");
+    assert(cancelled.plan.status == .refused, "cancelled plan refused");
+    assert(cancelled.first_progress_micros < 100000, "cancelled progress <100ms");
+}

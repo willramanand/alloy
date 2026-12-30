@@ -1,0 +1,1321 @@
+module companion;
+
+import context;
+import syntax;
+import std::collection::array_list::ArrayList;
+import std::json;
+import std::ops::Eq;
+import std::process::Child;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::time::instant::Instant;
+
+// ------------------------------------------------------------------ language IDs & registry (P15.1, P15.3)
+
+pub enum CompanionLangId: Copy, Eq {
+    agni,
+    uix,
+    toml,
+    lockfile,
+    json_lang,
+    markdown,
+    c_lang,
+    cpp,
+    header,
+    wgsl,
+    hlsl,
+    glsl,
+    sql,
+    yaml,
+    powershell,
+    shell,
+    plain_text,
+}
+
+pub fn companion_lang_code(id: CompanionLangId): u32 {
+    return match id {
+        .agni => 0,
+        .uix => 1,
+        .toml => 2,
+        .lockfile => 3,
+        .json_lang => 4,
+        .markdown => 5,
+        .c_lang => 6,
+        .cpp => 7,
+        .header => 8,
+        .wgsl => 9,
+        .hlsl => 10,
+        .glsl => 11,
+        .sql => 12,
+        .yaml => 13,
+        .powershell => 14,
+        .shell => 15,
+        .plain_text => 16,
+    };
+}
+
+pub fn CompanionLangId.eq(other: &Self): bool {
+    return companion_lang_code(*self) == companion_lang_code(*other);
+}
+
+pub fn companion_lang_name(id: CompanionLangId): StringView {
+    return match id {
+        .agni => "agni",
+        .uix => "uix",
+        .toml => "toml",
+        .lockfile => "agni-lock",
+        .json_lang => "json",
+        .markdown => "markdown",
+        .c_lang => "c",
+        .cpp => "cpp",
+        .header => "c-header",
+        .wgsl => "wgsl",
+        .hlsl => "hlsl",
+        .glsl => "glsl",
+        .sql => "sql",
+        .yaml => "yaml",
+        .powershell => "powershell",
+        .shell => "shell",
+        .plain_text => "plain-text",
+    };
+}
+
+pub enum CompanionWave: Copy, Eq {
+    core_agni,
+    wave1,
+    wave2,
+    wave3,
+    fallback,
+}
+
+pub fn CompanionWave.eq(other: &Self): bool {
+    let a: u32 = match *self {
+        .core_agni => 0,
+        .wave1 => 1,
+        .wave2 => 2,
+        .wave3 => 3,
+        .fallback => 4,
+    };
+    let b: u32 = match *other {
+        .core_agni => 0,
+        .wave1 => 1,
+        .wave2 => 2,
+        .wave3 => 3,
+        .fallback => 4,
+    };
+    return a == b;
+}
+
+pub enum DetectionSource: Copy, Eq {
+    user_override,
+    exact_filename,
+    extension,
+    content_heuristic,
+    fallback,
+}
+
+pub fn DetectionSource.eq(other: &Self): bool {
+    let a: u32 = match *self {
+        .user_override => 0,
+        .exact_filename => 1,
+        .extension => 2,
+        .content_heuristic => 3,
+        .fallback => 4,
+    };
+    let b: u32 = match *other {
+        .user_override => 0,
+        .exact_filename => 1,
+        .extension => 2,
+        .content_heuristic => 3,
+        .fallback => 4,
+    };
+    return a == b;
+}
+
+pub struct LanguageProfile {
+    pub id: CompanionLangId;
+    pub wave: CompanionWave;
+    pub name: String;
+    pub read_only_default: bool;
+    pub formatter_id: String;
+    pub optional_server_id: String;
+    pub provenance: String;
+}
+
+pub struct DetectionResult: Copy {
+    pub lang: CompanionLangId;
+    pub source: DetectionSource;
+    pub read_only_default: bool;
+}
+
+pub struct LanguageRegistry {
+    pub profiles: ArrayList<LanguageProfile>;
+}
+
+fn make_profile(
+    id: CompanionLangId,
+    wave: CompanionWave,
+    read_only: bool,
+    formatter: StringView,
+    server: StringView,
+    provenance: StringView
+): LanguageProfile {
+    return LanguageProfile {
+        id: id,
+        wave: wave,
+        name: String::from(companion_lang_name(id)),
+        read_only_default: read_only,
+        formatter_id: String::from(formatter),
+        optional_server_id: String::from(server),
+        provenance: String::from(provenance),
+    };
+}
+
+pub fn LanguageRegistry::default(): LanguageRegistry {
+    var ps = ArrayList<LanguageProfile>::with_capacity(17);
+    ps.push(make_profile(.agni, .core_agni, false, "agni-fmt", "agni-lsp", "builtin:agni-0.18.0"));
+    ps.push(make_profile(.uix, .wave1, false, "veyl-uix-fmt", "veyl-uix-lsp", "builtin:veyl-uix"));
+    ps.push(make_profile(.toml, .wave1, false, "studio-toml-fmt", "", "builtin:toml-lexer"));
+    ps.push(make_profile(.lockfile, .wave1, true, "", "", "builtin:agni-lock-ro"));
+    ps.push(make_profile(.json_lang, .wave1, false, "studio-json-fmt", "", "builtin:json-lexer"));
+    ps.push(make_profile(.markdown, .wave1, false, "studio-md-fmt", "", "builtin:md-lexer"));
+    ps.push(make_profile(.c_lang, .wave2, false, "studio-c-fmt", "clangd", "builtin:c-lexer"));
+    ps.push(make_profile(.cpp, .wave2, false, "studio-c-fmt", "clangd", "builtin:cpp-lexer"));
+    ps.push(make_profile(.header, .wave2, false, "studio-c-fmt", "clangd", "builtin:c-header-lexer"));
+    ps.push(make_profile(.wgsl, .wave2, false, "studio-shader-fmt", "", "builtin:shader-lexer"));
+    ps.push(make_profile(.hlsl, .wave2, false, "studio-shader-fmt", "", "builtin:shader-lexer"));
+    ps.push(make_profile(.glsl, .wave2, false, "studio-shader-fmt", "", "builtin:shader-lexer"));
+    ps.push(make_profile(.sql, .wave3, false, "studio-sql-fmt", "", "builtin:sql-lexer"));
+    ps.push(make_profile(.yaml, .wave3, false, "studio-yaml-fmt", "", "builtin:yaml-lexer"));
+    ps.push(make_profile(.powershell, .wave3, false, "studio-script-fmt", "", "builtin:ps-lexer"));
+    ps.push(make_profile(.shell, .wave3, false, "studio-script-fmt", "", "builtin:sh-lexer"));
+    ps.push(make_profile(.plain_text, .fallback, false, "studio-plain-fmt", "", "builtin:plain"));
+    return LanguageRegistry { profiles: move ps };
+}
+
+pub fn LanguageRegistry.profile_of(id: CompanionLangId): &LanguageProfile {
+    for (i in 0..self.profiles.len()) {
+        if (self.profiles[i].id == id) {
+            return &self.profiles[i];
+        }
+    }
+    return &self.profiles[self.profiles.len() - 1];
+}
+
+fn ascii_lower(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + 32;
+    }
+    return b;
+}
+
+fn slice_eq_ci(a: Slice<u8>, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (a.len() != lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (ascii_lower(a[i]) != ascii_lower(lb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn path_basename(path: StringView): Slice<u8> {
+    let b = path.bytes();
+    var start: usize = 0;
+    for (i in 0..b.len()) {
+        if (b[i] == b'/' || b[i] == b'\\') {
+            start = i + 1;
+        }
+    }
+    return b[start..b.len()];
+}
+
+fn basename_ext(base: Slice<u8>): Slice<u8> {
+    var dot: usize? = null;
+    for (i in 0..base.len()) {
+        if (base[i] == b'.') {
+            dot = i;
+        }
+    }
+    if let d = dot {
+        if (d + 1 < base.len()) {
+            return base[(d + 1)..base.len()];
+        }
+    }
+    return base[base.len()..base.len()];
+}
+
+fn contains_bytes(haystack: Slice<u8>, needle: StringView): bool {
+    let nb = needle.bytes();
+    if (nb.len() == 0 || nb.len() > haystack.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + nb.len() <= haystack.len()) {
+        var ok_m = true;
+        for (j in 0..nb.len()) {
+            if (haystack[i + j] != nb[j]) {
+                ok_m = false;
+                break;
+            }
+        }
+        if (ok_m) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn detect_by_content(content: StringView): CompanionLangId? {
+    let b = content.bytes();
+    let sample_len = if (b.len() > 256) { 256 } else { b.len() };
+    let head = b[0..sample_len];
+    if (sample_len == 0) {
+        return null;
+    }
+    if (contains_bytes(head, "#!/bin/sh") || contains_bytes(head, "#!/usr/bin/env bash") || contains_bytes(head, "#!/bin/bash")) {
+        return .shell;
+    }
+    if (contains_bytes(head, "module ") && (contains_bytes(head, "fn ") || contains_bytes(head, "struct "))) {
+        return .agni;
+    }
+    if (contains_bytes(head, "@state ") || contains_bytes(head, "component ")) {
+        return .uix;
+    }
+    if (contains_bytes(head, "#include ")) {
+        return .c_lang;
+    }
+    if (contains_bytes(head, "@vertex") || contains_bytes(head, "@fragment")) {
+        return .wgsl;
+    }
+    if (contains_bytes(head, "SELECT ") || contains_bytes(head, "CREATE TABLE")) {
+        return .sql;
+    }
+    if (contains_bytes(head, "[package]") || contains_bytes(head, "[dependencies]")) {
+        return .toml;
+    }
+    if (head[0] == b'{' || head[0] == b'[') {
+        if (contains_bytes(head, "\":")) {
+            return .json_lang;
+        }
+    }
+    if (sample_len >= 2 && head[0] == b'#' && head[1] == b' ') {
+        return .markdown;
+    }
+    if (contains_bytes(head, "param(") || contains_bytes(head, "Write-Output")) {
+        return .powershell;
+    }
+    return null;
+}
+
+/// Detects language with strict precedence:
+/// `user_override > exact_filename > extension > content_heuristic > plain_text`.
+pub fn LanguageRegistry.detect(
+    path: StringView,
+    content: StringView,
+    user_override: CompanionLangId?
+): DetectionResult {
+    if let ov = user_override {
+        return DetectionResult {
+            lang: ov,
+            source: .user_override,
+            read_only_default: self.profile_of(ov).read_only_default,
+        };
+    }
+    let base = path_basename(path);
+    if (slice_eq_ci(base, "agni.toml")) {
+        return DetectionResult { lang: .toml, source: .exact_filename, read_only_default: false };
+    }
+    if (slice_eq_ci(base, "agni.lock")) {
+        return DetectionResult { lang: .lockfile, source: .exact_filename, read_only_default: true };
+    }
+    let ext = basename_ext(base);
+    if (ext.len() > 0) {
+        if (slice_eq_ci(ext, "agni")) { return DetectionResult { lang: .agni, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "uix")) { return DetectionResult { lang: .uix, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "toml")) { return DetectionResult { lang: .toml, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "lock")) { return DetectionResult { lang: .lockfile, source: .extension, read_only_default: true }; }
+        if (slice_eq_ci(ext, "json")) { return DetectionResult { lang: .json_lang, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "md") || slice_eq_ci(ext, "markdown")) { return DetectionResult { lang: .markdown, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "c")) { return DetectionResult { lang: .c_lang, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "cc") || slice_eq_ci(ext, "cpp") || slice_eq_ci(ext, "cxx")) { return DetectionResult { lang: .cpp, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "h") || slice_eq_ci(ext, "hpp") || slice_eq_ci(ext, "hh")) { return DetectionResult { lang: .header, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "wgsl")) { return DetectionResult { lang: .wgsl, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "hlsl")) { return DetectionResult { lang: .hlsl, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "glsl") || slice_eq_ci(ext, "frag") || slice_eq_ci(ext, "vert")) { return DetectionResult { lang: .glsl, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "sql")) { return DetectionResult { lang: .sql, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "yaml") || slice_eq_ci(ext, "yml")) { return DetectionResult { lang: .yaml, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "ps1") || slice_eq_ci(ext, "psm1")) { return DetectionResult { lang: .powershell, source: .extension, read_only_default: false }; }
+        if (slice_eq_ci(ext, "sh") || slice_eq_ci(ext, "bash")) { return DetectionResult { lang: .shell, source: .extension, read_only_default: false }; }
+    }
+    if let h = detect_by_content(content) {
+        return DetectionResult {
+            lang: h,
+            source: .content_heuristic,
+            read_only_default: self.profile_of(h).read_only_default,
+        };
+    }
+    return DetectionResult { lang: .plain_text, source: .fallback, read_only_default: false };
+}
+
+/// Counts distinct optional companion language servers required for `open_paths`.
+/// Opening an Agni-only workspace returns **0** companion servers (P15.3).
+pub fn LanguageRegistry.required_companion_servers(open_paths: &ArrayList<String>): ArrayList<String> {
+    var servers = ArrayList<String>::new();
+    for (i in 0..open_paths.len()) {
+        let det = self.detect(open_paths[i].view(), "", null);
+        if (det.lang == .agni) {
+            continue;
+        }
+        let srv = self.profile_of(det.lang).optional_server_id.view();
+        if (srv.is_empty()) {
+            continue;
+        }
+        var exists = false;
+        for (j in 0..servers.len()) {
+            if (context::str_eq(servers[j].view(), srv)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            servers.push(String::from(srv));
+        }
+    }
+    return servers;
+}
+
+// ------------------------------------------------------------------ companion tokenizer & outline (P15.1, P15.3)
+
+pub enum CompanionTokenKind: Copy, Eq {
+    keyword,
+    identifier,
+    type_name,
+    string_lit,
+    number_lit,
+    comment,
+    section_or_tag,
+    directive,
+    operator_tok,
+    punctuation,
+}
+
+pub fn CompanionTokenKind.eq(other: &Self): bool {
+    let a: u32 = match *self {
+        .keyword => 0, .identifier => 1, .type_name => 2, .string_lit => 3, .number_lit => 4,
+        .comment => 5, .section_or_tag => 6, .directive => 7, .operator_tok => 8, .punctuation => 9,
+    };
+    let b: u32 = match *other {
+        .keyword => 0, .identifier => 1, .type_name => 2, .string_lit => 3, .number_lit => 4,
+        .comment => 5, .section_or_tag => 6, .directive => 7, .operator_tok => 8, .punctuation => 9,
+    };
+    return a == b;
+}
+
+pub struct CompanionToken: Copy {
+    pub kind: CompanionTokenKind;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub line: u32;
+}
+
+pub struct CompanionSymbol {
+    pub name: String;
+    pub kind_name: String;
+    pub line: u32;
+    pub start_byte: usize;
+    pub end_byte: usize;
+}
+
+pub struct CompanionParseResult {
+    pub lang: CompanionLangId;
+    pub read_only: bool;
+    pub tokens: ArrayList<CompanionToken>;
+    pub symbols: ArrayList<CompanionSymbol>;
+    pub elapsed_us: u64;
+}
+
+fn is_alpha(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+}
+
+fn is_digit(b: u8): bool {
+    return b >= b'0' && b <= b'9';
+}
+
+fn is_alnum(b: u8): bool {
+    return is_alpha(b) || is_digit(b);
+}
+
+fn is_companion_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+fn slice_to_string(bytes: Slice<u8>, s: usize, e: usize): String {
+    var out = ArrayList<u8>::with_capacity(e - s);
+    out.extend_from_slice(bytes[s..e]);
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+fn is_sql_kw(s: Slice<u8>): bool {
+    return slice_eq_ci(s, "SELECT") || slice_eq_ci(s, "FROM") || slice_eq_ci(s, "WHERE") ||
+        slice_eq_ci(s, "CREATE") || slice_eq_ci(s, "TABLE") || slice_eq_ci(s, "INSERT") ||
+        slice_eq_ci(s, "UPDATE") || slice_eq_ci(s, "DELETE") || slice_eq_ci(s, "JOIN") ||
+        slice_eq_ci(s, "INDEX") || slice_eq_ci(s, "VIEW") || slice_eq_ci(s, "INTO") ||
+        slice_eq_ci(s, "VALUES") || slice_eq_ci(s, "AND") || slice_eq_ci(s, "OR");
+}
+
+fn is_c_kw(s: Slice<u8>): bool {
+    return slice_eq_ci(s, "int") || slice_eq_ci(s, "char") || slice_eq_ci(s, "void") ||
+        slice_eq_ci(s, "struct") || slice_eq_ci(s, "class") || slice_eq_ci(s, "return") ||
+        slice_eq_ci(s, "const") || slice_eq_ci(s, "if") || slice_eq_ci(s, "else") ||
+        slice_eq_ci(s, "for") || slice_eq_ci(s, "while") || slice_eq_ci(s, "typedef") ||
+        slice_eq_ci(s, "enum") || slice_eq_ci(s, "static") || slice_eq_ci(s, "extern") ||
+        slice_eq_ci(s, "fn") || slice_eq_ci(s, "uniform") || slice_eq_ci(s, "cbuffer") ||
+        slice_eq_ci(s, "float") || slice_eq_ci(s, "vec4") || slice_eq_ci(s, "f32");
+}
+
+fn is_uix_kw(s: Slice<u8>): bool {
+    return slice_eq_ci(s, "component") || slice_eq_ci(s, "view") || slice_eq_ci(s, "style") ||
+        slice_eq_ci(s, "model") || slice_eq_ci(s, "fn") || slice_eq_ci(s, "if") ||
+        slice_eq_ci(s, "for") || slice_eq_ci(s, "let") || slice_eq_ci(s, "class");
+}
+
+fn is_script_kw(s: Slice<u8>): bool {
+    return slice_eq_ci(s, "function") || slice_eq_ci(s, "param") || slice_eq_ci(s, "if") ||
+        slice_eq_ci(s, "else") || slice_eq_ci(s, "for") || slice_eq_ci(s, "foreach") ||
+        slice_eq_ci(s, "while") || slice_eq_ci(s, "return") || slice_eq_ci(s, "fi") ||
+        slice_eq_ci(s, "then") || slice_eq_ci(s, "do") || slice_eq_ci(s, "done") ||
+        slice_eq_ci(s, "export") || slice_eq_ci(s, "local");
+}
+
+/// Fast single-pass tokenizer & outline extractor for Wave 1/2/3 companion languages (P15.1, P15.3).
+pub fn tokenize_companion(lang: CompanionLangId, text: StringView): CompanionParseResult {
+    let started = Instant::now();
+    var tokens = ArrayList<CompanionToken>::new();
+    var symbols = ArrayList<CompanionSymbol>::new();
+    let bytes = text.bytes();
+    let n = bytes.len();
+
+    if (lang == .agni) {
+        let eng = syntax::AgniSyntaxEngine::new(text);
+        for (i in 0..eng.tree.tokens.len()) {
+            let tk = &eng.tree.tokens[i];
+            let ck: CompanionTokenKind = match tk.kind {
+                .keyword => .keyword,
+                .type_identifier => .type_name,
+                .builtin_type => .type_name,
+                .annotation => .directive,
+                .integer_lit => .number_lit,
+                .float_lit => .number_lit,
+                .string_lit => .string_lit,
+                .raw_string_lit => .string_lit,
+                .interp_string_lit => .string_lit,
+                .char_lit => .string_lit,
+                .line_comment => .comment,
+                .doc_comment => .comment,
+                .block_comment => .comment,
+                .operator_tok => .operator_tok,
+                .borrow_tok => .operator_tok,
+                .identifier => .identifier,
+                _ => .punctuation,
+            };
+            tokens.push(CompanionToken {
+                kind: ck,
+                start_byte: tk.start_byte,
+                end_byte: tk.end_byte,
+                line: tk.start_utf8.line,
+            });
+        }
+        for (i in 0..eng.tree.symbols.len()) {
+            let sy = &eng.tree.symbols[i];
+            symbols.push(CompanionSymbol {
+                name: sy.name.clone(),
+                kind_name: String::from("agni_symbol"),
+                line: sy.name_span.start_utf8.line,
+                start_byte: sy.name_span.start_byte,
+                end_byte: sy.name_span.end_byte,
+            });
+        }
+        return CompanionParseResult {
+            lang: lang,
+            read_only: false,
+            tokens: move tokens,
+            symbols: move symbols,
+            elapsed_us: started.elapsed().as_micros(),
+        };
+    }
+
+    let read_only = lang == .lockfile;
+    var i: usize = 0;
+    var line: u32 = 0;
+    var at_line_start = true;
+    while (i < n) {
+        let b = bytes[i];
+        if (b == b'\r') {
+            if (i + 1 < n && bytes[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line += 1;
+            at_line_start = true;
+            continue;
+        }
+        if (b == b'\n') {
+            i += 1;
+            line += 1;
+            at_line_start = true;
+            continue;
+        }
+        if (b == b' ' || b == b'\t') {
+            i += 1;
+            continue;
+        }
+
+        // Hash comments for TOML, lock, YAML, shell, PowerShell, Markdown headings, C directives
+        if (b == b'#') {
+            if (lang == .markdown && at_line_start) {
+                let s = i;
+                while (i < n && bytes[i] == b'#') { i += 1; }
+                while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+                tokens.push(CompanionToken { kind: .section_or_tag, start_byte: s, end_byte: i, line: line });
+                symbols.push(CompanionSymbol {
+                    name: slice_to_string(bytes, s, i),
+                    kind_name: String::from("heading"),
+                    line: line,
+                    start_byte: s,
+                    end_byte: i,
+                });
+                at_line_start = false;
+                continue;
+            }
+            if (lang == .c_lang || lang == .cpp || lang == .header || lang == .hlsl || lang == .glsl) {
+                let s = i;
+                while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+                tokens.push(CompanionToken { kind: .directive, start_byte: s, end_byte: i, line: line });
+                at_line_start = false;
+                continue;
+            }
+            if (lang == .toml || lang == .lockfile || lang == .yaml || lang == .shell || lang == .powershell) {
+                let s = i;
+                while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+                tokens.push(CompanionToken { kind: .comment, start_byte: s, end_byte: i, line: line });
+                at_line_start = false;
+                continue;
+            }
+        }
+
+        // Slash comments `//` and `/* */`
+        if (b == b'/' && i + 1 < n && bytes[i + 1] == b'/') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            tokens.push(CompanionToken { kind: .comment, start_byte: s, end_byte: i, line: line });
+            at_line_start = false;
+            continue;
+        }
+        if (b == b'/' && i + 1 < n && bytes[i + 1] == b'*') {
+            let s = i;
+            let start_line = line;
+            i += 2;
+            while (i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/')) {
+                if (bytes[i] == b'\n') { line += 1; }
+                i += 1;
+            }
+            i = if (i + 2 <= n) { i + 2 } else { n };
+            tokens.push(CompanionToken { kind: .comment, start_byte: s, end_byte: i, line: start_line });
+            at_line_start = false;
+            continue;
+        }
+
+        // SQL `--` comments
+        if (lang == .sql && b == b'-' && i + 1 < n && bytes[i + 1] == b'-') {
+            let s = i;
+            while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            tokens.push(CompanionToken { kind: .comment, start_byte: s, end_byte: i, line: line });
+            at_line_start = false;
+            continue;
+        }
+
+        // TOML / lockfile `[section]`
+        if ((lang == .toml || lang == .lockfile) && at_line_start && b == b'[') {
+            let s = i;
+            while (i < n && bytes[i] != b']' && bytes[i] != b'\n' && bytes[i] != b'\r') { i += 1; }
+            if (i < n && bytes[i] == b']') { i += 1; }
+            tokens.push(CompanionToken { kind: .section_or_tag, start_byte: s, end_byte: i, line: line });
+            symbols.push(CompanionSymbol {
+                name: slice_to_string(bytes, s, i),
+                kind_name: String::from("section"),
+                line: line,
+                start_byte: s,
+                end_byte: i,
+            });
+            at_line_start = false;
+            continue;
+        }
+
+        // UIX / WGSL `@directive`
+        if ((lang == .uix || lang == .wgsl) && b == b'@' && i + 1 < n && is_alpha(bytes[i + 1])) {
+            let s = i;
+            i += 1;
+            while (i < n && is_alnum(bytes[i])) { i += 1; }
+            tokens.push(CompanionToken { kind: .directive, start_byte: s, end_byte: i, line: line });
+            at_line_start = false;
+            continue;
+        }
+
+        // UIX tags `<Tag>` / `</Tag>`
+        if (lang == .uix && b == b'<' && i + 1 < n && (is_alpha(bytes[i + 1]) || bytes[i + 1] == b'/')) {
+            let s = i;
+            i += 1;
+            if (i < n && bytes[i] == b'/') { i += 1; }
+            while (i < n && is_alnum(bytes[i])) { i += 1; }
+            tokens.push(CompanionToken { kind: .section_or_tag, start_byte: s, end_byte: i, line: line });
+            at_line_start = false;
+            continue;
+        }
+
+        // Strings `"..."` or `'...'`
+        if (b == b'"' || b == b'\'') {
+            let quote = b;
+            let s = i;
+            let start_line = line;
+            i += 1;
+            while (i < n && bytes[i] != quote) {
+                if (bytes[i] == b'\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (bytes[i] == b'\n') { line += 1; }
+                i += 1;
+            }
+            if (i < n) { i += 1; }
+            tokens.push(CompanionToken { kind: .string_lit, start_byte: s, end_byte: i, line: start_line });
+            at_line_start = false;
+            continue;
+        }
+
+        // Numbers
+        if (is_digit(b)) {
+            let s = i;
+            while (i < n && (is_alnum(bytes[i]) || bytes[i] == b'.')) { i += 1; }
+            tokens.push(CompanionToken { kind: .number_lit, start_byte: s, end_byte: i, line: line });
+            at_line_start = false;
+            continue;
+        }
+
+        // Identifiers / keywords / outline symbols
+        if (is_alpha(b)) {
+            let s = i;
+            let allow_dash = lang == .toml || lang == .lockfile || lang == .yaml ||
+                lang == .markdown || lang == .shell || lang == .powershell;
+            while (i < n && (is_alnum(bytes[i]) || (allow_dash && bytes[i] == b'-'))) { i += 1; }
+            let word = bytes[s..i];
+            var tk: CompanionTokenKind = .identifier;
+            if (lang == .sql && is_sql_kw(word)) { tk = .keyword; }
+            else if ((lang == .c_lang || lang == .cpp || lang == .header || lang == .wgsl || lang == .hlsl || lang == .glsl) && is_c_kw(word)) { tk = .keyword; }
+            else if (lang == .uix && is_uix_kw(word)) { tk = .keyword; }
+            else if ((lang == .powershell || lang == .shell) && is_script_kw(word)) { tk = .keyword; }
+            else if ((lang == .json_lang || lang == .toml || lang == .yaml) &&
+                (slice_eq_ci(word, "true") || slice_eq_ci(word, "false") || slice_eq_ci(word, "null"))) {
+                tk = .keyword;
+            }
+            tokens.push(CompanionToken { kind: tk, start_byte: s, end_byte: i, line: line });
+
+            // Extract outline symbols for key declarations
+            if (lang == .yaml && at_line_start && i < n && bytes[i] == b':') {
+                symbols.push(CompanionSymbol {
+                    name: slice_to_string(bytes, s, i),
+                    kind_name: String::from("key"),
+                    line: line,
+                    start_byte: s,
+                    end_byte: i,
+                });
+            } else if ((lang == .toml || lang == .lockfile) && at_line_start) {
+                var p = i;
+                while (p < n && (bytes[p] == b' ' || bytes[p] == b'\t')) { p += 1; }
+                if (p < n && bytes[p] == b'=') {
+                    symbols.push(CompanionSymbol {
+                        name: slice_to_string(bytes, s, i),
+                        kind_name: String::from("key"),
+                        line: line,
+                        start_byte: s,
+                        end_byte: i,
+                    });
+                }
+            } else if (lang == .uix && (slice_eq_ci(word, "component") || slice_eq_ci(word, "model"))) {
+                var p = i;
+                while (p < n && (bytes[p] == b' ' || bytes[p] == b'\t')) { p += 1; }
+                let ns = p;
+                while (p < n && is_alnum(bytes[p])) { p += 1; }
+                if (p > ns) {
+                    symbols.push(CompanionSymbol {
+                        name: slice_to_string(bytes, ns, p),
+                        kind_name: slice_to_string(bytes, s, i),
+                        line: line,
+                        start_byte: ns,
+                        end_byte: p,
+                    });
+                }
+            } else if ((lang == .c_lang || lang == .cpp || lang == .header) &&
+                (slice_eq_ci(word, "struct") || slice_eq_ci(word, "class"))) {
+                var p = i;
+                while (p < n && (bytes[p] == b' ' || bytes[p] == b'\t')) { p += 1; }
+                let ns = p;
+                while (p < n && is_alnum(bytes[p])) { p += 1; }
+                if (p > ns) {
+                    symbols.push(CompanionSymbol {
+                        name: slice_to_string(bytes, ns, p),
+                        kind_name: slice_to_string(bytes, s, i),
+                        line: line,
+                        start_byte: ns,
+                        end_byte: p,
+                    });
+                }
+            } else if (lang == .sql && slice_eq_ci(word, "TABLE")) {
+                var p = i;
+                while (p < n && (bytes[p] == b' ' || bytes[p] == b'\t')) { p += 1; }
+                let ns = p;
+                while (p < n && is_alnum(bytes[p])) { p += 1; }
+                if (p > ns) {
+                    symbols.push(CompanionSymbol {
+                        name: slice_to_string(bytes, ns, p),
+                        kind_name: String::from("table"),
+                        line: line,
+                        start_byte: ns,
+                        end_byte: p,
+                    });
+                }
+            }
+            at_line_start = false;
+            continue;
+        }
+
+        // Punctuation & operators
+        tokens.push(CompanionToken {
+            kind: if (b == b'=' || b == b'+' || b == b'-' || b == b'*' || b == b'/' || b == b'<' || b == b'>' || b == b'!') { .operator_tok } else { .punctuation },
+            start_byte: i,
+            end_byte: i + 1,
+            line: line,
+        });
+        i += 1;
+        at_line_start = false;
+    }
+
+    return CompanionParseResult {
+        lang: lang,
+        read_only: read_only,
+        tokens: move tokens,
+        symbols: move symbols,
+        elapsed_us: started.elapsed().as_micros(),
+    };
+}
+
+// ------------------------------------------------------------------ single-owner range-bounded formatter (P15.1)
+
+pub struct FormatOutcome {
+    pub ok: bool;
+    pub text: String;
+    pub owner: String;
+    pub reason: String;
+}
+
+/// Formats ONLY `[start_byte, end_byte)` with explicit single-owner verification.
+/// Bytes outside `[start_byte, end_byte)` are guaranteed byte-for-byte untouched.
+/// Refuses read-only lockfiles and conflicting formatter owners.
+pub fn format_companion_range(
+    registry: &LanguageRegistry,
+    lang: CompanionLangId,
+    text: StringView,
+    start_byte: usize,
+    end_byte: usize,
+    requested_owner: StringView
+): FormatOutcome {
+    let profile = registry.profile_of(lang);
+    if (profile.read_only_default) {
+        return FormatOutcome {
+            ok: false,
+            text: String::from(text),
+            owner: profile.formatter_id.clone(),
+            reason: String::from("read_only_document"),
+        };
+    }
+    if (profile.formatter_id.is_empty() || !context::str_eq(profile.formatter_id.view(), requested_owner)) {
+        return FormatOutcome {
+            ok: false,
+            text: String::from(text),
+            owner: profile.formatter_id.clone(),
+            reason: String::from("formatter_owner_mismatch"),
+        };
+    }
+    let bytes = text.bytes();
+    var s = start_byte;
+    var e = end_byte;
+    if (s > bytes.len()) { s = bytes.len(); }
+    if (e > bytes.len()) { e = bytes.len(); }
+    if (e < s) { e = s; }
+
+    var out = ArrayList<u8>::with_capacity(bytes.len());
+    out.extend_from_slice(bytes[0..s]);
+
+    // Format ONLY the editable range: strip trailing spaces/tabs per line and normalize tabs -> 4 spaces.
+    var line_buf = ArrayList<u8>::new();
+    var i = s;
+    while (i < e) {
+        let ch = bytes[i];
+        if (ch == b'\r' || ch == b'\n') {
+            while (line_buf.len() > 0 && (line_buf[line_buf.len() - 1] == b' ' || line_buf[line_buf.len() - 1] == b'\t')) {
+                discard line_buf.pop();
+            }
+            out.extend_from_slice(line_buf.as_slice());
+            line_buf.clear();
+            out.push(ch);
+        } else if (ch == b'\t') {
+            line_buf.extend_from_slice("    ".bytes());
+        } else {
+            line_buf.push(ch);
+        }
+        i += 1;
+    }
+    while (line_buf.len() > 0 && (line_buf[line_buf.len() - 1] == b' ' || line_buf[line_buf.len() - 1] == b'\t')) {
+        discard line_buf.pop();
+    }
+    out.extend_from_slice(line_buf.as_slice());
+
+    // Suffix strictly preserved byte-for-byte!
+    out.extend_from_slice(bytes[e..bytes.len()]);
+    return FormatOutcome {
+        ok: true,
+        text: String::from_utf8_lossy(out.as_slice()),
+        owner: profile.formatter_id.clone(),
+        reason: String::new(),
+    };
+}
+
+// ------------------------------------------------------------------ Veyl .uix integration & origin/binding maps (P15.2)
+
+pub struct VeylConfigInfo {
+    pub detected: bool;
+    pub sdk_version: String;
+    pub manifest_digest: String;
+}
+
+pub fn detect_veyl_config(manifest_text: StringView, sdk_version: StringView): VeylConfigInfo {
+    let detected = contains_bytes(manifest_text.bytes(), "[veyl]") ||
+        contains_bytes(manifest_text.bytes(), "veyl =");
+    return VeylConfigInfo {
+        detected: detected,
+        sdk_version: String::from(sdk_version),
+        manifest_digest: context::blake3_str(manifest_text),
+    };
+}
+
+pub enum NavStatus: Copy, Eq {
+    fresh,
+    stale_refused,
+    not_found,
+}
+
+pub fn NavStatus.eq(other: &Self): bool {
+    let a: u32 = match *self {
+        .fresh => 0,
+        .stale_refused => 1,
+        .not_found => 2,
+    };
+    let b: u32 = match *other {
+        .fresh => 0,
+        .stale_refused => 1,
+        .not_found => 2,
+    };
+    return a == b;
+}
+
+pub struct NavResult {
+    pub status: NavStatus;
+    pub target_uri: String;
+    pub target_line: u32;
+    pub target_symbol: String;
+    pub refuses_mutation: bool;
+    pub reason: String;
+}
+
+pub struct OriginMapEntry {
+    pub uix_uri: String;
+    pub uix_line: u32;
+    pub agni_uri: String;
+    pub agni_line: u32;
+    pub agni_model: String;
+}
+
+/// Compiler-generated `.agni/veyl` origin map linking `.uix` views to original Agni models.
+pub struct OriginMap {
+    pub source_digest: String;
+    pub sdk_version: String;
+    pub entries: ArrayList<OriginMapEntry>;
+}
+
+pub fn OriginMap::parse(map_json: StringView): OriginMap? {
+    let doc = match json::parse(map_json) {
+        ok(d) => move d,
+        err(_) => { return null; },
+    };
+    let root = doc.root();
+    let src_dig = root.get("source_digest").as_str() ?? "";
+    let sdk = root.get("sdk_version").as_str() ?? "";
+    if (src_dig.is_empty() || sdk.is_empty()) {
+        return null;
+    }
+    var entries = ArrayList<OriginMapEntry>::new();
+    var it = root.get("entries").items();
+    while (true) {
+        if let e = it.next() {
+            entries.push(OriginMapEntry {
+                uix_uri: context::normalize_uri(e.get("uix_uri").as_str() ?? ""),
+                uix_line: (e.get("uix_line").as_u64() ?? 0) as u32,
+                agni_uri: context::normalize_uri(e.get("agni_uri").as_str() ?? ""),
+                agni_line: (e.get("agni_line").as_u64() ?? 0) as u32,
+                agni_model: String::from(e.get("agni_model").as_str() ?? ""),
+            });
+        } else {
+            break;
+        }
+    }
+    return OriginMap {
+        source_digest: String::from(src_dig),
+        sdk_version: String::from(sdk),
+        entries: move entries,
+    };
+}
+
+pub fn OriginMap.is_fresh(current_source_digest: StringView, current_sdk_version: StringView): bool {
+    if (self.source_digest.is_empty() || self.sdk_version.is_empty() ||
+        current_source_digest.is_empty() || current_sdk_version.is_empty()) {
+        return false;
+    }
+    return context::str_eq(self.source_digest.view(), current_source_digest) &&
+        context::str_eq(self.sdk_version.view(), current_sdk_version);
+}
+
+pub fn OriginMap.navigate_uix_to_agni(
+    uix_uri: StringView,
+    uix_line: u32,
+    current_source_digest: StringView,
+    current_sdk_version: StringView
+): NavResult {
+    if (!self.is_fresh(current_source_digest, current_sdk_version)) {
+        return NavResult {
+            status: .stale_refused,
+            target_uri: String::new(),
+            target_line: 0,
+            target_symbol: String::new(),
+            refuses_mutation: true,
+            reason: String::from("origin map stale (source or SDK changed)"),
+        };
+    }
+    let norm = context::normalize_uri(uix_uri);
+    for (i in 0..self.entries.len()) {
+        let e = &self.entries[i];
+        if (context::str_eq(e.uix_uri.view(), norm.view()) && e.uix_line == uix_line) {
+            return NavResult {
+                status: .fresh,
+                target_uri: e.agni_uri.clone(),
+                target_line: e.agni_line,
+                target_symbol: e.agni_model.clone(),
+                refuses_mutation: false,
+                reason: String::new(),
+            };
+        }
+    }
+    return NavResult {
+        status: .not_found,
+        target_uri: String::new(),
+        target_line: 0,
+        target_symbol: String::new(),
+        refuses_mutation: true,
+        reason: String::from("no origin map entry for uix line"),
+    };
+}
+
+pub fn OriginMap.navigate_agni_to_uix(
+    agni_uri: StringView,
+    agni_model: StringView,
+    current_source_digest: StringView,
+    current_sdk_version: StringView
+): NavResult {
+    if (!self.is_fresh(current_source_digest, current_sdk_version)) {
+        return NavResult {
+            status: .stale_refused,
+            target_uri: String::new(),
+            target_line: 0,
+            target_symbol: String::new(),
+            refuses_mutation: true,
+            reason: String::from("origin map stale (source or SDK changed)"),
+        };
+    }
+    let norm = context::normalize_uri(agni_uri);
+    for (i in 0..self.entries.len()) {
+        let e = &self.entries[i];
+        if (context::str_eq(e.agni_uri.view(), norm.view()) && context::str_eq(e.agni_model.view(), agni_model)) {
+            return NavResult {
+                status: .fresh,
+                target_uri: e.uix_uri.clone(),
+                target_line: e.uix_line,
+                target_symbol: e.agni_model.clone(),
+                refuses_mutation: false,
+                reason: String::new(),
+            };
+        }
+    }
+    return NavResult {
+        status: .not_found,
+        target_uri: String::new(),
+        target_line: 0,
+        target_symbol: String::new(),
+        refuses_mutation: true,
+        reason: String::from("no origin map entry for agni model"),
+    };
+}
+
+pub struct CBindingEntry {
+    pub agni_symbol: String;
+    pub agni_uri: String;
+    pub agni_line: u32;
+    pub c_decl: String;
+    pub c_header_uri: String;
+    pub c_line: u32;
+}
+
+/// Verified Agni -> C declaration binding map (never guesses ABI or text-renames across languages).
+pub struct CBindingMap {
+    pub source_digest: String;
+    pub entries: ArrayList<CBindingEntry>;
+}
+
+pub fn CBindingMap::parse(map_json: StringView): CBindingMap? {
+    let doc = match json::parse(map_json) {
+        ok(d) => move d,
+        err(_) => { return null; },
+    };
+    let root = doc.root();
+    let src_dig = root.get("source_digest").as_str() ?? "";
+    if (src_dig.is_empty()) {
+        return null;
+    }
+    var entries = ArrayList<CBindingEntry>::new();
+    var it = root.get("bindings").items();
+    while (true) {
+        if let e = it.next() {
+            entries.push(CBindingEntry {
+                agni_symbol: String::from(e.get("agni_symbol").as_str() ?? ""),
+                agni_uri: context::normalize_uri(e.get("agni_uri").as_str() ?? ""),
+                agni_line: (e.get("agni_line").as_u64() ?? 0) as u32,
+                c_decl: String::from(e.get("c_decl").as_str() ?? ""),
+                c_header_uri: context::normalize_uri(e.get("c_header_uri").as_str() ?? ""),
+                c_line: (e.get("c_line").as_u64() ?? 0) as u32,
+            });
+        } else {
+            break;
+        }
+    }
+    return CBindingMap {
+        source_digest: String::from(src_dig),
+        entries: move entries,
+    };
+}
+
+pub fn CBindingMap.navigate_agni_to_c(
+    agni_symbol: StringView,
+    current_source_digest: StringView
+): NavResult {
+    if (self.source_digest.is_empty() || current_source_digest.is_empty() ||
+        !context::str_eq(self.source_digest.view(), current_source_digest)) {
+        return NavResult {
+            status: .stale_refused,
+            target_uri: String::new(),
+            target_line: 0,
+            target_symbol: String::new(),
+            refuses_mutation: true,
+            reason: String::from("C binding map stale"),
+        };
+    }
+    for (i in 0..self.entries.len()) {
+        let e = &self.entries[i];
+        if (context::str_eq(e.agni_symbol.view(), agni_symbol)) {
+            return NavResult {
+                status: .fresh,
+                target_uri: e.c_header_uri.clone(),
+                target_line: e.c_line,
+                target_symbol: e.c_decl.clone(),
+                refuses_mutation: false,
+                reason: String::new(),
+            };
+        }
+    }
+    return NavResult {
+        status: .not_found,
+        target_uri: String::new(),
+        target_line: 0,
+        target_symbol: String::new(),
+        refuses_mutation: true,
+        reason: String::from("C binding symbol not found"),
+    };
+}
+
+// ------------------------------------------------------------------ detached Veyl preview controller (P15.2)
+
+pub enum PreviewState: Copy, Eq {
+    stopped,
+    running,
+    stale_last_good,
+    error_isolated,
+}
+
+pub fn PreviewState.eq(other: &Self): bool {
+    let a: u32 = match *self {
+        .stopped => 0,
+        .running => 1,
+        .stale_last_good => 2,
+        .error_isolated => 3,
+    };
+    let b: u32 = match *other {
+        .stopped => 0,
+        .running => 1,
+        .stale_last_good => 2,
+        .error_isolated => 3,
+    };
+    return a == b;
+}
+
+/// Detached opt-in Veyl preview process controller.
+/// A failing build or crashing preview process NEVER closes Studio; last-good output
+/// is preserved and labelled stale.
+pub struct VeylPreviewController {
+    pub state: PreviewState;
+    pub last_good_revision: u64;
+    pub last_good_label: String;
+    pub last_error: String;
+    pub crash_count: u32;
+    pub studio_alive: bool;
+    child: Child?;
+}
+
+pub fn VeylPreviewController::new(): VeylPreviewController {
+    return VeylPreviewController {
+        state: .stopped,
+        last_good_revision: 0,
+        last_good_label: String::new(),
+        last_error: String::new(),
+        crash_count: 0,
+        studio_alive: true,
+        child: null,
+    };
+}
+
+pub mut fn VeylPreviewController.launch_detached(
+    exe_path: StringView,
+    arg1: StringView,
+    arg2: StringView,
+    trusted: bool
+): bool {
+    if (!trusted) {
+        self.last_error = String::from("preview requires explicit workspace trust");
+        self.state = if (self.last_good_revision > 0) { .stale_last_good } else { .error_isolated };
+        return false;
+    }
+    self.stop();
+    let cmd = Command::new(exe_path)
+        .arg(arg1)
+        .arg(arg2)
+        .stdin(.null_io)
+        .stdout(.null_io)
+        .stderr(.null_io);
+    match cmd.start() {
+        ok(c) => {
+            self.child = move c;
+            self.state = .running;
+            self.last_error = String::new();
+            return true;
+        },
+        err(_) => {
+            self.crash_count += 1;
+            self.last_error = String::from("failed to spawn detached preview process");
+            self.state = if (self.last_good_revision > 0) { .stale_last_good } else { .error_isolated };
+            return false;
+        },
+    };
+}
+
+/// Polls detached preview child; isolates crashes cleanly while preserving last-good snapshot.
+pub mut fn VeylPreviewController.poll_health(): PreviewState {
+    var exited_bad = false;
+    var exited_clean = false;
+    if let c = &mut self.child {
+        match c.try_wait() {
+            ok(st_opt) => {
+                if let st = st_opt {
+                    if (st.success()) {
+                        exited_clean = true;
+                    } else {
+                        exited_bad = true;
+                    }
+                }
+            },
+            err(_) => {
+                discard c.kill();
+                discard c.wait();
+                exited_bad = true;
+            },
+        };
+    }
+    if (exited_bad) {
+        self.child = null;
+        self.crash_count += 1;
+        self.last_error = String::from("detached preview process crashed (isolated)");
+        self.state = if (self.last_good_revision > 0) { .stale_last_good } else { .error_isolated };
+    } else if (exited_clean) {
+        self.child = null;
+        self.state = .stopped;
+    }
+    return self.state;
+}
+
+pub mut fn VeylPreviewController.on_build_result(
+    build_ok: bool,
+    revision: u64,
+    snapshot_label: StringView,
+    error_msg: StringView
+) {
+    if (build_ok) {
+        self.last_good_revision = revision;
+        self.last_good_label = String::from(snapshot_label);
+        self.last_error = String::new();
+        self.state = .running;
+    } else {
+        self.last_error = String::from(error_msg);
+        // Preserve last good preview and mark it stale!
+        self.state = if (self.last_good_revision > 0) { .stale_last_good } else { .error_isolated };
+    }
+}
+
+pub mut fn VeylPreviewController.stop() {
+    if let c = &mut self.child {
+        discard c.kill();
+        discard c.wait();
+    }
+    self.child = null;
+    if (self.state == .running) {
+        self.state = .stopped;
+    }
+}
+
+drop fn VeylPreviewController(self: &mut VeylPreviewController) {
+    if (self.child != null) {
+        self.stop();
+    }
+}

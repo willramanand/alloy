@@ -1,0 +1,504 @@
+module test_capabilities_and_guard;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::string::String;
+import std::string::StringView;
+import studio_protocol::capabilities::{
+    ApiContractResponse,
+    BuildProfileResponse,
+    CAP_MAX_STRING_BYTES,
+    CapSchemaVersion,
+    CapabilityEnvelope,
+    CapabilityMethod,
+    CapabilityRequest,
+    ErrorPropagationResponse,
+    HOST_CAP_SCHEMA_MAJOR,
+    HOST_CAP_SCHEMA_MINOR,
+    ImpactAnalysisResponse,
+    InstantiationItem,
+    InstantiationsResponse,
+    LayoutFieldFact,
+    OwnershipEvent,
+    OwnershipResponse,
+    ProfileSpanDto,
+    RefactorEditItem,
+    RefactorResponse,
+    TestDiscoveryResponse,
+    TypeLayoutResponse,
+    authorize_mutation,
+    capability_method_from_str,
+    decode_api_contract_response,
+    decode_build_profile_response,
+    decode_capability_envelope,
+    decode_capability_request,
+    decode_error_propagation_response,
+    decode_impact_response,
+    decode_instantiations_response,
+    decode_ownership_response,
+    decode_refactor_response,
+    decode_test_discovery_response,
+    decode_type_layout_response,
+    encode_api_contract_response,
+    encode_build_profile_response,
+    encode_capability_envelope,
+    encode_capability_request,
+    encode_error_propagation_response,
+    encode_impact_response,
+    encode_instantiations_response,
+    encode_ownership_response,
+    encode_refactor_response,
+    encode_test_discovery_response,
+    encode_type_layout_response,
+    negotiate_cap_schema,
+    validate_api_contract_response,
+    validate_build_profile_response,
+    validate_error_propagation_response,
+    validate_impact_response,
+    validate_instantiations_response,
+    validate_ownership_response,
+    validate_refactor_response,
+    validate_test_discovery_response,
+    validate_type_layout_response,
+};
+import studio_protocol::import_guard::{
+    detect_dependency_cycles,
+    parse_manifest_text,
+    parse_source_imports,
+    verify_workspace_import_boundaries,
+};
+import studio_protocol::keys::{ExactTestEntry, SourceRange};
+
+fn make_ok_envelope(method: CapabilityMethod): CapabilityEnvelope {
+    return CapabilityEnvelope {
+        method: method,
+        schema: CapSchemaVersion::new(HOST_CAP_SCHEMA_MAJOR, HOST_CAP_SCHEMA_MINOR),
+        request_id: 77,
+        document_version: 5,
+        has_doc_version: true,
+        context_id: String::from("ctx-1"),
+        status: .success,
+        completeness: .complete,
+        unconfirmed: false,
+        warnings: ArrayList<String>::new(),
+    };
+}
+
+fn main() {
+    let host = CapSchemaVersion::new(HOST_CAP_SCHEMA_MAJOR, HOST_CAP_SCHEMA_MINOR);
+
+    // 1. All 9 Section 2.4 experimental capability method strings roundtrip
+    let all_methods: CapabilityMethod[9] = [
+        .ownership,
+        .type_layout,
+        .refactor,
+        .impact_analysis,
+        .test_discovery,
+        .build_profile,
+        .instantiations,
+        .error_propagation,
+        .api_contract,
+    ];
+    var mi: usize = 0;
+    while (mi < 9) {
+        let m = all_methods[mi];
+        let s = m.as_str();
+        assert(capability_method_from_str(s) == m, "capability method roundtrip mismatch");
+        mi += 1;
+    }
+    assert(capability_method_from_str("agni/nonexistent") == .unknown, "unknown method must map to .unknown");
+
+    // 2. Schema major/minor negotiation
+    assert(negotiate_cap_schema(host, CapSchemaVersion::new(1, 1)) == .exact, "exact match");
+    assert(negotiate_cap_schema(host, CapSchemaVersion::new(1, 0)) == .compatible_older_minor, "older minor ok");
+    assert(negotiate_cap_schema(host, CapSchemaVersion::new(1, 2)) == .requires_newer_host_minor, "newer minor refused");
+    assert(negotiate_cap_schema(host, CapSchemaVersion::new(2, 0)) == .incompatible_major, "major mismatch refused");
+
+    // 3. Envelope JSON encode/decode roundtrip + malformed/oversized rejection
+    var env = make_ok_envelope(.ownership);
+    env.warnings.push(String::from("conservative fallback on loop"));
+    let enc = match encode_capability_envelope(&env) {
+        ok(s) => move s, err(_) => { assert(false, "encode_capability_envelope failed"); return; },
+    };
+    let dec = match decode_capability_envelope(enc.view().bytes()) {
+        ok(e) => move e, err(_) => { assert(false, "decode_capability_envelope failed"); return; },
+    };
+    assert(dec.method == .ownership && dec.request_id == 77 && dec.document_version == 5, "envelope roundtrip mismatch");
+    assert(dec.status == .success && dec.completeness == .complete && dec.warnings.len() == 1, "envelope fields mismatch");
+
+    // Malformed / missing / unknown / zero requestId / oversized string
+    match decode_capability_envelope("{not json".bytes()) {
+        ok(_) => { assert(false, "invalid JSON must reject"); },
+        err(e) => { assert(e == .invalid_json, "expected invalid_json"); },
+    }
+    match decode_capability_envelope("{\"method\":\"agni/bad\",\"schema\":{\"major\":1,\"minor\":0},\"requestId\":1,\"contextId\":\"c\",\"status\":\"success\",\"completeness\":\"complete\"}".bytes()) {
+        ok(_) => { assert(false, "unknown method must reject"); },
+        err(e) => { assert(e == .unknown_method, "expected unknown_method"); },
+    }
+    match decode_capability_envelope("{\"method\":\"agni/ownership\",\"schema\":{\"major\":1,\"minor\":0},\"requestId\":0,\"contextId\":\"c\",\"status\":\"success\",\"completeness\":\"complete\"}".bytes()) {
+        ok(_) => { assert(false, "requestId 0 must reject"); },
+        err(e) => { assert(e == .missing_request_id, "expected missing_request_id"); },
+    }
+    // u32 overflow in schema major/minor MUST be rejected (no silent truncation)
+    match decode_capability_envelope("{\"method\":\"agni/ownership\",\"schema\":{\"major\":4294967297,\"minor\":0},\"requestId\":1,\"contextId\":\"c\",\"status\":\"success\",\"completeness\":\"complete\"}".bytes()) {
+        ok(_) => { assert(false, "schema major > u32::MAX must reject"); },
+        err(e) => { assert(e == .invalid_json, "expected invalid_json on major overflow"); },
+    }
+    match decode_capability_request("{\"method\":\"agni/ownership\",\"schema\":{\"major\":1,\"minor\":4294967297},\"requestId\":1}".bytes()) {
+        ok(_) => { assert(false, "request schema minor > u32::MAX must reject"); },
+        err(e) => { assert(e == .invalid_json, "expected invalid_json on minor overflow"); },
+    }
+    // Non-array warnings MUST be rejected
+    match decode_capability_envelope("{\"method\":\"agni/ownership\",\"schema\":{\"major\":1,\"minor\":0},\"requestId\":1,\"contextId\":\"c\",\"status\":\"success\",\"completeness\":\"complete\",\"warnings\":\"bad\"}".bytes()) {
+        ok(_) => { assert(false, "non-array warnings must reject"); },
+        err(e) => { assert(e == .invalid_json, "expected invalid_json on non-array warnings"); },
+    }
+    var huge_ctx = String::with_capacity(CAP_MAX_STRING_BYTES + 16);
+    var hi: usize = 0;
+    while (hi <= CAP_MAX_STRING_BYTES) {
+        huge_ctx.push('a');
+        hi += 1;
+    }
+    var huge_env = make_ok_envelope(.ownership);
+    huge_env.context_id = move huge_ctx;
+    let huge_json = match encode_capability_envelope(&huge_env) {
+        ok(s) => move s, err(_) => { assert(false, "encode huge env failed"); return; },
+    };
+    match decode_capability_envelope(huge_json.view().bytes()) {
+        ok(_) => { assert(false, "oversized contextId must reject"); },
+        err(e) => { assert(e == .string_too_long, "expected string_too_long"); },
+    }
+
+    // 4. Mutation authorization gate: partial/unconfirmed/non-success MUST refuse!
+    let ok_env = make_ok_envelope(.refactor);
+    assert(authorize_mutation(&ok_env, true) == .none, "complete confirmed success must authorize mutation");
+    assert(authorize_mutation(&ok_env, false) == .mutation_refused_partial, "incomplete coverage must refuse mutation");
+
+    var partial_env = make_ok_envelope(.refactor);
+    partial_env.status = .partial;
+    partial_env.completeness = .partial;
+    assert(authorize_mutation(&partial_env, true) == .mutation_refused_partial, "partial status must refuse mutation");
+
+    var unconf_env = make_ok_envelope(.refactor);
+    unconf_env.unconfirmed = true;
+    assert(authorize_mutation(&unconf_env, true) == .mutation_refused_unconfirmed, "unconfirmed must refuse mutation");
+
+    var stale_env = make_ok_envelope(.refactor);
+    stale_env.status = .stale;
+    assert(authorize_mutation(&stale_env, true) == .mutation_refused_status, "stale status must refuse mutation");
+
+    // 5. Per-capability validators
+    var own_events = ArrayList<OwnershipEvent>::new();
+    own_events.push(OwnershipEvent {
+        event_id: 1,
+        kind: String::from("shared_borrow"),
+        place: String::from("x"),
+        range: SourceRange::new(0, 10),
+        precision: String::from("proven"),
+    });
+    let own_resp = OwnershipResponse {
+        envelope: make_ok_envelope(.ownership),
+        events: move own_events,
+        related_ranges: ArrayList<SourceRange>::new(),
+        fallback_used: false,
+    };
+    assert(validate_ownership_response(&own_resp, host, 64) == .none, "valid ownership response");
+    assert(validate_ownership_response(&own_resp, host, 5) == .invalid_range, "range past doc len must fail");
+
+    var fields = ArrayList<LayoutFieldFact>::new();
+    fields.push(LayoutFieldFact { name: String::from("a"), offset_bytes: 0, size_bytes: 8 });
+    fields.push(LayoutFieldFact { name: String::from("b"), offset_bytes: 8, size_bytes: 8 });
+    var lay_resp = TypeLayoutResponse {
+        envelope: make_ok_envelope(.type_layout),
+        target: String::from("windows-x64"),
+        type_name: String::from("Pair"),
+        size_bytes: 16,
+        align_bytes: 8,
+        is_symbolic: false,
+        fields: move fields,
+    };
+    assert(validate_type_layout_response(&lay_resp, host) == .none, "valid concrete layout");
+    let lay_json = match encode_type_layout_response(&lay_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode layout failed"); return; },
+    };
+    let lay_dec = match decode_type_layout_response(lay_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode layout failed"); return; },
+    };
+    assert(lay_dec.fields.len() == 2 && lay_dec.size_bytes == 16 && lay_dec.align_bytes == 8, "layout roundtrip mismatch");
+    lay_resp.align_bytes = 0;
+    assert(validate_type_layout_response(&lay_resp, host) == .invalid_range, "align_bytes == 0 must fail");
+    lay_resp.align_bytes = 3;
+    assert(validate_type_layout_response(&lay_resp, host) == .invalid_range, "non-pow2 align_bytes must fail");
+    lay_resp.align_bytes = 8;
+    lay_resp.size_bytes = 12;
+    assert(validate_type_layout_response(&lay_resp, host) == .invalid_range, "field past size_bytes must fail");
+    lay_resp.is_symbolic = true;
+    assert(validate_type_layout_response(&lay_resp, host) == .none, "symbolic layout skips concrete bounds");
+
+    // Roundtrip remaining 8 capability response codecs!
+    let own_json = match encode_ownership_response(&own_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode ownership failed"); return; },
+    };
+    let own_dec = match decode_ownership_response(own_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode ownership failed"); return; },
+    };
+    assert(own_dec.events.len() == 1 && own_dec.events[0].place.view() == "x", "ownership roundtrip mismatch");
+    match decode_ownership_response("{\"method\":\"agni/ownership\",\"schema\":{\"major\":1,\"minor\":1},\"requestId\":1,\"contextId\":\"c\",\"status\":\"success\",\"completeness\":\"complete\",\"events\":\"bad\"}".bytes()) {
+        ok(_) => { assert(false, "malformed events must reject"); },
+        err(e) => { assert(e == .invalid_json, "expected invalid_json on malformed events"); },
+    }
+
+    var edits = ArrayList<RefactorEditItem>::new();
+    edits.push(RefactorEditItem {
+        uri: String::from("file:///src/main.agni"),
+        expected_version: 5,
+        range: SourceRange::new(4, 12),
+        replacement: String::from("renamed"),
+    });
+    var ref_partial = RefactorResponse {
+        envelope: make_ok_envelope(.refactor),
+        action: String::from("rename"),
+        edits: move edits,
+        conflicts: ArrayList<String>::new(),
+        coverage_complete: false,
+        preview_only: false,
+    };
+    assert(validate_refactor_response(&ref_partial, host, true) == .mutation_refused_partial, "partial refactor must refuse mutation");
+    ref_partial.preview_only = true;
+    assert(validate_refactor_response(&ref_partial, host, true) == .none, "preview_only may display partial refactor");
+    let ref_json = match encode_refactor_response(&ref_partial) {
+        ok(s) => move s, err(_) => { assert(false, "encode refactor failed"); return; },
+    };
+    let ref_dec = match decode_refactor_response(ref_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode refactor failed"); return; },
+    };
+    assert(ref_dec.edits.len() == 1 && ref_dec.preview_only, "refactor roundtrip mismatch");
+
+    var imp_resp = ImpactAnalysisResponse {
+        envelope: make_ok_envelope(.impact_analysis),
+        root_symbol: String::from("storage::open"),
+        affected_symbols: ArrayList<String>::new(),
+        coverage_complete: true,
+    };
+    imp_resp.affected_symbols.push(String::from("caller::run"));
+    assert(validate_impact_response(&imp_resp, host) == .none, "valid impact response");
+    let imp_json = match encode_impact_response(&imp_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode impact failed"); return; },
+    };
+    let imp_dec = match decode_impact_response(imp_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode impact failed"); return; },
+    };
+    assert(imp_dec.affected_symbols.len() == 1 && imp_dec.root_symbol.view() == "storage::open", "impact roundtrip mismatch");
+
+    var td_entries = ArrayList<ExactTestEntry>::new();
+    td_entries.push(ExactTestEntry {
+        id: String::from("t1"),
+        kind: String::from("inline"),
+        package: String::from("studio_protocol"),
+        qualified_name: String::from("test::ok"),
+        uri: String::from("file:///src/lib.agni"),
+        line: 1,
+        start_byte_col: 0,
+        end_byte_col: 10,
+    });
+    let td_resp = TestDiscoveryResponse {
+        envelope: make_ok_envelope(.test_discovery),
+        revision: String::from("r1"),
+        complete: true,
+        tests: move td_entries,
+    };
+    assert(validate_test_discovery_response(&td_resp, host) == .none, "valid test discovery response");
+    let td_json = match encode_test_discovery_response(&td_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode testDiscovery failed"); return; },
+    };
+    let td_dec = match decode_test_discovery_response(td_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode testDiscovery failed"); return; },
+    };
+    assert(td_dec.tests.len() == 1 && td_dec.tests[0].id.view() == "t1", "testDiscovery roundtrip mismatch");
+
+    var spans = ArrayList<ProfileSpanDto>::new();
+    spans.push(ProfileSpanDto {
+        span_id: 1,
+        parent_id: 0,
+        phase: String::from("parse"),
+        start_us: 100,
+        end_us: 50,
+        cache_reason: String::from("miss"),
+    });
+    var bp_resp = BuildProfileResponse {
+        envelope: make_ok_envelope(.build_profile),
+        invocation_id: String::from("inv-1"),
+        trace_id: String::from("tr-1"),
+        spans: move spans,
+    };
+    assert(validate_build_profile_response(&bp_resp, host) == .invalid_range, "inverted span timing must fail");
+    bp_resp.spans[0].end_us = 250;
+    let bp_json = match encode_build_profile_response(&bp_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode buildProfile failed"); return; },
+    };
+    let bp_dec = match decode_build_profile_response(bp_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode buildProfile failed"); return; },
+    };
+    assert(bp_dec.spans.len() == 1 && bp_dec.spans[0].end_us == 250, "buildProfile roundtrip mismatch");
+
+    var inst_items = ArrayList<InstantiationItem>::new();
+    inst_items.push(InstantiationItem {
+        symbol: String::from("Vec<i32>::push"),
+        origin: String::from("src/lib.agni:10"),
+        cost_us: 42,
+    });
+    let inst_resp = InstantiationsResponse {
+        envelope: make_ok_envelope(.instantiations),
+        invocation_id: String::from("inv-1"),
+        attribution_quality: String::from("exact"),
+        items: move inst_items,
+    };
+    assert(validate_instantiations_response(&inst_resp, host) == .none, "valid instantiations response");
+    let inst_json = match encode_instantiations_response(&inst_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode instantiations failed"); return; },
+    };
+    let inst_dec = match decode_instantiations_response(inst_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode instantiations failed"); return; },
+    };
+    assert(inst_dec.items.len() == 1 && inst_dec.items[0].cost_us == 42, "instantiations roundtrip mismatch");
+
+    var err_paths = ArrayList<String>::new();
+    err_paths.push(String::from("open -> parse -> IoError"));
+    let ep_resp = ErrorPropagationResponse {
+        envelope: make_ok_envelope(.error_propagation),
+        symbol: String::from("storage::open"),
+        error_paths: move err_paths,
+    };
+    assert(validate_error_propagation_response(&ep_resp, host) == .none, "valid errorPropagation response");
+    let ep_json = match encode_error_propagation_response(&ep_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode errorPropagation failed"); return; },
+    };
+    let ep_dec = match decode_error_propagation_response(ep_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode errorPropagation failed"); return; },
+    };
+    assert(ep_dec.error_paths.len() == 1 && ep_dec.symbol.view() == "storage::open", "errorPropagation roundtrip mismatch");
+
+    var contracts = ArrayList<String>::new();
+    contracts.push(String::from("fails IoError"));
+    let ac_resp = ApiContractResponse {
+        envelope: make_ok_envelope(.api_contract),
+        symbol: String::from("storage::open"),
+        contracts: move contracts,
+        doc_provenance: String::from("doc-comment"),
+    };
+    assert(validate_api_contract_response(&ac_resp, host) == .none, "valid apiContract response");
+    let ac_json = match encode_api_contract_response(&ac_resp) {
+        ok(s) => move s, err(_) => { assert(false, "encode apiContract failed"); return; },
+    };
+    let ac_dec = match decode_api_contract_response(ac_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode apiContract failed"); return; },
+    };
+    assert(ac_dec.contracts.len() == 1 && ac_dec.doc_provenance.view() == "doc-comment", "apiContract roundtrip mismatch");
+
+    // CapabilityRequest roundtrip
+    let req = CapabilityRequest {
+        method: .ownership,
+        schema: host,
+        request_id: 99,
+        document_version: 12,
+        has_doc_version: true,
+        context_id: String::from("ctx-42"),
+        target_uri: String::from("file:///src/main.agni"),
+        symbol: String::from("storage::open"),
+        position_byte: 128,
+    };
+    let req_json = match encode_capability_request(&req) {
+        ok(s) => move s, err(_) => { assert(false, "encode_capability_request failed"); return; },
+    };
+    let req_dec = match decode_capability_request(req_json.view().bytes()) {
+        ok(r) => move r, err(_) => { assert(false, "decode_capability_request failed"); return; },
+    };
+    assert(req_dec.method == .ownership && req_dec.request_id == 99 && req_dec.position_byte == 128, "request roundtrip mismatch");
+    assert(req_dec.symbol.view() == "storage::open", "request symbol mismatch");
+
+    // 6. import_guard unit tests: inline comments, [dependencies.X], nested block comments, strings, same-line & tab imports
+    let mf_text = "[package]\nname = \"demo_pkg\" # pkg name\n[dependencies] # inline comment\nstudio_protocol = { path = \"../protocol\" }\n[dependencies.seam]\nversion = \"0.11.0\"\n";
+    let parsed_mf = parse_manifest_text(mf_text);
+    assert(parsed_mf.name.view() == "demo_pkg", "manifest name parse failed with inline comment");
+    assert(parsed_mf.deps.len() == 2, "must parse [dependencies] # comment and [dependencies.seam]");
+    assert(parsed_mf.deps[1].view() == "seam", "must extract seam from [dependencies.seam]");
+
+    let src_text = "module x; import\tseam::Y;\nlet s = \"import rhift::Fake;\"; /* outer /* nested import veyl::No; */ still comment import veyl::No2; */\npub import studio_protocol::keys;\nimport std::string::String;\n";
+    let parsed_imps = parse_source_imports(src_text);
+    assert(parsed_imps.len() == 3, "must catch same-line/tab import and ignore strings/nested comments");
+    assert(parsed_imps[0].root_module.view() == "seam", "same-line tab import must parse");
+    assert(parsed_imps[1].root_module.view() == "studio_protocol", "pub import parse failed");
+    assert(parsed_imps[2].root_module.view() == "std", "import parse failed");
+
+    // Cycle detection: a -> b -> a
+    var pnames = ArrayList<String>::new();
+    pnames.push(String::from("pkg_a"));
+    pnames.push(String::from("pkg_b"));
+    var dmap = Map<String, ArrayList<String>>::new();
+    var da = ArrayList<String>::new();
+    da.push(String::from("pkg_b"));
+    var db = ArrayList<String>::new();
+    db.push(String::from("pkg_a"));
+    dmap.insert(String::from("pkg_a"), move da);
+    dmap.insert(String::from("pkg_b"), move db);
+    let cyc = detect_dependency_cycles(pnames.as_slice(), &dmap);
+    assert(!cyc.is_empty(), "A->B->A dependency cycle must be detected");
+
+    // 7. Live run over the REAL agni-studio repository!
+    let has_rel = match fs::exists("../../packages") { ok(b) => b, err(_) => false, };
+    let repo_root: StringView = if (has_rel) {
+        "../.."
+    } else {
+        "c:/repos/agni-studio"
+    };
+    let report = verify_workspace_import_boundaries(repo_root);
+    assert(report.packages_scanned >= 10, "must scan all real workspace packages");
+    assert(report.files_scanned >= 40, "must scan real workspace src/**/*.agni files");
+    assert(report.source_violations.is_empty(), "non-UI packages must have ZERO UI/GPU source imports");
+    assert(report.manifest_violations.is_empty(), "non-UI packages must have ZERO forbidden manifest deps");
+    assert(report.cycle_violations.is_empty(), "workspace must have ZERO circular package dependencies");
+
+    // 8. Negative violation test in isolated temp directory: confirm guard catches real violations!
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t, err(_) => { assert(false, "TempDir::new failed"); return; },
+    };
+    let tmp_root = tmp.path().to_string_lossy();
+    var bad_pkg_dir = String::from(tmp_root.view());
+    bad_pkg_dir.push_str("/packages/bad_proto/src");
+    match fs::create_dir_all(bad_pkg_dir.view()) {
+        ok() => {}, err(_) => { assert(false, "create_dir_all failed"); return; },
+    }
+    var bad_manifest = String::from(tmp_root.view());
+    bad_manifest.push_str("/packages/bad_proto/agni.toml");
+    let bad_toml = "[package]\nname = \"studio_protocol\"\n[dependencies] # test\nstudio_platform = { path = \"../platform\" }\n[dependencies.seam]\nversion = \"0.11.0\"\n";
+    match fs::write_file(bad_manifest.view(), bad_toml.bytes()) {
+        ok() => {}, err(_) => { assert(false, "write bad agni.toml failed"); return; },
+    }
+    var bad_src = String::from(tmp_root.view());
+    bad_src.push_str("/packages/bad_proto/src/bad.agni");
+    let bad_code = "module bad; import\tseam::SeamApp;\nimport studio_platform::file_io;\n";
+    match fs::write_file(bad_src.view(), bad_code.bytes()) {
+        ok() => {}, err(_) => { assert(false, "write bad.agni failed"); return; },
+    }
+    // Also add an UNKNOWN new non-UI package to verify the inverted UI allowlist catches it!
+    var new_pkg_dir = String::from(tmp_root.view());
+    new_pkg_dir.push_str("/packages/brand_new_pkg/src");
+    match fs::create_dir_all(new_pkg_dir.view()) {
+        ok() => {}, err(_) => { assert(false, "create brand_new_pkg failed"); return; },
+    }
+    var new_manifest = String::from(tmp_root.view());
+    new_manifest.push_str("/packages/brand_new_pkg/agni.toml");
+    match fs::write_file(new_manifest.view(), "[package]\nname = \"studio_new_service\"\n".bytes()) {
+        ok() => {}, err(_) => { assert(false, "write new agni.toml failed"); return; },
+    }
+    var new_src = String::from(tmp_root.view());
+    new_src.push_str("/packages/brand_new_pkg/src/lib.agni");
+    match fs::write_file(new_src.view(), "module lib;\nimport veyl::NodeId;\n".bytes()) {
+        ok() => {}, err(_) => { assert(false, "write new lib.agni failed"); return; },
+    }
+    let bad_report = verify_workspace_import_boundaries(tmp_root.view());
+    assert(!bad_report.is_clean(), "guard must fail on non-UI seam/veyl/higher-layer imports");
+    assert(bad_report.source_violations.len() == 3, "must catch seam, studio_platform, and new pkg veyl source violations");
+    assert(bad_report.manifest_violations.len() == 2, "must catch studio_platform and [dependencies.seam] manifest violations");
+}

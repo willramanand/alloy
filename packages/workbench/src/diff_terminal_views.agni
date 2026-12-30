@@ -1,0 +1,558 @@
+/// Virtualized Veyl canvas views for large diffs (P12.2: O(viewport) side-by-side /
+/// inline rendering for 100k+ lines, zero per-line widget creation) and dedicated
+/// terminal grid surfaces (P12.3: cells, SGR colors, cursor, selection, strictly
+/// separate from document undo history).
+module diff_terminal_views;
+
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import veyl::CanvasDrawList;
+import veyl::CanvasShapeStyle;
+import veyl::CanvasStroke;
+import veyl::CanvasTextOptions;
+import veyl::FontId;
+import veyl::ParagraphReq;
+import veyl::ShapedParagraph;
+import veyl::TextBackend;
+import veyl::text::backend::decode_utf8_at;
+
+// ============================================================================
+// P12.2 Virtualized Diff Canvas Renderer (O(viewport) rows)
+// ============================================================================
+
+/// Semantic kind of a single row in a diff view.
+pub enum DiffRowKind: u8 impl Copy {
+    equal = 0,
+    added = 1,
+    removed = 2,
+    modified = 3,
+    header = 4,
+}
+
+/// Presentation layout mode for diff canvas rendering.
+pub enum DiffViewMode: u8 impl Copy {
+    side_by_side = 0,
+    inline_unified = 1,
+}
+
+/// Single logical row materialized strictly on demand for the visible viewport.
+pub struct DiffRow {
+    pub old_line: u32;
+    pub new_line: u32;
+    pub kind: DiffRowKind;
+    pub left_text: String;
+    pub right_text: String;
+}
+
+/// Virtualized diff source owning materialized or synthetic large-diff rows.
+/// Never spawns a Veyl scene node/widget per line.
+pub struct DiffDocumentModel {
+    pub title: String;
+    pub rows: ArrayList<DiffRow>;
+    pub virtual_total_rows: usize;
+}
+
+/// Creates a diff model backed by explicit `rows`.
+pub fn DiffDocumentModel::from_rows(title: StringView, rows: ArrayList<DiffRow>): DiffDocumentModel {
+    let n = rows.len();
+    return DiffDocumentModel {
+        title: String::from(title),
+        rows: move rows,
+        virtual_total_rows: n,
+    };
+}
+
+/// Creates a compact virtualized diff fixture representing `total_rows` (e.g. 100,000 lines)
+/// without allocating 100k UI widgets or Strings up front.
+pub fn DiffDocumentModel::new_virtual(title: StringView, total_rows: usize): DiffDocumentModel {
+    return DiffDocumentModel {
+        title: String::from(title),
+        rows: ArrayList<DiffRow>::new(),
+        virtual_total_rows: total_rows,
+    };
+}
+
+/// Total logical rows exposed by the diff model.
+pub fn DiffDocumentModel.total_rows(): usize {
+    if (!self.rows.is_empty()) {
+        return self.rows.len();
+    }
+    return self.virtual_total_rows;
+}
+
+fn push_u32_dec(out: &mut String, var n: u32) {
+    if (n == 0) {
+        out.push('0');
+        return;
+    }
+    var buf: u8[16] = [0; 16];
+    var len: usize = 0;
+    while (n > 0) {
+        buf[len] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        out.push_byte(buf[len]);
+    }
+}
+
+/// Materializes ONLY row `index` for viewport rendering.
+pub fn DiffDocumentModel.row_at(index: usize): DiffRow {
+    if (index < self.rows.len()) {
+        let r = &self.rows[index];
+        return DiffRow {
+            old_line: r.old_line,
+            new_line: r.new_line,
+            kind: r.kind,
+            left_text: String::from(r.left_text.view()),
+            right_text: String::from(r.right_text.view()),
+        };
+    }
+    let ln = (index + 1) as u32;
+    let mod_v = index % 10;
+    var kind = DiffRowKind::equal;
+    if (mod_v == 3) {
+        kind = DiffRowKind::removed;
+    } else if (mod_v == 4) {
+        kind = DiffRowKind::added;
+    } else if (mod_v == 7) {
+        kind = DiffRowKind::modified;
+    } else if (index == 0) {
+        kind = DiffRowKind::header;
+    }
+    var left = String::from("line_old ");
+    push_u32_dec(&mut left, ln);
+    var right = String::from("line_new ");
+    push_u32_dec(&mut right, ln);
+    if (kind == DiffRowKind::equal) {
+        right = String::from(left.view());
+    } else if (kind == DiffRowKind::header) {
+        left = String::from("@@ -1,100000 +1,100000 @@");
+        right = String::from("@@ virtual diff @@");
+    }
+    return DiffRow {
+        old_line: ln,
+        new_line: ln,
+        kind: kind,
+        left_text: move left,
+        right_text: move right,
+    };
+}
+
+/// Viewport state and counters for virtualized diff canvas rendering.
+pub struct DiffViewport {
+    pub viewport_w: f32;
+    pub viewport_h: f32;
+    pub row_height: f32;
+    pub font_size: f32;
+    pub scroll_row: usize;
+    pub overscan_rows: usize;
+    pub mode: DiffViewMode;
+    pub last_rows_painted: usize;
+    pub max_rows_painted: usize;
+    pub draw_calls: u64;
+    pub frames_painted: u64;
+}
+
+/// Creates a `DiffViewport` sized `(viewport_w, viewport_h)`.
+pub fn DiffViewport::new(viewport_w: f32, viewport_h: f32, mode: DiffViewMode): DiffViewport {
+    return DiffViewport {
+        viewport_w: if (viewport_w > 1.0) { viewport_w } else { 800.0 },
+        viewport_h: if (viewport_h > 1.0) { viewport_h } else { 600.0 },
+        row_height: 20.0,
+        font_size: 12.0,
+        scroll_row: 0,
+        overscan_rows: 2,
+        mode: mode,
+        last_rows_painted: 0,
+        max_rows_painted: 0,
+        draw_calls: 0,
+        frames_painted: 0,
+    };
+}
+
+/// Scrolls the virtualized diff viewport clamped to `[0, total_rows - 1]`.
+pub mut fn DiffViewport.scroll_to(model: &DiffDocumentModel, target_row: usize) {
+    let total = model.total_rows();
+    if (total == 0) {
+        self.scroll_row = 0;
+        return;
+    }
+    self.scroll_row = if (target_row >= total) { total - 1 } else { target_row };
+}
+
+fn diff_row_bg(kind: DiffRowKind, is_right: bool): u32 {
+    return match kind {
+        .equal => 0x0F17_2AFF,
+        .added => if (is_right) { 0x1453_2D66 } else { 0x0F17_2AFF },
+        .removed => if (!is_right) { 0x7F1D_1D66 } else { 0x0F17_2AFF },
+        .modified => if (is_right) { 0x1E3A_8A66 } else { 0x7835_0F66 },
+        .header => 0x1E29_3BFF,
+    };
+}
+
+/// Paints ONLY `[scroll_row, scroll_row + visible_rows + overscan)` rows into `dl`.
+/// Strictly O(viewport) regardless of whether `model.total_rows()` is 10 or 100,000+.
+pub mut fn DiffViewport.paint_into_canvas(model: &DiffDocumentModel, dl: &mut CanvasDrawList) {
+    dl.clear();
+    let bg = CanvasShapeStyle { fill_rgba: 0x0F17_2AFF, stroke_rgba: 0, stroke_w: 0.0 };
+    dl.rect([0.0, 0.0, self.viewport_w, self.viewport_h], bg);
+    self.draw_calls += 1;
+
+    let total = model.total_rows();
+    if (total == 0) {
+        self.last_rows_painted = 0;
+        self.frames_painted += 1;
+        return;
+    }
+    let rh = if (self.row_height > 1.0) { self.row_height } else { 20.0 };
+    let cap = (self.viewport_h / rh) as usize + 1;
+    let start = if (self.scroll_row >= total) { total - 1 } else { self.scroll_row };
+    var end = start + cap + self.overscan_rows;
+    if (end > total) {
+        end = total;
+    }
+
+    let half_w = self.viewport_w * 0.5;
+    let gutter_w: f32 = 52.0;
+    var num_buf = String::with_capacity(12);
+    var painted: usize = 0;
+
+    for (var i = start; i < end; i += 1) {
+        let row = model.row_at(i);
+        let y = ((i - start) as f32) * rh;
+        match self.mode {
+            .side_by_side => {
+                dl.rect([0.0, y, half_w, rh], CanvasShapeStyle { fill_rgba: diff_row_bg(row.kind, false), stroke_rgba: 0, stroke_w: 0.0 });
+                dl.rect([half_w, y, half_w, rh], CanvasShapeStyle { fill_rgba: diff_row_bg(row.kind, true), stroke_rgba: 0, stroke_w: 0.0 });
+                num_buf.clear();
+                push_u32_dec(&mut num_buf, row.old_line);
+                dl.text_ex([6.0, y + 3.0], num_buf.view(), self.font_size, 0x6474_8BFF, CanvasTextOptions { .. });
+                dl.text_ex([gutter_w, y + 3.0], row.left_text.view(), self.font_size, 0xE2E8_F0FF, CanvasTextOptions { .. });
+                num_buf.clear();
+                push_u32_dec(&mut num_buf, row.new_line);
+                dl.text_ex([half_w + 6.0, y + 3.0], num_buf.view(), self.font_size, 0x6474_8BFF, CanvasTextOptions { .. });
+                dl.text_ex([half_w + gutter_w, y + 3.0], row.right_text.view(), self.font_size, 0xE2E8_F0FF, CanvasTextOptions { .. });
+                self.draw_calls += 6;
+            },
+            .inline_unified => {
+                let bg_c = if (row.kind == DiffRowKind::removed) {
+                    diff_row_bg(row.kind, false)
+                } else {
+                    diff_row_bg(row.kind, true)
+                };
+                dl.rect([0.0, y, self.viewport_w, rh], CanvasShapeStyle { fill_rgba: bg_c, stroke_rgba: 0, stroke_w: 0.0 });
+                let txt = if (row.kind == DiffRowKind::removed) {
+                    row.left_text.view()
+                } else {
+                    row.right_text.view()
+                };
+                let prefix = if (row.kind == DiffRowKind::added) {
+                    "+"
+                } else if (row.kind == DiffRowKind::removed) {
+                    "-"
+                } else {
+                    " "
+                };
+                dl.text_ex([8.0, y + 3.0], prefix, self.font_size, 0x94A3_B8FF, CanvasTextOptions { .. });
+                dl.text_ex([24.0, y + 3.0], txt, self.font_size, 0xE2E8_F0FF, CanvasTextOptions { .. });
+                self.draw_calls += 3;
+            },
+        };
+        painted += 1;
+    }
+
+    self.last_rows_painted = painted;
+    if (painted > self.max_rows_painted) {
+        self.max_rows_painted = painted;
+    }
+    self.frames_painted += 1;
+}
+
+// ============================================================================
+// P12.3 Dedicated Terminal Grid Canvas Surface (isolated from document undo)
+// ============================================================================
+
+/// Single cell in the terminal grid surface with SGR color & attribute metadata.
+pub struct TermCell: Copy {
+    pub ch: u32;
+    pub fg_rgba: u32;
+    pub bg_rgba: u32;
+    pub bold: bool;
+    pub underline: bool;
+}
+
+/// Default empty terminal cell (space, light fg on dark bg).
+pub fn TermCell::empty(fg_rgba: u32, bg_rgba: u32): TermCell {
+    return TermCell {
+        ch: b' ' as u32,
+        fg_rgba: fg_rgba,
+        bg_rgba: bg_rgba,
+        bold: false,
+        underline: false,
+    };
+}
+
+/// Dedicated Veyl terminal grid surface completely decoupled from `EditorDocument`
+/// undo history and revision counters.
+pub struct TerminalGridSurface {
+    pub cols: usize;
+    pub rows: usize;
+    pub cells: ArrayList<TermCell>;
+    pub cursor_col: usize;
+    pub cursor_row: usize;
+    pub cursor_visible: bool;
+    pub default_fg: u32;
+    pub default_bg: u32;
+    pub sel_active: bool;
+    pub sel_start_col: usize;
+    pub sel_start_row: usize;
+    pub sel_end_col: usize;
+    pub sel_end_row: usize;
+    pub cell_w: f32;
+    pub cell_h: f32;
+    pub font_size: f32;
+    pub scroll_generation: u64;
+    pub draw_calls: u64;
+    pub frames_painted: u64;
+}
+
+/// Creates a `cols × rows` terminal grid surface.
+pub fn TerminalGridSurface::new(cols: usize, rows: usize): TerminalGridSurface {
+    let c = if (cols == 0) { 80 } else { cols };
+    let r = if (rows == 0) { 24 } else { rows };
+    let fg: u32 = 0xE2E8_F0FF;
+    let bg: u32 = 0x0B11_20FF;
+    var cells = ArrayList<TermCell>::with_capacity(c * r);
+    for (var i: usize = 0; i < c * r; i += 1) {
+        cells.push(TermCell::empty(fg, bg));
+    }
+    return TerminalGridSurface {
+        cols: c,
+        rows: r,
+        cells: move cells,
+        cursor_col: 0,
+        cursor_row: 0,
+        cursor_visible: true,
+        default_fg: fg,
+        default_bg: bg,
+        sel_active: false,
+        sel_start_col: 0,
+        sel_start_row: 0,
+        sel_end_col: 0,
+        sel_end_row: 0,
+        cell_w: 8.0,
+        cell_h: 18.0,
+        font_size: 13.0,
+        scroll_generation: 0,
+        draw_calls: 0,
+        frames_painted: 0,
+    };
+}
+
+/// Sets a single cell inside `(col, row)` if in bounds.
+pub mut fn TerminalGridSurface.put_cell(col: usize, row: usize, cell: TermCell) {
+    if (col >= self.cols || row >= self.rows) {
+        return;
+    }
+    self.cells[row * self.cols + col] = cell;
+}
+
+/// Writes a UTF-8 string starting at `(col, row)` with explicit SGR fg/bg/style attributes.
+pub mut fn TerminalGridSurface.write_sgr(
+    col: usize,
+    row: usize,
+    text: StringView,
+    fg_rgba: u32,
+    bg_rgba: u32,
+    bold: bool,
+    underline: bool,
+) {
+    if (row >= self.rows) {
+        return;
+    }
+    let b = text.bytes();
+    var i: usize = 0;
+    var c = col;
+    while (i < b.len() && c < self.cols) {
+        let dec = decode_utf8_at(b, i);
+        let cp = dec[0];
+        let step = if (dec[1] == 0) { 1 } else { dec[1] as usize };
+        self.cells[row * self.cols + c] = TermCell {
+            ch: cp,
+            fg_rgba: fg_rgba,
+            bg_rgba: bg_rgba,
+            bold: bold,
+            underline: underline,
+        };
+        i += step;
+        c += 1;
+    }
+    self.cursor_col = if (c < self.cols) { c } else { self.cols - 1 };
+    self.cursor_row = row;
+}
+
+/// Updates the terminal selection range (clamped to grid bounds).
+pub mut fn TerminalGridSurface.set_selection(
+    c0: usize,
+    r0: usize,
+    c1: usize,
+    r1: usize,
+) {
+    self.sel_active = true;
+    self.sel_start_col = if (c0 >= self.cols) { self.cols - 1 } else { c0 };
+    self.sel_start_row = if (r0 >= self.rows) { self.rows - 1 } else { r0 };
+    self.sel_end_col = if (c1 >= self.cols) { self.cols - 1 } else { c1 };
+    self.sel_end_row = if (r1 >= self.rows) { self.rows - 1 } else { r1 };
+}
+
+/// Clears active terminal selection.
+pub mut fn TerminalGridSurface.clear_selection() {
+    self.sel_active = false;
+}
+
+/// Resizes the terminal grid preserving overlapping cell contents.
+pub mut fn TerminalGridSurface.resize(new_cols: usize, new_rows: usize) {
+    let c = if (new_cols == 0) { 1 } else { new_cols };
+    let r = if (new_rows == 0) { 1 } else { new_rows };
+    var next = ArrayList<TermCell>::with_capacity(c * r);
+    for (var i: usize = 0; i < c * r; i += 1) {
+        next.push(TermCell::empty(self.default_fg, self.default_bg));
+    }
+    let copy_r = if (r < self.rows) { r } else { self.rows };
+    let copy_c = if (c < self.cols) { c } else { self.cols };
+    for (var row: usize = 0; row < copy_r; row += 1) {
+        for (var col: usize = 0; col < copy_c; col += 1) {
+            next[row * c + col] = self.cells[row * self.cols + col];
+        }
+    }
+    self.cols = c;
+    self.rows = r;
+    self.cells = move next;
+    if (self.cursor_col >= c) {
+        self.cursor_col = c - 1;
+    }
+    if (self.cursor_row >= r) {
+        self.cursor_row = r - 1;
+    }
+    if (self.sel_active) {
+        if (self.sel_start_col >= c) {
+            self.sel_start_col = c - 1;
+        }
+        if (self.sel_start_row >= r) {
+            self.sel_start_row = r - 1;
+        }
+        if (self.sel_end_col >= c) {
+            self.sel_end_col = c - 1;
+        }
+        if (self.sel_end_row >= r) {
+            self.sel_end_row = r - 1;
+        }
+    }
+}
+
+fn cell_in_selection(t: &TerminalGridSurface, col: usize, row: usize): bool {
+    if (!t.sel_active) {
+        return false;
+    }
+    let pos = row * t.cols + col;
+    let s0 = t.sel_start_row * t.cols + t.sel_start_col;
+    let s1 = t.sel_end_row * t.cols + t.sel_end_col;
+    if (s0 <= s1) {
+        return pos >= s0 && pos <= s1;
+    }
+    return pos >= s1 && pos <= s0;
+}
+
+/// Renders the terminal cell grid, SGR backgrounds/colors, selection highlight, and cursor
+/// into a dedicated Veyl `CanvasDrawList`, coalescing contiguous runs of identical style.
+pub mut fn TerminalGridSurface.paint_into_canvas<B: TextBackend>(
+    dl: &mut CanvasDrawList,
+    backend: &mut B,
+) {
+    dl.clear();
+    let total_w = (self.cols as f32) * self.cell_w;
+    let total_h = (self.rows as f32) * self.cell_h;
+    dl.rect([0.0, 0.0, total_w, total_h], CanvasShapeStyle { fill_rgba: self.default_bg, stroke_rgba: 0, stroke_w: 0.0 });
+    self.draw_calls += 1;
+
+    var run_buf = String::with_capacity(self.cols);
+    var scratch_para = ShapedParagraph::new();
+    for (var row: usize = 0; row < self.rows; row += 1) {
+        let y = (row as f32) * self.cell_h;
+        var col: usize = 0;
+        while (col < self.cols) {
+            let cell = self.cells[row * self.cols + col];
+            let sel = cell_in_selection(self, col, row);
+            let bg = if (sel) { 0x2563_EBAA } else { cell.bg_rgba };
+            let fg = cell.fg_rgba;
+            let bold = cell.bold;
+            let underline = cell.underline;
+            let start_col = col;
+            run_buf.clear();
+            while (col < self.cols) {
+                let c2 = self.cells[row * self.cols + col];
+                let sel2 = cell_in_selection(self, col, row);
+                let bg2 = if (sel2) { 0x2563_EBAA } else { c2.bg_rgba };
+                if (bg2 != bg || c2.fg_rgba != fg || c2.bold != bold || c2.underline != underline) {
+                    break;
+                }
+                if let ch_val = char::from_u32(c2.ch) {
+                    run_buf.push(ch_val);
+                } else {
+                    run_buf.push(' ');
+                }
+                col += 1;
+            }
+            let x = (start_col as f32) * self.cell_w;
+            let run_w = ((col - start_col) as f32) * self.cell_w;
+            if (bg != self.default_bg) {
+                dl.rect([x, y, run_w, self.cell_h], CanvasShapeStyle { fill_rgba: bg, stroke_rgba: 0, stroke_w: 0.0 });
+                self.draw_calls += 1;
+            }
+            if (!run_buf.is_empty()) {
+                let req = ParagraphReq {
+                    text: run_buf.view(),
+                    font_id: FontId::default_ui(),
+                    font_size: self.font_size,
+                    line_height: self.cell_h,
+                    max_width: null,
+                    nowrap: true,
+                    dpi_scale: 1.0,
+                };
+                backend.shape_paragraph(&req, &mut scratch_para);
+                dl.text_ex(
+                    [x, y + 2.0],
+                    run_buf.view(),
+                    self.font_size,
+                    fg,
+                    CanvasTextOptions {
+                        weight: if (bold) { 700 } else { 400 },
+                        ..
+                    },
+                );
+                self.draw_calls += 1;
+            }
+            if (underline) {
+                dl.line(
+                    [x, y + self.cell_h - 2.0],
+                    [x + run_w, y + self.cell_h - 2.0],
+                    CanvasStroke { width: 1.0, color_rgba: fg },
+                );
+                self.draw_calls += 1;
+            }
+        }
+    }
+
+    if (self.cursor_visible) {
+        let cx = (self.cursor_col as f32) * self.cell_w;
+        let cy = (self.cursor_row as f32) * self.cell_h;
+        dl.rect([cx, cy, self.cell_w, self.cell_h], CanvasShapeStyle { fill_rgba: 0x38BD_F888, stroke_rgba: 0, stroke_w: 0.0 });
+        self.draw_calls += 1;
+    }
+
+    self.frames_painted += 1;
+}

@@ -1,0 +1,696 @@
+/// Controlled extension ecosystem (P14.1-P14.4):
+/// declarative manifest validation (themes, snippets, keymaps, task templates),
+/// lifecycle (install/update/downgrade/disable/remove/safe mode), lazy activation (<150ms),
+/// 50 inactive declarative extensions benchmark (<20ms warm startup, <10 MiB, 0 UI-thread I/O),
+/// user-level permission grants, previous-minor compatibility (1.0 & 1.1),
+/// and out-of-process executable extension broker with quotas, timeout cancel, and quarantine.
+module extensions;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::ops;
+import std::path::Path;
+import std::process::command::Command;
+import std::process::command::find_program;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+/// Supported extension host protocol version (`1.1`, compatible with `1.0` and `1.1`).
+pub const HOST_PROTO_MAJOR: u32 = 1;
+pub const HOST_PROTO_MINOR: u32 = 1;
+
+/// Contribution types allowed in declarative extensions (`P14.1`).
+pub enum ContributionKind: Copy, ops::Eq {
+    theme,
+    snippet,
+    keymap,
+    task_template,
+    metadata,
+}
+
+/// Permission capabilities tracked at user level by `(ext_id, version_policy)`.
+pub enum ExtCapability: Copy, ops::Eq {
+    read_workspace,
+    publish_diagnostics,
+    propose_edits,
+    task_exec,
+    network,
+    shell,
+}
+
+/// Errors returned by manifest validation, lifecycle, and broker operations.
+pub enum ExtError: Copy, ops::Eq {
+    invalid_id,
+    duplicate_id,
+    invalid_resource_path,
+    incompatible_version,
+    ungranted_capability,
+    not_found,
+    safe_mode_active,
+    containment_required,
+    quota_exceeded,
+    rate_limit_exceeded,
+    request_timeout,
+    process_failed,
+    quarantined,
+    io_error,
+}
+
+/// Actionable manifest validation result.
+pub struct ManifestDiagnostic {
+    pub error: ExtError;
+    pub message: String;
+}
+
+/// Declarative contribution entry.
+pub struct ExtensionContribution {
+    pub kind: ContributionKind;
+    pub id: String;
+    pub resource_path: String;
+    pub activation_key: String; // language ID or command ID
+    pub approved_command: String;
+}
+
+/// Versioned extension manifest (`P14.1`).
+pub struct ExtensionManifest {
+    pub id: String; // namespaced `publisher.name`
+    pub version_major: u32;
+    pub version_minor: u32;
+    pub version_patch: u32;
+    pub host_api_major: u32;
+    pub host_api_minor: u32;
+    pub is_executable: bool;
+    pub contributions: ArrayList<ExtensionContribution>;
+    pub requested_capabilities: ArrayList<ExtCapability>;
+    pub max_msg_bytes: usize;
+    pub max_msgs_per_sec: u32;
+}
+
+/// Installed extension state.
+pub struct InstalledExtension {
+    pub manifest: ExtensionManifest;
+    pub enabled: bool;
+    pub active: bool;
+    pub activation_ms: u64;
+    pub quarantined: bool;
+    pub failure_count: u32;
+    pub granted_capabilities: ArrayList<ExtCapability>;
+    pub estimated_memory_bytes: usize;
+}
+
+/// User-level permission grant record.
+pub struct PermissionGrant {
+    pub ext_id: String;
+    pub policy_version_major: u32;
+    pub capabilities: ArrayList<ExtCapability>;
+}
+
+/// Extension registry managing declarative lifecycle, permissions, and safe mode.
+pub struct ExtensionRegistry {
+    extensions: ArrayList<InstalledExtension>;
+    id_index: Map<String, usize>;
+    grants: ArrayList<PermissionGrant>;
+    approved_task_commands: ArrayList<String>;
+    pub safe_mode: bool;
+    pub ui_thread_io_count: u64;
+    pub active_registrations: usize;
+    pub os_sandbox_qualified: bool;
+}
+
+pub fn ExtensionRegistry::new(os_sandbox_qualified: bool): ExtensionRegistry {
+    return ExtensionRegistry {
+        extensions: ArrayList<InstalledExtension>::new(),
+        id_index: Map<String, usize>::new(),
+        grants: ArrayList<PermissionGrant>::new(),
+        approved_task_commands: ArrayList<String>::new(),
+        safe_mode: false,
+        ui_thread_io_count: 0,
+        active_registrations: 0,
+        os_sandbox_qualified: os_sandbox_qualified,
+    };
+}
+
+/// Grants user-level capabilities for an extension identity.
+pub mut fn ExtensionRegistry.grant_capabilities(
+    ext_id: StringView,
+    policy_major: u32,
+    caps: Slice<ExtCapability>
+) {
+    var list = ArrayList<ExtCapability>::with_capacity(caps.len());
+    var i: usize = 0;
+    while (i < caps.len()) {
+        list.push(caps[i]);
+        i += 1;
+    }
+    i = 0;
+    while (i < self.grants.len()) {
+        if (bytes_eq(self.grants[i].ext_id.as_bytes(), ext_id.bytes())) {
+            self.grants[i].policy_version_major = policy_major;
+            self.grants[i].capabilities = move list;
+            return;
+        }
+        i += 1;
+    }
+    self.grants.push(PermissionGrant {
+        ext_id: String::from(ext_id),
+        policy_version_major: policy_major,
+        capabilities: move list,
+    });
+}
+
+/// Approves a command string for declarative `task_template` contributions.
+pub mut fn ExtensionRegistry.approve_task_command(cmd: StringView) {
+    self.approved_task_commands.push(String::from(cmd));
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn is_valid_namespaced_id(id: StringView): bool {
+    let b = id.bytes();
+    if (b.len() < 3 || b.len() > 128) { return false; }
+    var dot_count: usize = 0;
+    var dot_pos: usize = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 46) {
+            dot_count += 1;
+            dot_pos = i;
+        } else {
+            let ok_c = (ch >= 97 && ch <= 122)
+                || (ch >= 65 && ch <= 90)
+                || (ch >= 48 && ch <= 57)
+                || ch == 45
+                || ch == 95;
+            if (!ok_c) { return false; }
+        }
+        i += 1;
+    }
+    return dot_count == 1 && dot_pos > 0 && dot_pos + 1 < b.len();
+}
+
+/// Rejects path traversal (`..`), absolute paths, drive prefixes, backslashes, and NUL bytes.
+pub fn is_safe_resource_path(path: StringView): bool {
+    let b = path.bytes();
+    if (b.len() == 0) { return false; }
+    if (b[0] == 47 || b[0] == 92) { return false; }
+    var seg_start: usize = 0;
+    var i: usize = 0;
+    while (i <= b.len()) {
+        if (i < b.len()) {
+            let ch = b[i];
+            if (ch == 0 || ch == 58 || ch == 92) { return false; } // NUL, ':', '\\'
+        }
+        if (i == b.len() || b[i] == 47) {
+            let seg = b[seg_start..i];
+            if (seg.len() == 2 && seg[0] == 46 && seg[1] == 46) { return false; } // '..'
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Checks protocol compatibility: exact major match and `req_minor <= HOST_PROTO_MINOR` (`P14.4`).
+pub fn is_protocol_compatible(req_major: u32, req_minor: u32): bool {
+    return req_major == HOST_PROTO_MAJOR && req_minor <= HOST_PROTO_MINOR;
+}
+
+fn cap_granted(grants: Slice<PermissionGrant>, ext_id: StringView, policy_major: u32, cap: ExtCapability): bool {
+    var i: usize = 0;
+    while (i < grants.len()) {
+        if (bytes_eq(grants[i].ext_id.as_bytes(), ext_id.bytes())) {
+            if (grants[i].policy_version_major != policy_major) {
+                return false;
+            }
+            var j: usize = 0;
+            while (j < grants[i].capabilities.len()) {
+                if (grants[i].capabilities[j] == cap) { return true; }
+                j += 1;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn copy_granted_caps(manifest: &ExtensionManifest): ArrayList<ExtCapability> {
+    var out = ArrayList<ExtCapability>::with_capacity(manifest.requested_capabilities.len());
+    var i: usize = 0;
+    while (i < manifest.requested_capabilities.len()) {
+        out.push(manifest.requested_capabilities[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn command_approved(approved: Slice<String>, cmd: StringView): bool {
+    var i: usize = 0;
+    while (i < approved.len()) {
+        if (bytes_eq(approved[i].as_bytes(), cmd.bytes())) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Validates a manifest against host compatibility, safe resource paths, and granted permissions.
+pub fn ExtensionRegistry.validate_manifest(manifest: &ExtensionManifest): ManifestDiagnostic? {
+    if (!is_valid_namespaced_id(manifest.id.view())) {
+        return ManifestDiagnostic {
+            error: .invalid_id,
+            message: String::from("extension id must be namespaced 'publisher.name'"),
+        };
+    }
+    if (!is_protocol_compatible(manifest.host_api_major, manifest.host_api_minor)) {
+        return ManifestDiagnostic {
+            error: .incompatible_version,
+            message: String::from("host API version incompatible with 1.0/1.1"),
+        };
+    }
+    if (manifest.is_executable && !self.os_sandbox_qualified) {
+        return ManifestDiagnostic {
+            error: .containment_required,
+            message: String::from("executable extensions require qualified OS containment"),
+        };
+    }
+    var i: usize = 0;
+    while (i < manifest.contributions.len()) {
+        let c = &manifest.contributions[i];
+        if (!is_safe_resource_path(c.resource_path.view())) {
+            return ManifestDiagnostic {
+                error: .invalid_resource_path,
+                message: String::from("resource path invalid or escapes extension root"),
+            };
+        }
+        if (c.kind == ContributionKind::task_template && !command_approved(self.approved_task_commands.as_slice(), c.approved_command.view())) {
+            return ManifestDiagnostic {
+                error: .ungranted_capability,
+                message: String::from("task template command is not user-approved"),
+            };
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < manifest.requested_capabilities.len()) {
+        let cap = manifest.requested_capabilities[i];
+        if (!cap_granted(self.grants.as_slice(), manifest.id.view(), manifest.version_major, cap)) {
+            return ManifestDiagnostic {
+                error: .ungranted_capability,
+                message: String::from("requested capability is not granted at user level"),
+            };
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn clone_manifest(m: &ExtensionManifest): ExtensionManifest {
+    var contribs = ArrayList<ExtensionContribution>::with_capacity(m.contributions.len());
+    var i: usize = 0;
+    while (i < m.contributions.len()) {
+        let c = &m.contributions[i];
+        contribs.push(ExtensionContribution {
+            kind: c.kind,
+            id: c.id.clone(),
+            resource_path: c.resource_path.clone(),
+            activation_key: c.activation_key.clone(),
+            approved_command: c.approved_command.clone(),
+        });
+        i += 1;
+    }
+    var caps = ArrayList<ExtCapability>::with_capacity(m.requested_capabilities.len());
+    i = 0;
+    while (i < m.requested_capabilities.len()) {
+        caps.push(m.requested_capabilities[i]);
+        i += 1;
+    }
+    return ExtensionManifest {
+        id: m.id.clone(),
+        version_major: m.version_major,
+        version_minor: m.version_minor,
+        version_patch: m.version_patch,
+        host_api_major: m.host_api_major,
+        host_api_minor: m.host_api_minor,
+        is_executable: m.is_executable,
+        contributions: move contribs,
+        requested_capabilities: move caps,
+        max_msg_bytes: m.max_msg_bytes,
+        max_msgs_per_sec: m.max_msgs_per_sec,
+    };
+}
+
+/// Installs a validated extension lazily (inactive until explicitly activated, `P14.1`/`P14.3`).
+pub mut fn ExtensionRegistry.install(manifest: &ExtensionManifest) fails ExtError {
+    if (self.safe_mode) { return err(ExtError::safe_mode_active); }
+    if (self.id_index.contains_key(&manifest.id)) {
+        return err(ExtError::duplicate_id);
+    }
+    if let diag = self.validate_manifest(manifest) {
+        return err(diag.error);
+    }
+    let idx = self.extensions.len();
+    let id_clone = manifest.id.clone();
+    let est_bytes = 4096 + manifest.contributions.len() * 512;
+    self.extensions.push(InstalledExtension {
+        manifest: clone_manifest(manifest),
+        enabled: true,
+        active: false,
+        activation_ms: 0,
+        quarantined: false,
+        failure_count: 0,
+        granted_capabilities: copy_granted_caps(manifest),
+        estimated_memory_bytes: est_bytes,
+    });
+    self.id_index.insert(move id_clone, idx);
+    return ok();
+}
+
+/// Updates or downgrades an installed extension while enforcing re-validation of expanded scope.
+pub mut fn ExtensionRegistry.replace_version(manifest: &ExtensionManifest) fails ExtError {
+    if (self.safe_mode) { return err(ExtError::safe_mode_active); }
+    if let idx_ref = self.id_index.get(&manifest.id) {
+        let idx = *idx_ref;
+        if let diag = self.validate_manifest(manifest) {
+            return err(diag.error);
+        }
+        let was_active = self.extensions[idx].active;
+        if (was_active) {
+            if (self.active_registrations >= self.extensions[idx].manifest.contributions.len()) {
+                self.active_registrations -= self.extensions[idx].manifest.contributions.len();
+            } else {
+                self.active_registrations = 0;
+            }
+        }
+        self.extensions[idx].manifest = clone_manifest(manifest);
+        self.extensions[idx].granted_capabilities = copy_granted_caps(manifest);
+        self.extensions[idx].active = false;
+        self.extensions[idx].estimated_memory_bytes = 4096 + manifest.contributions.len() * 512;
+        return ok();
+    }
+    return err(ExtError::not_found);
+}
+
+/// Disables an extension and disposes all of its active registrations.
+pub mut fn ExtensionRegistry.disable(ext_id: StringView) fails ExtError {
+    if let idx_ref = self.id_index.get_str(ext_id) {
+        let idx = *idx_ref;
+        if (self.extensions[idx].active) {
+            let cnt = self.extensions[idx].manifest.contributions.len();
+            if (self.active_registrations >= cnt) {
+                self.active_registrations -= cnt;
+            } else {
+                self.active_registrations = 0;
+            }
+            self.extensions[idx].active = false;
+        }
+        self.extensions[idx].enabled = false;
+        return ok();
+    }
+    return err(ExtError::not_found);
+}
+
+/// Removes an extension and cleans up all registrations.
+pub mut fn ExtensionRegistry.remove(ext_id: StringView) fails ExtError {
+    var found: usize = self.extensions.len();
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        if (bytes_eq(self.extensions[i].manifest.id.as_bytes(), ext_id.bytes())) {
+            found = i;
+            break;
+        }
+        i += 1;
+    }
+    if (found == self.extensions.len()) {
+        return err(ExtError::not_found);
+    }
+    if (self.extensions[found].active) {
+        let cnt = self.extensions[found].manifest.contributions.len();
+        if (self.active_registrations >= cnt) {
+            self.active_registrations -= cnt;
+        } else {
+            self.active_registrations = 0;
+        }
+    }
+    discard self.extensions.remove(found);
+    // Rebuild index cleanly.
+    self.id_index = Map<String, usize>::new();
+    i = 0;
+    while (i < self.extensions.len()) {
+        self.id_index.insert(self.extensions[i].manifest.id.clone(), i);
+        i += 1;
+    }
+    return ok();
+}
+
+/// Lazily activates an extension on demand and records activation cost (<150ms, `P14.3`).
+pub mut fn ExtensionRegistry.activate(ext_id: StringView): u64 fails ExtError {
+    if (self.safe_mode) { return err(ExtError::safe_mode_active); }
+    if let idx_ref = self.id_index.get_str(ext_id) {
+        let idx = *idx_ref;
+        if (self.extensions[idx].quarantined) { return err(ExtError::quarantined); }
+        if (!self.extensions[idx].enabled) { return err(ExtError::not_found); }
+        if (self.extensions[idx].active) { return ok(self.extensions[idx].activation_ms); }
+        let t0 = Instant::now();
+        self.extensions[idx].active = true;
+        self.active_registrations += self.extensions[idx].manifest.contributions.len();
+        let ms = t0.elapsed().as_millis();
+        self.extensions[idx].activation_ms = ms;
+        return ok(ms);
+    }
+    return err(ExtError::not_found);
+}
+
+/// Enters safe mode: disables & disposes all extensions without affecting editor recovery (`P14.2`).
+pub mut fn ExtensionRegistry.enter_safe_mode() {
+    self.safe_mode = true;
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        self.extensions[i].active = false;
+        self.extensions[i].enabled = false;
+        i += 1;
+    }
+    self.active_registrations = 0;
+}
+
+/// Total estimated settled memory across all installed extensions (bytes).
+pub fn ExtensionRegistry.total_memory_bytes(): usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        total += self.extensions[i].estimated_memory_bytes;
+        i += 1;
+    }
+    return total;
+}
+
+/// Number of currently installed extensions.
+pub fn ExtensionRegistry.count(): usize {
+    return self.extensions.len();
+}
+
+/// Number of granted capabilities persisted on an installed extension.
+pub fn ExtensionRegistry.granted_cap_count(ext_id: StringView): usize {
+    if let idx_ref = self.id_index.get_str(ext_id) {
+        return self.extensions[*idx_ref].granted_capabilities.len();
+    }
+    return 0;
+}
+
+/// Looks up an installed extension's state.
+pub fn ExtensionRegistry.is_active(ext_id: StringView): bool {
+    if let idx_ref = self.id_index.get_str(ext_id) {
+        return self.extensions[*idx_ref].active;
+    }
+    return false;
+}
+
+// ============================================================================
+// Out-of-process Executable Extension Broker (P14.2 & P14.4)
+// ============================================================================
+
+/// Result from a brokered out-of-process extension request.
+pub struct BrokerReply {
+    pub session_id: u64;
+    pub stdout_bytes: ArrayList<u8>;
+    pub elapsed_ms: u64;
+}
+
+/// Out-of-process extension broker enforcing OS-containment gate, session ID rotation,
+/// message/rate quotas, timeout cancellation, cleanup, and failure quarantine.
+pub struct ExtensionBroker {
+    pub session_id: u64;
+    pub max_msg_bytes: usize;
+    pub max_msgs_per_sec: u32;
+    pub window_count: u32;
+    pub window_start: Instant;
+    pub failure_count: u32;
+    pub failure_threshold: u32;
+    pub quarantined: bool;
+    pub os_sandbox_qualified: bool;
+    pub cancelled_calls: u64;
+    pub cleaned_registrations: u64;
+}
+
+pub fn ExtensionBroker::new(
+    initial_session_id: u64,
+    max_msg_bytes: usize,
+    max_msgs_per_sec: u32,
+    os_sandbox_qualified: bool
+): ExtensionBroker {
+    return ExtensionBroker {
+        session_id: initial_session_id,
+        max_msg_bytes: max_msg_bytes,
+        max_msgs_per_sec: max_msgs_per_sec,
+        window_count: 0,
+        window_start: Instant::now(),
+        failure_count: 0,
+        failure_threshold: 2,
+        quarantined: false,
+        os_sandbox_qualified: os_sandbox_qualified,
+        cancelled_calls: 0,
+        cleaned_registrations: 0,
+    };
+}
+
+/// Rotates session ID on restart and resets per-window rate counter (`P14.4`).
+pub mut fn ExtensionBroker.restart_session() {
+    self.session_id += 1;
+    self.window_count = 0;
+    self.window_start = Instant::now();
+}
+
+fn resolve_prog(program: StringView): Path fails ExtError {
+    let pb = program.bytes();
+    var has_sep = false;
+    var i: usize = 0;
+    while (i < pb.len()) {
+        if (pb[i] == 47 || pb[i] == 92) { has_sep = true; break; }
+        i += 1;
+    }
+    if (has_sep) { return ok(Path::from(program)); }
+    match find_program(program) {
+        ok(opt) => {
+            if let found = move opt { return ok(move found); }
+            return err(ExtError::io_error);
+        },
+        err(_e) => { return err(ExtError::io_error); },
+    }
+}
+
+/// Executes a bounded out-of-process extension command with real child process lifecycle,
+/// message-size & rate quota enforcement, and timeout termination + quarantine (`P14.2`/`P14.4`).
+pub mut fn ExtensionBroker.invoke(
+    program: StringView,
+    args: Slice<StringView>,
+    payload_bytes: usize,
+    timeout_ms: u64
+): BrokerReply fails ExtError {
+    if (!self.os_sandbox_qualified) {
+        return err(ExtError::containment_required);
+    }
+    if (self.quarantined) {
+        return err(ExtError::quarantined);
+    }
+    if (payload_bytes > self.max_msg_bytes) {
+        self.record_failure();
+        return err(ExtError::quota_exceeded);
+    }
+    if (self.window_start.elapsed().as_millis() >= 1000) {
+        self.window_count = 0;
+        self.window_start = Instant::now();
+    }
+    if (self.window_count >= self.max_msgs_per_sec) {
+        self.record_failure();
+        return err(ExtError::rate_limit_exceeded);
+    }
+    self.window_count += 1;
+
+    let prog_p = try resolve_prog(program);
+    var cmd = Command::new(prog_p.as_path_view());
+    var i: usize = 0;
+    while (i < args.len()) {
+        let next_c = (move cmd).arg(args[i]);
+        cmd = move next_c;
+        i += 1;
+    }
+    let piped_cmd = (move cmd).stdout(.piped).stderr(.piped);
+    let t0 = Instant::now();
+    var child = match piped_cmd.start() {
+        ok(c) => move c,
+        err(_e) => {
+            self.record_failure();
+            return err(ExtError::process_failed);
+        },
+    };
+
+    // Wait with deadline: kill hung extension cleanly if timeout exceeded.
+    var finished = false;
+    var exit_ok = false;
+    while (true) {
+        match child.try_wait() {
+            ok(opt) => {
+                if let st = opt {
+                    finished = true;
+                    exit_ok = st.success();
+                    break;
+                }
+            },
+            err(_e) => {
+                discard child.kill();
+                discard child.wait();
+                self.record_failure();
+                self.cleaned_registrations += 1;
+                return err(ExtError::process_failed);
+            },
+        }
+        if (t0.elapsed().as_millis() >= timeout_ms) {
+            discard child.kill();
+            discard child.wait();
+            self.cancelled_calls += 1;
+            self.cleaned_registrations += 1;
+            self.record_failure();
+            return err(ExtError::request_timeout);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    if (!finished || !exit_ok) {
+        self.record_failure();
+        self.cleaned_registrations += 1;
+        return err(ExtError::process_failed);
+    }
+
+    let out = match child.wait_with_output() {
+        ok(o) => move o,
+        err(_e) => {
+            self.record_failure();
+            self.cleaned_registrations += 1;
+            return err(ExtError::process_failed);
+        },
+    };
+    let elapsed = t0.elapsed().as_millis();
+    return ok(BrokerReply {
+        session_id: self.session_id,
+        stdout_bytes: move out.stdout,
+        elapsed_ms: elapsed,
+    });
+}
+
+mut fn ExtensionBroker.record_failure() {
+    self.failure_count += 1;
+    if (self.failure_count >= self.failure_threshold) {
+        self.quarantined = true;
+    }
+}

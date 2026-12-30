@@ -162,6 +162,7 @@ fn test_p03_3_headless_seam_10k_typing_and_scroll_zero_uix_recompiles() {
     assert(wb.missed_inputs == 0, "zero missed committed inputs");
     assert(wb.docs[0].byte_len() == initial_bytes + 5000, "exact byte growth matches 5,000 commits");
     assert(wb.docs[0].revision == initial_rev + 5000, "one revision per committed edit");
+    assert(wb.docs[0].check_invariants(), "StudioDocument AVL piece-tree invariants hold after 10k actions");
     assert(wb.total_uix_recompiles() == 0, "zero edit-triggered UIX recompiles over 10k actions");
     assert(wb.app.host.scene().root.eq(root_before), "retained UIX scene root unchanged across 10k actions");
     assert(wb.app.host.scene_mut().canvas_by_id("editor-primary").eq(canvas_before), "primary canvas NodeId unchanged");
@@ -364,6 +365,22 @@ fn test_ime_composition_commit_cancel_and_shortcut_suppression() {
     }
     assert(!ime.active, "IME cleared after commit");
     assert(doc.byte_len() == 20, "committed text inserted once");
+
+    // Undo-clears-dirty + IME commit forms its own undo group separate from user typing.
+    var udoc = studio_workbench::EditorDocument::new(2, 1, "grp.agni", "");
+    var uvp = studio_workbench::EditorViewport::new(1, 2, 800.0, 200.0);
+    var uime = studio_workbench::ImeCompositionState::new(1);
+    assert(!udoc.dirty, "fresh doc is clean");
+    assert(uvp.commit_insert(&mut udoc, "a"), "typing inserts 'a'");
+    assert(udoc.dirty, "doc dirty after typing");
+    uime.start(uvp.caret_byte);
+    discard uime.commit(&mut udoc, &mut uvp, "日本");
+    assert(udoc.serialize_full_for_io().view() == "a日本", "typed + IME text");
+    assert(udoc.undo(), "undo reverts IME commit only");
+    assert(udoc.serialize_full_for_io().view() == "a", "IME commit was a separate undo group");
+    assert(udoc.dirty, "still dirty with typed 'a'");
+    assert(udoc.undo(), "undo reverts typed 'a'");
+    assert(!udoc.dirty, "undoing back to saved state clears dirty flag");
 }
 
 fn test_commands_keymap_conflict_palette_and_escape_unwind() {
@@ -445,7 +462,7 @@ fn test_a11y_snapshot_navigation_hit_test_and_preferred_col() {
     vp.move_vertical(&doc, 1, false);
     assert(vp.preferred_visual_col == 15, "preferred col retained across short line");
     vp.move_vertical(&doc, 1, false);
-    let lc2 = doc.doc.byte_to_line_col(vp.caret_byte);
+    let lc2 = doc.byte_to_line_col(vp.caret_byte);
     assert(lc2[0] == 2 && lc2[1] == 15, "preferred col restored on longer line");
 
     let snap = studio_workbench::build_a11y_snapshot("a11y.agni", &doc, &vp, &ime, true, false);
@@ -500,6 +517,223 @@ fn test_native_win32_d3d12_probe_honest_check() {
     }
 }
 
+fn test_gpu_loss_recovery_and_200_dpi_breakpoints() {
+    var wb = match studio_workbench::build_studio_app(
+        "GPU Recovery Test",
+        1600,
+        900,
+        true,
+        BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, e.message.view());
+            return;
+        },
+    };
+    let doc_id = wb.open_document("src/app.agni", "app.agni", "fn main() {}\n");
+    assert(wb.split_secondary_to_doc(doc_id), "split active");
+    assert(wb.type_into_primary("// dirty\n"), "edit marks dirty");
+    let before_bytes = wb.docs[0].byte_len();
+    let before_rev = wb.docs[0].revision;
+    let before_text = wb.docs[0].serialize_full_for_io();
+    assert(!wb.shell.overflow_toolbar, "no overflow toolbar at 100% DPI 1600x900");
+
+    // Populate shaped cache before simulated device loss.
+    match wb.paint_and_step(0) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    assert(wb.primary_view.line_cache.len() > 0, "cache warm before GPU loss");
+
+    // Trigger GPU/surface recovery at 200% DPI.
+    let rep = wb.recover_surface_after_gpu_loss(2.0);
+    assert(rep.ok && rep.generation == 2, "surface generation bumped");
+    assert(rep.preserved_docs == 1 && rep.dirty_docs == 1, "dirty doc preserved across GPU loss");
+    assert(rep.primary_rebound && rep.secondary_rebound, "both canvas handles rebound");
+    assert(rep.diff_rebound && rep.terminal_rebound, "diff and terminal canvas handles rebound");
+    assert(wb.primary_view.view_generation == 2, "primary view generation bumped");
+    assert(wb.secondary_view.view_generation == 2, "secondary view generation bumped");
+    assert(wb.primary_view.line_cache.len() == 0, "GPU-bound shaped cache invalidated");
+    assert(wb.shell.overflow_toolbar, "200% DPI activates overflow toolbar actions");
+    assert(wb.docs[0].byte_len() == before_bytes && wb.docs[0].revision == before_rev, "model bytes and rev untouched");
+    assert(wb.docs[0].dirty, "dirty flag preserved after GPU recovery");
+    assert(wb.docs[0].serialize_full_for_io().view() == before_text.view(), "content identical byte-for-byte");
+
+    // Undo still works across GPU recovery.
+    assert(wb.docs[0].undo(), "undo survives GPU loss");
+    assert(wb.docs[0].serialize_full_for_io().view() == "fn main() {}\n", "undo restores pre-edit bytes");
+
+    // Repaint cleanly on rebound canvas.
+    match wb.paint_and_step(16) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    match (move wb).shutdown() {
+        ok() => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+}
+
+fn test_p04_4_keyboard_only_e2e_journey_and_a11y() {
+    var wb = match studio_workbench::build_studio_app(
+        "Keyboard Journey",
+        1440,
+        900,
+        true,
+        BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, e.message.view());
+            return;
+        },
+    };
+
+    // 1. Open
+    let doc_id = wb.open_document("src/journey.agni", "journey.agni", "fn alpha() {}\nfn beta() {}\n");
+    assert(wb.shell.focus_region.view() == "editor-primary", "initial focus in primary editor");
+
+    // 2. Edit via keyboard text_input
+    let ev_txt = SeamInputEvent::text_input { text: String::from("// header\n") };
+    wb.dispatch_input(&ev_txt);
+    assert(wb.docs[0].dirty, "edited doc is dirty");
+
+    // 3. Search
+    if let hit = wb.search_primary("beta") {
+        assert(hit > 0, "search found 'beta'");
+        let sel = wb.primary_view.selected_range();
+        assert(sel[1] - sel[0] == 4, "search selected 'beta'");
+    } else {
+        assert(false, "search failed to locate 'beta'");
+    }
+
+    // 4. Split via Ctrl+\
+    let ev_split = SeamInputEvent::key_down { key: b'\\' as u32, mods: 0x02 }; // MOD_CTRL
+    wb.dispatch_input(&ev_split);
+    assert(wb.shell.split_open, "split opened by keyboard chord");
+
+    // 5. Palette via Ctrl+Shift+P -> Escape restores focus to editor-primary!
+    let ev_pal = SeamInputEvent::key_down { key: b'P' as u32, mods: 0x01 | 0x02 };
+    wb.dispatch_input(&ev_pal);
+    assert(wb.shell.palette_open, "palette opened by keyboard");
+    assert(wb.shell.focus_region.view() == "studio-palette", "focus moved to palette");
+    let ev_esc = SeamInputEvent::key_down { key: 27, mods: 0 };
+    wb.dispatch_input(&ev_esc);
+    assert(!wb.shell.palette_open, "Escape closed palette");
+    assert(wb.shell.focus_region.view() == "editor-primary", "focus restored to invoker");
+
+    // 6. Save intent via Ctrl+S
+    let ev_save = SeamInputEvent::key_down { key: b'S' as u32, mods: 0x02 };
+    wb.dispatch_input(&ev_save);
+    assert(wb.shell.save_intent_count == 1, "save intent dispatched via Ctrl+S");
+    assert(wb.shell.last_saved_revision == wb.docs[0].revision, "save intent captured revision");
+
+    // 7. Close & Ctrl+Shift+T recovery-restore
+    let tid = wb.shell.active_tab_id;
+    assert(wb.shell.close_tab(tid), "tab closed");
+    assert(wb.shell.tabs.is_empty(), "zero open tabs after close");
+    let ev_restore = SeamInputEvent::key_down { key: b'T' as u32, mods: 0x01 | 0x02 };
+    wb.dispatch_input(&ev_restore);
+    assert(wb.shell.tabs.len() == 1, "Ctrl+Shift+T restored closed tab");
+    assert(wb.shell.tabs[0].doc_id == doc_id && wb.shell.tabs[0].dirty, "restored tab preserves dirty doc");
+
+    // 8. A11y snapshot reflects active edited state
+    if let snap = wb.a11y_snapshot_primary() {
+        assert(snap.role == ROLE_MULTILINE_TEXT_INPUT, "a11y multiline role");
+        assert(snap.doc_revision == wb.docs[0].revision, "a11y snapshot matches doc revision");
+        assert(!snap.visible_lines.is_empty(), "a11y exposes visible lines");
+    } else {
+        assert(false, "a11y snapshot missing");
+    }
+
+    match (move wb).shutdown() {
+        ok() => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+}
+
+fn test_p12_2_virtualized_100k_diff_and_p12_3_terminal_grid() {
+    // Live mounted SeamApp integration for diff-surface and terminal-surface.
+    var wb = match studio_workbench::build_studio_app(
+        "DiffTerm Live",
+        1440,
+        900,
+        true,
+        BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, e.message.view());
+            return;
+        },
+    };
+    assert(wb.diff_canvas.is_valid(), "diff-surface mounted on live SeamApp");
+    assert(wb.terminal_canvas.is_valid(), "terminal-surface mounted on live SeamApp");
+
+    // P12.2: 100,000-line virtual diff renders strictly O(viewport) rows in both modes via StudioWorkbench.
+    wb.diff_model = studio_workbench::DiffDocumentModel::new_virtual("big.agni", 100000);
+    assert(wb.diff_model.total_rows() == 100000, "100k virtual rows");
+    wb.shell.diff_open = true;
+    wb.shell.bottom_panel_open = true;
+
+    // P12.3: Dedicated terminal grid with UTF-8 scalars, underline, selection & resize clamping.
+    let doc_id = wb.open_document("code.agni", "code.agni", "let a = 1;\n");
+    let rev_before = wb.docs[0].revision;
+    wb.terminal_view.write_sgr(0, 0, "OK ✓ 日本", 0x22C5_5EFF, 0x0B11_20FF, true, true);
+    assert(wb.terminal_view.cells[3].ch == 0x2713, "UTF-8 checkmark decoded as scalar");
+    assert(wb.terminal_view.cells[5].ch == 0x65E5, "UTF-8 CJK decoded as scalar");
+    wb.terminal_view.set_selection(50, 20, 75, 22);
+    wb.shell.sync_to_host(&mut wb.app.host);
+
+    match wb.paint_and_step(16) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    assert(wb.diff_view.last_rows_painted > 0 && wb.diff_view.last_rows_painted <= 48, "side-by-side paint strictly O(viewport)");
+    assert(wb.terminal_view.frames_painted >= 1, "live terminal surface painted");
+    assert(wb.terminal_view.draw_calls >= 3, "terminal emitted bg, text, underline, and cursor draw calls");
+
+    wb.diff_view.mode = studio_workbench::DiffViewMode::inline_unified;
+    wb.diff_view.scroll_to(&wb.diff_model, 99950);
+    match wb.paint_and_step(32) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    assert(wb.diff_view.last_rows_painted <= 48, "inline paint near EOF strictly O(viewport)");
+    assert(wb.diff_view.max_rows_painted <= 48, "zero per-line widget bloat across 100k diff");
+
+    wb.terminal_view.resize(40, 12);
+    assert(wb.terminal_view.cols == 40 && wb.terminal_view.rows == 12, "terminal resized cleanly");
+    assert(wb.terminal_view.sel_start_col < 40 && wb.terminal_view.sel_end_col < 40, "selection clamped to resized cols");
+    assert(wb.terminal_view.sel_start_row < 12 && wb.terminal_view.sel_end_row < 12, "selection clamped to resized rows");
+    assert(wb.terminal_view.cells[0].ch == (b'O' as u32), "resize preserved overlapping cell content");
+    assert(wb.docs[0].revision == rev_before, "terminal mutations never touch document undo history");
+    discard doc_id;
+
+    match (move wb).shutdown() {
+        ok() => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+}
+
 fn main() {
     test_uix_file_parity_and_recompile_detector();
     discard io::println("OK: uix_file_parity_and_recompile_detector");
@@ -515,6 +749,12 @@ fn main() {
     discard io::println("OK: commands_keymap_conflict_palette_and_escape_unwind");
     test_a11y_snapshot_navigation_hit_test_and_preferred_col();
     discard io::println("OK: a11y_snapshot_navigation_hit_test_and_preferred_col");
+    test_gpu_loss_recovery_and_200_dpi_breakpoints();
+    discard io::println("OK: gpu_loss_recovery_and_200_dpi_breakpoints");
+    test_p04_4_keyboard_only_e2e_journey_and_a11y();
+    discard io::println("OK: p04_4_keyboard_only_e2e_journey_and_a11y");
+    test_p12_2_virtualized_100k_diff_and_p12_3_terminal_grid();
+    discard io::println("OK: p12_2_virtualized_100k_diff_and_p12_3_terminal_grid");
     test_native_win32_d3d12_probe_honest_check();
     discard io::println("OK: native_win32_d3d12_probe_honest_check");
 }

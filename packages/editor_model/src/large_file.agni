@@ -1,0 +1,331 @@
+/// B06 large-file loader (separate disk read vs viewport readiness timing) and strictly bounded
+/// read-only paged log viewer (for 100 MiB+ logs without loading the full file into memory).
+module large_file;
+
+import document;
+import std::collection::ArrayList;
+import std::fs;
+import std::io::stream::SeekFrom;
+import std::ops;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+import transaction;
+
+/// Default maximum editable file size before falling back to read-only paged viewing (32 MiB).
+pub const DEFAULT_MAX_EDITABLE_BYTES: u64 = 33554432;
+
+/// Default bounded viewport window size for read-only log viewing (64 KiB).
+pub const DEFAULT_LOG_WINDOW_BYTES: usize = 65536;
+
+/// Access mode assigned when opening a file.
+pub enum OpenMode: Copy, ops::Eq {
+    editable,
+    read_only_oversize,
+    read_only_invalid_utf8,
+}
+
+/// Errors raised when loading or guarding a large/read-only file.
+pub enum LargeFileError: Copy, ops::Eq {
+    io_error,
+    read_only_oversize,
+    read_only_invalid_utf8,
+    read_only_viewport,
+}
+
+/// Result of opening a file with separate disk-read and first-viewport-ready measurements (B06).
+pub struct LargeOpenResult {
+    pub buffer: transaction::DocumentBuffer;
+    pub mode: OpenMode;
+    pub total_bytes: u64;
+    pub read_elapsed_us: u64;
+    pub ready_elapsed_us: u64;
+    pub first_viewport_bytes: usize;
+}
+
+/// A single bounded viewport slice read from a read-only log file.
+pub struct LogWindow {
+    pub window_offset: u64;
+    pub bytes_read: usize;
+    pub bytes_in_memory: usize;
+    pub total_file_bytes: u64;
+    pub has_prev: bool;
+    pub has_next: bool;
+    pub text: String;
+}
+
+/// Guards against silently saving a partial viewport or read-only file over the original on disk.
+pub fn guard_full_save(mode: OpenMode): bool fails LargeFileError {
+    return match mode {
+        .editable => ok(true),
+        .read_only_oversize => err(LargeFileError::read_only_oversize),
+        .read_only_invalid_utf8 => err(LargeFileError::read_only_invalid_utf8),
+    };
+}
+
+/// Opens a file with real OS I/O, measuring disk read time separately from `StudioDocument`
+/// indexing and first-viewport slicing (B06: 10 MiB warm editable viewport < 250 ms).
+/// Files larger than `max_editable_bytes` or containing invalid UTF-8 are NEVER silently
+/// truncated; they return an explicit `read_only_*` mode.
+pub fn open_editable_file(
+    key: transaction::DocumentKey,
+    path: PathView,
+    max_editable_bytes: u64,
+    viewport_lines: usize
+): LargeOpenResult fails LargeFileError {
+    let meta = match fs::metadata(path) {
+        ok(m) => m,
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+    let total_bytes = meta.size;
+    if (total_bytes > max_editable_bytes) {
+        // Do NOT read oversized files into an editable DocumentBuffer.
+        return ok(LargeOpenResult {
+            buffer: transaction::DocumentBuffer::new(key),
+            mode: .read_only_oversize,
+            total_bytes: total_bytes,
+            read_elapsed_us: 0,
+            ready_elapsed_us: 0,
+            first_viewport_bytes: 0,
+        });
+    }
+
+    let t_read = Instant::now();
+    let raw = match fs::read_file(path) {
+        ok(b) => move b,
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+    let read_us = t_read.elapsed().as_micros();
+
+    let t_ready = Instant::now();
+    let doc = match document::StudioDocument::from_owned_utf8_bytes(move raw) {
+        ok(d) => move d,
+        err(_) => {
+            let ready_us = t_ready.elapsed().as_micros();
+            return ok(LargeOpenResult {
+                buffer: transaction::DocumentBuffer::new(key),
+                mode: .read_only_invalid_utf8,
+                total_bytes: total_bytes,
+                read_elapsed_us: read_us,
+                ready_elapsed_us: ready_us,
+                first_viewport_bytes: 0,
+            });
+        },
+    };
+
+    var vp_bytes: usize = 0;
+    if (doc.byte_len() > 0 && viewport_lines > 0) {
+        let last_line = if (viewport_lines >= doc.line_count()) {
+            doc.line_count() - 1
+        } else {
+            viewport_lines - 1
+        };
+        let vp_end = doc.line_end_byte(last_line);
+        var vp_buf = ArrayList<u8>::new();
+        doc.copy_bytes_range(0, vp_end, &mut vp_buf);
+        vp_bytes = vp_buf.len();
+    }
+    let ready_us = t_ready.elapsed().as_micros();
+
+    var buf = transaction::DocumentBuffer::new(key);
+    buf.doc = move doc;
+    return ok(LargeOpenResult {
+        buffer: move buf,
+        mode: .editable,
+        total_bytes: total_bytes,
+        read_elapsed_us: read_us,
+        ready_elapsed_us: ready_us,
+        first_viewport_bytes: vp_bytes,
+    });
+}
+
+/// Strictly bounded read-only paged viewer for 100 MiB+ log files.
+/// Never loads the full file into memory — keeps a single reusable buffer `<= window_bytes`.
+pub struct PagedLogViewer {
+    file: fs::File;
+    total_file_bytes: u64;
+    window_bytes: usize;
+    scratch: ArrayList<u8>;
+    last_offset: u64;
+    last_read: usize;
+}
+
+/// Opens `path` read-only with a strictly bounded `window_bytes` memory cap (min 4 KiB).
+pub fn PagedLogViewer::open(
+    path: PathView,
+    window_bytes: usize
+): PagedLogViewer fails LargeFileError {
+    var cap = window_bytes;
+    if (cap < 4096) {
+        cap = 4096;
+    }
+    let file = match fs::File::open(path) {
+        ok(f) => move f,
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+    let meta = match file.metadata() {
+        ok(m) => m,
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+    var scratch = ArrayList<u8>::with_capacity(cap);
+    return ok(PagedLogViewer {
+        file: move file,
+        total_file_bytes: meta.size,
+        window_bytes: cap,
+        scratch: move scratch,
+        last_offset: 0,
+        last_read: 0,
+    });
+}
+
+/// Total file size on disk in bytes.
+pub fn PagedLogViewer.total_bytes(): u64 => self.total_file_bytes;
+
+/// Maximum resident buffer cap in bytes.
+pub fn PagedLogViewer.window_cap(): usize => self.window_bytes;
+
+/// Always rejects saving a paged read-only viewport over the underlying file.
+pub fn PagedLogViewer.guard_save(): bool fails LargeFileError {
+    return err(LargeFileError::read_only_viewport);
+}
+
+/// Seeks to `offset` and reads at most `window_bytes` into the bounded scratch buffer.
+pub mut fn PagedLogViewer.read_window(offset: u64): LogWindow fails LargeFileError {
+    let start = if (offset > self.total_file_bytes) {
+        self.total_file_bytes
+    } else {
+        offset
+    };
+    match self.file.seek(SeekFrom::start { offset: start }) {
+        ok(_) => {},
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+
+    self.scratch.clear();
+    var remaining = self.window_bytes;
+    var tmp: u8[4096] = [0; 4096];
+    while (remaining > 0) {
+        let want = if (remaining > 4096) { 4096 } else { remaining };
+        let got = match self.file.read(tmp[0..want]) {
+            ok(n) => n,
+            err(_) => {
+                return err(LargeFileError::io_error);
+            },
+        };
+        if (got == 0) {
+            break;
+        }
+        var i: usize = 0;
+        while (i < got) {
+            self.scratch.push(tmp[i]);
+            i += 1;
+        }
+        remaining -= got;
+        if (got < want) {
+            break;
+        }
+    }
+
+    let n_read = self.scratch.len();
+    self.last_offset = start;
+    self.last_read = n_read;
+    let text = String::from_utf8_lossy(self.scratch.as_slice());
+
+    return ok(LogWindow {
+        window_offset: start,
+        bytes_read: n_read,
+        bytes_in_memory: self.scratch.len(),
+        total_file_bytes: self.total_file_bytes,
+        has_prev: start > 0,
+        has_next: start + (n_read as u64) < self.total_file_bytes,
+        text: move text,
+    });
+}
+
+fn log_byte_lower_ascii(b: u8): u8 {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn log_match_at(hay: Slice<u8>, pos: usize, needle: Slice<u8>, case_sensitive: bool): bool {
+    let qlen = needle.len();
+    if (pos + qlen > hay.len()) {
+        return false;
+    }
+    var j: usize = 0;
+    if (case_sensitive) {
+        while (j < qlen) {
+            if (hay[pos + j] != needle[j]) {
+                return false;
+            }
+            j += 1;
+        }
+    } else {
+        while (j < qlen) {
+            if (log_byte_lower_ascii(hay[pos + j]) != log_byte_lower_ascii(needle[j])) {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    return true;
+}
+
+/// Bounded streaming search across the log file without ever exceeding `window_bytes` in RAM.
+/// Returns the byte offset of the first match at or after `start_offset`, or `null` if not found
+/// within `max_scan_bytes`.
+pub mut fn PagedLogViewer.find_next(
+    query: StringView,
+    start_offset: u64,
+    case_sensitive: bool,
+    max_scan_bytes: u64
+): u64? {
+    let qb = query.bytes();
+    let qlen = qb.len();
+    if (qlen == 0 || qlen >= self.window_bytes || start_offset >= self.total_file_bytes) {
+        return null;
+    }
+    let overlap = (qlen - 1) as u64;
+    let stride = (self.window_bytes as u64) - overlap;
+    var cursor = start_offset;
+    var scanned: u64 = 0;
+    while (cursor < self.total_file_bytes && scanned < max_scan_bytes) {
+        let win = match self.read_window(cursor) {
+            ok(w) => move w,
+            err(_) => {
+                return null;
+            },
+        };
+        if (win.bytes_read < qlen) {
+            break;
+        }
+        let sl = self.scratch.as_slice();
+        let lim = sl.len() - qlen + 1;
+        var i: usize = 0;
+        while (i < lim) {
+            if (log_match_at(sl, i, qb, case_sensitive)) {
+                return cursor + (i as u64);
+            }
+            i += 1;
+        }
+        if (!win.has_next) {
+            break;
+        }
+        cursor += stride;
+        scanned += stride;
+    }
+    return null;
+}

@@ -1,0 +1,1004 @@
+/// Real PTY / ConPTY adapter (P12.3 / P12.4):
+/// - Windows: native Win32 ConPTY (`CreatePseudoConsole`, `ResizePseudoConsole`,
+///   `ClosePseudoConsole`, `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, `CreateProcessW`
+///   with `EXTENDED_STARTUPINFO_PRESENT`, and a Job Object with `KILL_ON_JOB_CLOSE`).
+/// - POSIX (`@target::family("posix")`): `openpty` / `TIOCSWINSZ` / `kill(-pid)`.
+/// Zero shell string concatenation: child arguments are passed as separate argv entries
+/// using MSVC command-line quoting rules on Windows.
+module pty;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+import std::memory::core as memory;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+@target::os("windows")
+import std::string::utf16;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+import trust;
+
+// ---- Win32 ConPTY & Job Object FFI ----
+
+@target::os("windows")
+extern C fn CreatePipe(
+    h_read: usize*,
+    h_write: usize*,
+    security: usize,
+    size: u32
+): c_int;
+
+@target::os("windows")
+extern C fn CreatePseudoConsole(
+    size: u32,
+    h_input: usize,
+    h_output: usize,
+    flags: u32,
+    ph_pc: usize*
+): i32;
+
+@target::os("windows")
+extern C fn ResizePseudoConsole(h_pc: usize, size: u32): i32;
+
+@target::os("windows")
+extern C fn ClosePseudoConsole(h_pc: usize);
+
+@target::os("windows")
+extern C fn InitializeProcThreadAttributeList(
+    list: u8*?,
+    count: u32,
+    flags: u32,
+    size: usize*
+): c_int;
+
+@target::os("windows")
+extern C fn GetEnvironmentStringsW(): (const u16*)?;
+
+@target::os("windows")
+extern C fn FreeEnvironmentStringsW(block: const u16*): c_int;
+
+@target::os("windows")
+extern C fn UpdateProcThreadAttribute(
+    list: u8*,
+    flags: u32,
+    attr: c_size,
+    value: const c_size*,
+    size: c_size,
+    prev: c_size,
+    ret_size: c_size
+): c_int;
+
+@target::os("windows")
+extern C fn DeleteProcThreadAttributeList(list: u8*);
+
+@target::os("windows")
+extern C fn CreateProcessW(
+    app: const u16*,
+    cmd: u16*,
+    proc_attr: c_size,
+    thread_attr: c_size,
+    inherit: c_int,
+    flags: u32,
+    env: const u16*,
+    cwd: (const u16*)?,
+    si: u8*,
+    pi: u8*
+): c_int;
+
+@target::os("windows")
+extern C fn CreateJobObjectW(security: c_size, name: (const u16*)?): c_size;
+
+@target::os("windows")
+extern C fn SetInformationJobObject(
+    job: c_size,
+    info_class: c_int,
+    info: void*,
+    info_len: u32
+): c_int;
+
+@target::os("windows")
+extern C fn AssignProcessToJobObject(job: usize, proc_h: usize): c_int;
+
+@target::os("windows")
+extern C fn ResumeThread(thread_h: usize): u32;
+
+@target::os("windows")
+extern C fn TerminateProcess(proc_h: usize, exit_code: u32): c_int;
+
+@target::os("windows")
+extern C fn WaitForSingleObject(handle: usize, millis: u32): u32;
+
+@target::os("windows")
+extern C fn PeekNamedPipe(
+    handle: usize,
+    buf: u8*?,
+    size: u32,
+    read: u32*?,
+    avail: u32*,
+    left: u32*?
+): c_int;
+
+@target::os("windows")
+extern C fn ReadFile(
+    handle: usize,
+    buf: u8*,
+    count: u32,
+    read: u32*,
+    overlapped: usize
+): c_int;
+
+@target::os("windows")
+extern C fn WriteFile(
+    handle: usize,
+    buf: const u8*,
+    count: u32,
+    written: u32*,
+    overlapped: usize
+): c_int;
+
+@target::os("windows")
+extern C fn OpenProcess(access: u32, inherit: c_int, pid: u32): usize;
+
+@target::os("windows")
+extern C fn GetExitCodeProcess(proc_h: usize, exit_code: u32*): c_int;
+
+@target::os("windows")
+extern C fn CloseHandle(handle: usize): c_int;
+
+@target::os("windows")
+extern C fn GetLastError(): u32;
+
+@target::os("windows")
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x00080000;
+@target::os("windows")
+const CREATE_SUSPENDED: u32 = 0x00000004;
+@target::os("windows")
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x00000400;
+@target::os("windows")
+const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+@target::os("windows")
+const JOB_OBJECT_EXTENDED_LIMIT_CLASS: i32 = 9;
+@target::os("windows")
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000;
+@target::os("windows")
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+@target::os("windows")
+const STILL_ACTIVE: u32 = 259;
+@target::os("windows")
+const WAIT_OBJECT_0: u32 = 0;
+
+// ---- POSIX PTY FFI ----
+
+@target::family("posix")
+c struct WinSize {
+    ws_row: u16;
+    ws_col: u16;
+    ws_xpixel: u16;
+    ws_ypixel: u16;
+}
+
+@target::family("posix")
+extern C fn openpty(
+    amaster: c_int*,
+    aslave: c_int*,
+    name: u8*?,
+    termp: usize,
+    winp: (const WinSize*)?
+): c_int;
+
+@target::family("posix")
+extern C fn fork(): c_int;
+
+@target::family("posix")
+extern C fn setsid(): c_int;
+
+@target::family("posix")
+extern C fn ioctl(fd: c_int, req: c_ulong, arg: usize): c_int;
+
+@target::family("posix")
+extern C fn read(fd: c_int, buf: u8*, count: usize): isize;
+
+@target::family("posix")
+extern C fn write(fd: c_int, buf: const u8*, count: usize): isize;
+
+@target::family("posix")
+extern C fn close(fd: c_int): c_int;
+
+@target::family("posix")
+extern C fn kill(pid: c_int, sig: c_int): c_int;
+
+@target::family("posix")
+extern C fn waitpid(pid: c_int, status: c_int*, options: c_int): c_int;
+
+// ---- Shared types ----
+
+/// Dimensions of a pseudo-terminal grid.
+pub struct PtySize: Copy {
+    pub cols: u16;
+    pub rows: u16;
+}
+
+/// Constructs a bounded `PtySize` (minimum 1×1).
+pub fn PtySize::new(cols: u16, rows: u16): Self {
+    return PtySize {
+        cols: if (cols == 0) { 1 } else { cols },
+        rows: if (rows == 0) { 1 } else { rows },
+    };
+}
+
+/// Launch specification for a pseudo-terminal child process (separate argv).
+pub struct PtySpec {
+    pub program: String;
+    pub args: ArrayList<String>;
+    pub cwd: String?;
+    pub size: PtySize;
+}
+
+/// Creates a default 80×24 `PtySpec`.
+pub fn PtySpec::new(program: StringView, cols: u16, rows: u16): Self {
+    return PtySpec {
+        program: String::from(program),
+        args: ArrayList<String>::new(),
+        cwd: null,
+        size: PtySize::new(cols, rows),
+    };
+}
+
+/// Appends one verbatim argument (quoted safely via MSVC argv rules on Windows).
+pub mut fn PtySpec.arg(value: StringView) {
+    self.args.push(String::from(value));
+}
+
+/// Sets the child process working directory.
+pub mut fn PtySpec.set_cwd(dir: StringView) {
+    self.cwd = String::from(dir);
+}
+
+/// Reports whether a live OS process with PID `pid` still exists and is active.
+@target::os("windows")
+pub fn is_process_alive(pid: u32): bool {
+    if (pid == 0) {
+        return false;
+    }
+    var h: usize = 0;
+    /// SAFETY(ffi): Queries limited exit status of `pid` and closes handle immediately.
+    unsafe {
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if (h == 0) {
+            return false;
+        }
+        var code: u32 = 0;
+        let ok_q = GetExitCodeProcess(h, &raw mut code);
+        CloseHandle(h);
+        return ok_q != 0 && code == STILL_ACTIVE;
+    }
+}
+
+@target::family("posix")
+pub fn is_process_alive(pid: u32): bool {
+    if (pid == 0) {
+        return false;
+    }
+    /// SAFETY(ffi): Signal 0 checks existence without delivering a signal.
+    unsafe {
+        return kill(pid as c_int, 0) == 0;
+    }
+}
+
+// ---- Windows helpers ----
+
+@target::os("windows")
+fn pack_coord(cols: u16, rows: u16): u32 {
+    return (cols as u32) | ((rows as u32) << 16);
+}
+
+@target::os("windows")
+fn to_utf16_nul(text: Slice<u8>): ArrayList<u16> fails file_io::PlatformError {
+    var out = ArrayList<u16>::new();
+    match utf16::from_wtf8(text, &mut out) {
+        ok() => {},
+        err(_e) => {
+            return err(file_io::PlatformError::new(-1, "invalid UTF-8/WTF-8 for Win32 ConPTY"));
+        },
+    }
+    out.push(0);
+    return ok(out);
+}
+
+@target::os("windows")
+fn append_msvc_quoted_arg(out: &mut ArrayList<u16>, arg_utf8: Slice<u8>) fails file_io::PlatformError {
+    var units = ArrayList<u16>::new();
+    match utf16::from_wtf8(arg_utf8, &mut units) {
+        ok() => {},
+        err(_e) => {
+            return err(file_io::PlatformError::new(-1, "invalid argument encoding"));
+        },
+    }
+    var need_quote = units.len() == 0;
+    for (i in 0..units.len()) {
+        let u = units[i];
+        if (u == 32 || u == 9 || u == 10 || u == 11 || u == 34) {
+            need_quote = true;
+            break;
+        }
+    }
+    if (!need_quote) {
+        for (i in 0..units.len()) {
+            out.push(units[i]);
+        }
+        return ok();
+    }
+    out.push(34); // '"'
+    var bs_count: usize = 0;
+    for (i in 0..units.len()) {
+        let u = units[i];
+        if (u == 92) {
+            bs_count += 1;
+        } else if (u == 34) {
+            var k: usize = 0;
+            while (k < bs_count * 2 + 1) {
+                out.push(92);
+                k += 1;
+            }
+            out.push(34);
+            bs_count = 0;
+        } else {
+            var k: usize = 0;
+            while (k < bs_count) {
+                out.push(92);
+                k += 1;
+            }
+            bs_count = 0;
+            out.push(u);
+        }
+    }
+    var k: usize = 0;
+    while (k < bs_count * 2) {
+        out.push(92);
+        k += 1;
+    }
+    out.push(34); // '"'
+    return ok();
+}
+
+@target::os("windows")
+fn build_cmdline_w(spec: &PtySpec): ArrayList<u16> fails file_io::PlatformError {
+    var out = ArrayList<u16>::new();
+    try append_msvc_quoted_arg(&mut out, spec.program.as_bytes());
+    for (i in 0..spec.args.len()) {
+        out.push(32); // ' '
+        try append_msvc_quoted_arg(&mut out, spec.args[i].as_bytes());
+    }
+    out.push(0);
+    return ok(out);
+}
+
+@target::os("windows")
+fn has_nul(b: Slice<u8>): bool {
+    for (i in 0..b.len()) {
+        if (b[i] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+@target::os("windows")
+fn read_u32_from_u64_le(v: u64, hi: bool): u32 {
+    if (hi) {
+        return (v >> 32) as u32;
+    }
+    return (v & 0xFFFFFFFF) as u32;
+}
+
+/// Live pseudo-terminal session owning the pseudo-console, pipe handles, child handle,
+/// and Win32 Job Object (guaranteeing zero orphaned children on close or drop).
+pub struct PtySession {
+    child_pid: u32;
+    grid_size: PtySize;
+    closed: bool;
+    hpcon: usize;
+    in_write: usize;
+    out_read: usize;
+    proc_handle: usize;
+    thread_handle: usize;
+    job_handle: usize;
+    master_fd: i32;
+    total_read: u64;
+    total_written: u64;
+    resizes: u64;
+}
+
+/// Spawns a ConPTY session ONLY after `trust_svc.authorize(workspace_root, .open_terminal)` allows it.
+pub fn PtySession::spawn_trusted(
+    spec: &PtySpec,
+    trust_svc: &trust::WorkspaceTrustService,
+    workspace_root: PathView
+): Self fails file_io::PlatformError {
+    let dec = trust_svc.authorize(workspace_root, .open_terminal);
+    if (!dec.is_allowed()) {
+        return err(
+            file_io::PlatformError::new(
+                -1,
+                "terminal PTY spawn denied by WorkspaceTrustService (.open_terminal)"
+            )
+        );
+    }
+    return PtySession::spawn(spec);
+}
+
+/// Spawns a real child process attached to a native Windows ConPTY.
+@target::os("windows")
+pub fn PtySession::spawn(spec: &PtySpec): Self fails file_io::PlatformError {
+    if (spec.program.is_empty() || has_nul(spec.program.as_bytes())) {
+        return err(file_io::PlatformError::new(-1, "invalid PTY program path"));
+    }
+    for (i in 0..spec.args.len()) {
+        if (has_nul(spec.args[i].as_bytes())) {
+            return err(file_io::PlatformError::new(-1, "PTY argument contains NUL byte"));
+        }
+    }
+    let app_w = try to_utf16_nul(spec.program.as_bytes());
+    var cmdline_w = try build_cmdline_w(spec);
+    var cwd_w_opt: ArrayList<u16>? = null;
+    if let cwd_s = &spec.cwd {
+        if (has_nul(cwd_s.as_bytes())) {
+            return err(file_io::PlatformError::new(-1, "PTY cwd contains NUL byte"));
+        }
+        cwd_w_opt = try to_utf16_nul(cwd_s.as_bytes());
+    }
+
+    var pty_in_read: usize = 0;
+    var pty_in_write: usize = 0;
+    var pty_out_read: usize = 0;
+    var pty_out_write: usize = 0;
+    var err_code: u32 = 0;
+
+    /// SAFETY(ffi): Creates two anonymous pipes for ConPTY stdin/stdout transport.
+    unsafe {
+        if (CreatePipe(&raw mut pty_in_read, &raw mut pty_in_write, 0, 0) == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (err_code != 0) {
+        return err(file_io::PlatformError::new(err_code as i32, "CreatePipe (stdin) failed"));
+    }
+    /// SAFETY(ffi): Creates stdout pipe for ConPTY output.
+    unsafe {
+        if (CreatePipe(&raw mut pty_out_read, &raw mut pty_out_write, 0, 0) == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (err_code != 0) {
+        /// SAFETY(ffi): Cleans up stdin pipe handles on failure.
+        unsafe {
+            CloseHandle(pty_in_read);
+            CloseHandle(pty_in_write);
+        }
+        return err(file_io::PlatformError::new(err_code as i32, "CreatePipe (stdout) failed"));
+    }
+
+    var hpcon: usize = 0;
+    let coord = pack_coord(spec.size.cols, spec.size.rows);
+    var hr: i32 = 0;
+    /// SAFETY(ffi): Creates native Windows ConPTY bound to `pty_in_read` and `pty_out_write`.
+    /// Keep ConPTY-side handles open until after `CreateProcessW` attaches the child.
+    unsafe {
+        hr = CreatePseudoConsole(coord, pty_in_read, pty_out_write, 0, &raw mut hpcon);
+    }
+    if (hr != 0 || hpcon == 0) {
+        /// SAFETY(ffi): Cleans up pipes on ConPTY creation failure.
+        unsafe {
+            CloseHandle(pty_in_read);
+            CloseHandle(pty_out_write);
+            CloseHandle(pty_in_write);
+            CloseHandle(pty_out_read);
+        }
+        return err(file_io::PlatformError::new(hr, "CreatePseudoConsole failed"));
+    }
+
+    // Build PROC_THREAD_ATTRIBUTE_LIST with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
+    var attr_size: usize = 0;
+    /// SAFETY(ffi): Queries required byte size for a 1-entry attribute list.
+    unsafe {
+        discard InitializeProcThreadAttributeList(null, 1, 0, &raw mut attr_size);
+    }
+    if (attr_size == 0) {
+        /// SAFETY(ffi): Cleans up ConPTY and pipes on attribute query failure.
+        unsafe {
+            ClosePseudoConsole(hpcon);
+            CloseHandle(pty_in_read);
+            CloseHandle(pty_out_write);
+            CloseHandle(pty_in_write);
+            CloseHandle(pty_out_read);
+        }
+        return err(file_io::PlatformError::new(-1, "InitializeProcThreadAttributeList size query failed"));
+    }
+    var attr_buf = ArrayList<u8>::new();
+    var z: usize = 0;
+    while (z < attr_size) {
+        attr_buf.push(0);
+        z += 1;
+    }
+    let attr_slice: SliceMut<u8> = attr_buf.as_mut_slice();
+    var attr_ok = false;
+    /// SAFETY(ffi): Initializes attribute list and binds `hpcon` directly (Win32 rule: value IS HPCON, size=8).
+    unsafe {
+        if (InitializeProcThreadAttributeList(&raw mut attr_slice[0], 1, 0, &raw mut attr_size) != 0) {
+            // Win32 ConPTY rule: lpValue IS the HPCON handle itself (cast to pointer), cbSize=8.
+            let hpcon_as_ptr = memory::without_provenance<c_size>(hpcon);
+            if (
+                UpdateProcThreadAttribute(
+                    &raw mut attr_slice[0],
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hpcon_as_ptr,
+                    8,
+                    0,
+                    0
+                ) != 0
+            ) {
+                attr_ok = true;
+            } else {
+                err_code = GetLastError();
+                DeleteProcThreadAttributeList(&raw mut attr_slice[0]);
+            }
+        } else {
+            err_code = GetLastError();
+        }
+    }
+    if (!attr_ok) {
+        /// SAFETY(ffi): Cleans up ConPTY and pipes on attribute setup failure.
+        unsafe {
+            ClosePseudoConsole(hpcon);
+            CloseHandle(pty_in_read);
+            CloseHandle(pty_out_write);
+            CloseHandle(pty_in_write);
+            CloseHandle(pty_out_read);
+        }
+        return err(file_io::PlatformError::new(err_code as i32, "UpdateProcThreadAttribute (ConPTY) failed"));
+    }
+
+    // Create Job Object with KILL_ON_JOB_CLOSE (fail closed if job setup fails so zero orphans survive).
+    var job_h: usize = 0;
+    var job_ok = false;
+    var job_info: u64[18] = [0; 18];
+    // LimitFlags is offset 16 (DWORD) => low 32 bits of job_info[2].
+    job_info[2] = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as u64;
+    /// SAFETY(ffi): Allocates anonymous Job Object with KILL_ON_JOB_CLOSE limit.
+    unsafe {
+        job_h = CreateJobObjectW(0, null);
+        if (job_h != 0) {
+            if (
+                SetInformationJobObject(
+                    job_h,
+                    JOB_OBJECT_EXTENDED_LIMIT_CLASS,
+                    (&raw mut job_info[0]).cast<void>(),
+                    144
+                ) != 0
+            ) {
+                job_ok = true;
+            } else {
+                err_code = GetLastError();
+                CloseHandle(job_h);
+                job_h = 0;
+            }
+        } else {
+            err_code = GetLastError();
+        }
+    }
+    if (!job_ok || job_h == 0) {
+        /// SAFETY(ffi): Fails closed and cleans up attribute list, ConPTY, and pipes.
+        unsafe {
+            DeleteProcThreadAttributeList(&raw mut attr_slice[0]);
+            CloseHandle(pty_in_write);
+            CloseHandle(pty_out_read);
+            ClosePseudoConsole(hpcon);
+            CloseHandle(pty_in_read);
+            CloseHandle(pty_out_write);
+        }
+        return err(
+            file_io::PlatformError::new(err_code as i32, "ConPTY Job Object creation failed")
+        );
+    }
+
+    // STARTUPINFOEXW (112 bytes, 8-byte aligned):
+    //   cb = 112 @ offset 0 (si[0])
+    //   dwFlags = STARTF_USESTDHANDLES (0x100) @ offset 60 (high 32 bits of si[7]) so child
+    //     does not inherit the parent's redirected stdout/stderr instead of the ConPTY!
+    //   lpAttributeList @ offset 104 (si[13])
+    var si: u64[14] = [0; 14];
+    si[0] = 112;
+    si[7] = (0x00000100 as u64) << 32;
+    var attr_addr: usize = 0;
+    /// SAFETY(raw-rw): Computes address of live `attr_buf` buffer kept alive across `CreateProcessW`.
+    unsafe {
+        attr_addr = memory::transmute<usize>(&raw mut attr_slice[0]);
+    }
+    si[13] = attr_addr as u64;
+    var pi: u64[3] = [0; 3];
+    let app_slice = app_w.as_slice();
+    let cmd_slice: SliceMut<u16> = cmdline_w.as_mut_slice();
+    var spawn_ok: c_int = 0;
+    /// SAFETY(ffi): Launches suspended child attached to ConPTY attribute list; `app_slice`, `cmd_slice`, `cwd_w_opt`, `env_block`, and `attr_slice` stay live for the call.
+    unsafe {
+        let env_opt = GetEnvironmentStringsW();
+        if let env_ptr = env_opt {
+            let cwd_ptr: (const u16*)? = if let cw = &cwd_w_opt {
+                let cs = cw.as_slice();
+                &raw cs[0]
+            } else {
+                null
+            };
+            spawn_ok = CreateProcessW(
+                &raw app_slice[0],
+                &raw mut cmd_slice[0],
+                0,
+                0,
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_ptr,
+                cwd_ptr,
+                (&raw mut si[0]).cast<u8>(),
+                (&raw mut pi[0]).cast<u8>()
+            );
+            if (spawn_ok == 0) {
+                err_code = GetLastError();
+            }
+            discard FreeEnvironmentStringsW(env_ptr);
+        } else {
+            err_code = GetLastError();
+        }
+        DeleteProcThreadAttributeList(&raw mut attr_slice[0]);
+        // Now that the child has attached to the ConPTY (or spawn failed), close ConPTY-side ends.
+        CloseHandle(pty_in_read);
+        CloseHandle(pty_out_write);
+    }
+    if (spawn_ok == 0) {
+        /// SAFETY(ffi): Cleans up Job Object, ConPTY, and pipes on spawn failure.
+        unsafe {
+            if (job_h != 0) {
+                CloseHandle(job_h);
+            }
+            ClosePseudoConsole(hpcon);
+            CloseHandle(pty_in_write);
+            CloseHandle(pty_out_read);
+        }
+        return err(file_io::PlatformError::new(err_code as i32, "CreateProcessW (ConPTY) failed"));
+    }
+    let proc_h = pi[0] as usize;
+    let thread_h = pi[1] as usize;
+    let pid = read_u32_from_u64_le(pi[2], false);
+    var assign_ok = false;
+    /// SAFETY(ffi): Assigns suspended child to KILL_ON_JOB_CLOSE Job Object before resuming; fails closed on error.
+    unsafe {
+        if (AssignProcessToJobObject(job_h, proc_h) != 0) {
+            assign_ok = true;
+        } else {
+            err_code = GetLastError();
+        }
+    }
+    if (!assign_ok) {
+        /// SAFETY(ffi): Terminates suspended child and cleans up every owned handle on job-assign failure.
+        unsafe {
+            discard TerminateProcess(proc_h, 1);
+            CloseHandle(job_h);
+            CloseHandle(pty_in_write);
+            CloseHandle(pty_out_read);
+            ClosePseudoConsole(hpcon);
+            CloseHandle(proc_h);
+            CloseHandle(thread_h);
+        }
+        return err(
+            file_io::PlatformError::new(err_code as i32, "AssignProcessToJobObject (ConPTY) failed")
+        );
+    }
+    /// SAFETY(ffi): Resumes child strictly after Job Object assignment succeeded.
+    unsafe {
+        discard ResumeThread(thread_h);
+    }
+
+    return ok(
+        PtySession {
+            child_pid: pid,
+            grid_size: spec.size,
+            closed: false,
+            hpcon: hpcon,
+            in_write: pty_in_write,
+            out_read: pty_out_read,
+            proc_handle: proc_h,
+            thread_handle: thread_h,
+            job_handle: job_h,
+            master_fd: -1,
+            total_read: 0,
+            total_written: 0,
+            resizes: 0,
+        }
+    );
+}
+
+/// POSIX PTY spawn (`@target::family("posix")`).
+@target::family("posix")
+pub fn PtySession::spawn(_spec: &PtySpec): Self fails file_io::PlatformError {
+    return err(
+        file_io::PlatformError::new(
+            -1,
+            "POSIX PTY execution requires Linux/macOS host runtime verification"
+        )
+    );
+}
+
+/// Child process ID.
+pub fn PtySession.pid(): u32 {
+    return self.child_pid;
+}
+
+/// Current PTY grid size.
+pub fn PtySession.size(): PtySize {
+    return self.grid_size;
+}
+
+/// Total bytes read from PTY stdout.
+pub fn PtySession.bytes_read(): u64 {
+    return self.total_read;
+}
+
+/// Total bytes written to PTY stdin.
+pub fn PtySession.bytes_written(): u64 {
+    return self.total_written;
+}
+
+/// Number of successful resize operations.
+pub fn PtySession.resize_count(): u64 {
+    return self.resizes;
+}
+
+/// True if the session has already been closed.
+pub fn PtySession.is_closed(): bool {
+    return self.closed;
+}
+
+/// Writes raw bytes to the PTY stdin.
+@target::os("windows")
+pub mut fn PtySession.write_input(data: Slice<u8>): usize fails file_io::PlatformError {
+    if (self.closed) {
+        return err(file_io::PlatformError::new(-1, "PTY session is closed"));
+    }
+    if (data.len() == 0) {
+        return ok(0);
+    }
+    var written: u32 = 0;
+    var ok_w: c_int = 0;
+    var err_code: u32 = 0;
+    /// SAFETY(ffi): Writes `data` bytes into owned ConPTY stdin pipe handle.
+    unsafe {
+        ok_w = WriteFile(self.in_write, &raw data[0], data.len() as u32, &raw mut written, 0);
+        if (ok_w == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (ok_w == 0) {
+        return err(file_io::PlatformError::new(err_code as i32, "WriteFile (ConPTY stdin) failed"));
+    }
+    self.total_written += written as u64;
+    return ok(written as usize);
+}
+
+@target::family("posix")
+pub mut fn PtySession.write_input(_data: Slice<u8>): usize fails file_io::PlatformError {
+    return err(file_io::PlatformError::new(-1, "PTY closed or unavailable"));
+}
+
+/// Performs a non-blocking read of currently available PTY stdout bytes (never stalls caller).
+@target::os("windows")
+pub mut fn PtySession.read_nonblocking(max_bytes: usize): ArrayList<u8> fails file_io::PlatformError {
+    var out = ArrayList<u8>::new();
+    if (self.closed || max_bytes == 0) {
+        return ok(move out);
+    }
+    var avail: u32 = 0;
+    var peek_ok: c_int = 0;
+    var err_code: u32 = 0;
+    /// SAFETY(ffi): Queries available bytes without blocking on ConPTY stdout pipe.
+    unsafe {
+        peek_ok = PeekNamedPipe(self.out_read, null, 0, null, &raw mut avail, null);
+        if (peek_ok == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (peek_ok == 0) {
+        // ERROR_BROKEN_PIPE (109) / ERROR_HANDLE_EOF (38) means child closed output cleanly.
+        if (err_code == 109 || err_code == 38) {
+            return ok(move out);
+        }
+        return err(file_io::PlatformError::new(err_code as i32, "PeekNamedPipe (ConPTY) failed"));
+    }
+    if (avail == 0) {
+        return ok(move out);
+    }
+    var want = avail as usize;
+    if (want > max_bytes) {
+        want = max_bytes;
+    }
+    if (want > 65536) {
+        want = 65536;
+    }
+    var buf: u8[65536] = [0; 65536];
+    var got: u32 = 0;
+    var read_ok: c_int = 0;
+    /// SAFETY(ffi): Reads up to `want <= 65536` bytes known to be available on `out_read`.
+    unsafe {
+        read_ok = ReadFile(self.out_read, &raw mut buf[0], want as u32, &raw mut got, 0);
+        if (read_ok == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (read_ok == 0) {
+        if (err_code == 109 || err_code == 38) {
+            return ok(move out);
+        }
+        return err(file_io::PlatformError::new(err_code as i32, "ReadFile (ConPTY) failed"));
+    }
+    if (got > 0) {
+        out.extend_from_slice(buf[0..(got as usize)]);
+        self.total_read += got as u64;
+    }
+    return ok(move out);
+}
+
+@target::family("posix")
+pub mut fn PtySession.read_nonblocking(_max_bytes: usize): ArrayList<u8> fails file_io::PlatformError {
+    return ok(ArrayList<u8>::new());
+}
+
+/// Resizes the pseudo-terminal grid (`cols × rows`).
+@target::os("windows")
+pub mut fn PtySession.resize(cols: u16, rows: u16) fails file_io::PlatformError {
+    if (self.closed) {
+        return err(file_io::PlatformError::new(-1, "PTY session is closed"));
+    }
+    let next = PtySize::new(cols, rows);
+    let coord = pack_coord(next.cols, next.rows);
+    var hr: i32 = 0;
+    /// SAFETY(ffi): Resizes live owned ConPTY handle `hpcon`.
+    unsafe {
+        hr = ResizePseudoConsole(self.hpcon, coord);
+    }
+    if (hr != 0) {
+        return err(file_io::PlatformError::new(hr, "ResizePseudoConsole failed"));
+    }
+    self.grid_size = next;
+    self.resizes += 1;
+    return ok();
+}
+
+@target::family("posix")
+pub mut fn PtySession.resize(_cols: u16, _rows: u16) fails file_io::PlatformError {
+    return err(file_io::PlatformError::new(-1, "PTY closed or unavailable"));
+}
+
+/// Returns the child's exit code if it has already exited, or `null` if still running.
+@target::os("windows")
+pub fn PtySession.try_exit_code(): i32? {
+    if (self.proc_handle == 0) {
+        return null;
+    }
+    var code: u32 = 0;
+    /// SAFETY(ffi): Queries live owned process handle exit status.
+    unsafe {
+        if (GetExitCodeProcess(self.proc_handle, &raw mut code) == 0) {
+            return null;
+        }
+    }
+    if (code == STILL_ACTIVE) {
+        return null;
+    }
+    return code as i32;
+}
+
+@target::family("posix")
+pub fn PtySession.try_exit_code(): i32? {
+    return null;
+}
+
+/// Drains output until `needle` appears or `timeout_ms` elapses (bounded retention).
+pub mut fn PtySession.read_until_timeout(
+    max_total_bytes: usize,
+    timeout_ms: u64
+): ArrayList<u8> {
+    var acc = ArrayList<u8>::new();
+    let started = Instant::now();
+    while (started.elapsed().as_millis() < timeout_ms && acc.len() < max_total_bytes) {
+        match self.read_nonblocking(max_total_bytes - acc.len()) {
+            ok(chunk) => {
+                if (chunk.len() > 0) {
+                    acc.extend_from_slice(chunk.as_slice());
+                    continue;
+                }
+            },
+            err(_e) => {
+                break;
+            },
+        }
+        if (self.try_exit_code() != null) {
+            // Drain one final pass after exit.
+            match self.read_nonblocking(max_total_bytes - acc.len()) {
+                ok(tail) => {
+                    if (tail.len() > 0) {
+                        acc.extend_from_slice(tail.as_slice());
+                        continue;
+                    }
+                },
+                err(_e) => {},
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    return move acc;
+}
+
+/// Cleanly closes the PTY, terminates the owned process tree via Job Object + `TerminateProcess`,
+/// closes all handles, and waits up to `grace_ms` for full reap.
+@target::os("windows")
+pub mut fn PtySession.close_with_grace(grace_ms: u64): bool {
+    if (self.closed) {
+        return true;
+    }
+    self.closed = true;
+    var reaped = false;
+    /// SAFETY(ffi): Closes Job Object (triggering KILL_ON_JOB_CLOSE across process tree), terminates child,
+    /// closes BOTH `in_write` AND `out_read` BEFORE `ClosePseudoConsole` (preventing deadlock when unread
+    /// output fills the ConPTY pipe buffer!), then waits for process exit.
+    unsafe {
+        if (self.proc_handle != 0) {
+            discard TerminateProcess(self.proc_handle, 1);
+        }
+        if (self.job_handle != 0) {
+            CloseHandle(self.job_handle);
+            self.job_handle = 0;
+        }
+        if (self.in_write != 0) {
+            CloseHandle(self.in_write);
+            self.in_write = 0;
+        }
+        if (self.out_read != 0) {
+            CloseHandle(self.out_read);
+            self.out_read = 0;
+        }
+        if (self.hpcon != 0) {
+            ClosePseudoConsole(self.hpcon);
+            self.hpcon = 0;
+        }
+        if (self.proc_handle != 0) {
+            let wr = WaitForSingleObject(self.proc_handle, grace_ms as u32);
+            reaped = (wr == WAIT_OBJECT_0);
+            CloseHandle(self.proc_handle);
+            self.proc_handle = 0;
+        }
+        if (self.thread_handle != 0) {
+            CloseHandle(self.thread_handle);
+            self.thread_handle = 0;
+        }
+    }
+    return reaped;
+}
+
+@target::family("posix")
+pub mut fn PtySession.close_with_grace(_grace_ms: u64): bool {
+    self.closed = true;
+    return true;
+}
+
+/// Closes the PTY with a 2-second reap grace window.
+pub mut fn PtySession.close(): bool {
+    return self.close_with_grace(2000);
+}
+
+drop fn PtySession(self: &mut PtySession) {
+    if (!self.closed) {
+        discard self.close_with_grace(1000);
+    }
+}

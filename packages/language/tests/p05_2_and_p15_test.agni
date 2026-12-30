@@ -1,0 +1,458 @@
+module test_p05_2_and_p15;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::io::println;
+import std::json;
+import std::json::ValueKind;
+import std::process;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+import studio_language::companion::CBindingEntry;
+import studio_language::companion::CBindingMap;
+import studio_language::companion::CompanionLangId;
+import studio_language::companion::DetectionSource;
+import studio_language::companion::LanguageRegistry;
+import studio_language::companion::NavStatus;
+import studio_language::companion::OriginMap;
+import studio_language::companion::OriginMapEntry;
+import studio_language::companion::PreviewState;
+import studio_language::companion::VeylPreviewController;
+import studio_language::companion::detect_veyl_config;
+import studio_language::companion::format_companion_range;
+import studio_language::companion::tokenize_companion;
+import studio_language::context::blake3_str;
+import studio_language::context::path_to_file_uri;
+import studio_language::context::str_eq;
+import studio_language::lsp_client::LspClient;
+import studio_language::syntax::AgniSyntaxEngine;
+import studio_language::syntax::Point;
+import studio_protocol::lsp_caps::LspPosition;
+import studio_protocol::lsp_caps::LspTextChange;
+
+const AGNI_EXE: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn fmt_u32(n: u32): String {
+    var v = n;
+    if (v == 0) {
+        return String::from("0");
+    }
+    var rev = ArrayList<u8>::new();
+    while (v > 0) {
+        rev.push(b'0' + ((v % 10) as u8));
+        v /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::from("0"),
+    };
+}
+
+fn is_absent_or_null(k: ValueKind): bool {
+    return match k {
+        .missing => true,
+        .null_value => true,
+        _ => false,
+    };
+}
+
+fn has_non_null_result(resp: StringView): bool {
+    var ok_res = false;
+    match json::parse(resp) {
+        ok(doc) => {
+            let root = doc.root();
+            ok_res = root.get("id").as_i64() != null &&
+                is_absent_or_null(root.get("error").kind()) &&
+                !is_absent_or_null(root.get("result").kind());
+        },
+        err(_) => {},
+    };
+    return ok_res;
+}
+
+fn repeat_to_bytes(unit: StringView, target_bytes: usize): String {
+    var out = String::with_capacity(target_bytes + unit.byte_len());
+    while (out.len() < target_bytes) {
+        out.push_str(unit);
+    }
+    return out;
+}
+
+fn main() {
+    let pid_str = fmt_u32(process::id());
+    var dir = String::from("C:\\Users\\willr\\AppData\\Local\\Temp\\agni_studio_w2_");
+    dir.push_str(pid_str.view());
+    discard fs::remove_dir_all(dir.view());
+    match fs::create_dir_all(dir.view()) {
+        ok() => {},
+        err(_) => { assert(false, "failed to create Wave 2 temp dir"); return; },
+    };
+
+    // ------------------------------------------------------------------
+    // 1. P05.2 / B04 / B05: Realistic multi-file project budgets +
+    //    studio_protocol LspLimitEnforcer (4 MiB suspend/re-entry + 1,025-caret split)
+    // ------------------------------------------------------------------
+    var src_dir = dir.clone();
+    src_dir.push_str("\\src");
+    discard fs::create_dir_all(src_dir.view());
+    var manifest_path = dir.clone();
+    manifest_path.push_str("\\agni.toml");
+    let manifest_src = "[package]\nname = \"p05_demo\"\nversion = \"0.1.0\"\nentry = \"src/app_main.agni\"\n";
+    discard fs::write_file(manifest_path.view(), manifest_src.bytes());
+
+    var helper_path = src_dir.clone();
+    helper_path.push_str("\\math_helper.agni");
+    var main_path = src_dir.clone();
+    main_path.push_str("\\app_main.agni");
+    let helper_uri = path_to_file_uri(helper_path.view());
+    let main_uri = path_to_file_uri(main_path.view());
+    let root_uri = path_to_file_uri(dir.view());
+
+    let helper_src = "module math_helper;\npub fn compute_score(a: i32, b: i32): i32 {\n    let base = a * 2;\n    let bonus = b + 7;\n    return base + bonus;\n}\npub struct Stats {\n    pub total: i32;\n    pub count: i32;\n}\n";
+    let main_src = "module app_main;\nimport math_helper::compute_score;\npub fn run_calc(x: i32): i32 {\n    let s = compute_score(x, 10);\n    return s + 1;\n}\npub fn entry(): i32 {\n    return run_calc(5);\n}\n";
+    discard fs::write_file(helper_path.view(), helper_src.bytes());
+    discard fs::write_file(main_path.view(), main_src.bytes());
+
+    // Warm syntax parse budget (<100ms)
+    let _warm_primer = AgniSyntaxEngine::new(main_src);
+    let syn_t0 = Instant::now();
+    let warm_eng = AgniSyntaxEngine::new(main_src);
+    let warm_syn_ms = syn_t0.elapsed().as_millis();
+    assert(warm_eng.tree.tokens.len() > 15, "warm syntax parse must produce tokens");
+    assert(warm_syn_ms < 100, "P05.2: warm syntax must be <100 ms");
+
+    var client = match LspClient::spawn(AGNI_EXE, root_uri.view(), .utf8) {
+        ok(c) => move c,
+        err(_) => { assert(false, "failed to spawn agni lsp for P05.2"); return; },
+    };
+    let cold_start = Instant::now();
+    match client.initialize(10000) { ok() => {}, err(_) => { assert(false, "init failed"); return; } };
+    match client.did_open(helper_uri.view(), "agni", helper_src) { ok() => {}, err(_) => { assert(false, "open helper failed"); return; } };
+    match client.did_open(main_uri.view(), "agni", main_src) { ok() => {}, err(_) => { assert(false, "open main failed"); return; } };
+    let _d0 = match client.wait_for_diagnostics(main_uri.view(), 1, 10000) { ok(d) => move d, err(_) => { assert(false, "diags failed"); return; } };
+    let cold_first_answer_ms = cold_start.elapsed().as_millis();
+    assert(cold_first_answer_ms < 10000, "cold first project answer must complete");
+
+    let call_pos = Point::new(3, 14); // `compute_score`
+    // Cold request (measured separately from cached)
+    let hov_cold_t0 = Instant::now();
+    discard client.hover(main_uri.view(), call_pos, 10000);
+    let hov_cold_ms = hov_cold_t0.elapsed().as_millis();
+
+    // Warm cached hover / definition / completion (<50ms budget B04)
+    let hov_t0 = Instant::now();
+    let hov_r = match client.hover(main_uri.view(), call_pos, 10000) { ok(r) => move r, err(_) => { assert(false, "cached hover failed"); return; } };
+    let hov_ms = hov_t0.elapsed().as_millis();
+    assert(has_non_null_result(hov_r.view()), "hover must return non-null result without error");
+
+    let def_t0 = Instant::now();
+    let def_r = match client.definition(main_uri.view(), call_pos, 10000) { ok(r) => move r, err(_) => { assert(false, "cached def failed"); return; } };
+    let def_ms = def_t0.elapsed().as_millis();
+    assert(has_non_null_result(def_r.view()), "definition must return non-null result without error");
+
+    let comp_t0 = Instant::now();
+    let comp_r = match client.completion(main_uri.view(), call_pos, 10000) { ok(r) => move r, err(_) => { assert(false, "cached comp failed"); return; } };
+    let comp_ms = comp_t0.elapsed().as_millis();
+    assert(has_non_null_result(comp_r.view()), "completion must return non-null result without error");
+
+    // Incremental diagnostic update budget (<250ms B05)
+    let edited_main = "module app_main;\nimport math_helper::compute_score;\npub fn run_calc(x: i32): i32 {\n    let s = compute_score(x, 12);\n    return s + 1;\n}\npub fn entry(): i32 {\n    return run_calc(5);\n}\n";
+    client.reset_diagnostic_marker(main_uri.view());
+    let inc_t0 = Instant::now();
+    match client.did_change_incremental(main_uri.view(), Point::new(3, 29), Point::new(3, 31), "12", edited_main) {
+        ok() => {},
+        err(_) => { assert(false, "inc edit failed"); return; },
+    };
+    let inc_diags = match client.wait_for_diagnostics(main_uri.view(), 2, 10000) {
+        ok(d) => move d,
+        err(_) => { assert(false, "inc diags failed"); return; },
+    };
+    let inc_diag_ms = inc_t0.elapsed().as_millis();
+    assert(inc_diags.len() == 0, "edited main must stay clean");
+    assert(hov_ms < 50 && def_ms < 50 && comp_ms < 50, "B04: cached hover/def/comp must be <50 ms");
+    assert(inc_diag_ms < 250, "B05: incremental diagnostics must be <250 ms");
+
+    // Verify studio_protocol LspLimitEnforcer integration: 1,025-change batch split!
+    var batch = ArrayList<LspTextChange>::with_capacity(1025);
+    for (ci in 0..1025) {
+        batch.push(LspTextChange::new(3, 29, 3, 31, "12"));
+    }
+    client.reset_diagnostic_marker(main_uri.view());
+    match client.did_change_batch(main_uri.view(), &batch, edited_main) {
+        ok() => {},
+        err(_) => { assert(false, "1,025-caret split batch failed"); return; },
+    };
+    assert(client.last_batch_split_count >= 2, "1,025 changes MUST split into >=2 sequential notifications");
+    let post_batch_ver = client.get_doc_sent_version(main_uri.view()) ?? 0;
+    let post_batch_diags = match client.wait_for_diagnostics(main_uri.view(), post_batch_ver, 10000) {
+        ok(d) => move d,
+        err(_) => { assert(false, "post-batch diags failed"); return; },
+    };
+    assert(post_batch_diags.len() == 0, "post-batch document must remain valid");
+
+    // Verify 4 MiB+1 suspend -> clear diagnostics -> shrink re-entry!
+    let huge_src = repeat_to_bytes("// pad line 0123456789abcdef\n", 4 * 1024 * 1024 + 128);
+    var suspended_err = false;
+    match client.did_change_full(main_uri.view(), huge_src.view()) {
+        ok() => {},
+        err(_) => { suspended_err = true; },
+    };
+    assert(suspended_err, "4 MiB+1 edit MUST suspend session");
+    assert(client.is_doc_suspended(main_uri.view()), "doc must be marked suspended");
+    assert(client.get_doc_text(main_uri.view()) != null, "local shadow text MUST be retained (no data loss)");
+
+    // Re-entry on shrink
+    client.reset_diagnostic_marker(main_uri.view());
+    match client.did_change_full(main_uri.view(), edited_main) {
+        ok() => {},
+        err(_) => { assert(false, "shrink re-entry MUST reopen overlay cleanly"); return; },
+    };
+    assert(!client.is_doc_suspended(main_uri.view()), "doc must resume active state after shrink");
+    let reentry_ver = client.get_doc_sent_version(main_uri.view()) ?? 0;
+    let reentry_diags = match client.wait_for_diagnostics(main_uri.view(), reentry_ver, 10000) {
+        ok(d) => move d,
+        err(_) => { assert(false, "re-entry diags failed"); return; },
+    };
+    assert(reentry_diags.len() == 0, "re-opened document must analyze cleanly");
+    assert(client.active_tracked_docs() == 2, "limit enforcer must track 2 active docs");
+
+    // Verify live stage_local_edit -> hover flushes debouncer, updates limit_enforcer & request_tracker!
+    let staged_main = "module app_main;\nimport math_helper::compute_score;\npub fn run_calc(x: i32): i32 {\n    let s = compute_score(x, 19);\n    return s + 1;\n}\npub fn entry(): i32 {\n    return run_calc(5);\n}\n";
+    match client.stage_local_edit(main_uri.view(), staged_main) {
+        ok() => {},
+        err(_) => { assert(false, "stage_local_edit failed"); return; },
+    };
+    let post_stage_hov = match client.hover(main_uri.view(), call_pos, 10000) {
+        ok(r) => move r,
+        err(_) => { assert(false, "hover after stage_local_edit MUST succeed"); return; },
+    };
+    assert(has_non_null_result(post_stage_hov.view()), "hover after stage_local_edit must return non-null result");
+
+    // Verify closing a suspended doc never breaks local state
+    var susp_path = src_dir.clone();
+    susp_path.push_str("\\suspended_tmp.agni");
+    let susp_uri = path_to_file_uri(susp_path.view());
+    var susp_open_err = false;
+    match client.did_open(susp_uri.view(), "agni", huge_src.view()) {
+        ok() => {},
+        err(_) => { susp_open_err = true; },
+    };
+    assert(susp_open_err && client.is_doc_suspended(susp_uri.view()), "huge did_open must suspend");
+    match client.did_close(susp_uri.view()) {
+        ok() => {},
+        err(_) => { assert(false, "closing suspended doc must succeed cleanly"); return; },
+    };
+
+    // Report timings honestly
+    discard println($"P05_2_METRICS: warm_syn_ms={warm_syn_ms} cold_init_open_ms={cold_first_answer_ms} cold_hov_ms={hov_cold_ms} cached_hov_ms={hov_ms} cached_def_ms={def_ms} cached_comp_ms={comp_ms} inc_diag_ms={inc_diag_ms} batch_splits={client.last_batch_split_count}");
+
+    client.shutdown(5000);
+
+    // ------------------------------------------------------------------
+    // 2. P15.1: >=10 fixtures per advertised language family + precedence +
+    //    range-bounded single-owner formatting
+    // ------------------------------------------------------------------
+    let reg = LanguageRegistry::default();
+
+    // Agni-only workspace -> ZERO companion servers started (P15.3)
+    var agni_only = ArrayList<String>::new();
+    agni_only.push(String::from("src/main.agni"));
+    agni_only.push(String::from("src/model.agni"));
+    agni_only.push(String::from("tests/basic.agni"));
+    let zero_srvs = reg.required_companion_servers(&agni_only);
+    assert(zero_srvs.len() == 0, "P15.3: Agni-only workspace MUST start 0 companion servers");
+
+    // Mixed workspace activates companion servers on demand
+    var mixed = ArrayList<String>::new();
+    mixed.push(String::from("src/main.agni"));
+    mixed.push(String::from("ui/app.uix"));
+    mixed.push(String::from("native/shim.c"));
+    let active_srvs = reg.required_companion_servers(&mixed);
+    assert(active_srvs.len() == 2, "mixed workspace with .uix and .c should list 2 optional servers");
+
+    // Precedence: user override > exact filename > extension > content heuristic > fallback
+    let ov_det = reg.detect("agni.lock", "lock", .sql);
+    assert(ov_det.lang == .sql && ov_det.source == .user_override, "user override must win precedence");
+    let fn_det = reg.detect("pkg/agni.lock", "", null);
+    assert(fn_det.lang == .lockfile && fn_det.source == .exact_filename && fn_det.read_only_default,
+        "agni.lock must be detected as read-only lockfile");
+    let toml_det = reg.detect("pkg/agni.toml", "", null);
+    assert(toml_det.lang == .toml && toml_det.source == .exact_filename, "agni.toml exact match");
+    let heur_det = reg.detect("scratch_no_ext", "SELECT id FROM users WHERE id = 1;", null);
+    assert(heur_det.lang == .sql && heur_det.source == .content_heuristic, "SQL content heuristic failed");
+    let fb_det = reg.detect("blob.unknownext", "opaque bytes", null);
+    assert(fb_det.lang == .plain_text && fb_det.source == .fallback, "fallback must be plain_text");
+
+    // Exercise 10 varied fixtures per advertised family including .cpp/.hpp/.hlsl/.glsl/.ps1!
+    for (fi in 0..10) {
+        let sfx = fmt_u32(fi as u32);
+        // UIX
+        var p_uix = String::from("views/v"); p_uix.push_str(sfx.view()); p_uix.push_str(".uix");
+        var src_uix = String::from("@state count"); src_uix.push_str(sfx.view()); src_uix.push_str(" = "); src_uix.push_str(sfx.view()); src_uix.push_str(";\ncomponent Card"); src_uix.push_str(sfx.view()); src_uix.push_str(" { <Text>\"hi\"</Text> }\n");
+        assert(reg.detect(p_uix.view(), "", null).lang == .uix, "uix detection");
+        let t_uix = tokenize_companion(.uix, src_uix.view());
+        assert(t_uix.tokens.len() > 5 && t_uix.symbols.len() >= 1, "uix tokens/outline");
+        // TOML
+        var p_toml = String::from("cfg/c"); p_toml.push_str(sfx.view()); p_toml.push_str(".toml");
+        var src_toml = String::from("[package]\nname = \"demo"); src_toml.push_str(sfx.view()); src_toml.push_str("\"\nversion = \"0.1."); src_toml.push_str(sfx.view()); src_toml.push_str("\"\n");
+        assert(reg.detect(p_toml.view(), "", null).lang == .toml, "toml detection");
+        let t_toml = tokenize_companion(.toml, src_toml.view());
+        assert(t_toml.tokens.len() > 4 && t_toml.symbols.len() >= 2, "toml tokens/outline");
+        // Lockfile
+        var p_lock = String::from("cfg/l"); p_lock.push_str(sfx.view()); p_lock.push_str(".lock");
+        let d_lock = reg.detect(p_lock.view(), "", null);
+        assert(d_lock.lang == .lockfile && d_lock.read_only_default, "lock read-only");
+        // JSON
+        var p_json = String::from("data/d"); p_json.push_str(sfx.view()); p_json.push_str(".json");
+        var src_json = String::from("{\"ok\": true, \"n\": "); src_json.push_str(sfx.view()); src_json.push_str("}\n");
+        assert(reg.detect(p_json.view(), "", null).lang == .json_lang, "json detection");
+        let t_json = tokenize_companion(.json_lang, src_json.view());
+        assert(t_json.tokens.len() > 6, "json tokens");
+        // Markdown
+        var p_md = String::from("docs/d"); p_md.push_str(sfx.view()); p_md.push_str(".md");
+        var src_md = String::from("# Heading "); src_md.push_str(sfx.view()); src_md.push_str("\nbody text\n");
+        assert(reg.detect(p_md.view(), "", null).lang == .markdown, "md detection");
+        let t_md = tokenize_companion(.markdown, src_md.view());
+        assert(t_md.symbols.len() >= 1, "md heading outline");
+        // C / C++ / Headers (also verifies `-` is NOT an identifier char: `a-b`, `p->x`!)
+        var p_c = String::from("native/n"); p_c.push_str(sfx.view()); p_c.push_str(if (fi % 3 == 0) { ".c" } else if (fi % 3 == 1) { ".cpp" } else { ".hpp" });
+        let exp_c: CompanionLangId = if (fi % 3 == 0) { .c_lang } else if (fi % 3 == 1) { .cpp } else { .header };
+        var src_c = String::from("#include <stdio.h>\nstruct Node"); src_c.push_str(sfx.view()); src_c.push_str(" { int v; };\nint f(int a, int b) { return a-b; }\n");
+        assert(reg.detect(p_c.view(), "", null).lang == exp_c, "c/cpp/hpp detection");
+        let t_c = tokenize_companion(exp_c, src_c.view());
+        assert(t_c.symbols.len() >= 1 && t_c.tokens.len() > 10, "c/cpp/hpp tokens/outline");
+        // Shaders (WGSL / HLSL / GLSL)
+        var p_sh = String::from("shaders/s"); p_sh.push_str(sfx.view()); p_sh.push_str(if (fi % 3 == 0) { ".wgsl" } else if (fi % 3 == 1) { ".hlsl" } else { ".glsl" });
+        let exp_sh: CompanionLangId = if (fi % 3 == 0) { .wgsl } else if (fi % 3 == 1) { .hlsl } else { .glsl };
+        var src_sh = String::from("fn sh_"); src_sh.push_str(sfx.view()); src_sh.push_str("() { /* ok */ }\n");
+        assert(reg.detect(p_sh.view(), "", null).lang == exp_sh, "shader detection");
+        let t_sh = tokenize_companion(exp_sh, src_sh.view());
+        assert(t_sh.tokens.len() > 4, "shader tokens");
+        // SQL
+        var p_sql = String::from("db/q"); p_sql.push_str(sfx.view()); p_sql.push_str(".sql");
+        var src_sql = String::from("-- schema\nCREATE TABLE t"); src_sql.push_str(sfx.view()); src_sql.push_str(" (id INT);\nSELECT a-b FROM t"); src_sql.push_str(sfx.view()); src_sql.push_str(";\n");
+        assert(reg.detect(p_sql.view(), "", null).lang == .sql, "sql detection");
+        let t_sql = tokenize_companion(.sql, src_sql.view());
+        assert(t_sql.symbols.len() >= 1, "sql table outline");
+        // YAML
+        var p_yaml = String::from("ci/y"); p_yaml.push_str(sfx.view()); p_yaml.push_str(".yaml");
+        var src_yaml = String::from("name: build"); src_yaml.push_str(sfx.view()); src_yaml.push_str("\nversion: "); src_yaml.push_str(sfx.view()); src_yaml.push_str("\n");
+        assert(reg.detect(p_yaml.view(), "", null).lang == .yaml, "yaml detection");
+        let t_yaml = tokenize_companion(.yaml, src_yaml.view());
+        assert(t_yaml.symbols.len() >= 2, "yaml key outline");
+        // Scripts (PowerShell / Shell)
+        var p_sc = String::from("scripts/s"); p_sc.push_str(sfx.view()); p_sc.push_str(if (fi % 2 == 0) { ".ps1" } else { ".sh" });
+        let exp_sc: CompanionLangId = if (fi % 2 == 0) { .powershell } else { .shell };
+        let src_sc = if (fi % 2 == 0) { "param([string]$x)\n# ps\nWrite-Output $x\n" } else { "#!/bin/sh\n# sh\necho ok\n" };
+        assert(reg.detect(p_sc.view(), "", null).lang == exp_sc, "ps1/sh detection");
+        let t_sc = tokenize_companion(exp_sc, src_sc);
+        assert(t_sc.tokens.len() >= 2, "ps1/sh tokens");
+    }
+
+    // Verify `-` is NOT an identifier character in C (`a-b` -> 3 tokens: `a`, `-`, `b`)!
+    let c_sub = tokenize_companion(.c_lang, "a-b");
+    assert(c_sub.tokens.len() == 3, "C lexer must split a-b into 3 tokens");
+    let c_arrow = tokenize_companion(.c_lang, "p->x");
+    assert(c_arrow.tokens.len() == 4, "C lexer must split p->x into 4 tokens");
+    let sql_sub = tokenize_companion(.sql, "x-y");
+    assert(sql_sub.tokens.len() == 3, "SQL lexer must split x-y into 3 tokens");
+
+    // Single-owner range-bounded formatting check (P15.1)
+    let raw_doc = "line0   \t\n\tline1   \nline2   \t\n";
+    let fmt_ok = format_companion_range(&reg, .toml, raw_doc, 10, 20, "studio-toml-fmt");
+    assert(fmt_ok.ok, "matching single-owner formatter must succeed");
+    // Prefix (`line0   \t\n` == 0..10) and suffix (`line2   \t\n` == 20..) MUST stay byte-for-byte identical!
+    assert(str_eq(fmt_ok.text.view(), "line0   \t\n    line1\nline2   \t\n"),
+        "range format MUST modify ONLY selected editable range");
+    let fmt_conflict = format_companion_range(&reg, .toml, raw_doc, 0, raw_doc.byte_len(), "other-formatter");
+    assert(!fmt_conflict.ok, "conflicting formatter owner MUST be refused");
+    let fmt_ro = format_companion_range(&reg, .lockfile, raw_doc, 0, raw_doc.byte_len(), "");
+    assert(!fmt_ro.ok, "read-only agni.lock MUST refuse formatting");
+
+    // ------------------------------------------------------------------
+    // 3. P15.2: .uix config, Agni<->UIX origin map, Agni->C binding map,
+    //    stale-map refusal, and detached preview crash isolation
+    // ------------------------------------------------------------------
+    let veyl_toml = "[package]\nname = \"app\"\n[veyl]\nentry = \"ui/app.uix\"\n";
+    let vcfg = detect_veyl_config(veyl_toml, "0.11.0");
+    assert(vcfg.detected, "must detect [veyl] section");
+
+    let live_digest = blake3_str("model Counter { count: i32; }");
+    var map_json = String::from("{\"source_digest\":\"");
+    map_json.push_str(live_digest.view());
+    map_json.push_str("\",\"sdk_version\":\"0.11.0\",\"entries\":[{\"uix_uri\":\"file:///c:/app/ui/app.uix\",\"uix_line\":12,\"agni_uri\":\"file:///c:/app/src/model.agni\",\"agni_line\":4,\"agni_model\":\"Counter\"}]}");
+    let omap_opt = OriginMap::parse(map_json.view());
+    assert(omap_opt != null, "origin map parse failed");
+    let omap = (move omap_opt) ?? OriginMap { source_digest: String::new(), sdk_version: String::new(), entries: ArrayList<OriginMapEntry>::new() };
+    let u2a = omap.navigate_uix_to_agni("file:///C:/app/ui/app.uix", 12, live_digest.view(), "0.11.0");
+    assert(u2a.status == .fresh && !u2a.refuses_mutation && u2a.target_line == 4 && str_eq(u2a.target_symbol.view(), "Counter"),
+        "UIX -> Agni origin navigation failed");
+    let a2u = omap.navigate_agni_to_uix("file:///c:/app/src/model.agni", "Counter", live_digest.view(), "0.11.0");
+    assert(a2u.status == .fresh && a2u.target_line == 12, "Agni -> UIX navigation failed");
+    // Stale source digest OR SDK change MUST disable unsafe navigation & mutation!
+    assert(OriginMap::parse("{\"source_digest\":\"\",\"sdk_version\":\"0.11.0\",\"entries\":[]}") == null,
+        "OriginMap must reject empty source_digest");
+    assert(OriginMap::parse("{\"source_digest\":\"abc\",\"sdk_version\":\"\",\"entries\":[]}") == null,
+        "OriginMap must reject empty sdk_version");
+    assert(CBindingMap::parse("{\"source_digest\":\"\",\"bindings\":[]}") == null,
+        "CBindingMap must reject empty source_digest");
+
+    let stale_src = omap.navigate_uix_to_agni("file:///c:/app/ui/app.uix", 12, "deadbeef", "0.11.0");
+    assert(stale_src.status == .stale_refused && stale_src.refuses_mutation, "stale source MUST refuse nav/mutation");
+    let stale_sdk = omap.navigate_agni_to_uix("file:///c:/app/src/model.agni", "Counter", live_digest.view(), "0.12.0");
+    assert(stale_sdk.status == .stale_refused && stale_sdk.refuses_mutation, "stale SDK MUST refuse nav/mutation");
+
+    var cmap_json = String::from("{\"source_digest\":\"");
+    cmap_json.push_str(live_digest.view());
+    cmap_json.push_str("\",\"bindings\":[{\"agni_symbol\":\"ffi_draw\",\"agni_uri\":\"file:///c:/app/src/ffi.agni\",\"agni_line\":8,\"c_decl\":\"void ffi_draw(int w);\",\"c_header_uri\":\"file:///c:/app/include/gfx.h\",\"c_line\":22}]}");
+    let cmap_opt = CBindingMap::parse(cmap_json.view());
+    assert(cmap_opt != null, "C binding map parse failed");
+    let cmap = (move cmap_opt) ?? CBindingMap { source_digest: String::new(), entries: ArrayList<CBindingEntry>::new() };
+    let a2c = cmap.navigate_agni_to_c("ffi_draw", live_digest.view());
+    assert(a2c.status == .fresh && a2c.target_line == 22 && !a2c.refuses_mutation, "Agni -> C binding nav failed");
+    let a2c_stale = cmap.navigate_agni_to_c("ffi_draw", "stale_digest");
+    assert(a2c_stale.status == .stale_refused && a2c_stale.refuses_mutation, "stale C map must refuse nav/mutation");
+
+    // Detached preview crash isolation (real failing process + untrusted refusal + stale last-good)
+    var preview = VeylPreviewController::new();
+    assert(!preview.launch_detached("C:\\Windows\\System32\\cmd.exe", "/c", "exit 42", false),
+        "untrusted workspace MUST refuse preview launch");
+    preview.on_build_result(true, 1, "rev-1-good", "");
+    assert(preview.last_good_revision == 1 && preview.state == .running, "good build records snapshot");
+    preview.on_build_result(false, 2, "", "syntax error in app.uix");
+    assert(preview.state == .stale_last_good && preview.last_good_revision == 1 && preview.studio_alive,
+        "broken build MUST preserve last good preview labelled stale");
+    assert(preview.launch_detached("C:\\Windows\\System32\\cmd.exe", "/c", "exit 42", true),
+        "trusted preview launch must succeed");
+    let poll_deadline = Instant::now() + Duration::from_secs(5);
+    var health = preview.poll_health();
+    while (health == .running && Instant::now() < poll_deadline) {
+        thread::sleep(Duration::from_millis(10));
+        health = preview.poll_health();
+    }
+    assert(health == .stale_last_good && preview.crash_count >= 1 && preview.studio_alive,
+        "crashing detached preview MUST be isolated and preserve last-good state");
+    preview.stop();
+
+    // ------------------------------------------------------------------
+    // 4. P15.3: 200 KiB companion file first visible syntax <100 ms warm!
+    // ------------------------------------------------------------------
+    let big_uix = repeat_to_bytes("component Row { @state idx = 42; <Text>\"item\"</Text> // row comment\n}\n", 205 * 1024);
+    let _big_warm = tokenize_companion(.uix, big_uix.view());
+    let big_res = tokenize_companion(.uix, big_uix.view());
+    assert(big_res.tokens.len() > 5000, "200 KiB UIX must emit rich token stream");
+    let big_ms = big_res.elapsed_us / 1000;
+    assert(big_ms < 100, "P15.3: 200 KiB companion file syntax must be <100 ms warm");
+
+    discard println($"P15_METRICS: big_uix_bytes={big_uix.len()} big_uix_tokens={big_res.tokens.len()} big_uix_warm_ms={big_ms}");
+    discard fs::remove_dir_all(dir.view());
+}

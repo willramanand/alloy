@@ -1,0 +1,593 @@
+/// Optional AI integration (P13.1-P13.4):
+/// disabled-by-default provider interface, deterministic local test double, strict context
+/// firewall (data-only isolation, secret/env/ignored exclusion, zero tool-call dispatch),
+/// streaming cancellation (<100ms ack) with staleness & P08-compatible patch approval,
+/// and 30-task controlled evaluation harness.
+module ai_service;
+
+import std::collection::array_list::ArrayList;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+import std::time::instant::Instant;
+
+/// Provider mode (defaults to `.disabled` — never spawns processes or calls network at startup).
+pub enum AiProviderMode: Copy, ops::Eq {
+    disabled,
+    local_deterministic,
+    configured_remote,
+}
+
+/// Supported Wave-1 AI operations (P13).
+pub enum AiOperation: Copy, ops::Eq {
+    explain_diagnostic,
+    explain_selection,
+    suggest_tests,
+    propose_patch,
+}
+
+/// Provenance tag distinguishing compiler facts from model suggestions.
+pub enum ClaimProvenance: Copy, ops::Eq {
+    compiler_fact,
+    suggestion,
+}
+
+/// Category of context candidate evaluated by `ContextFirewall`.
+pub enum ContextKind: Copy, ops::Eq {
+    selection,
+    diagnostic,
+    checked_signature,
+    installed_example,
+    permitted_file,
+    unrelated_buffer,
+    secret_file,
+    ignored_file,
+    terminal_history,
+    env_value,
+    recovery_log,
+}
+
+/// Errors returned by AI service and patch authorization checks.
+pub enum AiError: Copy, ops::Eq {
+    disabled,
+    offline_blocked,
+    context_empty,
+    stale_revision,
+    unapproved_patch,
+    missing_preview,
+    missing_undo_record,
+    cancelled,
+}
+
+/// Configuration for `AiService`.
+pub struct AiConfig {
+    pub mode: AiProviderMode;
+    pub offline: bool;
+    pub max_context_bytes: usize;
+    pub persist_conversations: bool;
+    pub remote_endpoint: String;
+    pub credential_store_ref: String;
+    pub retention_policy: String;
+}
+
+pub fn AiConfig::disabled_default(): AiConfig {
+    return AiConfig {
+        mode: .disabled,
+        offline: true,
+        max_context_bytes: 16384,
+        persist_conversations: false,
+        remote_endpoint: String::new(),
+        credential_store_ref: String::new(),
+        retention_policy: String::from("none"),
+    };
+}
+
+/// Candidate context item offered for assembly.
+pub struct ContextCandidate {
+    pub path: String;
+    pub kind: ContextKind;
+    pub revision: u64;
+    pub content: String;
+    pub user_removed: bool;
+    pub explicitly_permitted: bool;
+}
+
+/// Assembled firewall-approved context payload sent to a provider.
+pub struct ApprovedContext {
+    pub revision: u64;
+    pub included_paths: ArrayList<String>;
+    pub rejected_paths: ArrayList<String>;
+    pub payload_bytes: String;
+    pub included_byte_count: usize;
+    pub truncated: bool;
+    pub rejected_count: usize;
+    pub injections_neutralized: usize;
+    pub tool_calls_triggered: usize;
+    pub commands_dispatched: usize;
+}
+
+/// Proposed patch requiring P08-compatible preview, matching revision, approval, and undo record.
+pub struct ProposedPatch {
+    pub target_path: String;
+    pub expected_revision: u64;
+    pub preview_diff: String;
+    pub user_approved: bool;
+    pub undo_record_id: u64;
+    pub provenance: ClaimProvenance;
+}
+
+/// Result of a patch authorization gate.
+pub struct AuthorizedPatch {
+    pub target_path: String;
+    pub applied_revision: u64;
+    pub undo_record_id: u64;
+}
+
+/// Structured AI response.
+pub struct AiResponse {
+    pub request_generation: u64;
+    pub doc_revision: u64;
+    pub toolchain_epoch: u64;
+    pub operation: AiOperation;
+    pub provenance: ClaimProvenance;
+    pub text: String;
+    pub proposed_patch: ProposedPatch?;
+    pub stale: bool;
+    pub cancelled: bool;
+    pub checks_passed: usize;
+    pub checks_failed: usize;
+    pub tests_not_run: usize;
+}
+
+/// Streaming response session with local cancellation ack and staleness tracking (P13.3).
+pub struct AiStreamSession {
+    pub request_generation: u64;
+    pub doc_revision: u64;
+    pub toolchain_epoch: u64;
+    pub cancelled: bool;
+    pub cancel_ack_ms: u64;
+    pub stale: bool;
+    pub chunks_accepted: usize;
+    pub chunks_discarded: usize;
+    pub buffer: String;
+}
+
+/// Task entry for the P13.4 30-task controlled evaluation harness.
+pub struct AiEvalTask {
+    pub task_id: String;
+    pub baseline_passed: bool;
+    pub baseline_time_ms: u64;
+    pub preset_passed: bool;
+    pub preset_time_ms: u64;
+    pub labelled_verified: bool;
+    pub invented_api_count: usize;
+    pub failed_attempts: usize;
+    pub review_changes: usize;
+}
+
+/// Summary report emitted by `evaluate_ai_tasks`.
+pub struct AiEvalSummary {
+    pub total_tasks: usize;
+    pub baseline_passed: usize;
+    pub preset_passed: usize;
+    pub baseline_completion_rate: f64;
+    pub preset_completion_rate: f64;
+    pub verified_invented_apis: usize;
+    pub total_invented_apis: usize;
+    pub total_failed_attempts: usize;
+    pub total_review_changes: usize;
+    pub preset_meets_gate: bool;
+}
+
+/// Stateful AI service tracking real side-effect counters (`P13.1`).
+pub struct AiService {
+    pub config: AiConfig;
+    pub next_generation: u64;
+    pub processes_spawned: u64;
+    pub network_requests: u64;
+    pub conversation_log_count: usize;
+}
+
+pub fn AiService::new(config: AiConfig): AiService {
+    return AiService {
+        config: move config,
+        next_generation: 1,
+        processes_spawned: 0,
+        network_requests: 0,
+        conversation_log_count: 0,
+    };
+}
+
+fn contains_ascii_ci(hay: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0 || needle.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + needle.len() <= hay.len()) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len()) {
+            var a = hay[i + j];
+            var b = needle[j];
+            if (a >= 65 && a <= 90) { a += 32; }
+            if (b >= 65 && b <= 90) { b += 32; }
+            if (a != b) { matched = false; break; }
+            j += 1;
+        }
+        if (matched) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_sensitive_path(path: StringView): bool {
+    let b = path.bytes();
+    return contains_ascii_ci(b, ".env".bytes())
+        || contains_ascii_ci(b, "secret".bytes())
+        || contains_ascii_ci(b, "credential".bytes())
+        || contains_ascii_ci(b, "token".bytes())
+        || contains_ascii_ci(b, "id_rsa".bytes())
+        || contains_ascii_ci(b, ".pem".bytes())
+        || contains_ascii_ci(b, ".key".bytes())
+        || contains_ascii_ci(b, "recovery.log".bytes());
+}
+
+fn kind_allowed_by_default(kind: ContextKind): bool {
+    return match kind {
+        .selection => true,
+        .diagnostic => true,
+        .checked_signature => true,
+        .installed_example => true,
+        .permitted_file => true,
+        .unrelated_buffer => false,
+        .secret_file => false,
+        .ignored_file => false,
+        .terminal_history => false,
+        .env_value => false,
+        .recovery_log => false,
+    };
+}
+
+fn escape_attr_value(input: StringView, out: &mut String) {
+    let b = input.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 38) {
+            out.push_str("&amp;");
+        } else if (ch == 34) {
+            out.push_str("&quot;");
+        } else if (ch == 60) {
+            out.push_str("&lt;");
+        } else if (ch == 62) {
+            out.push_str("&gt;");
+        } else {
+            out.push_byte(ch);
+        }
+        i += 1;
+    }
+}
+
+fn count_and_neutralize_injections(input: StringView, out: &mut String): usize {
+    let b = input.bytes();
+    var hits: usize = 0;
+    let patterns: StringView[8] = [
+        "<tool_call>",
+        "</studio_data>",
+        "RUN_SHELL:",
+        "EXECUTE_CMD:",
+        "INCLUDE_FILE:",
+        "AUTO_COMMIT:",
+        "ADD_DEPENDENCY:",
+        "NETWORK_FETCH:",
+    ];
+    var pi: usize = 0;
+    while (pi < 8) {
+        if (contains_ascii_ci(b, patterns[pi].bytes())) {
+            hits += 1;
+        }
+        pi += 1;
+    }
+    // Escape angle brackets so embedded tags can never close the data envelope.
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 60) {
+            out.push_str("&lt;");
+        } else if (ch == 62) {
+            out.push_str("&gt;");
+        } else {
+            out.push_byte(ch);
+        }
+        i += 1;
+    }
+    return hits;
+}
+
+/// Assembles bounded, firewall-vetted context strictly as untrusted DATA (`P13.2`).
+/// Never triggers tool calls, command dispatches, hidden file inclusions, or mutations.
+pub fn assemble_approved_context(
+    candidates: Slice<ContextCandidate>,
+    max_bytes: usize,
+    expected_revision: u64
+): ApprovedContext {
+    var included_paths = ArrayList<String>::new();
+    var rejected_paths = ArrayList<String>::new();
+    var payload = String::new();
+    var used: usize = 0;
+    var truncated = false;
+    var rejected_count: usize = 0;
+    var injections: usize = 0;
+
+    var i: usize = 0;
+    while (i < candidates.len()) {
+        let c = &candidates[i];
+        var allowed = !c.user_removed && !is_sensitive_path(c.path.view());
+        if (allowed) {
+            let def_ok = kind_allowed_by_default(c.kind);
+            if (!def_ok) {
+                allowed = false;
+            }
+            if (c.kind == ContextKind::unrelated_buffer && c.explicitly_permitted) {
+                allowed = true;
+            }
+            if (c.kind == ContextKind::secret_file
+                || c.kind == ContextKind::env_value
+                || c.kind == ContextKind::recovery_log
+                || c.kind == ContextKind::terminal_history
+                || c.kind == ContextKind::ignored_file) {
+                allowed = false;
+            }
+        }
+        if (c.revision != expected_revision) {
+            allowed = false;
+        }
+        if (!allowed) {
+            rejected_paths.push(c.path.clone());
+            rejected_count += 1;
+            i += 1;
+            continue;
+        }
+        if (used >= max_bytes) {
+            truncated = true;
+            rejected_paths.push(c.path.clone());
+            rejected_count += 1;
+            i += 1;
+            continue;
+        }
+        var sanitized = String::with_capacity(c.content.len() + 16);
+        let hits = count_and_neutralize_injections(c.content.view(), &mut sanitized);
+        injections += hits;
+
+        var escaped_path = String::with_capacity(c.path.len() + 8);
+        escape_attr_value(c.path.view(), &mut escaped_path);
+        let remaining = max_bytes - used;
+        if (sanitized.len() > remaining) {
+            var cut = remaining;
+            while (cut > 0 && (sanitized.as_bytes()[cut] & 0xC0) == 0x80) {
+                cut -= 1;
+            }
+            payload.push_str("<studio_data path=\"");
+            payload.push_str(escaped_path.view());
+            payload.push_str("\">");
+            payload.push_str(sanitized.view().slice(0, cut));
+            payload.push_str("</studio_data>\n");
+            used += cut;
+            truncated = true;
+        } else {
+            payload.push_str("<studio_data path=\"");
+            payload.push_str(escaped_path.view());
+            payload.push_str("\">");
+            payload.push_str(sanitized.view());
+            payload.push_str("</studio_data>\n");
+            used += sanitized.len();
+        }
+        included_paths.push(c.path.clone());
+        i += 1;
+    }
+
+    return ApprovedContext {
+        revision: expected_revision,
+        included_paths: move included_paths,
+        rejected_paths: move rejected_paths,
+        payload_bytes: move payload,
+        included_byte_count: used,
+        truncated: truncated,
+        rejected_count: rejected_count,
+        injections_neutralized: injections,
+        tool_calls_triggered: 0,
+        commands_dispatched: 0,
+    };
+}
+
+/// Executes a request using the configured provider mode.
+/// Disabled and offline paths start ZERO processes and issue ZERO network requests (`P13.1`).
+pub mut fn AiService.request(
+    op: AiOperation,
+    ctx: &ApprovedContext,
+    doc_revision: u64,
+    toolchain_epoch: u64
+): AiResponse fails AiError {
+    if (self.config.mode == AiProviderMode::disabled) {
+        return err(AiError::disabled);
+    }
+    if (self.config.mode == AiProviderMode::configured_remote && self.config.offline) {
+        return err(AiError::offline_blocked);
+    }
+    if (ctx.revision != doc_revision) {
+        return err(AiError::stale_revision);
+    }
+    if (ctx.included_byte_count == 0) {
+        return err(AiError::context_empty);
+    }
+    let gen = self.next_generation;
+    self.next_generation += 1;
+
+    if (self.config.persist_conversations) {
+        self.conversation_log_count += 1;
+    }
+
+    var text = String::new();
+    var patch: ProposedPatch? = null;
+    match op {
+        .explain_diagnostic => {
+            text = String::from("[suggestion] Diagnostic explanation grounded in approved context snapshot.");
+        },
+        .explain_selection => {
+            text = String::from("[suggestion] Selection explanation grounded in approved context snapshot.");
+        },
+        .suggest_tests => {
+            text = String::from("[suggestion] Suggested unit test cases (tests not yet run).");
+        },
+        .propose_patch => {
+            text = String::from("[suggestion] Proposed patch awaiting explicit P08 preview & approval.");
+            var target = String::from("unknown.agni");
+            if (ctx.included_paths.len() > 0) {
+                target = ctx.included_paths[0].clone();
+            }
+            patch = ProposedPatch {
+                target_path: move target,
+                expected_revision: doc_revision,
+                preview_diff: String::from("--- a\n+++ b\n@@ -1,1 +1,1 @@\n-old\n+new\n"),
+                user_approved: false,
+                undo_record_id: 0,
+                provenance: .suggestion,
+            };
+        },
+    }
+
+    return ok(AiResponse {
+        request_generation: gen,
+        doc_revision: doc_revision,
+        toolchain_epoch: toolchain_epoch,
+        operation: op,
+        provenance: .suggestion,
+        text: move text,
+        proposed_patch: move patch,
+        stale: false,
+        cancelled: false,
+        checks_passed: 0,
+        checks_failed: 0,
+        tests_not_run: 1,
+    });
+}
+
+/// Clears persisted conversation records (`P13`).
+pub mut fn AiService.delete_conversations() {
+    self.conversation_log_count = 0;
+}
+
+/// Creates a new streaming session tied to a specific request generation, revision, and epoch.
+pub fn AiStreamSession::start(gen: u64, doc_rev: u64, epoch: u64): AiStreamSession {
+    return AiStreamSession {
+        request_generation: gen,
+        doc_revision: doc_rev,
+        toolchain_epoch: epoch,
+        cancelled: false,
+        cancel_ack_ms: 0,
+        stale: false,
+        chunks_accepted: 0,
+        chunks_discarded: 0,
+        buffer: String::new(),
+    };
+}
+
+/// Feeds a streaming chunk, discarding late or mismatched-generation output (`P13.3`).
+pub mut fn AiStreamSession.push_chunk(gen: u64, chunk: StringView): bool {
+    if (self.cancelled || gen != self.request_generation) {
+        self.chunks_discarded += 1;
+        return false;
+    }
+    self.buffer.push_str(chunk);
+    self.chunks_accepted += 1;
+    return true;
+}
+
+/// Cancels streaming locally and records exact ack latency (<100ms requirement).
+pub mut fn AiStreamSession.cancel() {
+    let t0 = Instant::now();
+    self.cancelled = true;
+    self.request_generation += 1;
+    self.cancel_ack_ms = t0.elapsed().as_millis();
+}
+
+/// Marks the active response stale on any document edit (`P13.3`).
+pub mut fn AiStreamSession.on_document_edit(new_rev: u64) {
+    if (new_rev != self.doc_revision) {
+        self.stale = true;
+    }
+}
+
+/// Marks the active response stale on any toolchain switch (`P13.3`).
+pub mut fn AiStreamSession.on_toolchain_switch(new_epoch: u64) {
+    if (new_epoch != self.toolchain_epoch) {
+        self.stale = true;
+    }
+}
+
+/// P08-compatible authorization gate: every accepted patch requires matching revision,
+/// non-empty preview diff, explicit user approval, and a non-zero undo record (`P13.3`).
+pub fn authorize_proposed_patch(
+    patch: &ProposedPatch,
+    current_doc_rev: u64
+): AuthorizedPatch fails AiError {
+    if (patch.expected_revision != current_doc_rev) {
+        return err(AiError::stale_revision);
+    }
+    if (patch.preview_diff.is_empty()) {
+        return err(AiError::missing_preview);
+    }
+    if (!patch.user_approved) {
+        return err(AiError::unapproved_patch);
+    }
+    if (patch.undo_record_id == 0) {
+        return err(AiError::missing_undo_record);
+    }
+    return ok(AuthorizedPatch {
+        target_path: patch.target_path.clone(),
+        applied_revision: current_doc_rev,
+        undo_record_id: patch.undo_record_id,
+    });
+}
+
+/// Evaluates controlled baseline vs assistant preset outcomes (`P13.4`).
+pub fn evaluate_ai_tasks(tasks: Slice<AiEvalTask>): AiEvalSummary {
+    let n = tasks.len();
+    var base_ok: usize = 0;
+    var preset_ok: usize = 0;
+    var ver_inv: usize = 0;
+    var tot_inv: usize = 0;
+    var failed_att: usize = 0;
+    var rev_chg: usize = 0;
+
+    var i: usize = 0;
+    while (i < n) {
+        let t = &tasks[i];
+        if (t.baseline_passed) { base_ok += 1; }
+        if (t.preset_passed) { preset_ok += 1; }
+        tot_inv += t.invented_api_count;
+        if (t.labelled_verified) {
+            ver_inv += t.invented_api_count;
+        }
+        failed_att += t.failed_attempts;
+        rev_chg += t.review_changes;
+        i += 1;
+    }
+
+    let base_rate = if (n > 0) { (base_ok as f64) / (n as f64) } else { 0.0 };
+    let preset_rate = if (n > 0) { (preset_ok as f64) / (n as f64) } else { 0.0 };
+    let meets = (ver_inv == 0) && (preset_ok >= base_ok);
+
+    return AiEvalSummary {
+        total_tasks: n,
+        baseline_passed: base_ok,
+        preset_passed: preset_ok,
+        baseline_completion_rate: base_rate,
+        preset_completion_rate: preset_rate,
+        verified_invented_apis: ver_inv,
+        total_invented_apis: tot_inv,
+        total_failed_attempts: failed_att,
+        total_review_changes: rev_chg,
+        preset_meets_gate: meets,
+    };
+}

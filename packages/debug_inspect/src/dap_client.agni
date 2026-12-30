@@ -309,6 +309,7 @@ pub struct DapSession {
     pub breakpoints: ArrayList<BreakpointRecord>;
     pub exited_seen: bool;
     pub terminated_seen: bool;
+    pub last_adapter_elapsed_ms: u64;
 }
 
 drop fn DapSession(self: &mut DapSession) {
@@ -409,11 +410,39 @@ pub fn DapSession::spawn(adapter_path: StringView, python_dir_opt: StringView?):
             breakpoints: ArrayList<BreakpointRecord>::new(),
             exited_seen: false,
             terminated_seen: false,
+            last_adapter_elapsed_ms: 0,
         });
     }
     discard child.kill();
     discard child.wait();
     return err(dap_err(.spawn_failed, "spawn", "failed to acquire adapter stdout pipe"));
+}
+
+/// Live P07.3 latency breakdown separating Studio client overhead from adapter wait time.
+pub struct DapTimingMetrics {
+    pub stopped_to_frame_total_ms: u64;
+    pub stopped_to_frame_adapter_ms: u64;
+    pub first_locals_total_ms: u64;
+    pub first_locals_adapter_ms: u64;
+}
+
+/// Returns true iff `handle` belongs to the current paused stop generation on a live session.
+pub fn DapSession.is_handle_valid(handle: StopHandle): bool {
+    return !self.is_closed && !self.adapter_dead && self.is_paused && handle.generation == self.stop_generation;
+}
+
+/// Returns the number of tracked logical breakpoints (zero after `clear_breakpoints` / `stop_and_close`).
+pub fn DapSession.breakpoint_count(): usize {
+    return self.breakpoints.len();
+}
+
+/// Clears all logical breakpoints for `source_path` on the adapter and locally.
+pub mut fn DapSession.clear_breakpoints(source_path: StringView, timeout_ms: u64) fails DapError {
+    let empty_lines = ArrayList<i64>::new();
+    match self.set_breakpoints(source_path, empty_lines.as_slice(), timeout_ms) {
+        ok(_b) => { return ok(); },
+        err(e) => { return err(move e); },
+    }
 }
 
 pub mut fn DapSession.invalidate_stop_generation() {
@@ -861,6 +890,222 @@ mut fn DapSession.complete_deferred_launch_or_attach(
     return ok(bps);
 }
 
+/// Synchronizes function breakpoints (e.g. `agni_panic`, `abort`) gated on adapter capability.
+pub mut fn DapSession.set_function_breakpoints(
+    names: Slice<StringView>,
+    timeout_ms: u64
+): ArrayList<BreakpointRecord> fails DapError {
+    if (!self.capabilities.supports_function_breakpoints) {
+        return err(dap_err(.unsupported, "setFunctionBreakpoints", "adapter does not advertise function breakpoints"));
+    }
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    var owned_names = ArrayList<String>::new();
+    for (i in 0..names.len()) {
+        owned_names.push(String::from(names[i]));
+    }
+    let payload = match writer::to_compact_string(fn(w: &mut writer::Writer): Result<void, JsonError> {
+        try w.begin_object();
+        try w.key("seq");
+        try w.int(seq);
+        try w.key("type");
+        try w.string("request");
+        try w.key("command");
+        try w.string("setFunctionBreakpoints");
+        try w.key("arguments");
+        try w.begin_object();
+        try w.key("breakpoints");
+        try w.begin_array();
+        for (i in 0..owned_names.len()) {
+            try w.begin_object();
+            try w.key("name");
+            try w.string(owned_names[i].view());
+            try w.end_object();
+        }
+        try w.end_array();
+        try w.end_object();
+        try w.end_object();
+        return ok();
+    }) {
+        ok(s) => move s,
+        err(_e) => { return err(dap_err(.protocol_error, "setFunctionBreakpoints", "encode failed")); },
+    };
+    try self.send_raw(payload.view(), "setFunctionBreakpoints");
+    let raw = try self.wait_for_response(seq, "setFunctionBreakpoints", timeout_ms);
+    try ensure_response_ok(raw.view(), "setFunctionBreakpoints");
+    let doc = match json::parse(raw.view()) {
+        ok(d) => move d,
+        err(_e) => { return err(dap_err(.protocol_error, "setFunctionBreakpoints", "invalid response JSON")); },
+    };
+    var out = ArrayList<BreakpointRecord>::new();
+    let arr = doc.root().get("body").get("breakpoints");
+    var idx: usize = 0;
+    if (arr.kind() == .array) {
+        var it = arr.items();
+        while (true) {
+            if let bp = it.next() {
+                var req_name = String::new();
+                if (idx < names.len()) { req_name = String::from(names[idx]); }
+                let id_v = json_i64_or_zero(bp.get("id"));
+                let ver_v = json_bool_or_false(bp.get("verified"));
+                let act_line = json_i64_or_zero(bp.get("line"));
+                let act_path = json_str_or_empty(bp.get("source").get("path"));
+                let msg_s = json_str_or_empty(bp.get("message"));
+                out.push(BreakpointRecord {
+                    id: id_v,
+                    requested_path: move req_name,
+                    requested_line: 0,
+                    verified: ver_v,
+                    actual_line: act_line,
+                    actual_path: move act_path,
+                    relocated: false,
+                    message: move msg_s,
+                });
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    return ok(move out);
+}
+
+/// Sends a `launch` request without completing configuration (used for fault-injection tests
+/// verifying adapter crash recovery during configuration).
+pub mut fn DapSession.begin_launch_deferred(
+    program: StringView,
+    cwd: StringView,
+    stop_on_entry: bool
+): i64 fails DapError {
+    self.is_attached = false;
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    let prog_copy = String::from(program);
+    let cwd_copy = String::from(cwd);
+    let payload = match writer::to_compact_string(fn(w: &mut writer::Writer): Result<void, JsonError> {
+        try w.begin_object();
+        try w.key("seq");
+        try w.int(seq);
+        try w.key("type");
+        try w.string("request");
+        try w.key("command");
+        try w.string("launch");
+        try w.key("arguments");
+        try w.begin_object();
+        try w.key("program");
+        try w.string(prog_copy.view());
+        if (!cwd_copy.is_empty()) {
+            try w.key("cwd");
+            try w.string(cwd_copy.view());
+        }
+        try w.key("stopOnEntry");
+        try w.boolean(stop_on_entry);
+        try w.end_object();
+        try w.end_object();
+        return ok();
+    }) {
+        ok(s) => move s,
+        err(_e) => { return err(dap_err(.protocol_error, "launch", "failed encoding launch JSON")); },
+    };
+    try self.send_raw(payload.view(), "launch");
+    return ok(seq);
+}
+
+/// Launches a debuggee under the adapter with optional function breakpoints (e.g. `agni_panic`),
+/// handling out-of-order `initialized` events properly.
+pub mut fn DapSession.launch_with_function_breakpoints(
+    program: StringView,
+    cwd: StringView,
+    fn_names: Slice<StringView>,
+    timeout_ms: u64
+): ArrayList<BreakpointRecord> fails DapError {
+    self.is_attached = false;
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    let prog_copy = String::from(program);
+    let cwd_copy = String::from(cwd);
+    let payload = match writer::to_compact_string(fn(w: &mut writer::Writer): Result<void, JsonError> {
+        try w.begin_object();
+        try w.key("seq");
+        try w.int(seq);
+        try w.key("type");
+        try w.string("request");
+        try w.key("command");
+        try w.string("launch");
+        try w.key("arguments");
+        try w.begin_object();
+        try w.key("program");
+        try w.string(prog_copy.view());
+        if (!cwd_copy.is_empty()) {
+            try w.key("cwd");
+            try w.string(cwd_copy.view());
+        }
+        try w.key("stopOnEntry");
+        try w.boolean(false);
+        try w.end_object();
+        try w.end_object();
+        return ok();
+    }) {
+        ok(s) => move s,
+        err(_e) => { return err(dap_err(.protocol_error, "launch", "failed encoding launch JSON")); },
+    };
+    try self.send_raw(payload.view(), "launch");
+
+    var launch_done = false;
+    var config_done = false;
+    var bps = ArrayList<BreakpointRecord>::new();
+    let start = Instant::now();
+    while (!launch_done || !config_done) {
+        let elapsed = start.elapsed().as_millis();
+        if (elapsed >= timeout_ms) {
+            return err(dap_err(.timeout, "launch", "timed out completing launch with function breakpoints"));
+        }
+        if (!launch_done) {
+            if let cached_resp = find_pending_response_seq(&mut self.pending_responses, seq) {
+                try ensure_response_ok(cached_resp.view(), "launch");
+                launch_done = true;
+            }
+        }
+        if (self.initialized_seen && !config_done) {
+            if (fn_names.len() > 0) {
+                bps = try self.set_function_breakpoints(fn_names, timeout_ms);
+            }
+            try self.send_configuration_done(timeout_ms);
+            config_done = true;
+            continue;
+        }
+        if (launch_done && config_done) {
+            break;
+        }
+        let el2 = start.elapsed().as_millis();
+        if (el2 >= timeout_ms) {
+            return err(dap_err(.timeout, "launch", "timed out waiting for adapter"));
+        }
+        let raw = try self.recv_frame("launch", timeout_ms - el2);
+        self.record_side_effects(raw.view());
+        match json::parse(raw.view()) {
+            ok(doc) => {
+                if let mtype = doc.root().get("type").as_str() {
+                    if (mtype == "response") {
+                        if let rseq = doc.root().get("request_seq").as_i64() {
+                            if (rseq == seq) {
+                                try ensure_response_ok(raw.view(), "launch");
+                                launch_done = true;
+                                continue;
+                            }
+                        }
+                        self.pending_responses.push(move raw);
+                    } else if (mtype == "event") {
+                        self.pending_events.push(move raw);
+                    }
+                }
+            },
+            err(_e) => {},
+        }
+    }
+    return ok(move bps);
+}
+
 /// Launches a debuggee under the adapter, handling out-of-order `initialized` events properly.
 pub mut fn DapSession.launch_and_configure(
     program: StringView,
@@ -1092,8 +1337,10 @@ pub mut fn DapSession.stack_trace(
         ok(s) => move s,
         err(_e) => { return err(dap_err(.protocol_error, "stackTrace", "encode failed")); },
     };
+    let t_ad = Instant::now();
     try self.send_raw(payload.view(), "stackTrace");
     let raw = try self.wait_for_response(seq, "stackTrace", timeout_ms);
+    self.last_adapter_elapsed_ms = t_ad.elapsed().as_millis();
     try ensure_response_ok(raw.view(), "stackTrace");
     let doc = match json::parse(raw.view()) {
         ok(d) => move d,
@@ -1227,6 +1474,7 @@ pub mut fn DapSession.variables_page(
     try self.send_raw(payload.view(), "variables");
     let raw = try self.wait_for_response(seq, "variables", timeout_ms);
     let elapsed_ms = t0.elapsed().as_millis();
+    self.last_adapter_elapsed_ms = elapsed_ms;
     try ensure_response_ok(raw.view(), "variables");
 
     let doc = match json::parse(raw.view()) {
@@ -1461,6 +1709,7 @@ pub mut fn DapSession.detach(timeout_ms: u64) fails DapError {
         }
     }
     self.is_closed = true;
+    self.breakpoints.clear();
     self.stdin = null;
     var ch = mem_core::replace(&mut self.child, null);
     if let c_in = move ch {
@@ -1515,6 +1764,7 @@ pub mut fn DapSession.stop_and_close(timeout_ms: u64) {
 pub mut fn DapSession.kill_adapter_raw() {
     self.adapter_dead = true;
     self.invalidate_stop_generation();
+    self.breakpoints.clear();
     self.stdin = null;
     var ch = mem_core::replace(&mut self.child, null);
     if let c_in = move ch {
@@ -1538,6 +1788,7 @@ pub mut fn DapSession.cleanup_owned_debuggee(): bool {
 mut fn DapSession.force_cleanup() {
     self.is_closed = true;
     self.invalidate_stop_generation();
+    self.breakpoints.clear();
     self.stdin = null;
     var ch = mem_core::replace(&mut self.child, null);
     if let c_in = move ch {

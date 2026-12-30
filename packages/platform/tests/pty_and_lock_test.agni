@@ -1,0 +1,432 @@
+module pty_and_lock_test;
+
+import studio_platform::{
+    AcquireOutcome,
+    FileLockKey,
+    FileWriterLock,
+    HandoffOutcome,
+    ProcessRunner,
+    ProcessSpec,
+    PtySession,
+    PtySpec,
+    WorkspaceTrustService,
+    bytes_eq,
+    is_process_alive,
+    key_for_path,
+};
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::string::String;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_pty(spec: &PtySpec): PtySession {
+    match PtySession::spawn(spec) {
+        ok(p) => {
+            return move p;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn must_trust(path: PathView): WorkspaceTrustService {
+    match WorkspaceTrustService::open(path) {
+        ok(s) => {
+            return move s;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn must_pty_trusted(spec: &PtySpec, trust_svc: &WorkspaceTrustService, root: PathView): PtySession {
+    match PtySession::spawn_trusted(spec, trust_svc, root) {
+        ok(p) => {
+            return move p;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn must_key(path: PathView): FileLockKey {
+    match key_for_path(path) {
+        ok(k) => {
+            return k;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn contains_bytes(hay: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0) {
+        return true;
+    }
+    if (needle.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + needle.len() <= hay.len()) {
+        var matched = true;
+        for (j in 0..needle.len()) {
+            if (hay[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+@target::os("windows")
+fn test_conpty_live_spawn_resize_stdin_and_busy_close() {
+    // 1. Spawn real agni 0.18.0 --version through native Windows ConPTY.
+    var ver_spec = PtySpec::new("C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe", 80, 24);
+    ver_spec.arg("--version");
+    var ver_pty = must_pty(&ver_spec);
+    let ver_pid = ver_pty.pid();
+    assert(ver_pid > 0, "ConPTY child pid > 0");
+    let ver_out = ver_pty.read_until_timeout(65536, 5000);
+    assert(
+        contains_bytes(ver_out.as_slice(), "0.18.0".bytes()),
+        "ConPTY captured real agni 0.18.0 output"
+    );
+    match ver_pty.resize(120, 40) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "ConPTY resize failed");
+        },
+    }
+    assert(ver_pty.size().cols == 120 && ver_pty.size().rows == 40, "ConPTY size updated");
+    assert(ver_pty.resize_count() == 1, "ConPTY resize counted");
+    discard ver_pty.close();
+    assert(ver_pty.is_closed(), "ConPTY closed");
+    thread::sleep(Duration::from_millis(50));
+    assert(!is_process_alive(ver_pid), "ConPTY child exited cleanly (zero orphan)");
+
+    // 2. Interactive ConPTY stdin + resize + output with real cmd.exe.
+    var cmd_spec = PtySpec::new("C:\\Windows\\System32\\cmd.exe", 80, 24);
+    cmd_spec.arg("/Q");
+    var cmd_pty = must_pty(&cmd_spec);
+    let cmd_pid = cmd_pty.pid();
+    match cmd_pty.write_input("echo CONPTY_PING_42\r\n".bytes()) {
+        ok(n) => {
+            assert(n > 0, "wrote stdin bytes");
+        },
+        err(_e) => {
+            assert(false, "ConPTY write_input failed");
+        },
+    }
+    match cmd_pty.resize(100, 30) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "cmd ConPTY resize failed");
+        },
+    }
+    let cmd_out = cmd_pty.read_until_timeout(65536, 2000);
+    assert(
+        contains_bytes(cmd_out.as_slice(), "CONPTY_PING_42".bytes()),
+        "ConPTY echoed stdin command output"
+    );
+    discard cmd_pty.write_input("exit\r\n".bytes());
+    let cmd_reaped = cmd_pty.close_with_grace(2000);
+    assert(cmd_reaped, "cmd ConPTY reaped");
+    thread::sleep(Duration::from_millis(50));
+    assert(!is_process_alive(cmd_pid), "cmd ConPTY child dead (zero orphan)");
+
+    // 3. Busy-output ConPTY close terminates live streaming child with ZERO orphans!
+    var busy_spec = PtySpec::new(
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        80,
+        24
+    );
+    busy_spec.arg("-NoProfile");
+    busy_spec.arg("-Command");
+    busy_spec.arg("while ($true) { Write-Output 'BUSY_LINE_99'; Start-Sleep -Milliseconds 10 }");
+    var busy_pty = must_pty(&busy_spec);
+    let busy_pid = busy_pty.pid();
+    let busy_sample = busy_pty.read_until_timeout(4096, 1500);
+    assert(
+        contains_bytes(busy_sample.as_slice(), "BUSY_LINE_99".bytes()),
+        "busy ConPTY streamed live output"
+    );
+    assert(is_process_alive(busy_pid), "busy child still alive before close");
+    let busy_reaped = busy_pty.close_with_grace(3000);
+    assert(busy_reaped, "busy ConPTY terminated and reaped");
+    thread::sleep(Duration::from_millis(100));
+    assert(!is_process_alive(busy_pid), "busy ConPTY child terminated (zero orphan)");
+
+    // 4. Trust gate: PtySession::spawn_trusted denies untrusted workspace, allows trusted.
+    let cfg_td = must_td();
+    let ws_td = must_td();
+    let tpath = cfg_td.path().join(PathView::new("trust.json"));
+    var trust_svc = must_trust(tpath.view());
+    let denied_res = PtySession::spawn_trusted(&ver_spec, &trust_svc, ws_td.path());
+    var was_denied = false;
+    match move denied_res {
+        ok(_p) => {},
+        err(_e) => {
+            was_denied = true;
+        },
+    }
+    assert(was_denied, "spawn_trusted denied untrusted workspace");
+    match trust_svc.grant_root(ws_td.path()) {
+        ok(_id) => {},
+        err(_e) => {
+            assert(false, "grant trust");
+        },
+    }
+    var allowed_pty = must_pty_trusted(&ver_spec, &trust_svc, ws_td.path());
+    let allowed_out = allowed_pty.read_until_timeout(65536, 5000);
+    assert(contains_bytes(allowed_out.as_slice(), "0.18.0".bytes()), "trusted ConPTY ran agni");
+    discard allowed_pty.close();
+
+    // 5. Unread >64 KiB flood pipe close must NOT deadlock ClosePseudoConsole!
+    var flood_spec = PtySpec::new(
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        80,
+        24
+    );
+    flood_spec.arg("-NoProfile");
+    flood_spec.arg("-Command");
+    flood_spec.arg("$line = 'F' * 1024; for ($i=0; $i -lt 256; $i++) { Write-Output $line }; Start-Sleep -Seconds 20");
+    var flood_pty = must_pty(&flood_spec);
+    let flood_pid = flood_pty.pid();
+    // Wait without reading stdout so the ConPTY pipe buffer fills completely (>64 KiB unread).
+    thread::sleep(Duration::from_millis(600));
+    let close_start = Instant::now();
+    let flood_reaped = flood_pty.close_with_grace(3000);
+    let close_ms = close_start.elapsed().as_millis();
+    assert(flood_reaped, "unread flood ConPTY closed without deadlock");
+    assert(close_ms < 4000, "unread flood close completed promptly");
+    thread::sleep(Duration::from_millis(100));
+    assert(!is_process_alive(flood_pid), "flood ConPTY child dead");
+
+    // 6. Grandchild spawned inside ConPTY MUST be terminated via Job Object on close!
+    let gc_pid_file = ws_td.path().join(PathView::new("gc_pid.txt"));
+    let gc_pid_str = String::from_utf8_lossy(gc_pid_file.as_bytes());
+    var gc_cmd = String::from("$p = Start-Process -PassThru -NoNewWindow -FilePath 'C:\\Windows\\System32\\cmd.exe' -ArgumentList '/c ping -n 30 127.0.0.1 >nul'; [IO.File]::WriteAllText('");
+    gc_cmd.push_str(&gc_pid_str);
+    gc_cmd.push_str("', $p.Id.ToString()); Start-Sleep -Seconds 30");
+    var gc_spec = PtySpec::new(
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        80,
+        24
+    );
+    gc_spec.arg("-NoProfile");
+    gc_spec.arg("-Command");
+    gc_spec.arg(&gc_cmd);
+    var gc_pty = must_pty(&gc_spec);
+    let gc_parent_pid = gc_pty.pid();
+    var gc_pid: u32 = 0;
+    let poll_start = Instant::now();
+    while (gc_pid == 0 && poll_start.elapsed().as_millis() < 5000) {
+        match fs::read_to_string(gc_pid_file.view()) {
+            ok(txt) => {
+                var parsed: u32 = 0;
+                let tb = txt.as_bytes();
+                for (i in 0..tb.len()) {
+                    if (tb[i] >= 48 && tb[i] <= 57) {
+                        parsed = parsed * 10 + ((tb[i] - 48) as u32);
+                    }
+                }
+                gc_pid = parsed;
+            },
+            err(_e) => {
+                thread::sleep(Duration::from_millis(50));
+            },
+        }
+    }
+    assert(gc_pid > 0, "grandchild PID recorded");
+    assert(is_process_alive(gc_pid), "grandchild alive before ConPTY close");
+    discard gc_pty.close_with_grace(3000);
+    thread::sleep(Duration::from_millis(150));
+    assert(!is_process_alive(gc_parent_pid), "ConPTY parent dead");
+    assert(!is_process_alive(gc_pid), "ConPTY grandchild dead (zero orphan via Job Object)");
+}
+
+fn test_multi_window_writer_lock_and_handoff() {
+    let td = must_td();
+    let root = td.path();
+    let lock_dir = root.join(PathView::new("locks"));
+    let orig = root.join(PathView::new("doc.agni"));
+    match fs::write_file(orig.view(), "fn main() {}\n".bytes()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "seed doc.agni");
+        },
+    }
+
+    // Also create a real hardlink alias on Windows to prove lock keys by FileIdentity!
+    var alias_path = orig.view().to_path();
+    @target::os("windows") {
+        let hlink = root.join(PathView::new("doc_alias.agni"));
+        let runner = ProcessRunner::new();
+        var spec = ProcessSpec::new("C:\\Windows\\System32\\fsutil.exe");
+        spec.arg("hardlink");
+        spec.arg("create");
+        let h_str = String::from_utf8_lossy(hlink.as_bytes());
+        let o_str = String::from_utf8_lossy(orig.as_bytes());
+        spec.arg(&h_str);
+        spec.arg(&o_str);
+        let res = runner.run_internal(&spec, null);
+        assert(res.succeeded, "fsutil hardlink create succeeded");
+        alias_path = move hlink;
+    }
+
+    let k1 = must_key(orig.view());
+    let k2 = must_key(alias_path.view());
+    assert(k1.eq(&k2), "hardlink alias maps to identical FileLockKey");
+
+    // Reject directories in key_for_path.
+    var dir_rejected = false;
+    match key_for_path(root) {
+        ok(_k) => {},
+        err(_e) => {
+            dir_rejected = true;
+        },
+    }
+    assert(dir_rejected, "key_for_path rejected directory");
+
+    let ldir_opt: PathView? = lock_dir.view();
+    var coord = FileWriterLock::new(ldir_opt);
+
+    // Reserved window_id == 0 rejected.
+    var zero_rejected = false;
+    match coord.acquire(k1, 0) {
+        .read_only { key: _, owner_window_id: _, owner_pid: _, owner_epoch: _, reason: _ } => {
+            zero_rejected = true;
+        },
+        _ => {},
+    }
+    assert(zero_rejected, "window_id 0 rejected on acquire");
+
+    // 1. Window 1 acquires authoritative writer lease.
+    var w1_epoch: u64 = 0;
+    match coord.acquire(k1, 101) {
+        .granted { lease } => {
+            w1_epoch = lease.lease_epoch;
+            assert(lease.window_id == 101, "window 101 owns writer");
+        },
+        _ => {
+            assert(false, "window 101 should acquire writer");
+        },
+    }
+    assert(coord.validate_lease(&k1, 101, w1_epoch), "window 101 lease valid");
+
+    // 2. Window 2 opening through alias receives read-only!
+    var got_ro = false;
+    match coord.acquire(k2, 202) {
+        .read_only { key: _, owner_window_id, owner_pid: _, owner_epoch, reason: _ } => {
+            got_ro = (owner_window_id == 101 && owner_epoch == w1_epoch);
+        },
+        _ => {},
+    }
+    assert(got_ro, "window 202 opened read-only via alias");
+
+    // 3. Cross-process / second coordinator OS advisory lock rejects dual writer!
+    var coord_other = FileWriterLock::new(ldir_opt);
+    var other_ro = false;
+    match coord_other.acquire(k1, 303) {
+        .read_only { key: _, owner_window_id: _, owner_pid: _, owner_epoch: _, reason: _ } => {
+            other_ro = true;
+        },
+        _ => {},
+    }
+    assert(other_ro, "second coordinator blocked by real OS exclusive advisory lock");
+
+    // 4. Coordinated FIFO handoff: 0 rejected; 202 then 303 queued -> 202 handed off first, 303 preserved!
+    assert(!coord.request_handoff(&k2, 0), "window_id 0 rejected on request_handoff");
+    assert(coord.request_handoff(&k2, 202), "handoff requested by 202");
+    assert(coord.request_handoff(&k2, 303), "second handoff queued by 303");
+    assert((coord.pending_handoff(&k1) ?? 0) == 202, "first handoff 202 preserved at head");
+    // Non-owner cannot release.
+    var denied_rel = false;
+    match coord.release(&k1, 202) {
+        .not_owner => {
+            denied_rel = true;
+        },
+        _ => {},
+    }
+    assert(denied_rel, "non-owner release rejected");
+
+    var w2_epoch: u64 = 0;
+    match coord.release(&k1, 101) {
+        .handed_off { new_lease } => {
+            w2_epoch = new_lease.lease_epoch;
+            assert(new_lease.window_id == 202, "handed off to window 202 first");
+            assert(w2_epoch > w1_epoch, "lease epoch bumped on handoff");
+        },
+        _ => {
+            assert(false, "expected handoff to window 202");
+        },
+    }
+    assert(!coord.validate_lease(&k1, 101, w1_epoch), "window 101 stale lease invalidated");
+    assert(coord.validate_lease(&k1, 202, w2_epoch), "window 202 new lease valid");
+    assert((coord.pending_handoff(&k1) ?? 0) == 303, "window 303 remained queued");
+
+    // 5. Window 202 releases -> handed off to queued Window 303!
+    var w3_epoch: u64 = 0;
+    match coord.release(&k2, 202) {
+        .handed_off { new_lease } => {
+            w3_epoch = new_lease.lease_epoch;
+            assert(new_lease.window_id == 303, "handed off to queued window 303");
+            assert(w3_epoch > w2_epoch, "lease epoch bumped again");
+        },
+        _ => {
+            assert(false, "expected handoff to queued window 303");
+        },
+    }
+    // 6. Window 303 releases cleanly -> OS lock released -> second coordinator can now acquire!
+    match coord.release(&k2, 303) {
+        .released => {},
+        _ => {
+            assert(false, "expected clean release");
+        },
+    }
+    assert(coord.active_count() == 0, "zero active leases");
+    var acquired_after = false;
+    match coord_other.acquire(k1, 303) {
+        .granted { lease } => {
+            acquired_after = (lease.window_id == 303);
+        },
+        _ => {},
+    }
+    assert(acquired_after, "second coordinator acquired OS lock after clean release");
+    discard coord_other.release(&k1, 303);
+}
+
+fn main() {
+    @target::os("windows") {
+        test_conpty_live_spawn_resize_stdin_and_busy_close();
+    }
+    test_multi_window_writer_lock_and_handoff();
+}

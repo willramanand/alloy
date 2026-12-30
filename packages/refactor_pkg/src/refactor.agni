@@ -9,6 +9,7 @@ import std::ops;
 import std::process::Command;
 import std::string::String;
 import std::string::StringView;
+import std::time::Instant;
 import tx_journal;
 
 /// P08 delivery tier classification.
@@ -41,6 +42,8 @@ pub enum RefactorKind: Copy, ops::Eq {
     introduce_constant,
     extract_function,
     change_signature,
+    move_declaration,
+    propagate_error,
 }
 
 /// Equality for `RefactorKind`.
@@ -60,6 +63,8 @@ pub fn RefactorKind.code(): u32 {
         .introduce_constant => 6,
         .extract_function => 7,
         .change_signature => 8,
+        .move_declaration => 9,
+        .propagate_error => 10,
     };
 }
 
@@ -1332,13 +1337,25 @@ pub fn plan_introduce_constant(
     }
     let sha = tx_journal::sha256_text(raw.view());
 
+    // Insert after the `module` and `import` header block so Agni ordering stays valid!
     var insert_pos: usize = 0;
-    if let mod_idx = raw.view().find("module ") {
-        if let semi = raw.view().slice(mod_idx, raw.len()).find(";") {
-            insert_pos = mod_idx + semi + 1;
-            if (insert_pos < raw.len() && raw.as_bytes()[insert_pos] == 13) { insert_pos = insert_pos + 1; }
-            if (insert_pos < raw.len() && raw.as_bytes()[insert_pos] == 10) { insert_pos = insert_pos + 1; }
+    let lines = split_lines(raw.view());
+    var byte_cursor: usize = 0;
+    let raw_b = raw.as_bytes();
+    var li: usize = 0;
+    while (li < lines.len()) {
+        let lv = lines[li].view();
+        let tv = lv.trim();
+        var next_cur = byte_cursor + lv.byte_len();
+        if (next_cur < raw_b.len() && raw_b[next_cur] == 13) { next_cur = next_cur + 1; }
+        if (next_cur < raw_b.len() && raw_b[next_cur] == 10) { next_cur = next_cur + 1; }
+        if (tv.starts_with("module ") || tv.starts_with("import ") || tv.starts_with("pub import ")) {
+            insert_pos = next_cur;
+        } else if (!tv.is_empty() && !tv.starts_with("//") && !tv.starts_with("///")) {
+            break;
         }
+        byte_cursor = next_cur;
+        li = li + 1;
     }
 
     var decl = String::from("\nconst ");
@@ -1506,7 +1523,7 @@ pub fn plan_extract_function(
     if (has_unbalanced_delims(body)) {
         return refused_plan(.extract_function, .tier_b, "extracted block has unbalanced delimiters");
     }
-    if (body.contains("return ") || body.contains("break;") || body.contains("continue;")) {
+    if (body.contains("return ") || body.contains("return;") || body.contains("break;") || body.contains("continue;")) {
         return refused_plan(.extract_function, .tier_b, "extracted block contains escaping control flow");
     }
     let sha = tx_journal::sha256_text(raw.view());
@@ -2053,6 +2070,484 @@ pub fn plan_rename_checked(
     }
     discard recheck_workspace_mirror(agni_exe, workspace_root, file_paths, overlays, &mut plan);
     return plan;
+}
+
+/// Bounded first page of a refactoring preview diff (P08.4).
+pub struct DiffPage {
+    /// Diff text containing at most `max_lines` lines.
+    pub text: String;
+    /// Number of lines returned in this page.
+    pub returned_lines: usize;
+    /// Total lines in the full preview diff.
+    pub total_lines: usize;
+    /// True if more lines remain beyond this page.
+    pub truncated: bool;
+    /// Wall time in microseconds to produce this diff page.
+    pub elapsed_micros: u64;
+}
+
+/// Progress and timing report for indexed rename preview (P08.4).
+pub struct RenameProgress {
+    /// Resulting refactoring plan (status `refused` when cancelled).
+    pub plan: RefactorPlan;
+    /// Total files in scope.
+    pub total_files: usize;
+    /// Number of files scanned before completion or cancellation.
+    pub files_processed: usize;
+    /// Number of references collected.
+    pub refs_found: usize;
+    /// True if operation was cancelled cleanly via `cancel_after_files`.
+    pub cancelled: bool;
+    /// Microseconds until the first progress update was emitted (budget: <100ms).
+    pub first_progress_micros: u64;
+    /// Total elapsed microseconds for the preview (budget: <500ms for 100 refs).
+    pub total_micros: u64;
+}
+
+/// Extracts a bounded first diff page from `plan.preview_diff` and measures elapsed time (P08.4).
+pub fn first_diff_page(plan: &RefactorPlan, max_lines: usize): DiffPage {
+    let start = Instant::now();
+    let lines = split_lines(plan.preview_diff.view());
+    let total = lines.len();
+    var cap = max_lines;
+    if (cap == 0) {
+        cap = 100;
+    }
+    var returned: usize = 0;
+    var out = String::new();
+    while (returned < total && returned < cap) {
+        out.push_str(lines[returned].view());
+        out.push('\n');
+        returned = returned + 1;
+    }
+    return DiffPage {
+        text: move out,
+        returned_lines: returned,
+        total_lines: total,
+        truncated: returned < total,
+        elapsed_micros: start.elapsed().as_micros(),
+    };
+}
+
+/// Finds `keyword <decl_name>` enforcing an identifier boundary after `decl_name`
+/// (so `fn foo` never matches `fn foobar` and `const X` never matches `const XYZ`).
+fn find_decl_exact(source: StringView, kw_prefix: StringView, decl_name: StringView): usize? {
+    var pat = String::from(kw_prefix);
+    pat.push_str(decl_name);
+    let pv = pat.view();
+    let sb = source.bytes();
+    var cursor: usize = 0;
+    while (cursor < sb.len()) {
+        let rem = source.slice(cursor, sb.len());
+        let rel = if let p = rem.find(pv) { p } else { break; };
+        let abs = cursor + rel;
+        let after = abs + pv.byte_len();
+        let start_ok = (abs == 0) || !is_ident_char(sb[abs - 1]);
+        let end_ok = (after >= sb.len()) || !is_ident_char(sb[after]);
+        if (start_ok && end_ok) {
+            return abs;
+        }
+        cursor = abs + 1;
+    }
+    return null;
+}
+
+/// Delivery C: Moves a top-level `fn` or `const` declaration from `src_file` to `dst_file`.
+/// Refuses identical files, dependency boundaries, missing declaration, name collisions,
+/// unbalanced blocks, and potential direct import cycles.
+pub fn plan_move_declaration(
+    workspace_root: StringView,
+    src_file: StringView,
+    dst_file: StringView,
+    decl_name: StringView
+): RefactorPlan {
+    if (!is_valid_ident(decl_name) || is_keyword(decl_name)) {
+        return refused_plan(.move_declaration, .tier_c, "invalid declaration name");
+    }
+    let norm_root = match tx_journal::normalize_path(workspace_root, workspace_root) {
+        ok(r) => move r,
+        err(e) => { return refused_plan(.move_declaration, .tier_c, e.message.view()); },
+    };
+    let np_src = match tx_journal::normalize_path(src_file, norm_root.view()) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.move_declaration, .tier_c, e.message.view()); },
+    };
+    let np_dst = match tx_journal::normalize_path(dst_file, norm_root.view()) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.move_declaration, .tier_c, e.message.view()); },
+    };
+    if (!tx_journal::is_within_scope(np_src.view(), norm_root.view())
+        || !tx_journal::is_within_scope(np_dst.view(), norm_root.view())
+        || is_dependency_boundary_path(np_src.view())
+        || is_dependency_boundary_path(np_dst.view())) {
+        return refused_plan(.move_declaration, .tier_c, "move target is outside workspace or in dependency boundary");
+    }
+    if (np_src.view() == np_dst.view()) {
+        return refused_plan(.move_declaration, .tier_c, "source and destination files are identical");
+    }
+
+    let src_raw = match fs::read_to_string(np_src.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.move_declaration, .tier_c, e.description()); },
+    };
+    let dst_raw = match fs::read_to_string(np_dst.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.move_declaration, .tier_c, e.description()); },
+    };
+    if (has_unbalanced_delims(src_raw.view()) || has_unbalanced_delims(dst_raw.view())) {
+        return refused_plan(.move_declaration, .tier_c, "source or destination file has unbalanced delimiters");
+    }
+
+    // Locate `fn <decl_name>` or `const <decl_name>` with strict identifier boundaries!
+    var decl_idx: usize = 0;
+    var is_fn = false;
+    if let p = find_decl_exact(src_raw.view(), "fn ", decl_name) {
+        decl_idx = p;
+        is_fn = true;
+    } else if let p = find_decl_exact(src_raw.view(), "const ", decl_name) {
+        decl_idx = p;
+        is_fn = false;
+    } else {
+        return refused_plan(.move_declaration, .tier_c, "declaration not found in source file");
+    }
+
+    // Refuse exact-name collision in destination file (never false-positive on prefix `foobar`!).
+    if (find_decl_exact(dst_raw.view(), "fn ", decl_name) != null
+        || find_decl_exact(dst_raw.view(), "const ", decl_name) != null) {
+        return refused_plan(.move_declaration, .tier_c, "declaration name already exists in destination file");
+    }
+
+    // Expand start to line start (capturing `pub `).
+    let sb = src_raw.as_bytes();
+    var start_pos = decl_idx;
+    while (start_pos > 0 && sb[start_pos - 1] != 10) {
+        start_pos = start_pos - 1;
+    }
+    let header_line = line_at(src_raw.view(), decl_idx);
+    let is_pub = header_line.view().trim_start().starts_with("pub ");
+
+    // Compute end offset of declaration.
+    var end_pos: usize = src_raw.len();
+    if (is_fn) {
+        if let open_rel = src_raw.view().slice(decl_idx, src_raw.len()).find("{") {
+            let open_abs = decl_idx + open_rel;
+            let close_abs = find_matching_close_brace(src_raw.view(), open_abs);
+            if (close_abs >= src_raw.len()) {
+                return refused_plan(.move_declaration, .tier_c, "unclosed function body");
+            }
+            end_pos = close_abs + 1;
+        } else {
+            return refused_plan(.move_declaration, .tier_c, "missing function body");
+        }
+    } else {
+        if let semi_rel = src_raw.view().slice(decl_idx, src_raw.len()).find(";") {
+            end_pos = decl_idx + semi_rel + 1;
+        } else {
+            return refused_plan(.move_declaration, .tier_c, "missing semicolon on const declaration");
+        }
+    }
+    if (end_pos < sb.len() && sb[end_pos] == 13) { end_pos = end_pos + 1; }
+    if (end_pos < sb.len() && sb[end_pos] == 10) { end_pos = end_pos + 1; }
+
+    let decl_text = src_raw.view().slice(start_pos, end_pos);
+    var append_text = String::from("\n");
+    append_text.push_str(decl_text);
+
+    let src_sha = tx_journal::sha256_text(src_raw.view());
+    let dst_sha = tx_journal::sha256_text(dst_raw.view());
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np_src.view(), src_sha.view(), start_pos, end_pos, ""));
+    edits.push(tx_journal::FileEdit::new(np_dst.view(), dst_sha.view(), dst_raw.len(), dst_raw.len(), append_text.view()));
+
+    var diff = String::new();
+    var src_only = ArrayList<tx_journal::FileEdit>::new();
+    src_only.push(edits[0].clone_edit());
+    var dst_only = ArrayList<tx_journal::FileEdit>::new();
+    dst_only.push(edits[1].clone_edit());
+    diff.push_str(build_preview_diff(np_src.view(), src_raw.view(), &src_only).view());
+    diff.push_str(build_preview_diff(np_dst.view(), dst_raw.view(), &dst_only).view());
+
+    return RefactorPlan {
+        kind: .move_declaration,
+        tier: .tier_c,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: is_pub,
+        behavior_change_note: if (is_pub) {
+            String::from("BREAKING public module move: external importers must update path")
+        } else {
+            String::from("moves internal declaration between modules")
+        },
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery D: Adds `fails <error_type>` to a function signature and wraps direct `return <expr>;`
+/// statements in its body with `return ok(<expr>);`. Explicitly flags API signature change.
+pub fn plan_propagate_error(
+    workspace_root: StringView,
+    file_path: StringView,
+    fn_name: StringView,
+    error_type: StringView
+): RefactorPlan {
+    if (!is_valid_ident(fn_name) || is_keyword(fn_name)) {
+        return refused_plan(.propagate_error, .tier_d, "invalid function name");
+    }
+    if (error_type.trim().is_empty() || error_type.contains(";") || error_type.contains("\n")) {
+        return refused_plan(.propagate_error, .tier_d, "invalid error type");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.propagate_error, .tier_d, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.propagate_error, .tier_d, e.description()); },
+    };
+    if (has_unbalanced_delims(raw.view())) {
+        return refused_plan(.propagate_error, .tier_d, "source file has unbalanced delimiters");
+    }
+
+    var sig_pat = String::from("fn ");
+    sig_pat.push_str(fn_name);
+    sig_pat.push('(');
+    let fn_idx = if let p = raw.view().find(sig_pat.view()) { p } else {
+        return refused_plan(.propagate_error, .tier_d, "function definition not found");
+    };
+    let open_rel = if let p = raw.view().slice(fn_idx, raw.len()).find("{") { p } else {
+        return refused_plan(.propagate_error, .tier_d, "missing function body brace");
+    };
+    let open_abs = fn_idx + open_rel;
+    let sig_slice = raw.view().slice(fn_idx, open_abs);
+    if (sig_slice.contains(" fails ")) {
+        return refused_plan(.propagate_error, .tier_d, "function already declares a fails error type");
+    }
+
+    let close_abs = find_matching_close_brace(raw.view(), open_abs);
+    if (close_abs >= raw.len()) {
+        return refused_plan(.propagate_error, .tier_d, "unclosed function body");
+    }
+    let line_txt = line_at(raw.view(), fn_idx);
+    let is_pub = line_txt.view().trim_start().starts_with("pub ");
+    let sha = tx_journal::sha256_text(raw.view());
+
+    // Insert ` fails <error_type>` right before trailing whitespace preceding `{`.
+    var insert_pos = open_abs;
+    let b = raw.as_bytes();
+    while (insert_pos > fn_idx && (b[insert_pos - 1] == 32 || b[insert_pos - 1] == 9)) {
+        insert_pos = insert_pos - 1;
+    }
+    var fails_clause = String::from(" fails ");
+    fails_clause.push_str(error_type.trim());
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), insert_pos, insert_pos, fails_clause.view()));
+
+    // Wrap direct `return <expr>;` statements inside the function body into `return ok(<expr>);`,
+    // skipping line comments, block comments, string literals, and char literals!
+    var cur = open_abs + 1;
+    while (cur < close_abs) {
+        let ch = b[cur];
+        // Line comment `// ...`
+        if (ch == 47 && cur + 1 < close_abs && b[cur + 1] == 47) {
+            cur = cur + 2;
+            while (cur < close_abs && b[cur] != 10) { cur = cur + 1; }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if (ch == 47 && cur + 1 < close_abs && b[cur + 1] == 42) {
+            cur = cur + 2;
+            while (cur + 1 < close_abs && !(b[cur] == 42 && b[cur + 1] == 47)) { cur = cur + 1; }
+            if (cur + 1 < close_abs) { cur = cur + 2; }
+            continue;
+        }
+        // String literal `"..."`
+        if (ch == 34) {
+            cur = cur + 1;
+            while (cur < close_abs && b[cur] != 34) {
+                if (b[cur] == 92 && cur + 1 < close_abs) { cur = cur + 2; continue; }
+                cur = cur + 1;
+            }
+            if (cur < close_abs) { cur = cur + 1; }
+            continue;
+        }
+        // Char literal `'...'`
+        if (ch == 39) {
+            cur = cur + 1;
+            while (cur < close_abs && b[cur] != 39) {
+                if (b[cur] == 92 && cur + 1 < close_abs) { cur = cur + 2; continue; }
+                cur = cur + 1;
+            }
+            if (cur < close_abs) { cur = cur + 1; }
+            continue;
+        }
+        // Identifier token: match exact `return` keyword!
+        if (is_ident_start(ch)) {
+            let tstart = cur;
+            while (cur < close_abs && is_ident_char(b[cur])) { cur = cur + 1; }
+            let tok = String::from_utf8_lossy(b[tstart..cur]);
+            if (tok.view() == "return") {
+                var expr_start = cur;
+                while (expr_start < close_abs && (b[expr_start] == 32 || b[expr_start] == 9)) {
+                    expr_start = expr_start + 1;
+                }
+                if (expr_start < close_abs && b[expr_start] != 59) {
+                    var expr_end = expr_start;
+                    while (expr_end < close_abs && b[expr_end] != 59) {
+                        if (b[expr_end] == 34) {
+                            expr_end = expr_end + 1;
+                            while (expr_end < close_abs && b[expr_end] != 34) {
+                                if (b[expr_end] == 92 && expr_end + 1 < close_abs) { expr_end = expr_end + 2; continue; }
+                                expr_end = expr_end + 1;
+                            }
+                        }
+                        expr_end = expr_end + 1;
+                    }
+                    if (expr_end < close_abs && b[expr_end] == 59) {
+                        let expr_v = raw.view().slice(expr_start, expr_end).trim();
+                        if (!expr_v.is_empty() && !expr_v.starts_with("ok(") && !expr_v.starts_with("err(")) {
+                            var wrapped = String::from("ok(");
+                            wrapped.push_str(expr_v);
+                            wrapped.push(')');
+                            edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), expr_start, expr_end, wrapped.view()));
+                        }
+                        cur = expr_end + 1;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        cur = cur + 1;
+    }
+
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+    return RefactorPlan {
+        kind: .propagate_error,
+        tier: .tier_d,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: is_pub,
+        behavior_change_note: String::from("INTENTIONAL API CHANGE: adds fallible `fails` contract and wraps returns in `ok(...)`"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// P08.4 indexed rename preview scanning files incrementally with real measured first-progress
+/// latency and cancellable accumulation of `refs_found` before stopping at `cancel_after_files`.
+pub fn plan_rename_with_progress(
+    workspace_root: StringView,
+    file_paths: &ArrayList<String>,
+    overlays: &ArrayList<OverlayEntry>,
+    old_name: StringView,
+    new_name: StringView,
+    active_target_os: StringView,
+    cancel_after_files: usize
+): RenameProgress {
+    let start = Instant::now();
+    var first_prog_us: u64 = 0;
+    var processed: usize = 0;
+    var refs_found: usize = 0;
+    var merged = RefactorPlan {
+        kind: .rename,
+        tier: .tier_a,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("preserves behavior when all references updated"),
+        reason: String::new(),
+        edits: ArrayList<tx_journal::FileEdit>::new(),
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: String::new(),
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+
+    var i: usize = 0;
+    while (i < file_paths.len()) {
+        // Scan one file at a time so progress & cancellation reflect real work!
+        var single = ArrayList<String>::with_capacity(1);
+        single.push(file_paths[i].clone());
+        let fp_plan = plan_rename(workspace_root, &single, overlays, old_name, new_name, active_target_os);
+        if (fp_plan.status == .planned || fp_plan.status == .preview_only) {
+            if (fp_plan.status == .preview_only) {
+                merged.status = .preview_only;
+            }
+            if (!fp_plan.coverage_complete) {
+                merged.coverage_complete = false;
+            }
+            if (fp_plan.changes_public_api) {
+                merged.changes_public_api = true;
+            }
+            var ei: usize = 0;
+            while (ei < fp_plan.edits.len()) {
+                merged.edits.push(fp_plan.edits[ei].clone_edit());
+                ei = ei + 1;
+            }
+            var si: usize = 0;
+            while (si < fp_plan.skipped_notes.len()) {
+                merged.skipped_notes.push(fp_plan.skipped_notes[si].clone());
+                si = si + 1;
+            }
+            merged.preview_diff.push_str(fp_plan.preview_diff.view());
+            refs_found = merged.edits.len();
+        } else if (fp_plan.reason.view() != "no renameable references found in scope") {
+            return RenameProgress {
+                plan: move fp_plan,
+                total_files: file_paths.len(),
+                files_processed: processed + 1,
+                refs_found: refs_found,
+                cancelled: false,
+                first_progress_micros: if (first_prog_us == 0) { start.elapsed().as_micros() } else { first_prog_us },
+                total_micros: start.elapsed().as_micros(),
+            };
+        }
+
+        processed = processed + 1;
+        // Record REAL elapsed latency AFTER scanning file 0!
+        if (i == 0) {
+            first_prog_us = start.elapsed().as_micros();
+        }
+        if (cancel_after_files > 0 && processed >= cancel_after_files && processed < file_paths.len()) {
+            let cancelled_plan = refused_plan(.rename, .tier_a, "rename preview cancelled by user");
+            return RenameProgress {
+                plan: move cancelled_plan,
+                total_files: file_paths.len(),
+                files_processed: processed,
+                refs_found: refs_found,
+                cancelled: true,
+                first_progress_micros: first_prog_us,
+                total_micros: start.elapsed().as_micros(),
+            };
+        }
+        i = i + 1;
+    }
+
+    if (merged.edits.len() == 0) {
+        merged = refused_plan(.rename, .tier_a, "no renameable references found in scope");
+    } else if (merged.changes_public_api) {
+        merged.behavior_change_note = String::from("BREAKING public API rename: callers outside workspace may require update");
+    }
+    return RenameProgress {
+        plan: move merged,
+        total_files: file_paths.len(),
+        files_processed: processed,
+        refs_found: refs_found,
+        cancelled: false,
+        first_progress_micros: first_prog_us,
+        total_micros: start.elapsed().as_micros(),
+    };
 }
 
 /// Executes a validated `RefactorPlan` via `tx_journal.agni`.

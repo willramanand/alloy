@@ -1,0 +1,1542 @@
+module capabilities;
+
+import std::collection::array_list::ArrayList;
+import std::io::buffered::ByteWriter;
+import std::json;
+import std::ops;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import keys::{Completeness, ExactTestEntry, ObservationStatus, SourceRange};
+
+/// Experimental Section 2.4 capability cardinality and size limits.
+pub const CAP_MAX_EVENTS: usize = 4096;
+pub const CAP_MAX_RELATED_RANGES: usize = 1024;
+pub const CAP_MAX_EDITS: usize = 1024;
+pub const CAP_MAX_CONFLICTS: usize = 512;
+pub const CAP_MAX_SYMBOLS: usize = 4096;
+pub const CAP_MAX_TESTS: usize = 10000;
+pub const CAP_MAX_SPANS: usize = 16384;
+pub const CAP_MAX_STRING_BYTES: usize = 4096;
+pub const CAP_MAX_FIELDS: usize = 1024;
+pub const CAP_MAX_PAYLOAD_BYTES: usize = 4194304; // 4 MiB
+
+/// Current host schema version for Section 2.4 experimental capabilities.
+pub const HOST_CAP_SCHEMA_MAJOR: u32 = 1;
+pub const HOST_CAP_SCHEMA_MINOR: u32 = 1;
+
+pub enum CapabilityMethod: Eq, Copy {
+    ownership,
+    type_layout,
+    refactor,
+    impact_analysis,
+    test_discovery,
+    build_profile,
+    instantiations,
+    error_propagation,
+    api_contract,
+    unknown,
+}
+
+fn cap_method_code(m: CapabilityMethod): u32 {
+    return match m {
+        .ownership => 0,
+        .type_layout => 1,
+        .refactor => 2,
+        .impact_analysis => 3,
+        .test_discovery => 4,
+        .build_profile => 5,
+        .instantiations => 6,
+        .error_propagation => 7,
+        .api_contract => 8,
+        .unknown => 255,
+    };
+}
+
+pub fn CapabilityMethod.eq(other: &Self): bool {
+    return cap_method_code(*self) == cap_method_code(*other);
+}
+
+pub fn CapabilityMethod.as_str(): StringView {
+    return match *self {
+        .ownership => "agni/ownership",
+        .type_layout => "agni/typeLayout",
+        .refactor => "agni/refactor",
+        .impact_analysis => "agni/impactAnalysis",
+        .test_discovery => "agni/testDiscovery",
+        .build_profile => "agni/buildProfile",
+        .instantiations => "agni/instantiations",
+        .error_propagation => "agni/errorPropagation",
+        .api_contract => "agni/apiContract",
+        .unknown => "unknown",
+    };
+}
+
+pub fn capability_method_from_str(name: StringView): CapabilityMethod {
+    if (name == "agni/ownership") { return .ownership; }
+    if (name == "agni/typeLayout") { return .type_layout; }
+    if (name == "agni/refactor") { return .refactor; }
+    if (name == "agni/impactAnalysis") { return .impact_analysis; }
+    if (name == "agni/testDiscovery") { return .test_discovery; }
+    if (name == "agni/buildProfile") { return .build_profile; }
+    if (name == "agni/instantiations") { return .instantiations; }
+    if (name == "agni/errorPropagation") { return .error_propagation; }
+    if (name == "agni/apiContract") { return .api_contract; }
+    return .unknown;
+}
+
+pub struct CapSchemaVersion: Eq, Copy {
+    pub major: u32;
+    pub minor: u32;
+}
+
+pub fn CapSchemaVersion::new(major: u32, minor: u32): Self {
+    return CapSchemaVersion { major: major, minor: minor };
+}
+
+pub fn CapSchemaVersion.eq(other: &Self): bool {
+    return self.major == other.major && self.minor == other.minor;
+}
+
+pub enum CapCompatStatus: Eq, Copy {
+    exact,
+    compatible_older_minor,
+    incompatible_major,
+    requires_newer_host_minor,
+}
+
+fn cap_compat_code(c: CapCompatStatus): u32 {
+    return match c {
+        .exact => 0,
+        .compatible_older_minor => 1,
+        .incompatible_major => 2,
+        .requires_newer_host_minor => 3,
+    };
+}
+
+pub fn CapCompatStatus.eq(other: &Self): bool {
+    return cap_compat_code(*self) == cap_compat_code(*other);
+}
+
+pub fn CapCompatStatus.is_ok(): bool {
+    return *self == .exact || *self == .compatible_older_minor;
+}
+
+pub fn negotiate_cap_schema(host: CapSchemaVersion, peer: CapSchemaVersion): CapCompatStatus {
+    if (host.major != peer.major) {
+        return .incompatible_major;
+    }
+    if (peer.minor == host.minor) {
+        return .exact;
+    }
+    if (peer.minor < host.minor) {
+        return .compatible_older_minor;
+    }
+    return .requires_newer_host_minor;
+}
+
+pub enum CapError: Eq, Copy {
+    none,
+    invalid_json,
+    missing_field,
+    unknown_method,
+    incompatible_schema,
+    missing_doc_version,
+    missing_request_id,
+    string_too_long,
+    cardinality_exceeded,
+    invalid_range,
+    payload_too_large,
+    encode_failed,
+    mutation_refused_partial,
+    mutation_refused_unconfirmed,
+    mutation_refused_status,
+}
+
+fn cap_err_code(e: CapError): u32 {
+    return match e {
+        .none => 0,
+        .invalid_json => 1,
+        .missing_field => 2,
+        .unknown_method => 3,
+        .incompatible_schema => 4,
+        .missing_doc_version => 5,
+        .missing_request_id => 6,
+        .string_too_long => 7,
+        .cardinality_exceeded => 8,
+        .invalid_range => 9,
+        .payload_too_large => 10,
+        .encode_failed => 11,
+        .mutation_refused_partial => 12,
+        .mutation_refused_unconfirmed => 13,
+        .mutation_refused_status => 14,
+    };
+}
+
+pub fn CapError.eq(other: &Self): bool {
+    return cap_err_code(*self) == cap_err_code(*other);
+}
+
+pub fn obs_status_to_str(s: ObservationStatus): StringView {
+    return match s {
+        .success => "success",
+        .empty => "empty",
+        .partial => "partial",
+        .cancelled => "cancelled",
+        .unsupported => "unsupported",
+        .stale => "stale",
+        .failed => "failed",
+    };
+}
+
+pub fn obs_status_from_str(s: StringView): ObservationStatus? {
+    if (s == "success") { return .success; }
+    if (s == "empty") { return .empty; }
+    if (s == "partial") { return .partial; }
+    if (s == "cancelled") { return .cancelled; }
+    if (s == "unsupported") { return .unsupported; }
+    if (s == "stale") { return .stale; }
+    if (s == "failed") { return .failed; }
+    return null;
+}
+
+pub fn completeness_to_str(c: Completeness): StringView {
+    return match c {
+        .complete => "complete",
+        .partial => "partial",
+        .unknown => "unknown",
+        .unavailable => "unavailable",
+    };
+}
+
+pub fn completeness_from_str(s: StringView): Completeness? {
+    if (s == "complete") { return .complete; }
+    if (s == "partial") { return .partial; }
+    if (s == "unknown") { return .unknown; }
+    if (s == "unavailable") { return .unavailable; }
+    return null;
+}
+
+/// Shared versioned response envelope for all Section 2.4 experimental capabilities.
+pub struct CapabilityEnvelope {
+    pub method: CapabilityMethod;
+    pub schema: CapSchemaVersion;
+    pub request_id: u64;
+    pub document_version: u64;
+    pub has_doc_version: bool;
+    pub context_id: String;
+    pub status: ObservationStatus;
+    pub completeness: Completeness;
+    pub unconfirmed: bool;
+    pub warnings: ArrayList<String>;
+}
+
+/// Strict mutation authorization gate (spec sections 2.3 & 2.4):
+/// Partial, unconfirmed, empty, stale, cancelled, unsupported, or failed observations
+/// must NEVER authorize automated edits or transformations.
+pub fn authorize_mutation(env: &CapabilityEnvelope, coverage_complete: bool): CapError {
+    if (env.unconfirmed) {
+        return .mutation_refused_unconfirmed;
+    }
+    if (env.status == .partial || env.completeness == .partial || !coverage_complete) {
+        return .mutation_refused_partial;
+    }
+    if (env.status != .success || env.completeness != .complete) {
+        return .mutation_refused_status;
+    }
+    return .none;
+}
+
+pub fn check_bounded_str(s: StringView): CapError {
+    if (s.bytes().len() > CAP_MAX_STRING_BYTES) {
+        return .string_too_long;
+    }
+    return .none;
+}
+
+pub fn validate_capability_envelope(
+    env: &CapabilityEnvelope,
+    host_schema: CapSchemaVersion,
+    require_doc_version: bool
+): CapError {
+    if (env.method == .unknown) {
+        return .unknown_method;
+    }
+    if (!negotiate_cap_schema(host_schema, env.schema).is_ok()) {
+        return .incompatible_schema;
+    }
+    if (env.request_id == 0) {
+        return .missing_request_id;
+    }
+    if (require_doc_version && !env.has_doc_version) {
+        return .missing_doc_version;
+    }
+    if (check_bounded_str(env.context_id.view()) != .none) {
+        return .string_too_long;
+    }
+    if (env.warnings.len() > CAP_MAX_CONFLICTS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < env.warnings.len()) {
+        if (check_bounded_str(env.warnings[i].view()) != .none) {
+            return .string_too_long;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+// ---------------------------------------------------------------------------
+// 1. agni/ownership & agni/typeLayout
+// ---------------------------------------------------------------------------
+
+pub struct OwnershipEvent {
+    pub event_id: u64;
+    pub kind: String;
+    pub place: String;
+    pub range: SourceRange;
+    pub precision: String;
+}
+
+pub struct OwnershipResponse {
+    pub envelope: CapabilityEnvelope;
+    pub events: ArrayList<OwnershipEvent>;
+    pub related_ranges: ArrayList<SourceRange>;
+    pub fallback_used: bool;
+}
+
+pub fn validate_ownership_response(
+    resp: &OwnershipResponse,
+    host_schema: CapSchemaVersion,
+    doc_byte_len: usize
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, true);
+    if (e != .none) { return e; }
+    if (resp.events.len() > CAP_MAX_EVENTS || resp.related_ranges.len() > CAP_MAX_RELATED_RANGES) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.events.len()) {
+        if (check_bounded_str(resp.events[i].kind.view()) != .none ||
+            check_bounded_str(resp.events[i].place.view()) != .none ||
+            check_bounded_str(resp.events[i].precision.view()) != .none) {
+            return .string_too_long;
+        }
+        if (!resp.events[i].range.is_valid_for_len(doc_byte_len)) {
+            return .invalid_range;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < resp.related_ranges.len()) {
+        if (!resp.related_ranges[i].is_valid_for_len(doc_byte_len)) {
+            return .invalid_range;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+pub struct LayoutFieldFact {
+    pub name: String;
+    pub offset_bytes: usize;
+    pub size_bytes: usize;
+}
+
+pub struct TypeLayoutResponse {
+    pub envelope: CapabilityEnvelope;
+    pub target: String;
+    pub type_name: String;
+    pub size_bytes: usize;
+    pub align_bytes: usize;
+    pub is_symbolic: bool;
+    pub fields: ArrayList<LayoutFieldFact>;
+}
+
+pub fn validate_type_layout_response(
+    resp: &TypeLayoutResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, true);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.target.view()) != .none ||
+        check_bounded_str(resp.type_name.view()) != .none) {
+        return .string_too_long;
+    }
+    if (!resp.is_symbolic) {
+        let al = resp.align_bytes;
+        if (al == 0 || (al & (al - 1)) != 0) {
+            return .invalid_range;
+        }
+    }
+    if (resp.fields.len() > CAP_MAX_FIELDS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.fields.len()) {
+        if (check_bounded_str(resp.fields[i].name.view()) != .none) {
+            return .string_too_long;
+        }
+        if (!resp.is_symbolic &&
+            (resp.fields[i].offset_bytes > resp.size_bytes ||
+             resp.fields[i].size_bytes > resp.size_bytes - resp.fields[i].offset_bytes)) {
+            return .invalid_range;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+// ---------------------------------------------------------------------------
+// 2. agni/refactor & agni/impactAnalysis
+// ---------------------------------------------------------------------------
+
+pub struct RefactorEditItem {
+    pub uri: String;
+    pub expected_version: u64;
+    pub range: SourceRange;
+    pub replacement: String;
+}
+
+pub struct RefactorResponse {
+    pub envelope: CapabilityEnvelope;
+    pub action: String;
+    pub edits: ArrayList<RefactorEditItem>;
+    pub conflicts: ArrayList<String>;
+    pub coverage_complete: bool;
+    pub preview_only: bool;
+}
+
+pub fn validate_refactor_response(
+    resp: &RefactorResponse,
+    host_schema: CapSchemaVersion,
+    require_mutation_auth: bool
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, true);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.action.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.edits.len() > CAP_MAX_EDITS || resp.conflicts.len() > CAP_MAX_CONFLICTS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.edits.len()) {
+        if (check_bounded_str(resp.edits[i].uri.view()) != .none ||
+            check_bounded_str(resp.edits[i].replacement.view()) != .none) {
+            return .string_too_long;
+        }
+        if (resp.edits[i].range.start_byte > resp.edits[i].range.end_byte) {
+            return .invalid_range;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < resp.conflicts.len()) {
+        if (check_bounded_str(resp.conflicts[i].view()) != .none) {
+            return .string_too_long;
+        }
+        i += 1;
+    }
+    if (require_mutation_auth && !resp.preview_only) {
+        return authorize_mutation(&resp.envelope, resp.coverage_complete);
+    }
+    return .none;
+}
+
+pub struct ImpactAnalysisResponse {
+    pub envelope: CapabilityEnvelope;
+    pub root_symbol: String;
+    pub affected_symbols: ArrayList<String>;
+    pub coverage_complete: bool;
+}
+
+pub fn validate_impact_response(
+    resp: &ImpactAnalysisResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, true);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.root_symbol.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.affected_symbols.len() > CAP_MAX_SYMBOLS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.affected_symbols.len()) {
+        if (check_bounded_str(resp.affected_symbols[i].view()) != .none) {
+            return .string_too_long;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+// ---------------------------------------------------------------------------
+// 3. agni/testDiscovery
+// ---------------------------------------------------------------------------
+
+pub struct TestDiscoveryResponse {
+    pub envelope: CapabilityEnvelope;
+    pub revision: String;
+    pub complete: bool;
+    pub tests: ArrayList<ExactTestEntry>;
+}
+
+pub fn validate_test_discovery_response(
+    resp: &TestDiscoveryResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, false);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.revision.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.tests.len() > CAP_MAX_TESTS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.tests.len()) {
+        if (check_bounded_str(resp.tests[i].id.view()) != .none ||
+            check_bounded_str(resp.tests[i].qualified_name.view()) != .none ||
+            check_bounded_str(resp.tests[i].uri.view()) != .none) {
+            return .string_too_long;
+        }
+        if (resp.tests[i].start_byte_col > resp.tests[i].end_byte_col) {
+            return .invalid_range;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+// ---------------------------------------------------------------------------
+// 4. agni/buildProfile & agni/instantiations
+// ---------------------------------------------------------------------------
+
+pub struct ProfileSpanDto {
+    pub span_id: u64;
+    pub parent_id: u64;
+    pub phase: String;
+    pub start_us: u64;
+    pub end_us: u64;
+    pub cache_reason: String;
+}
+
+pub struct BuildProfileResponse {
+    pub envelope: CapabilityEnvelope;
+    pub invocation_id: String;
+    pub trace_id: String;
+    pub spans: ArrayList<ProfileSpanDto>;
+}
+
+pub fn validate_build_profile_response(
+    resp: &BuildProfileResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, false);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.invocation_id.view()) != .none ||
+        check_bounded_str(resp.trace_id.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.spans.len() > CAP_MAX_SPANS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.spans.len()) {
+        if (check_bounded_str(resp.spans[i].phase.view()) != .none ||
+            check_bounded_str(resp.spans[i].cache_reason.view()) != .none) {
+            return .string_too_long;
+        }
+        if (resp.spans[i].start_us > resp.spans[i].end_us) {
+            return .invalid_range;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+pub struct InstantiationItem {
+    pub symbol: String;
+    pub origin: String;
+    pub cost_us: u64;
+}
+
+pub struct InstantiationsResponse {
+    pub envelope: CapabilityEnvelope;
+    pub invocation_id: String;
+    pub attribution_quality: String;
+    pub items: ArrayList<InstantiationItem>;
+}
+
+pub fn validate_instantiations_response(
+    resp: &InstantiationsResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, false);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.invocation_id.view()) != .none ||
+        check_bounded_str(resp.attribution_quality.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.items.len() > CAP_MAX_SPANS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.items.len()) {
+        if (check_bounded_str(resp.items[i].symbol.view()) != .none ||
+            check_bounded_str(resp.items[i].origin.view()) != .none) {
+            return .string_too_long;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+// ---------------------------------------------------------------------------
+// 5. agni/errorPropagation & agni/apiContract
+// ---------------------------------------------------------------------------
+
+pub struct ErrorPropagationResponse {
+    pub envelope: CapabilityEnvelope;
+    pub symbol: String;
+    pub error_paths: ArrayList<String>;
+}
+
+pub fn validate_error_propagation_response(
+    resp: &ErrorPropagationResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, true);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.symbol.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.error_paths.len() > CAP_MAX_SYMBOLS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.error_paths.len()) {
+        if (check_bounded_str(resp.error_paths[i].view()) != .none) {
+            return .string_too_long;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+pub struct ApiContractResponse {
+    pub envelope: CapabilityEnvelope;
+    pub symbol: String;
+    pub contracts: ArrayList<String>;
+    pub doc_provenance: String;
+}
+
+pub fn validate_api_contract_response(
+    resp: &ApiContractResponse,
+    host_schema: CapSchemaVersion
+): CapError {
+    let e = validate_capability_envelope(&resp.envelope, host_schema, true);
+    if (e != .none) { return e; }
+    if (check_bounded_str(resp.symbol.view()) != .none ||
+        check_bounded_str(resp.doc_provenance.view()) != .none) {
+        return .string_too_long;
+    }
+    if (resp.contracts.len() > CAP_MAX_SYMBOLS) {
+        return .cardinality_exceeded;
+    }
+    var i: usize = 0;
+    while (i < resp.contracts.len()) {
+        if (check_bounded_str(resp.contracts[i].view()) != .none) {
+            return .string_too_long;
+        }
+        i += 1;
+    }
+    return .none;
+}
+
+/// Shared versioned request DTO for Section 2.4 experimental capability queries.
+pub struct CapabilityRequest {
+    pub method: CapabilityMethod;
+    pub schema: CapSchemaVersion;
+    pub request_id: u64;
+    pub document_version: u64;
+    pub has_doc_version: bool;
+    pub context_id: String;
+    pub target_uri: String;
+    pub symbol: String;
+    pub position_byte: usize;
+}
+
+pub fn encode_capability_request(req: &CapabilityRequest): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("method") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(req.method.as_str()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("schema") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("major") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(req.schema.major as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("minor") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(req.schema.minor as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("requestId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(req.request_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        if (req.has_doc_version) {
+            match w.key("documentVersion") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(req.document_version) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        }
+        match w.key("contextId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(req.context_id.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("targetUri") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(req.target_uri.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("symbol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(req.symbol.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("positionByte") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(req.position_byte as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_capability_request(json_bytes: Slice<u8>): CapabilityRequest fails CapError {
+    if (json_bytes.len() > CAP_MAX_PAYLOAD_BYTES) {
+        return err(.payload_too_large);
+    }
+    let opts = json::Options::default();
+    let doc = match json::parse_bytes(json_bytes, &opts) {
+        ok(d) => move d,
+        err(_) => { return err(.invalid_json); },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) { return err(.invalid_json); }
+
+    let method_str = root.get("method").as_str();
+    if (method_str == null) { return err(.missing_field); }
+    let method = capability_method_from_str(method_str ?? "");
+    if (method == .unknown) { return err(.unknown_method); }
+
+    let schema = try parse_u32_schema(root);
+
+    let req_id = root.get("requestId").as_u64();
+    if (req_id == null) { return err(.missing_field); }
+    if ((req_id ?? 0) == 0) { return err(.missing_request_id); }
+
+    let dv_opt = root.get("documentVersion").as_u64();
+    let ctx_v = root.get("contextId").as_str() ?? "";
+    let uri_v = root.get("targetUri").as_str() ?? "";
+    let sym_v = root.get("symbol").as_str() ?? "";
+    if (check_bounded_str(ctx_v) != .none ||
+        check_bounded_str(uri_v) != .none ||
+        check_bounded_str(sym_v) != .none) {
+        return err(.string_too_long);
+    }
+
+    return ok(CapabilityRequest {
+        method: method,
+        schema: schema,
+        request_id: req_id ?? 0,
+        document_version: dv_opt ?? 0,
+        has_doc_version: dv_opt != null,
+        context_id: String::from(ctx_v),
+        target_uri: String::from(uri_v),
+        symbol: String::from(sym_v),
+        position_byte: (root.get("positionByte").as_u64() ?? 0) as usize,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// JSON envelope & all 9 response codecs (shared Section 2.4 wire helpers)
+// ---------------------------------------------------------------------------
+
+const MAX_U32_AS_U64: u64 = 4294967295;
+
+fn finish_cap_json(sink: ByteWriter): String fails CapError {
+    match String::from_utf8((move sink).into_bytes()) {
+        ok(s) => { return ok(s); },
+        err(_) => { return err(.encode_failed); },
+    }
+}
+
+fn write_u32_schema(w: &mut json::Writer, schema: CapSchemaVersion) fails CapError {
+    match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("major") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.uint(schema.major as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("minor") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.uint(schema.minor as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    return ok();
+}
+
+fn parse_u32_schema(root: json::Value): CapSchemaVersion fails CapError {
+    let schema_obj = root.get("schema");
+    let major_opt = schema_obj.get("major").as_u64();
+    let minor_opt = schema_obj.get("minor").as_u64();
+    if (major_opt == null || minor_opt == null) {
+        return err(.missing_field);
+    }
+    let major = major_opt ?? 0;
+    let minor = minor_opt ?? 0;
+    if (major > MAX_U32_AS_U64 || minor > MAX_U32_AS_U64) {
+        return err(.invalid_json);
+    }
+    return ok(CapSchemaVersion::new(major as u32, minor as u32));
+}
+
+fn write_range(w: &mut json::Writer, r: SourceRange) fails CapError {
+    match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("startByte") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.uint(r.start_byte as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("endByte") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.uint(r.end_byte as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    return ok();
+}
+
+fn parse_range(val: json::Value): SourceRange fails CapError {
+    if (val.kind() != .object) { return err(.invalid_json); }
+    let s = val.get("startByte").as_u64();
+    let e = val.get("endByte").as_u64();
+    if (s == null || e == null) { return err(.missing_field); }
+    let sb = (s ?? 0) as usize;
+    let eb = (e ?? 0) as usize;
+    if (sb > eb) { return err(.invalid_range); }
+    return ok(SourceRange::new(sb, eb));
+}
+
+fn write_str_array(w: &mut json::Writer, items: Slice<String>) fails CapError {
+    match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    var i: usize = 0;
+    while (i < items.len()) {
+        match w.string_view(items[i].view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        i += 1;
+    }
+    match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    return ok();
+}
+
+fn parse_str_array(val: json::Value, max_items: usize): ArrayList<String> fails CapError {
+    var out = ArrayList<String>::new();
+    if (val.kind() == .missing) {
+        return ok(move out);
+    }
+    if (val.kind() != .array) {
+        return err(.invalid_json);
+    }
+    for (item in val.items()) {
+        if (out.len() >= max_items) {
+            return err(.cardinality_exceeded);
+        }
+        if let s = item.as_str() {
+            if (check_bounded_str(s) != .none) {
+                return err(.string_too_long);
+            }
+            out.push(String::from(s));
+        } else {
+            return err(.invalid_json);
+        }
+    }
+    return ok(move out);
+}
+
+fn write_envelope_fields(w: &mut json::Writer, env: &CapabilityEnvelope) fails CapError {
+    match w.key("method") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.string_view(env.method.as_str()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("schema") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    try write_u32_schema(w, env.schema);
+    match w.key("requestId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.uint(env.request_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    if (env.has_doc_version) {
+        match w.key("documentVersion") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(env.document_version) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    match w.key("contextId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.string_view(env.context_id.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("status") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.string_view(obs_status_to_str(env.status)) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("completeness") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.string_view(completeness_to_str(env.completeness)) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("unconfirmed") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.boolean(env.unconfirmed) { ok() => {}, err(_) => { return err(.encode_failed); } }
+    match w.key("warnings") { ok() => {}, err(_) => { return err(.encode_failed); } }
+    try write_str_array(w, env.warnings.as_slice());
+    return ok();
+}
+
+fn parse_envelope_from_root(root: json::Value): CapabilityEnvelope fails CapError {
+    if (root.kind() != .object) {
+        return err(.invalid_json);
+    }
+    let method_str = root.get("method").as_str();
+    if (method_str == null) { return err(.missing_field); }
+    let method = capability_method_from_str(method_str ?? "");
+    if (method == .unknown) { return err(.unknown_method); }
+
+    let schema = try parse_u32_schema(root);
+
+    let req_id = root.get("requestId").as_u64();
+    if (req_id == null) { return err(.missing_field); }
+    if ((req_id ?? 0) == 0) { return err(.missing_request_id); }
+
+    let dv_opt = root.get("documentVersion").as_u64();
+    let ctx_opt = root.get("contextId").as_str();
+    if (ctx_opt == null) { return err(.missing_field); }
+    let ctx_view = ctx_opt ?? "";
+    if (check_bounded_str(ctx_view) != .none) { return err(.string_too_long); }
+
+    let st_opt = root.get("status").as_str();
+    if (st_opt == null) { return err(.missing_field); }
+    let status_opt = obs_status_from_str(st_opt ?? "");
+    if (status_opt == null) { return err(.invalid_json); }
+    let status = status_opt ?? .failed;
+
+    let comp_opt = root.get("completeness").as_str();
+    if (comp_opt == null) { return err(.missing_field); }
+    let parsed_comp_opt = completeness_from_str(comp_opt ?? "");
+    if (parsed_comp_opt == null) { return err(.invalid_json); }
+    let comp = parsed_comp_opt ?? .unknown;
+
+    let unconfirmed = root.get("unconfirmed").as_bool() ?? false;
+    let warnings = try parse_str_array(root.get("warnings"), CAP_MAX_CONFLICTS);
+
+    return ok(CapabilityEnvelope {
+        method: method,
+        schema: schema,
+        request_id: req_id ?? 0,
+        document_version: dv_opt ?? 0,
+        has_doc_version: dv_opt != null,
+        context_id: String::from(ctx_view),
+        status: status,
+        completeness: comp,
+        unconfirmed: unconfirmed,
+        warnings: move warnings,
+    });
+}
+
+fn parse_cap_doc(json_bytes: Slice<u8>): json::Document fails CapError {
+    if (json_bytes.len() > CAP_MAX_PAYLOAD_BYTES) {
+        return err(.payload_too_large);
+    }
+    let opts = json::Options::default();
+    match json::parse_bytes(json_bytes, &opts) {
+        ok(d) => { return ok(move d); },
+        err(_) => { return err(.invalid_json); },
+    }
+}
+
+pub fn encode_capability_envelope(env: &CapabilityEnvelope): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, env);
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_capability_envelope(json_bytes: Slice<u8>): CapabilityEnvelope fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    return parse_envelope_from_root(doc.root());
+}
+
+// 1a. agni/ownership codec
+pub fn encode_ownership_response(resp: &OwnershipResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("fallbackUsed") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(resp.fallback_used) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("events") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < resp.events.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("eventId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.events[i].event_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("kind") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.events[i].kind.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("place") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.events[i].place.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("range") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            try write_range(&mut w, resp.events[i].range);
+            match w.key("precision") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.events[i].precision.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("relatedRanges") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        i = 0;
+        while (i < resp.related_ranges.len()) {
+            try write_range(&mut w, resp.related_ranges[i]);
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_ownership_response(json_bytes: Slice<u8>): OwnershipResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .ownership) { return err(.unknown_method); }
+    let fallback = root.get("fallbackUsed").as_bool() ?? false;
+    var events = ArrayList<OwnershipEvent>::new();
+    let ev_arr = root.get("events");
+    if (ev_arr.kind() != .array) { return err(.invalid_json); }
+    for (item in ev_arr.items()) {
+        if (events.len() >= CAP_MAX_EVENTS) { return err(.cardinality_exceeded); }
+        let eid = item.get("eventId").as_u64();
+        let k = item.get("kind").as_str();
+        let p = item.get("place").as_str();
+        let prec = item.get("precision").as_str();
+        if (eid == null || k == null || p == null || prec == null) { return err(.missing_field); }
+        if (check_bounded_str(k ?? "") != .none || check_bounded_str(p ?? "") != .none ||
+            check_bounded_str(prec ?? "") != .none) { return err(.string_too_long); }
+        let r = try parse_range(item.get("range"));
+        events.push(OwnershipEvent {
+            event_id: eid ?? 0,
+            kind: String::from(k ?? ""),
+            place: String::from(p ?? ""),
+            range: r,
+            precision: String::from(prec ?? ""),
+        });
+    }
+    var related = ArrayList<SourceRange>::new();
+    let rel_arr = root.get("relatedRanges");
+    if (rel_arr.kind() != .missing) {
+        if (rel_arr.kind() != .array) { return err(.invalid_json); }
+        for (item in rel_arr.items()) {
+            if (related.len() >= CAP_MAX_RELATED_RANGES) { return err(.cardinality_exceeded); }
+            related.push(try parse_range(item));
+        }
+    }
+    return ok(OwnershipResponse {
+        envelope: move env,
+        events: move events,
+        related_ranges: move related,
+        fallback_used: fallback,
+    });
+}
+
+// 1b. agni/typeLayout codec
+pub fn encode_type_layout_response(resp: &TypeLayoutResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("target") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.target.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("typeName") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.type_name.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("sizeBytes") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(resp.size_bytes as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("alignBytes") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(resp.align_bytes as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("isSymbolic") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(resp.is_symbolic) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("fields") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < resp.fields.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("name") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.fields[i].name.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("offsetBytes") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.fields[i].offset_bytes as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("sizeBytes") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.fields[i].size_bytes as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_type_layout_response(json_bytes: Slice<u8>): TypeLayoutResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .type_layout) { return err(.unknown_method); }
+    let tgt = root.get("target").as_str();
+    let tn = root.get("typeName").as_str();
+    let sz = root.get("sizeBytes").as_u64();
+    let al = root.get("alignBytes").as_u64();
+    if (tgt == null || tn == null || sz == null || al == null) { return err(.missing_field); }
+    if (check_bounded_str(tgt ?? "") != .none || check_bounded_str(tn ?? "") != .none) {
+        return err(.string_too_long);
+    }
+    let sym = root.get("isSymbolic").as_bool() ?? false;
+    var fields = ArrayList<LayoutFieldFact>::new();
+    let f_arr = root.get("fields");
+    if (f_arr.kind() != .array) { return err(.invalid_json); }
+    for (item in f_arr.items()) {
+        if (fields.len() >= CAP_MAX_FIELDS) { return err(.cardinality_exceeded); }
+        let fn_s = item.get("name").as_str();
+        let off = item.get("offsetBytes").as_u64();
+        let fsz = item.get("sizeBytes").as_u64();
+        if (fn_s == null || off == null || fsz == null) { return err(.missing_field); }
+        if (check_bounded_str(fn_s ?? "") != .none) { return err(.string_too_long); }
+        fields.push(LayoutFieldFact {
+            name: String::from(fn_s ?? ""),
+            offset_bytes: (off ?? 0) as usize,
+            size_bytes: (fsz ?? 0) as usize,
+        });
+    }
+    return ok(TypeLayoutResponse {
+        envelope: move env,
+        target: String::from(tgt ?? ""),
+        type_name: String::from(tn ?? ""),
+        size_bytes: (sz ?? 0) as usize,
+        align_bytes: (al ?? 0) as usize,
+        is_symbolic: sym,
+        fields: move fields,
+    });
+}
+
+// 2a. agni/refactor codec
+pub fn encode_refactor_response(resp: &RefactorResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("action") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.action.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("coverageComplete") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(resp.coverage_complete) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("previewOnly") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(resp.preview_only) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("edits") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < resp.edits.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("uri") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.edits[i].uri.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("expectedVersion") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.edits[i].expected_version) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("range") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            try write_range(&mut w, resp.edits[i].range);
+            match w.key("replacement") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.edits[i].replacement.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("conflicts") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_str_array(&mut w, resp.conflicts.as_slice());
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_refactor_response(json_bytes: Slice<u8>): RefactorResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .refactor) { return err(.unknown_method); }
+    let action = root.get("action").as_str();
+    if (action == null) { return err(.missing_field); }
+    if (check_bounded_str(action ?? "") != .none) { return err(.string_too_long); }
+    let cov = root.get("coverageComplete").as_bool() ?? false;
+    let prev = root.get("previewOnly").as_bool() ?? false;
+    var edits = ArrayList<RefactorEditItem>::new();
+    let e_arr = root.get("edits");
+    if (e_arr.kind() != .array) { return err(.invalid_json); }
+    for (item in e_arr.items()) {
+        if (edits.len() >= CAP_MAX_EDITS) { return err(.cardinality_exceeded); }
+        let u = item.get("uri").as_str();
+        let ev = item.get("expectedVersion").as_u64();
+        let rep = item.get("replacement").as_str();
+        if (u == null || ev == null || rep == null) { return err(.missing_field); }
+        if (check_bounded_str(u ?? "") != .none || check_bounded_str(rep ?? "") != .none) {
+            return err(.string_too_long);
+        }
+        let r = try parse_range(item.get("range"));
+        edits.push(RefactorEditItem {
+            uri: String::from(u ?? ""),
+            expected_version: ev ?? 0,
+            range: r,
+            replacement: String::from(rep ?? ""),
+        });
+    }
+    let conflicts = try parse_str_array(root.get("conflicts"), CAP_MAX_CONFLICTS);
+    return ok(RefactorResponse {
+        envelope: move env,
+        action: String::from(action ?? ""),
+        edits: move edits,
+        conflicts: move conflicts,
+        coverage_complete: cov,
+        preview_only: prev,
+    });
+}
+
+// 2b. agni/impactAnalysis codec
+pub fn encode_impact_response(resp: &ImpactAnalysisResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("rootSymbol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.root_symbol.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("affectedSymbols") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_str_array(&mut w, resp.affected_symbols.as_slice());
+        match w.key("coverageComplete") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(resp.coverage_complete) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_impact_response(json_bytes: Slice<u8>): ImpactAnalysisResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .impact_analysis) { return err(.unknown_method); }
+    let rsym = root.get("rootSymbol").as_str();
+    if (rsym == null) { return err(.missing_field); }
+    if (check_bounded_str(rsym ?? "") != .none) { return err(.string_too_long); }
+    let affected = try parse_str_array(root.get("affectedSymbols"), CAP_MAX_SYMBOLS);
+    let cov = root.get("coverageComplete").as_bool() ?? false;
+    return ok(ImpactAnalysisResponse {
+        envelope: move env,
+        root_symbol: String::from(rsym ?? ""),
+        affected_symbols: move affected,
+        coverage_complete: cov,
+    });
+}
+
+// 3. agni/testDiscovery codec
+pub fn encode_test_discovery_response(resp: &TestDiscoveryResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("revision") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.revision.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("complete") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(resp.complete) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("tests") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < resp.tests.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("id") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.tests[i].id.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("kind") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.tests[i].kind.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("package") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.tests[i].package.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("qualifiedName") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.tests[i].qualified_name.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("uri") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.tests[i].uri.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("line") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.tests[i].line as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("startByteCol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.tests[i].start_byte_col as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("endByteCol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.tests[i].end_byte_col as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_test_discovery_response(json_bytes: Slice<u8>): TestDiscoveryResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .test_discovery) { return err(.unknown_method); }
+    let rev = root.get("revision").as_str();
+    if (rev == null) { return err(.missing_field); }
+    if (check_bounded_str(rev ?? "") != .none) { return err(.string_too_long); }
+    let comp = root.get("complete").as_bool() ?? false;
+    var tests = ArrayList<ExactTestEntry>::new();
+    let t_arr = root.get("tests");
+    if (t_arr.kind() != .array) { return err(.invalid_json); }
+    for (item in t_arr.items()) {
+        if (tests.len() >= CAP_MAX_TESTS) { return err(.cardinality_exceeded); }
+        let tid = item.get("id").as_str();
+        let kind = item.get("kind").as_str();
+        let pkg = item.get("package").as_str();
+        let qn = item.get("qualifiedName").as_str();
+        let uri = item.get("uri").as_str();
+        let ln = item.get("line").as_u64();
+        let sc = item.get("startByteCol").as_u64();
+        let ec = item.get("endByteCol").as_u64();
+        if (tid == null || kind == null || pkg == null || qn == null ||
+            uri == null || ln == null || sc == null || ec == null) { return err(.missing_field); }
+        if (check_bounded_str(tid ?? "") != .none || check_bounded_str(qn ?? "") != .none ||
+            check_bounded_str(uri ?? "") != .none) { return err(.string_too_long); }
+        if ((sc ?? 0) > (ec ?? 0)) { return err(.invalid_range); }
+        tests.push(ExactTestEntry {
+            id: String::from(tid ?? ""),
+            kind: String::from(kind ?? ""),
+            package: String::from(pkg ?? ""),
+            qualified_name: String::from(qn ?? ""),
+            uri: String::from(uri ?? ""),
+            line: (ln ?? 0) as usize,
+            start_byte_col: (sc ?? 0) as usize,
+            end_byte_col: (ec ?? 0) as usize,
+        });
+    }
+    return ok(TestDiscoveryResponse {
+        envelope: move env,
+        revision: String::from(rev ?? ""),
+        complete: comp,
+        tests: move tests,
+    });
+}
+
+// 4a. agni/buildProfile codec
+pub fn encode_build_profile_response(resp: &BuildProfileResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("invocationId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.invocation_id.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("traceId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.trace_id.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("spans") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < resp.spans.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("spanId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.spans[i].span_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("parentId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.spans[i].parent_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("phase") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.spans[i].phase.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("startUs") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.spans[i].start_us) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("endUs") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.spans[i].end_us) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("cacheReason") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.spans[i].cache_reason.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_build_profile_response(json_bytes: Slice<u8>): BuildProfileResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .build_profile) { return err(.unknown_method); }
+    let inv = root.get("invocationId").as_str();
+    let tr = root.get("traceId").as_str();
+    if (inv == null || tr == null) { return err(.missing_field); }
+    if (check_bounded_str(inv ?? "") != .none || check_bounded_str(tr ?? "") != .none) {
+        return err(.string_too_long);
+    }
+    var spans = ArrayList<ProfileSpanDto>::new();
+    let s_arr = root.get("spans");
+    if (s_arr.kind() != .array) { return err(.invalid_json); }
+    for (item in s_arr.items()) {
+        if (spans.len() >= CAP_MAX_SPANS) { return err(.cardinality_exceeded); }
+        let sid = item.get("spanId").as_u64();
+        let pid = item.get("parentId").as_u64();
+        let ph = item.get("phase").as_str();
+        let su = item.get("startUs").as_u64();
+        let eu = item.get("endUs").as_u64();
+        let cr = item.get("cacheReason").as_str();
+        if (sid == null || pid == null || ph == null || su == null || eu == null || cr == null) {
+            return err(.missing_field);
+        }
+        if (check_bounded_str(ph ?? "") != .none || check_bounded_str(cr ?? "") != .none) {
+            return err(.string_too_long);
+        }
+        if ((su ?? 0) > (eu ?? 0)) { return err(.invalid_range); }
+        spans.push(ProfileSpanDto {
+            span_id: sid ?? 0,
+            parent_id: pid ?? 0,
+            phase: String::from(ph ?? ""),
+            start_us: su ?? 0,
+            end_us: eu ?? 0,
+            cache_reason: String::from(cr ?? ""),
+        });
+    }
+    return ok(BuildProfileResponse {
+        envelope: move env,
+        invocation_id: String::from(inv ?? ""),
+        trace_id: String::from(tr ?? ""),
+        spans: move spans,
+    });
+}
+
+// 4b. agni/instantiations codec
+pub fn encode_instantiations_response(resp: &InstantiationsResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("invocationId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.invocation_id.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("attributionQuality") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.attribution_quality.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("items") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < resp.items.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("symbol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.items[i].symbol.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("origin") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.string_view(resp.items[i].origin.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("costUs") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(resp.items[i].cost_us) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_instantiations_response(json_bytes: Slice<u8>): InstantiationsResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .instantiations) { return err(.unknown_method); }
+    let inv = root.get("invocationId").as_str();
+    let aq = root.get("attributionQuality").as_str();
+    if (inv == null || aq == null) { return err(.missing_field); }
+    if (check_bounded_str(inv ?? "") != .none || check_bounded_str(aq ?? "") != .none) {
+        return err(.string_too_long);
+    }
+    var items = ArrayList<InstantiationItem>::new();
+    let i_arr = root.get("items");
+    if (i_arr.kind() != .array) { return err(.invalid_json); }
+    for (item in i_arr.items()) {
+        if (items.len() >= CAP_MAX_SPANS) { return err(.cardinality_exceeded); }
+        let sym = item.get("symbol").as_str();
+        let orig = item.get("origin").as_str();
+        let cost = item.get("costUs").as_u64();
+        if (sym == null || orig == null || cost == null) { return err(.missing_field); }
+        if (check_bounded_str(sym ?? "") != .none || check_bounded_str(orig ?? "") != .none) {
+            return err(.string_too_long);
+        }
+        items.push(InstantiationItem {
+            symbol: String::from(sym ?? ""),
+            origin: String::from(orig ?? ""),
+            cost_us: cost ?? 0,
+        });
+    }
+    return ok(InstantiationsResponse {
+        envelope: move env,
+        invocation_id: String::from(inv ?? ""),
+        attribution_quality: String::from(aq ?? ""),
+        items: move items,
+    });
+}
+
+// 5a. agni/errorPropagation codec
+pub fn encode_error_propagation_response(resp: &ErrorPropagationResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("symbol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.symbol.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("errorPaths") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_str_array(&mut w, resp.error_paths.as_slice());
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_error_propagation_response(json_bytes: Slice<u8>): ErrorPropagationResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .error_propagation) { return err(.unknown_method); }
+    let sym = root.get("symbol").as_str();
+    if (sym == null) { return err(.missing_field); }
+    if (check_bounded_str(sym ?? "") != .none) { return err(.string_too_long); }
+    let paths = try parse_str_array(root.get("errorPaths"), CAP_MAX_SYMBOLS);
+    return ok(ErrorPropagationResponse {
+        envelope: move env,
+        symbol: String::from(sym ?? ""),
+        error_paths: move paths,
+    });
+}
+
+// 5b. agni/apiContract codec
+pub fn encode_api_contract_response(resp: &ApiContractResponse): String fails CapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_envelope_fields(&mut w, &resp.envelope);
+        match w.key("symbol") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.symbol.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("contracts") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        try write_str_array(&mut w, resp.contracts.as_slice());
+        match w.key("docProvenance") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(resp.doc_provenance.view()) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_cap_json(move sink);
+}
+
+pub fn decode_api_contract_response(json_bytes: Slice<u8>): ApiContractResponse fails CapError {
+    let doc = try parse_cap_doc(json_bytes);
+    let root = doc.root();
+    let env = try parse_envelope_from_root(root);
+    if (env.method != .api_contract) { return err(.unknown_method); }
+    let sym = root.get("symbol").as_str();
+    let prov = root.get("docProvenance").as_str();
+    if (sym == null || prov == null) { return err(.missing_field); }
+    if (check_bounded_str(sym ?? "") != .none || check_bounded_str(prov ?? "") != .none) {
+        return err(.string_too_long);
+    }
+    let contracts = try parse_str_array(root.get("contracts"), CAP_MAX_SYMBOLS);
+    return ok(ApiContractResponse {
+        envelope: move env,
+        symbol: String::from(sym ?? ""),
+        contracts: move contracts,
+        doc_provenance: String::from(prov ?? ""),
+    });
+}

@@ -1,0 +1,965 @@
+/// Real editor operations built strictly over `StudioDocument` and validated `Transaction`s:
+/// rectangular/column multi-cursor selection, word & line movement, indent/dedent, duplicate
+/// lines, move lines up/down, comment toggling (`//`), bracket pair matching (skipping comments
+/// and strings), and streaming chunked search/replace with preview.
+module editing;
+
+import coords;
+import document;
+import std::collection::ArrayList;
+import std::ops;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import transaction;
+
+const SEARCH_CHUNK_BYTES: usize = 16384;
+const MAX_BRACKET_SCAN_BYTES: usize = 524288;
+
+/// Options controlling streaming search and replace.
+pub struct SearchOptions: Copy, ops::Eq {
+    pub case_sensitive: bool;
+    pub max_matches: usize;
+}
+
+/// A single validated match located in a `StudioDocument`.
+pub struct SearchMatch: Copy, ops::Eq {
+    pub start: usize;
+    pub end: usize;
+    pub line: usize;
+    pub col: usize;
+}
+
+/// Non-mutating preview of a replace-all operation.
+pub struct ReplacePreview {
+    pub match_count: usize;
+    pub truncated: bool;
+    pub matches: ArrayList<SearchMatch>;
+    pub changes: ArrayList<transaction::TextChange>;
+}
+
+/// Word-movement character classes.
+const CC_WS: u8 = 0;
+const CC_WORD: u8 = 1;
+const CC_PUNCT: u8 = 2;
+
+fn is_ascii_word(b: u8): bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn is_ascii_ws(b: u8): bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+}
+
+fn byte_lower_ascii(b: u8): u8 {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn classify_scalar_at(doc: &document::StudioDocument, off: usize): u8 {
+    let b = doc.byte_at(off);
+    if (b < 0x80) {
+        if (is_ascii_ws(b)) {
+            return CC_WS;
+        }
+        if (is_ascii_word(b)) {
+            return CC_WORD;
+        }
+        return CC_PUNCT;
+    }
+    // Non-ASCII UTF-8 scalars (CJK, accented letters, etc.) behave as word chars.
+    return CC_WORD;
+}
+
+fn prev_scalar_offset(doc: &document::StudioDocument, off: usize): usize {
+    if (off == 0) {
+        return 0;
+    }
+    var p = off - 1;
+    while (p > 0 && !doc.is_utf8_scalar_boundary(p)) {
+        p -= 1;
+    }
+    if (doc.is_mid_crlf(p) && p > 0) {
+        p -= 1;
+    }
+    return p;
+}
+
+fn next_scalar_offset(doc: &document::StudioDocument, off: usize): usize {
+    let n = doc.byte_len();
+    if (off >= n) {
+        return n;
+    }
+    var p = off + 1;
+    while (p < n && !doc.is_utf8_scalar_boundary(p)) {
+        p += 1;
+    }
+    if (doc.is_mid_crlf(p) && p < n) {
+        p += 1;
+    }
+    return p;
+}
+
+fn min_sz(a: usize, b: usize): usize {
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+fn max_sz(a: usize, b: usize): usize {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+/// Returns the exclusive content end of `line` (excluding trailing `\r\n`, `\n`, or `\r`).
+pub fn line_content_end_byte(doc: &document::StudioDocument, line: usize): usize {
+    let ls = doc.line_start_byte(line);
+    var le = doc.line_end_byte(line);
+    if (le > ls && doc.byte_at(le - 1) == 10) {
+        le -= 1;
+        if (le > ls && doc.byte_at(le - 1) == 13) {
+            le -= 1;
+        }
+    } else if (le > ls && doc.byte_at(le - 1) == 13) {
+        le -= 1;
+    }
+    return le;
+}
+
+/// Returns true iff `line` has no non-whitespace bytes before its newline.
+fn is_line_blank(doc: &document::StudioDocument, line: usize): bool {
+    let ls = doc.line_start_byte(line);
+    let ce = line_content_end_byte(doc, line);
+    var i = ls;
+    while (i < ce) {
+        let b = doc.byte_at(i);
+        if (b != 32 && b != 9) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Returns the byte length of leading spaces/tabs on `line`.
+fn line_indent_len(doc: &document::StudioDocument, line: usize): usize {
+    let ls = doc.line_start_byte(line);
+    let ce = line_content_end_byte(doc, line);
+    var i = ls;
+    while (i < ce) {
+        let b = doc.byte_at(i);
+        if (b != 32 && b != 9) {
+            break;
+        }
+        i += 1;
+    }
+    return i - ls;
+}
+
+/// Moves `off` to the start of its current line (byte col 0).
+pub fn move_line_start(doc: &document::StudioDocument, off: usize): usize {
+    let lc = doc.byte_to_line_col(min_sz(off, doc.byte_len()));
+    return doc.line_start_byte(lc.line);
+}
+
+/// Moves `off` to the end of its current line (before trailing `\r\n` / `\n`).
+pub fn move_line_end(doc: &document::StudioDocument, off: usize): usize {
+    let lc = doc.byte_to_line_col(min_sz(off, doc.byte_len()));
+    return line_content_end_byte(doc, lc.line);
+}
+
+/// Smart Home: toggles between first non-whitespace byte of the line and column 0.
+pub fn smart_home(doc: &document::StudioDocument, off: usize): usize {
+    let lim = min_sz(off, doc.byte_len());
+    let lc = doc.byte_to_line_col(lim);
+    let ls = doc.line_start_byte(lc.line);
+    let first_nw = ls + line_indent_len(doc, lc.line);
+    if (lim == first_nw) {
+        return ls;
+    }
+    return first_nw;
+}
+
+/// Moves cursor left by one word/punctuation/whitespace unit (UTF-8 & CRLF safe).
+pub fn move_word_left(doc: &document::StudioDocument, off: usize): usize {
+    var pos = min_sz(off, doc.byte_len());
+    while (pos > 0 && !doc.is_cursor_boundary(pos)) {
+        pos -= 1;
+    }
+    if (pos == 0) {
+        return 0;
+    }
+    // Skip any whitespace run immediately left of cursor.
+    var p = prev_scalar_offset(doc, pos);
+    while (pos > 0 && classify_scalar_at(doc, p) == CC_WS) {
+        pos = p;
+        if (pos == 0) {
+            return 0;
+        }
+        p = prev_scalar_offset(doc, pos);
+    }
+    let target_cls = classify_scalar_at(doc, p);
+    while (pos > 0) {
+        let prev = prev_scalar_offset(doc, pos);
+        if (classify_scalar_at(doc, prev) != target_cls) {
+            break;
+        }
+        pos = prev;
+    }
+    return pos;
+}
+
+/// Moves cursor right by one word/punctuation/whitespace unit (UTF-8 & CRLF safe).
+pub fn move_word_right(doc: &document::StudioDocument, off: usize): usize {
+    let n = doc.byte_len();
+    var pos = min_sz(off, n);
+    while (pos < n && !doc.is_cursor_boundary(pos)) {
+        pos += 1;
+    }
+    if (pos >= n) {
+        return n;
+    }
+    let first_cls = classify_scalar_at(doc, pos);
+    if (first_cls != CC_WS) {
+        while (pos < n && classify_scalar_at(doc, pos) == first_cls) {
+            pos = next_scalar_offset(doc, pos);
+        }
+    }
+    while (pos < n && classify_scalar_at(doc, pos) == CC_WS) {
+        pos = next_scalar_offset(doc, pos);
+    }
+    return pos;
+}
+
+/// Resolves a zero-based UTF-8 byte column clamped safely to line content bounds without
+/// splitting UTF-8 scalars or CRLF pairs.
+fn clamp_col_on_line(doc: &document::StudioDocument, line: usize, target_col: usize): usize {
+    let ls = doc.line_start_byte(line);
+    let ce = line_content_end_byte(doc, line);
+    let max_col = ce - ls;
+    var off = ls + min_sz(target_col, max_col);
+    while (off > ls && !doc.is_cursor_boundary(off)) {
+        off -= 1;
+    }
+    return off;
+}
+
+/// Computes rectangular/column multi-cursor carets across `[start_line..=end_line]` and
+/// byte columns `[start_col..=end_col]` (order-independent, UTF-8/CRLF-safe, deduplicated).
+pub fn rectangular_selection_carets(
+    doc: &document::StudioDocument,
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize
+): ArrayList<transaction::Caret> {
+    let line_count = doc.line_count();
+    let l0 = min_sz(min_sz(start_line, end_line), line_count - 1);
+    let l1 = min_sz(max_sz(start_line, end_line), line_count - 1);
+    var out = ArrayList<transaction::Caret>::new();
+    out.reserve((l1 - l0) + 1);
+    var line = l0;
+    while (line <= l1) {
+        let a = clamp_col_on_line(doc, line, start_col);
+        let h = clamp_col_on_line(doc, line, end_col);
+        out.push(transaction::Caret { anchor: a, head: h });
+        line += 1;
+    }
+    return transaction::merge_duplicate_carets(out.as_slice());
+}
+
+/// Collects sorted unique zero-based line indices touched by `carets`.
+fn collect_selected_lines(doc: &document::StudioDocument, carets: Slice<transaction::Caret>): ArrayList<usize> {
+    var raw = ArrayList<usize>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        let cr = carets[ci];
+        let lo = min_sz(cr.anchor, cr.head);
+        let hi = max_sz(cr.anchor, cr.head);
+        let l0 = doc.byte_to_line_col(min_sz(lo, doc.byte_len())).line;
+        var l1 = doc.byte_to_line_col(min_sz(hi, doc.byte_len())).line;
+        // If selection ends exactly at column 0 of a later line, exclude that trailing line.
+        if (hi > lo && l1 > l0 && doc.line_start_byte(l1) == hi) {
+            l1 -= 1;
+        }
+        var ln = l0;
+        while (ln <= l1) {
+            raw.push(ln);
+            ln += 1;
+        }
+        ci += 1;
+    }
+    // Sort and deduplicate.
+    let n = raw.len();
+    var i: usize = 1;
+    while (i < n) {
+        let v = raw[i];
+        var j = i;
+        while (j > 0 && raw[j - 1] > v) {
+            raw[j] = raw[j - 1];
+            j -= 1;
+        }
+        raw[j] = v;
+        i += 1;
+    }
+    var out = ArrayList<usize>::new();
+    var k: usize = 0;
+    while (k < raw.len()) {
+        if (out.is_empty() || out[out.len() - 1] != raw[k]) {
+            out.push(raw[k]);
+        }
+        k += 1;
+    }
+    return out;
+}
+
+/// Indents all lines touched by `carets` using `indent_unit` (single `Transaction`).
+pub fn tx_indent_lines(
+    buf: &mut transaction::DocumentBuffer,
+    carets: Slice<transaction::Caret>,
+    indent_unit: StringView,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    let lines = collect_selected_lines(&buf.doc, carets);
+    var changes = ArrayList<transaction::TextChange>::new();
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let ls = buf.doc.line_start_byte(lines[i]);
+        changes.push(transaction::TextChange {
+            start_byte: ls,
+            end_byte_exclusive: ls,
+            inserted: String::from(indent_unit),
+        });
+        i += 1;
+    }
+    var bc = ArrayList<transaction::Caret>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        bc.push(carets[ci]);
+        ci += 1;
+    }
+    let tx = buf.make_tx(.command, move changes, move bc, ArrayList<transaction::Caret>::new(), timestamp_ms);
+    return buf.apply(move tx);
+}
+
+/// Dedents all lines touched by `carets` by up to `tab_width` spaces or one leading `\t`.
+pub fn tx_dedent_lines(
+    buf: &mut transaction::DocumentBuffer,
+    carets: Slice<transaction::Caret>,
+    tab_width: usize,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    let lines = collect_selected_lines(&buf.doc, carets);
+    var changes = ArrayList<transaction::TextChange>::new();
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let ls = buf.doc.line_start_byte(lines[i]);
+        let ce = line_content_end_byte(&buf.doc, lines[i]);
+        if (ls < ce) {
+            if (buf.doc.byte_at(ls) == 9) {
+                changes.push(transaction::TextChange {
+                    start_byte: ls,
+                    end_byte_exclusive: ls + 1,
+                    inserted: String::new(),
+                });
+            } else {
+                var rem: usize = 0;
+                while (rem < tab_width && ls + rem < ce && buf.doc.byte_at(ls + rem) == 32) {
+                    rem += 1;
+                }
+                if (rem > 0) {
+                    changes.push(transaction::TextChange {
+                        start_byte: ls,
+                        end_byte_exclusive: ls + rem,
+                        inserted: String::new(),
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+    var bc = ArrayList<transaction::Caret>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        bc.push(carets[ci]);
+        ci += 1;
+    }
+    let tx = buf.make_tx(.command, move changes, move bc, ArrayList<transaction::Caret>::new(), timestamp_ms);
+    return buf.apply(move tx);
+}
+
+fn default_newline_str(doc: &document::StudioDocument): StringView {
+    return match doc.newline_kind() {
+        .crlf => "\r\n",
+        .cr => "\r",
+        .lf => "\n",
+        .mixed => "\n",
+        .none => "\n",
+    };
+}
+
+/// Duplicates the contiguous line span covering `carets` (above when `up == true`, below otherwise).
+pub fn tx_duplicate_lines(
+    buf: &mut transaction::DocumentBuffer,
+    carets: Slice<transaction::Caret>,
+    up: bool,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    let lines = collect_selected_lines(&buf.doc, carets);
+    if (lines.is_empty()) {
+        return err(transaction::TransactionError::empty_transaction);
+    }
+    let l0 = lines[0];
+    let l1 = lines[lines.len() - 1];
+    let s = buf.doc.line_start_byte(l0);
+    let e_with_nl = buf.doc.line_end_byte(l1);
+    let ce = line_content_end_byte(&buf.doc, l1);
+    let has_nl = e_with_nl > ce;
+
+    var block = String::new();
+    match buf.doc.slice_range(s, ce) {
+        ok(t) => {
+            block = move t;
+        },
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let nl_sv: StringView = default_newline_str(&buf.doc);
+    var ins = String::new();
+    if (has_nl) {
+        match buf.doc.slice_range(ce, e_with_nl) {
+            ok(nl) => {
+                ins.push_str(block.view());
+                ins.push_str(nl.view());
+            },
+            err(_) => {
+                ins.push_str(block.view());
+                ins.push_str(nl_sv);
+            },
+        };
+    } else {
+        if (up) {
+            ins.push_str(block.view());
+            ins.push_str(nl_sv);
+        } else {
+            ins.push_str(nl_sv);
+            ins.push_str(block.view());
+        }
+    }
+
+    let insert_pos = if (up) { s } else { e_with_nl };
+    var changes = ArrayList<transaction::TextChange>::new();
+    changes.push(transaction::TextChange {
+        start_byte: insert_pos,
+        end_byte_exclusive: insert_pos,
+        inserted: move ins,
+    });
+    var bc = ArrayList<transaction::Caret>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        bc.push(carets[ci]);
+        ci += 1;
+    }
+    let tx = buf.make_tx(.command, move changes, move bc, ArrayList<transaction::Caret>::new(), timestamp_ms);
+    return buf.apply(move tx);
+}
+
+/// Moves the contiguous line block covering `carets` up by one line (single `Transaction`).
+pub fn tx_move_lines_up(
+    buf: &mut transaction::DocumentBuffer,
+    carets: Slice<transaction::Caret>,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    let lines = collect_selected_lines(&buf.doc, carets);
+    if (lines.is_empty() || lines[0] == 0) {
+        return err(transaction::TransactionError::empty_transaction);
+    }
+    let l0 = lines[0];
+    let l1 = lines[lines.len() - 1];
+    let prev_line = l0 - 1;
+
+    let prev_s = buf.doc.line_start_byte(prev_line);
+    let prev_ce = line_content_end_byte(&buf.doc, prev_line);
+    let block_s = buf.doc.line_start_byte(l0);
+    let block_e_nl = buf.doc.line_end_byte(l1);
+    let block_ce = line_content_end_byte(&buf.doc, l1);
+
+    let prev_txt = match buf.doc.slice_range(prev_s, prev_ce) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let prev_nl = match buf.doc.slice_range(prev_ce, block_s) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let block_txt = match buf.doc.slice_range(block_s, block_ce) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let block_nl = match buf.doc.slice_range(block_ce, block_e_nl) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+
+    var repl = String::new();
+    repl.push_str(block_txt.view());
+    repl.push_str(prev_nl.view());
+    repl.push_str(prev_txt.view());
+    repl.push_str(block_nl.view());
+
+    var changes = ArrayList<transaction::TextChange>::new();
+    changes.push(transaction::TextChange {
+        start_byte: prev_s,
+        end_byte_exclusive: block_e_nl,
+        inserted: move repl,
+    });
+    var bc = ArrayList<transaction::Caret>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        bc.push(carets[ci]);
+        ci += 1;
+    }
+    let tx = buf.make_tx(.command, move changes, move bc, ArrayList<transaction::Caret>::new(), timestamp_ms);
+    return buf.apply(move tx);
+}
+
+/// Moves the contiguous line block covering `carets` down by one line (single `Transaction`).
+pub fn tx_move_lines_down(
+    buf: &mut transaction::DocumentBuffer,
+    carets: Slice<transaction::Caret>,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    let lines = collect_selected_lines(&buf.doc, carets);
+    if (lines.is_empty()) {
+        return err(transaction::TransactionError::empty_transaction);
+    }
+    let l0 = lines[0];
+    let l1 = lines[lines.len() - 1];
+    if (l1 + 1 >= buf.doc.line_count()) {
+        return err(transaction::TransactionError::empty_transaction);
+    }
+    let next_line = l1 + 1;
+    let block_s = buf.doc.line_start_byte(l0);
+    let block_ce = line_content_end_byte(&buf.doc, l1);
+    let next_s = buf.doc.line_start_byte(next_line);
+    let next_ce = line_content_end_byte(&buf.doc, next_line);
+    let next_e_nl = buf.doc.line_end_byte(next_line);
+
+    let block_txt = match buf.doc.slice_range(block_s, block_ce) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let block_nl = match buf.doc.slice_range(block_ce, next_s) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let next_txt = match buf.doc.slice_range(next_s, next_ce) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+    let next_nl = match buf.doc.slice_range(next_ce, next_e_nl) {
+        ok(t) => move t,
+        err(_) => {
+            return err(transaction::TransactionError::invalid_range);
+        },
+    };
+
+    var repl = String::new();
+    repl.push_str(next_txt.view());
+    repl.push_str(block_nl.view());
+    repl.push_str(block_txt.view());
+    repl.push_str(next_nl.view());
+
+    var changes = ArrayList<transaction::TextChange>::new();
+    changes.push(transaction::TextChange {
+        start_byte: block_s,
+        end_byte_exclusive: next_e_nl,
+        inserted: move repl,
+    });
+    var bc = ArrayList<transaction::Caret>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        bc.push(carets[ci]);
+        ci += 1;
+    }
+    let tx = buf.make_tx(.command, move changes, move bc, ArrayList<transaction::Caret>::new(), timestamp_ms);
+    return buf.apply(move tx);
+}
+
+/// Toggles `//` line comments across lines touched by `carets`.
+/// If every selected non-blank line already starts with `//`, removes `// ` (or `//`);
+/// otherwise inserts `// ` at the minimum common leading indent across non-blank lines.
+pub fn tx_toggle_line_comments(
+    buf: &mut transaction::DocumentBuffer,
+    carets: Slice<transaction::Caret>,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    let lines = collect_selected_lines(&buf.doc, carets);
+    if (lines.is_empty()) {
+        return err(transaction::TransactionError::empty_transaction);
+    }
+
+    var all_commented = true;
+    var any_non_blank = false;
+    var min_indent: usize = 18446744073709551615;
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let ln = lines[i];
+        if (!is_line_blank(&buf.doc, ln)) {
+            any_non_blank = true;
+            let ind = line_indent_len(&buf.doc, ln);
+            if (ind < min_indent) {
+                min_indent = ind;
+            }
+            let ls = buf.doc.line_start_byte(ln) + ind;
+            let ce = line_content_end_byte(&buf.doc, ln);
+            if (!(ls + 2 <= ce && buf.doc.byte_at(ls) == 47 && buf.doc.byte_at(ls + 1) == 47)) {
+                all_commented = false;
+            }
+        }
+        i += 1;
+    }
+    if (!any_non_blank) {
+        all_commented = false;
+        min_indent = 0;
+    }
+
+    var changes = ArrayList<transaction::TextChange>::new();
+    var k: usize = 0;
+    while (k < lines.len()) {
+        let ln = lines[k];
+        if (!is_line_blank(&buf.doc, ln) || !any_non_blank) {
+            let ls = buf.doc.line_start_byte(ln);
+            if (all_commented) {
+                let ind = line_indent_len(&buf.doc, ln);
+                let cs = ls + ind;
+                let ce = line_content_end_byte(&buf.doc, ln);
+                var del_len: usize = 2;
+                if (cs + 3 <= ce && buf.doc.byte_at(cs + 2) == 32) {
+                    del_len = 3;
+                }
+                changes.push(transaction::TextChange {
+                    start_byte: cs,
+                    end_byte_exclusive: cs + del_len,
+                    inserted: String::new(),
+                });
+            } else {
+                let ce = line_content_end_byte(&buf.doc, ln);
+                let ins_off = min_sz(ls + min_indent, ce);
+                changes.push(transaction::TextChange {
+                    start_byte: ins_off,
+                    end_byte_exclusive: ins_off,
+                    inserted: String::from("// "),
+                });
+            }
+        }
+        k += 1;
+    }
+    var bc = ArrayList<transaction::Caret>::new();
+    var ci: usize = 0;
+    while (ci < carets.len()) {
+        bc.push(carets[ci]);
+        ci += 1;
+    }
+    let tx = buf.make_tx(.command, move changes, move bc, ArrayList<transaction::Caret>::new(), timestamp_ms);
+    return buf.apply(move tx);
+}
+
+// ============================================================================
+// Bracket pair matching (skipping comments, strings, char literals)
+// ============================================================================
+
+fn is_open_bracket(b: u8): bool => b == 40 || b == 91 || b == 123; // ( [ {
+fn is_close_bracket(b: u8): bool => b == 41 || b == 93 || b == 125; // ) ] }
+
+fn bracket_matches(open_b: u8, close_b: u8): bool {
+    return (open_b == 40 && close_b == 41)
+        || (open_b == 91 && close_b == 93)
+        || (open_b == 123 && close_b == 125);
+}
+
+struct BracketTok {
+    offset: usize;
+    ch: u8;
+}
+
+/// Finds the matching bracket byte offset for a bracket at `byte_off`, skipping `//` comments,
+/// nested `/* ... */` block comments, `"..."` strings, and `'...'` char literals.
+/// Returns `null` if `byte_off` is not a live code bracket or no match exists within 512 KiB.
+pub fn find_matching_bracket(doc: &document::StudioDocument, byte_off: usize): usize? {
+    let n = doc.byte_len();
+    if (byte_off >= n) {
+        return null;
+    }
+    let target_b = doc.byte_at(byte_off);
+    if (!is_open_bracket(target_b) && !is_close_bracket(target_b)) {
+        return null;
+    }
+
+    let scan_start = if (byte_off > MAX_BRACKET_SCAN_BYTES) {
+        byte_off - MAX_BRACKET_SCAN_BYTES
+    } else {
+        0
+    };
+    let scan_end = min_sz(n, byte_off + MAX_BRACKET_SCAN_BYTES);
+
+    var raw = ArrayList<u8>::new();
+    doc.copy_bytes_range(scan_start, scan_end, &mut raw);
+    let sl = raw.as_slice();
+    let rel_target = byte_off - scan_start;
+
+    var stack = ArrayList<BracketTok>::new();
+    var i: usize = 0;
+    let len = sl.len();
+    while (i < len) {
+        let b = sl[i];
+        // Line comment //
+        if (b == 47 && i + 1 < len && sl[i + 1] == 47) {
+            i += 2;
+            while (i < len && sl[i] != 10) {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment /* ... */
+        if (b == 47 && i + 1 < len && sl[i + 1] == 42) {
+            var depth: usize = 1;
+            i += 2;
+            while (i < len && depth > 0) {
+                if (sl[i] == 47 && i + 1 < len && sl[i + 1] == 42) {
+                    depth += 1;
+                    i += 2;
+                } else if (sl[i] == 42 && i + 1 < len && sl[i + 1] == 47) {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Double-quoted string literal
+        if (b == 34) {
+            i += 1;
+            while (i < len) {
+                if (sl[i] == 92 && i + 1 < len) {
+                    i += 2;
+                } else if (sl[i] == 34) {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-quoted char literal
+        if (b == 39) {
+            i += 1;
+            while (i < len && sl[i] != 10) {
+                if (sl[i] == 92 && i + 1 < len) {
+                    i += 2;
+                } else if (sl[i] == 39) {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if (is_open_bracket(b)) {
+            stack.push(BracketTok { offset: scan_start + i, ch: b });
+        } else if (is_close_bracket(b)) {
+            if let top = stack.pop() {
+                if (bracket_matches(top.ch, b)) {
+                    if (top.offset == byte_off) {
+                        return scan_start + i;
+                    }
+                    if (i == rel_target) {
+                        return top.offset;
+                    }
+                }
+            }
+            if (i == rel_target) {
+                return null;
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+// ============================================================================
+// Streaming chunked search & replace with preview (never materializes full doc)
+// ============================================================================
+
+fn bytes_match_at(hay: Slice<u8>, pos: usize, needle: Slice<u8>, case_sensitive: bool): bool {
+    let qlen = needle.len();
+    if (pos + qlen > hay.len()) {
+        return false;
+    }
+    var j: usize = 0;
+    if (case_sensitive) {
+        while (j < qlen) {
+            if (hay[pos + j] != needle[j]) {
+                return false;
+            }
+            j += 1;
+        }
+    } else {
+        while (j < qlen) {
+            if (byte_lower_ascii(hay[pos + j]) != byte_lower_ascii(needle[j])) {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    return true;
+}
+
+/// Streams across `doc` in bounded 16 KiB chunks with overlap, finding non-overlapping matches
+/// without ever copying the whole document into memory.
+pub fn search_matches(
+    doc: &document::StudioDocument,
+    query: StringView,
+    opts: SearchOptions
+): ArrayList<SearchMatch> {
+    var out = ArrayList<SearchMatch>::new();
+    let qb = query.bytes();
+    let qlen = qb.len();
+    let total = doc.byte_len();
+    if (qlen == 0 || qlen > total || opts.max_matches == 0) {
+        return out;
+    }
+
+    let overlap = qlen - 1;
+    var chunk = ArrayList<u8>::new();
+    var chunk_start: usize = 0;
+    var next_allowed: usize = 0;
+
+    while (chunk_start < total && out.len() < opts.max_matches) {
+        let read_end = min_sz(total, chunk_start + SEARCH_CHUNK_BYTES + overlap);
+        chunk.clear();
+        doc.copy_bytes_range(chunk_start, read_end, &mut chunk);
+        let sl = chunk.as_slice();
+        if (sl.len() < qlen) {
+            break;
+        }
+        let scan_lim = sl.len() - qlen + 1;
+        var i: usize = 0;
+        while (i < scan_lim && out.len() < opts.max_matches) {
+            let abs_s = chunk_start + i;
+            if (abs_s >= next_allowed && bytes_match_at(sl, i, qb, opts.case_sensitive)) {
+                let abs_e = abs_s + qlen;
+                if (doc.is_cursor_boundary(abs_s) && doc.is_cursor_boundary(abs_e)) {
+                    let lc = doc.byte_to_line_col(abs_s);
+                    out.push(SearchMatch {
+                        start: abs_s,
+                        end: abs_e,
+                        line: lc.line,
+                        col: lc.col,
+                    });
+                    next_allowed = abs_e;
+                    i += qlen;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if (read_end >= total) {
+            break;
+        }
+        chunk_start += SEARCH_CHUNK_BYTES;
+    }
+    return out;
+}
+
+/// Builds a non-mutating replace-all preview using streaming search.
+pub fn preview_replace_all(
+    doc: &document::StudioDocument,
+    query: StringView,
+    replacement: StringView,
+    opts: SearchOptions
+): ReplacePreview {
+    let probe_opts = SearchOptions {
+        case_sensitive: opts.case_sensitive,
+        max_matches: if (opts.max_matches == 18446744073709551615) {
+            opts.max_matches
+        } else {
+            opts.max_matches + 1
+        },
+    };
+    var found = search_matches(doc, query, probe_opts);
+    var truncated = false;
+    if (found.len() > opts.max_matches) {
+        truncated = true;
+        while (found.len() > opts.max_matches) {
+            discard found.pop();
+        }
+    }
+    var changes = ArrayList<transaction::TextChange>::new();
+    changes.reserve(found.len());
+    var i: usize = 0;
+    while (i < found.len()) {
+        changes.push(transaction::TextChange {
+            start_byte: found[i].start,
+            end_byte_exclusive: found[i].end,
+            inserted: String::from(replacement),
+        });
+        i += 1;
+    }
+    return ReplacePreview {
+        match_count: found.len(),
+        truncated: truncated,
+        matches: move found,
+        changes: move changes,
+    };
+}
+
+/// Executes replace-all as a single validated `Transaction` (single undo/redo step).
+pub fn tx_replace_all(
+    buf: &mut transaction::DocumentBuffer,
+    query: StringView,
+    replacement: StringView,
+    opts: SearchOptions,
+    timestamp_ms: u64
+): transaction::ChangeEvent fails transaction::TransactionError {
+    if (!utf8::validate(replacement.bytes())) {
+        return err(transaction::TransactionError::invalid_utf8);
+    }
+    var preview = preview_replace_all(&buf.doc, query, replacement, opts);
+    if (preview.changes.is_empty()) {
+        return err(transaction::TransactionError::empty_transaction);
+    }
+    let tx = buf.make_tx(
+        .command,
+        move preview.changes,
+        ArrayList<transaction::Caret>::new(),
+        ArrayList<transaction::Caret>::new(),
+        timestamp_ms
+    );
+    return buf.apply(move tx);
+}

@@ -25,6 +25,21 @@ import std::thread;
 import std::thread::VoidJoinHandle;
 import std::time::duration::Duration;
 import std::time::instant::Instant;
+import studio_protocol::correlation::AcceptDisposition;
+import studio_protocol::correlation::AcceptOutcome;
+import studio_protocol::correlation::ReplyEnvelope;
+import studio_protocol::correlation::RequestTracker;
+import studio_protocol::keys::AnalysisKey;
+import studio_protocol::keys::DocumentKey;
+import studio_protocol::keys::SnapshotKey;
+import studio_protocol::keys::ViewKey;
+import studio_protocol::lsp_caps::CapTransition;
+import studio_protocol::lsp_caps::DocSessionState;
+import studio_protocol::lsp_caps::LspLimitEnforcer;
+import studio_protocol::lsp_caps::LspTextChange;
+import studio_protocol::lsp_caps::SuspensionReason;
+import studio_protocol::lsp_caps::fits_message_cap;
+import studio_protocol::lsp_caps::split_change_batches;
 
 // Server bounds mirroring Agni 0.18.0 (`src/lsp/Bounds.hpp`).
 pub const LSP_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -379,10 +394,13 @@ pub struct ShadowDoc {
     pub uri: String;
     pub language_id: String;
     pub text: String;
+    pub file_id: u64;
+    pub open_generation: u64;
     pub client_version: i64;
     pub sent_version: i64;
     pub open_on_server: bool;
     pub is_dirty: bool;
+    pub suspended: bool;
     pub suspended_reason: String;
 }
 
@@ -636,6 +654,15 @@ pub struct LspClient {
     pub diagnostics: ArrayList<DiagnosticSnapshot>;
     pub debouncer: DebounceScheduler;
     pub initialize_response: String;
+    pub limit_enforcer: LspLimitEnforcer;
+    pub request_tracker: RequestTracker;
+    pub workspace_id: u64;
+    pub next_file_id: u64;
+    pub next_open_gen: u64;
+    pub toolchain_epoch: u64;
+    pub graph_revision: u64;
+    pub options_revision: u64;
+    pub last_batch_split_count: usize;
     child: Child?;
     stdin: ChildStdin?;
     reader_thread: ArrayList<VoidJoinHandle>;
@@ -689,6 +716,15 @@ pub fn LspClient::spawn(
         diagnostics: ArrayList<DiagnosticSnapshot>::new(),
         debouncer: DebounceScheduler::new(DEFAULT_DEBOUNCE_MS),
         initialize_response: String::new(),
+        limit_enforcer: LspLimitEnforcer::new(),
+        request_tracker: RequestTracker::new(1),
+        workspace_id: 1,
+        next_file_id: 1,
+        next_open_gen: 1,
+        toolchain_epoch: 1,
+        graph_revision: 1,
+        options_revision: 1,
+        last_batch_split_count: 0,
         child: null,
         stdin: null,
         reader_thread: ArrayList<VoidJoinHandle>::new(),
@@ -753,15 +789,49 @@ mut fn LspClient.send_raw(body: StringView) fails LspError {
     if (!self.alive) {
         return err(lsp_err("agni lsp process is not alive"));
     }
-    if (body.byte_len() > LSP_MAX_MESSAGE_BYTES) {
+    let frame = encode_lsp_frame(body);
+    if (frame.len() > LSP_MAX_MESSAGE_BYTES) {
         return err(lsp_err("outbound LSP message exceeds 16 MiB limit"));
     }
-    let frame = encode_lsp_frame(body);
     if let s = &mut self.stdin {
         try write_all_stdin(s, frame.as_slice());
         return ok();
     }
     return err(lsp_err("agni lsp stdin pipe closed"));
+}
+
+pub fn LspClient.active_tracked_docs(): usize {
+    return self.limit_enforcer.active_doc_count();
+}
+
+pub fn LspClient.active_tracked_bytes(): usize {
+    return self.limit_enforcer.active_total_bytes();
+}
+
+pub fn LspClient.is_doc_suspended(uri: StringView): bool {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.docs.len()) {
+        if (context::str_eq(self.docs[i].uri.view(), norm.view())) {
+            return self.docs[i].suspended;
+        }
+    }
+    return false;
+}
+
+fn LspClient.make_analysis_key(file_id: u64, open_gen: u64, revision: i64): AnalysisKey {
+    let dk = DocumentKey::new(self.workspace_id, file_id, open_gen);
+    let sk = SnapshotKey::new(dk, if (revision > 0) { revision as u64 } else { 1 });
+    return AnalysisKey::new(sk, self.toolchain_epoch, self.graph_revision, self.options_revision, self.generation);
+}
+
+mut fn LspClient.clear_server_diagnostics(uri: StringView) {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.diagnostics.len()) {
+        if (context::str_eq(self.diagnostics[i].uri.view(), norm.view())) {
+            discard self.diagnostics.remove(i);
+            return;
+        }
+    }
 }
 
 fn LspClient.total_open_bytes(): usize {
@@ -930,6 +1000,21 @@ mut fn LspClient.send_request(
     body.push_str(params_json);
     body.push_str("}");
 
+    var doc_fid: u64 = 0;
+    var doc_gen: u64 = 1;
+    var doc_len: usize = 0;
+    if let didx = self.find_doc_mut(uri) {
+        doc_fid = self.docs[didx].file_id;
+        doc_gen = self.docs[didx].open_generation;
+        doc_len = self.docs[didx].text.len();
+    }
+    let track_doc = doc_fid != 0;
+    if (track_doc) {
+        let akey = self.make_analysis_key(doc_fid, doc_gen, doc_version);
+        let vkey = ViewKey::new(1, 1, 1);
+        self.request_tracker.register_request(req_id as u64, akey, vkey, if (doc_version > 0) { doc_version as u32 } else { 1 }, doc_len, false);
+    }
+
     self.pending.push(PendingRequest {
         id: req_id,
         uri: context::normalize_uri(uri),
@@ -941,6 +1026,9 @@ mut fn LspClient.send_request(
     match self.send_raw(body.view()) {
         ok() => {},
         err(e) => {
+            if (track_doc) {
+                discard self.request_tracker.cancel_request(req_id as u64);
+            }
             self.drop_pending(req_id);
             return err(e);
         },
@@ -950,17 +1038,26 @@ mut fn LspClient.send_request(
     while (true) {
         let now = Instant::now();
         if (now >= deadline) {
+            if (track_doc) {
+                discard self.request_tracker.cancel_request(req_id as u64);
+            }
             self.drop_pending(req_id);
             return err(lsp_err("timed out waiting for agni lsp response"));
         }
         let remain_ms = deadline.duration_since(now).as_millis();
-        let frame_opt = match self.pop_frame_timeout(if (remain_ms == 0) { 1 } else { remain_ms }) {
-            ok(f) => move f,
-            err(e) => {
-                self.drop_pending(req_id);
-                return err(e);
-            },
+        var frame_opt: String? = null;
+        var pop_err: LspError? = null;
+        match self.pop_frame_timeout(if (remain_ms == 0) { 1 } else { remain_ms }) {
+            ok(f) => { frame_opt = move f; },
+            err(e) => { pop_err = move e; },
         };
+        if let e = move pop_err {
+            if (track_doc) {
+                discard self.request_tracker.cancel_request(req_id as u64);
+            }
+            self.drop_pending(req_id);
+            return err(e);
+        }
         if let frame = move frame_opt {
             var id_val: i64? = null;
             var parse_ok = false;
@@ -979,13 +1076,27 @@ mut fn LspClient.send_request(
                     if (!self.is_response_valid(rid)) {
                         return err(lsp_err("dropped stale or cancelled LSP reply"));
                     }
+                    if (track_doc) {
+                        let env = ReplyEnvelope::new(rid as u64, if (doc_version > 0) { doc_version as u32 } else { 1 });
+                        let outcome = self.request_tracker.receive(&env);
+                        if (outcome.disposition != .publish_observation &&
+                            outcome.disposition != .retain_cache_only) {
+                            self.dropped_stale_replies += 1;
+                            return err(lsp_err("request tracker rejected stale LSP reply"));
+                        }
+                    }
                     return ok(move frame);
                 }
                 let _ignored = self.is_response_valid(rid);
+                let stray_env = ReplyEnvelope::new(rid as u64, 0);
+                discard self.request_tracker.receive(&stray_env);
             } else {
                 self.handle_notification(frame.view());
             }
         } else {
+            if (track_doc) {
+                discard self.request_tracker.cancel_request(req_id as u64);
+            }
             self.drop_pending(req_id);
             return err(lsp_err("agni lsp closed stdout before responding"));
         }
@@ -1011,6 +1122,7 @@ pub mut fn LspClient.cancel_request(req_id: i64) fails LspError {
             break;
         }
     }
+    discard self.request_tracker.cancel_request(req_id as u64);
     var params = String::from("{\"id\":");
     params.push_str(format_i64(req_id).view());
     params.push_str("}");
@@ -1157,38 +1269,76 @@ fn build_did_open_params(uri: StringView, lang: StringView, version: i64, text: 
 }
 
 pub mut fn LspClient.did_open(uri: StringView, language_id: StringView, text: StringView) fails LspError {
-    if (text.byte_len() > LSP_MAX_DOCUMENT_BYTES) {
-        return err(lsp_err("document exceeds 4 MiB LSP limit"));
+    let norm = context::normalize_uri(uri);
+    let existing_opt = self.find_doc_mut(norm.view());
+    var fid: u64 = 0;
+    var ogen: u64 = 0;
+    if let eidx = existing_opt {
+        fid = self.docs[eidx].file_id;
+        ogen = self.docs[eidx].open_generation;
+    } else {
+        fid = self.next_file_id;
+        self.next_file_id += 1;
+        ogen = self.next_open_gen;
+        self.next_open_gen += 1;
     }
-    if (self.docs.len() >= LSP_MAX_OPEN_DOCUMENTS) {
-        return err(lsp_err("open document count exceeds 256 LSP limit"));
-    }
-    let existing_opt = self.find_doc_mut(uri);
-    let replacing_bytes: usize = if let eidx = existing_opt { self.docs[eidx].text.len() } else { 0 };
-    if (self.total_open_bytes() - replacing_bytes + text.byte_len() > LSP_MAX_OPEN_BYTES) {
-        return err(lsp_err("total open documents exceed 64 MiB LSP limit"));
+    let dk = DocumentKey::new(self.workspace_id, fid, ogen);
+    let tr = self.limit_enforcer.open_doc(dk, text.byte_len());
+    if (tr.state == .suspended) {
+        let reason_str = tr.reason.message();
+        if (tr.clear_diagnostics) {
+            self.clear_server_diagnostics(norm.view());
+        }
+        if let eidx = existing_opt {
+            self.docs[eidx].language_id = String::from(language_id);
+            self.docs[eidx].text = String::from(text);
+            self.docs[eidx].client_version = 1;
+            self.docs[eidx].open_on_server = false;
+            self.docs[eidx].suspended = true;
+            self.docs[eidx].suspended_reason = String::from(reason_str);
+        } else {
+            self.docs.push(ShadowDoc {
+                uri: move norm,
+                language_id: String::from(language_id),
+                text: String::from(text),
+                file_id: fid,
+                open_generation: ogen,
+                client_version: 1,
+                sent_version: 0,
+                open_on_server: false,
+                is_dirty: false,
+                suspended: true,
+                suspended_reason: String::from(reason_str),
+            });
+        }
+        return err(lsp_err(reason_str));
     }
     let version: i64 = 1;
     let params = build_did_open_params(uri, language_id, version, text);
     try self.send_notification("textDocument/didOpen", params.view());
-    let norm = context::normalize_uri(uri);
-    if let idx = self.find_doc_mut(norm.view()) {
+    let akey = self.make_analysis_key(fid, ogen, version);
+    self.request_tracker.set_document_key(akey);
+    if let idx = existing_opt {
         self.docs[idx].language_id = String::from(language_id);
         self.docs[idx].text = String::from(text);
         self.docs[idx].client_version = version;
         self.docs[idx].sent_version = version;
         self.docs[idx].open_on_server = true;
         self.docs[idx].is_dirty = false;
+        self.docs[idx].suspended = false;
         self.docs[idx].suspended_reason = String::new();
     } else {
         self.docs.push(ShadowDoc {
             uri: move norm,
             language_id: String::from(language_id),
             text: String::from(text),
+            file_id: fid,
+            open_generation: ogen,
             client_version: version,
             sent_version: version,
             open_on_server: true,
             is_dirty: false,
+            suspended: false,
             suspended_reason: String::new(),
         });
     }
@@ -1196,18 +1346,46 @@ pub mut fn LspClient.did_open(uri: StringView, language_id: StringView, text: St
 }
 
 pub mut fn LspClient.did_change_full(uri: StringView, new_text: StringView) fails LspError {
-    if (new_text.byte_len() > LSP_MAX_DOCUMENT_BYTES) {
-        return err(lsp_err("document exceeds 4 MiB LSP limit"));
-    }
     let idx_opt = self.find_doc_mut(uri);
     if (idx_opt == null) {
         return err(lsp_err("document not open for didChange"));
     }
     let idx = idx_opt ?? 0;
-    if (self.total_open_bytes() - self.docs[idx].text.len() + new_text.byte_len() > LSP_MAX_OPEN_BYTES) {
-        return err(lsp_err("total open documents exceed 64 MiB LSP limit"));
-    }
+    let fid = self.docs[idx].file_id;
+    let ogen = self.docs[idx].open_generation;
     let next_ver = self.docs[idx].client_version + 1;
+    self.docs[idx].text = String::from(new_text);
+    self.docs[idx].client_version = next_ver;
+    self.docs[idx].is_dirty = true;
+
+    let tr = self.limit_enforcer.update_doc_size(fid, new_text.byte_len());
+    if (tr.state == .suspended) {
+        let reason_str = tr.reason.message();
+        if (tr.should_close_overlay && self.docs[idx].open_on_server) {
+            let close_params = build_doc_params(uri);
+            discard self.send_notification("textDocument/didClose", close_params.view());
+            self.docs[idx].open_on_server = false;
+        }
+        if (tr.clear_diagnostics) {
+            self.clear_server_diagnostics(uri);
+        }
+        self.docs[idx].suspended = true;
+        self.docs[idx].suspended_reason = String::from(reason_str);
+        return err(lsp_err(reason_str));
+    }
+
+    if (tr.should_reopen_overlay || !self.docs[idx].open_on_server) {
+        let lang = self.docs[idx].language_id.clone();
+        let open_params = build_did_open_params(uri, lang.view(), next_ver, new_text);
+        try self.send_notification("textDocument/didOpen", open_params.view());
+        self.docs[idx].open_on_server = true;
+        self.docs[idx].suspended = false;
+        self.docs[idx].suspended_reason = String::new();
+        self.docs[idx].sent_version = next_ver;
+        self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
+        return ok();
+    }
+
     var bw = ByteWriter::new();
     var w = Writer::new(&mut bw, Format::compact());
     discard w.begin_object();
@@ -1228,11 +1406,11 @@ pub mut fn LspClient.did_change_full(uri: StringView, new_text: StringView) fail
     discard w.end_object();
     discard w.finish();
     let params = json_to_string(move bw);
-    self.docs[idx].text = String::from(new_text);
-    self.docs[idx].client_version = next_ver;
-    self.docs[idx].is_dirty = true;
     try self.send_notification("textDocument/didChange", params.view());
     self.docs[idx].sent_version = next_ver;
+    self.docs[idx].suspended = false;
+    self.docs[idx].suspended_reason = String::new();
+    self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
     return ok();
 }
 
@@ -1243,18 +1421,45 @@ pub mut fn LspClient.did_change_incremental(
     replacement: StringView,
     updated_full_text: StringView
 ) fails LspError {
-    if (updated_full_text.byte_len() > LSP_MAX_DOCUMENT_BYTES) {
-        return err(lsp_err("document exceeds 4 MiB LSP limit"));
-    }
     let idx_opt = self.find_doc_mut(uri);
     if (idx_opt == null) {
         return err(lsp_err("document not open for incremental didChange"));
     }
     let idx = idx_opt ?? 0;
-    if (self.total_open_bytes() - self.docs[idx].text.len() + updated_full_text.byte_len() > LSP_MAX_OPEN_BYTES) {
-        return err(lsp_err("total open documents exceed 64 MiB LSP limit"));
-    }
+    let fid = self.docs[idx].file_id;
+    let ogen = self.docs[idx].open_generation;
     let next_ver = self.docs[idx].client_version + 1;
+    self.docs[idx].text = String::from(updated_full_text);
+    self.docs[idx].client_version = next_ver;
+    self.docs[idx].is_dirty = true;
+
+    let tr = self.limit_enforcer.update_doc_size(fid, updated_full_text.byte_len());
+    if (tr.state == .suspended) {
+        let reason_str = tr.reason.message();
+        if (tr.should_close_overlay && self.docs[idx].open_on_server) {
+            let close_params = build_doc_params(uri);
+            discard self.send_notification("textDocument/didClose", close_params.view());
+            self.docs[idx].open_on_server = false;
+        }
+        if (tr.clear_diagnostics) {
+            self.clear_server_diagnostics(uri);
+        }
+        self.docs[idx].suspended = true;
+        self.docs[idx].suspended_reason = String::from(reason_str);
+        return err(lsp_err(reason_str));
+    }
+    if (tr.should_reopen_overlay || !self.docs[idx].open_on_server) {
+        let lang = self.docs[idx].language_id.clone();
+        let open_params = build_did_open_params(uri, lang.view(), next_ver, updated_full_text);
+        try self.send_notification("textDocument/didOpen", open_params.view());
+        self.docs[idx].open_on_server = true;
+        self.docs[idx].suspended = false;
+        self.docs[idx].suspended_reason = String::new();
+        self.docs[idx].sent_version = next_ver;
+        self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
+        return ok();
+    }
+
     var bw = ByteWriter::new();
     var w = Writer::new(&mut bw, Format::compact());
     discard w.begin_object();
@@ -1292,11 +1497,126 @@ pub mut fn LspClient.did_change_incremental(
     discard w.end_object();
     discard w.finish();
     let params = json_to_string(move bw);
-    self.docs[idx].text = String::from(updated_full_text);
-    self.docs[idx].client_version = next_ver;
-    self.docs[idx].is_dirty = true;
     try self.send_notification("textDocument/didChange", params.view());
     self.docs[idx].sent_version = next_ver;
+    self.docs[idx].suspended = false;
+    self.docs[idx].suspended_reason = String::new();
+    self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
+    return ok();
+}
+
+/// Splits multi-caret/change transactions (>1,024 changes or near 16 MiB message cap)
+/// into valid sequential `textDocument/didChange` notifications via `studio_protocol::lsp_caps`.
+pub mut fn LspClient.did_change_batch(
+    uri: StringView,
+    changes: &ArrayList<LspTextChange>,
+    updated_full_text: StringView
+) fails LspError {
+    let idx_opt = self.find_doc_mut(uri);
+    if (idx_opt == null) {
+        return err(lsp_err("document not open for batch didChange"));
+    }
+    let idx = idx_opt ?? 0;
+    let fid = self.docs[idx].file_id;
+    let ogen = self.docs[idx].open_generation;
+    let tr = self.limit_enforcer.update_doc_size(fid, updated_full_text.byte_len());
+    if (tr.state == .suspended) {
+        let reason_str = tr.reason.message();
+        self.docs[idx].text = String::from(updated_full_text);
+        self.docs[idx].client_version += 1;
+        if (tr.should_close_overlay && self.docs[idx].open_on_server) {
+            let close_params = build_doc_params(uri);
+            discard self.send_notification("textDocument/didClose", close_params.view());
+            self.docs[idx].open_on_server = false;
+        }
+        if (tr.clear_diagnostics) {
+            self.clear_server_diagnostics(uri);
+        }
+        self.docs[idx].suspended = true;
+        self.docs[idx].suspended_reason = String::from(reason_str);
+        return err(lsp_err(reason_str));
+    }
+
+    let needs_reopen = tr.should_reopen_overlay || !self.docs[idx].open_on_server;
+    if (needs_reopen) {
+        let lang = self.docs[idx].language_id.clone();
+        let next_ver = self.docs[idx].client_version + 1;
+        let open_params = build_did_open_params(uri, lang.view(), next_ver, updated_full_text);
+        try self.send_notification("textDocument/didOpen", open_params.view());
+        self.docs[idx].text = String::from(updated_full_text);
+        self.docs[idx].client_version = next_ver;
+        self.docs[idx].sent_version = next_ver;
+        self.docs[idx].open_on_server = true;
+        self.docs[idx].is_dirty = true;
+        self.docs[idx].suspended = false;
+        self.docs[idx].suspended_reason = String::new();
+        self.last_batch_split_count = 1;
+        self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
+        return ok();
+    }
+
+    let base_envelope = uri.byte_len() + 128;
+    let plan = split_change_batches(changes.as_slice(), LSP_MAX_CONTENT_CHANGES, LSP_MAX_MESSAGE_BYTES, base_envelope);
+    if (plan.exceeded_msg_cap || plan.batches.len() == 0) {
+        self.last_batch_split_count = 1;
+        return self.did_change_full(uri, updated_full_text);
+    }
+
+    let num_batches = plan.batches.len();
+    self.last_batch_split_count = num_batches;
+    var cur_ver = self.docs[idx].client_version;
+    for (bi in 0..num_batches) {
+        let batch = &plan.batches[bi];
+        cur_ver += 1;
+        var bw = ByteWriter::new();
+        var w = Writer::new(&mut bw, Format::compact());
+        discard w.begin_object();
+        discard w.key("textDocument");
+        discard w.begin_object();
+        discard w.key("uri");
+        discard w.string_view(uri);
+        discard w.key("version");
+        discard w.int(cur_ver);
+        discard w.end_object();
+        discard w.key("contentChanges");
+        discard w.begin_array();
+        for (ci in 0..batch.len()) {
+            let ch = &batch[ci];
+            discard w.begin_object();
+            discard w.key("range");
+            discard w.begin_object();
+            discard w.key("start");
+            discard w.begin_object();
+            discard w.key("line");
+            discard w.uint(ch.start_line as u64);
+            discard w.key("character");
+            discard w.uint(ch.start_char as u64);
+            discard w.end_object();
+            discard w.key("end");
+            discard w.begin_object();
+            discard w.key("line");
+            discard w.uint(ch.end_line as u64);
+            discard w.key("character");
+            discard w.uint(ch.end_char as u64);
+            discard w.end_object();
+            discard w.end_object();
+            discard w.key("text");
+            discard w.string_view(ch.text.view());
+            discard w.end_object();
+        }
+        discard w.end_array();
+        discard w.end_object();
+        discard w.finish();
+        let params = json_to_string(move bw);
+        try self.send_notification("textDocument/didChange", params.view());
+        self.docs[idx].sent_version = cur_ver;
+    }
+    self.docs[idx].text = String::from(updated_full_text);
+    self.docs[idx].client_version = cur_ver;
+    self.docs[idx].is_dirty = true;
+    self.docs[idx].suspended = false;
+    self.docs[idx].suspended_reason = String::new();
+    self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, cur_ver));
     return ok();
 }
 
@@ -1322,32 +1642,60 @@ pub mut fn LspClient.flush_debounced_uri(uri: StringView) fails LspError {
     }
     let idx = idx_opt ?? 0;
     if (self.docs[idx].sent_version < self.docs[idx].client_version) {
+        let fid = self.docs[idx].file_id;
+        let ogen = self.docs[idx].open_generation;
         let text = self.docs[idx].text.clone();
         let next_ver = self.docs[idx].client_version;
-        var bw = ByteWriter::new();
-        var w = Writer::new(&mut bw, Format::compact());
-        discard w.begin_object();
-        discard w.key("textDocument");
-        discard w.begin_object();
-        discard w.key("uri");
-        discard w.string_view(uri);
-        discard w.key("version");
-        discard w.int(next_ver);
-        discard w.end_object();
-        discard w.key("contentChanges");
-        discard w.begin_array();
-        discard w.begin_object();
-        discard w.key("text");
-        discard w.string_view(text.view());
-        discard w.end_object();
-        discard w.end_array();
-        discard w.end_object();
-        discard w.finish();
-        let params = json_to_string(move bw);
-        try self.send_notification("textDocument/didChange", params.view());
+        let tr = self.limit_enforcer.update_doc_size(fid, text.len());
+        if (tr.state == .suspended) {
+            let reason_str = tr.reason.message();
+            if (tr.should_close_overlay && self.docs[idx].open_on_server) {
+                let close_params = build_doc_params(uri);
+                discard self.send_notification("textDocument/didClose", close_params.view());
+                self.docs[idx].open_on_server = false;
+            }
+            if (tr.clear_diagnostics) {
+                self.clear_server_diagnostics(uri);
+            }
+            self.docs[idx].suspended = true;
+            self.docs[idx].suspended_reason = String::from(reason_str);
+            discard self.debouncer.clear_uri(uri);
+            return err(lsp_err(reason_str));
+        }
+        if (tr.should_reopen_overlay || !self.docs[idx].open_on_server) {
+            let lang = self.docs[idx].language_id.clone();
+            let open_params = build_did_open_params(uri, lang.view(), next_ver, text.view());
+            try self.send_notification("textDocument/didOpen", open_params.view());
+            self.docs[idx].open_on_server = true;
+        } else {
+            var bw = ByteWriter::new();
+            var w = Writer::new(&mut bw, Format::compact());
+            discard w.begin_object();
+            discard w.key("textDocument");
+            discard w.begin_object();
+            discard w.key("uri");
+            discard w.string_view(uri);
+            discard w.key("version");
+            discard w.int(next_ver);
+            discard w.end_object();
+            discard w.key("contentChanges");
+            discard w.begin_array();
+            discard w.begin_object();
+            discard w.key("text");
+            discard w.string_view(text.view());
+            discard w.end_object();
+            discard w.end_array();
+            discard w.end_object();
+            discard w.finish();
+            let params = json_to_string(move bw);
+            try self.send_notification("textDocument/didChange", params.view());
+        }
         self.docs[idx].sent_version = next_ver;
+        self.docs[idx].suspended = false;
+        self.docs[idx].suspended_reason = String::new();
+        self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
     }
-    let _c = self.debouncer.clear_uri(uri);
+    discard self.debouncer.clear_uri(uri);
     return ok();
 }
 
@@ -1372,26 +1720,38 @@ pub mut fn LspClient.did_save(uri: StringView) fails LspError {
 }
 
 pub mut fn LspClient.did_close(uri: StringView) fails LspError {
-    let _c = self.debouncer.clear_uri(uri);
-    var bw = ByteWriter::new();
-    var w = Writer::new(&mut bw, Format::compact());
-    discard w.begin_object();
-    discard w.key("textDocument");
-    discard w.begin_object();
-    discard w.key("uri");
-    discard w.string_view(uri);
-    discard w.end_object();
-    discard w.end_object();
-    discard w.finish();
-    let params = json_to_string(move bw);
-    try self.send_notification("textDocument/didClose", params.view());
+    discard self.debouncer.clear_uri(uri);
+    var should_send_close = true;
+    var found_idx: usize? = null;
     if let idx = self.find_doc_mut(uri) {
-        let _r = self.docs.remove(idx);
+        found_idx = idx;
+        should_send_close = self.docs[idx].open_on_server;
+    }
+    if (should_send_close) {
+        var bw = ByteWriter::new();
+        var w = Writer::new(&mut bw, Format::compact());
+        discard w.begin_object();
+        discard w.key("textDocument");
+        discard w.begin_object();
+        discard w.key("uri");
+        discard w.string_view(uri);
+        discard w.end_object();
+        discard w.end_object();
+        discard w.finish();
+        let params = json_to_string(move bw);
+        try self.send_notification("textDocument/didClose", params.view());
+    }
+    if let idx = found_idx {
+        let fid = self.docs[idx].file_id;
+        let ogen = self.docs[idx].open_generation;
+        discard self.limit_enforcer.close_doc(fid);
+        self.request_tracker.close_document(DocumentKey::new(self.workspace_id, fid, ogen));
+        discard self.docs.remove(idx);
     }
     let norm = context::normalize_uri(uri);
     for (i in 0..self.diagnostics.len()) {
         if (context::str_eq(self.diagnostics[i].uri.view(), norm.view())) {
-            let _rd = self.diagnostics.remove(i);
+            discard self.diagnostics.remove(i);
             break;
         }
     }
@@ -1928,6 +2288,8 @@ pub mut fn LspClient.restart_and_replay(timeout_ms: u64) fails LspError {
     self.generation += 1;
     self.diagnostics.clear();
     self.pending.clear();
+    self.request_tracker.switch_session(self.generation);
+    discard self.request_tracker.purge_obsolete();
 
     try self.spawn_process();
     try self.initialize(timeout_ms);
@@ -1938,8 +2300,13 @@ pub mut fn LspClient.restart_and_replay(timeout_ms: u64) fails LspError {
         let lang = self.docs[i].language_id.clone();
         let text = self.docs[i].text.clone();
         let ver = self.docs[i].client_version;
-        if (text.len() > LSP_MAX_DOCUMENT_BYTES) {
-            self.docs[i].suspended_reason = String::from("document exceeds 4 MiB limit");
+        let fid = self.docs[i].file_id;
+        let ogen = self.docs[i].open_generation;
+        let dk = DocumentKey::new(self.workspace_id, fid, ogen);
+        let tr = self.limit_enforcer.open_doc(dk, text.len());
+        if (tr.state == .suspended) {
+            self.docs[i].suspended = true;
+            self.docs[i].suspended_reason = String::from(tr.reason.message());
             self.docs[i].open_on_server = false;
             continue;
         }
@@ -1947,6 +2314,9 @@ pub mut fn LspClient.restart_and_replay(timeout_ms: u64) fails LspError {
         try self.send_notification("textDocument/didOpen", params.view());
         self.docs[i].sent_version = ver;
         self.docs[i].open_on_server = true;
+        self.docs[i].suspended = false;
+        self.docs[i].suspended_reason = String::new();
+        self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, ver));
         replayed += 1;
     }
     self.replayed_docs_on_restart = replayed;

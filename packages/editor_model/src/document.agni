@@ -261,6 +261,97 @@ pub fn StudioDocument::from_str(text: StringView): StudioDocument {
     return doc;
 }
 
+/// Constructs a `StudioDocument` from an owned byte buffer, validating UTF-8 once and
+/// moving storage directly into `orig` with zero extra copy (ideal for large-file opens, B06).
+/// Computes BOM, newline kind, checkpoints, LF count, and UTF-16 length in a single pass.
+pub fn StudioDocument::from_owned_utf8_bytes(
+    raw: ArrayList<u8>
+): StudioDocument fails coords::CoordError {
+    try coords::validate_utf8_bytes(raw.as_slice());
+    var doc = StudioDocument::new();
+    let bytes = raw.as_slice();
+    if (bytes.is_empty()) {
+        return ok(doc);
+    }
+    doc.bom = coords::detect_bom(bytes);
+
+    let n = bytes.len();
+    var has_lf = false;
+    var has_crlf = false;
+    var has_cr = false;
+    var lfs: usize = 0;
+    var u16s: usize = 0;
+    var last_cp: usize = 0;
+    var cps = ArrayList<OrigCheckpoint>::new();
+    if (n > CHECKPOINT_STRIDE_BYTES) {
+        cps.reserve((n / CHECKPOINT_STRIDE_BYTES) + 2);
+    }
+    var i: usize = 0;
+    while (i < n) {
+        let b = bytes[i];
+        var step: usize = 1;
+        if (b < 0x80) {
+            if (b == 13) {
+                if (i + 1 < n && bytes[i + 1] == 10) {
+                    has_crlf = true;
+                } else {
+                    has_cr = true;
+                }
+            } else if (b == 10) {
+                if (i == 0 || bytes[i - 1] != 13) {
+                    has_lf = true;
+                }
+                lfs += 1;
+            }
+            u16s += 1;
+            step = 1;
+        } else if (b < 0xE0) {
+            u16s += 1;
+            step = 2;
+        } else if (b < 0xF0) {
+            u16s += 1;
+            step = 3;
+        } else {
+            u16s += 2;
+            step = 4;
+        }
+        i += step;
+        if (n > CHECKPOINT_STRIDE_BYTES && i - last_cp >= CHECKPOINT_STRIDE_BYTES && i < n) {
+            if (!(bytes[i - 1] == 13 && bytes[i] == 10)) {
+                cps.push(OrigCheckpoint { byte_off: i, lf_count: lfs, utf16_units: u16s });
+                last_cp = i;
+            }
+        }
+    }
+    var nl_kinds: u8 = 0;
+    if (has_lf) { nl_kinds += 1; }
+    if (has_crlf) { nl_kinds += 1; }
+    if (has_cr) { nl_kinds += 1; }
+    if (nl_kinds == 0) {
+        doc.newline_mode = .none;
+    } else if (nl_kinds > 1) {
+        doc.newline_mode = .mixed;
+    } else if (has_crlf) {
+        doc.newline_mode = .crlf;
+    } else if (has_lf) {
+        doc.newline_mode = .lf;
+    } else {
+        doc.newline_mode = .cr;
+    }
+
+    doc.orig = move raw;
+    doc.orig_cp = move cps;
+    let p = Piece {
+        is_add: false,
+        start: 0,
+        len: n,
+        lf_count: lfs,
+        utf16_units: u16s,
+    };
+    doc.root = doc.alloc_node(p);
+    return ok(doc);
+}
+
 /// Constructs a `StudioDocument` from raw UTF-8 bytes, failing on malformed UTF-8.
 pub fn StudioDocument::from_utf8_bytes(bytes: Slice<u8>): StudioDocument fails coords::CoordError {
     try coords::validate_utf8_bytes(bytes);

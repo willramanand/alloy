@@ -1,0 +1,661 @@
+module import_guard;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::collection::hash_set::Set;
+import std::fs;
+import std::ops;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+
+pub enum ViolationKind: Eq, Copy {
+    forbidden_source_import,
+    forbidden_manifest_dep,
+    circular_package_dep,
+    manifest_warning,
+}
+
+fn viol_kind_code(k: ViolationKind): u32 {
+    return match k {
+        .forbidden_source_import => 0,
+        .forbidden_manifest_dep => 1,
+        .circular_package_dep => 2,
+        .manifest_warning => 3,
+    };
+}
+
+pub fn ViolationKind.eq(other: &Self): bool {
+    return viol_kind_code(*self) == viol_kind_code(*other);
+}
+
+pub struct BoundaryViolation {
+    pub kind: ViolationKind;
+    pub package_name: String;
+    pub file_path: String;
+    pub line: usize;
+    pub target: String;
+    pub reason: String;
+}
+
+pub struct ImportGuardReport {
+    pub packages_scanned: usize;
+    pub files_scanned: usize;
+    pub source_violations: ArrayList<BoundaryViolation>;
+    pub manifest_violations: ArrayList<BoundaryViolation>;
+    pub cycle_violations: ArrayList<BoundaryViolation>;
+    pub manifest_warnings: ArrayList<BoundaryViolation>;
+}
+
+pub fn ImportGuardReport.is_clean(): bool {
+    return self.source_violations.is_empty() &&
+        self.manifest_violations.is_empty() &&
+        self.cycle_violations.is_empty();
+}
+
+fn join_path(base: StringView, child: StringView): String {
+    var out = String::from(base);
+    let b = base.bytes();
+    if (!b.is_empty() && b[b.len() - 1] != b'/' && b[b.len() - 1] != b'\\') {
+        out.push_str("/");
+    }
+    out.push_str(child);
+    return out;
+}
+
+fn is_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r';
+}
+
+fn trim_view(bytes: Slice<u8>): Slice<u8> {
+    var start: usize = 0;
+    var end = bytes.len();
+    while (start < end && (is_ws(bytes[start]) || bytes[start] == b'\n')) {
+        start += 1;
+    }
+    while (end > start && (is_ws(bytes[end - 1]) || bytes[end - 1] == b'\n')) {
+        end -= 1;
+    }
+    return bytes[start..end];
+}
+
+fn bytes_to_string(bytes: Slice<u8>): String {
+    var list = ArrayList<u8>::with_capacity(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        list.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(move list) {
+        ok(s) => { return move s; },
+        err(_) => { return String::new(); },
+    }
+}
+
+fn parse_quoted_value(bytes: Slice<u8>): String? {
+    var i: usize = 0;
+    while (i < bytes.len() && bytes[i] != b'"') {
+        i += 1;
+    }
+    if (i >= bytes.len()) { return null; }
+    let start = i + 1;
+    var end = start;
+    while (end < bytes.len() && bytes[end] != b'"') {
+        end += 1;
+    }
+    if (end >= bytes.len()) { return null; }
+    return bytes_to_string(bytes[start..end]);
+}
+
+pub struct ParsedManifest {
+    pub name: String;
+    pub deps: ArrayList<String>;
+}
+
+fn slice_eq_ascii(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn strip_toml_inline_comment(bytes: Slice<u8>): Slice<u8> {
+    var in_double = false;
+    var in_single = false;
+    var escaped = false;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (in_double) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_double = false;
+            }
+        } else if (in_single) {
+            if (b == b'\'') {
+                in_single = false;
+            }
+        } else if (b == b'"') {
+            in_double = true;
+        } else if (b == b'\'') {
+            in_single = true;
+        } else if (b == b'#') {
+            return trim_view(bytes[0..i]);
+        }
+        i += 1;
+    }
+    return trim_view(bytes);
+}
+
+/// Parses package `name` and `[dependencies]` (including inline `#` comments and
+/// `[dependencies.<name>]` table sections) from an `agni.toml` file.
+pub fn parse_manifest_text(text: StringView): ParsedManifest {
+    var name = String::new();
+    var deps = ArrayList<String>::new();
+    let bytes = text.bytes();
+    var section: u8 = 0; // 0=other, 1=package, 2=dependencies, 3=dependencies.<subtable>
+
+    var line_start: usize = 0;
+    while (line_start <= bytes.len()) {
+        var line_end = line_start;
+        while (line_end < bytes.len() && bytes[line_end] != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = strip_toml_inline_comment(bytes[line_start..line_end]);
+        if (!raw_line.is_empty()) {
+            if (raw_line[0] == b'[' && raw_line[raw_line.len() - 1] == b']') {
+                let sec_name = trim_view(raw_line[1..raw_line.len() - 1]);
+                if (slice_eq_ascii(sec_name, "package".bytes())) {
+                    section = 1;
+                } else if (slice_eq_ascii(sec_name, "dependencies".bytes())) {
+                    section = 2;
+                } else if (sec_name.len() > 13 &&
+                    slice_eq_ascii(sec_name[0..13], "dependencies.".bytes())) {
+                    section = 3;
+                    let sub = trim_view(sec_name[13..sec_name.len()]);
+                    // Handle `[dependencies.foo]` (and ignore deeper `.target` suffix if quoted/dotted)
+                    var end_sub: usize = 0;
+                    if (!sub.is_empty() && sub[0] == b'"') {
+                        if let q = parse_quoted_value(sub) {
+                            deps.push(move q);
+                        }
+                    } else {
+                        while (end_sub < sub.len() && sub[end_sub] != b'.' && !is_ws(sub[end_sub])) {
+                            end_sub += 1;
+                        }
+                        if (end_sub > 0) {
+                            deps.push(bytes_to_string(sub[0..end_sub]));
+                        }
+                    }
+                } else {
+                    section = 0;
+                }
+            } else {
+                var eq_pos: usize? = null;
+                var c: usize = 0;
+                while (c < raw_line.len()) {
+                    if (raw_line[c] == b'=') {
+                        eq_pos = c;
+                        break;
+                    }
+                    c += 1;
+                }
+                if let ep = eq_pos {
+                    let key = trim_view(raw_line[0..ep]);
+                    let val = trim_view(raw_line[ep + 1..raw_line.len()]);
+                    if (section == 1 && slice_eq_ascii(key, "name".bytes())) {
+                        if let q = parse_quoted_value(val) {
+                            name = move q;
+                        }
+                    } else if (section == 2 && !key.is_empty()) {
+                        deps.push(bytes_to_string(key));
+                    }
+                }
+            }
+        }
+        if (line_end >= bytes.len()) { break; }
+        line_start = line_end + 1;
+    }
+
+    return ParsedManifest { name: move name, deps: move deps };
+}
+
+pub struct ParsedImport {
+    pub root_module: String;
+    pub line: usize;
+}
+
+fn is_ident_char(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'_';
+}
+
+fn is_any_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+/// Scans Agni source text for `import <root>...;` / `pub import <root>...;` statements.
+/// Handles same-line statements (`module x; import y::Z;`), tab whitespace (`import\t`),
+/// nested block comments (`/* /* */ */`), line comments (`//`), and string literals.
+pub fn parse_source_imports(text: StringView): ArrayList<ParsedImport> {
+    var imports = ArrayList<ParsedImport>::new();
+    let bytes = text.bytes();
+    var block_depth: usize = 0;
+    var in_line_comment = false;
+    var in_string = false;
+    var in_char = false;
+    var escaped = false;
+    var line_no: usize = 1;
+    var i: usize = 0;
+
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'\n') {
+            line_no += 1;
+            in_line_comment = false;
+            i += 1;
+            continue;
+        }
+        if (in_line_comment) {
+            i += 1;
+            continue;
+        }
+        if (block_depth > 0) {
+            if (i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if (i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/') {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_char) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'\'') {
+                in_char = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if (i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if (b == b'"') {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if (b == b'\'') {
+            in_char = true;
+            i += 1;
+            continue;
+        }
+
+        // Check identifier token boundary for `import`
+        if (is_ident_char(b)) {
+            let tok_start = i;
+            let tok_line = line_no;
+            while (i < bytes.len() && is_ident_char(bytes[i])) {
+                i += 1;
+            }
+            if (slice_eq_ascii(bytes[tok_start..i], "import".bytes())) {
+                // Skip whitespace/comments between `import` and root module identifier
+                var k = i;
+                while (k < bytes.len()) {
+                    if (is_any_ws(bytes[k])) {
+                        if (bytes[k] == b'\n') { line_no += 1; }
+                        k += 1;
+                        continue;
+                    }
+                    if (k + 1 < bytes.len() && bytes[k] == b'/' && bytes[k + 1] == b'*') {
+                        var bd: usize = 1;
+                        k += 2;
+                        while (k < bytes.len() && bd > 0) {
+                            if (bytes[k] == b'\n') { line_no += 1; }
+                            if (k + 1 < bytes.len() && bytes[k] == b'/' && bytes[k + 1] == b'*') {
+                                bd += 1;
+                                k += 2;
+                            } else if (k + 1 < bytes.len() && bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                                bd -= 1;
+                                k += 2;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                let id_start = k;
+                while (k < bytes.len() && is_ident_char(bytes[k])) {
+                    k += 1;
+                }
+                if (k > id_start) {
+                    imports.push(ParsedImport {
+                        root_module: bytes_to_string(bytes[id_start..k]),
+                        line: tok_line,
+                    });
+                    i = k;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    return imports;
+}
+
+fn is_ui_host_dep(name: StringView): bool {
+    return name == "seam" || name == "veyl" || name == "rhift" || name == "studio_workbench";
+}
+
+/// Inverted allowlist (spec 2.1): ONLY explicit UI/composition packages may depend on UI/GPU hosts.
+/// Any new package added to `packages/` is automatically guarded as non-UI.
+fn is_ui_package(pkg: StringView): bool {
+    return pkg == "studio_workbench" || pkg == "agni_studio";
+}
+
+fn is_non_ui_package(pkg: StringView): bool {
+    return !is_ui_package(pkg);
+}
+
+fn is_studio_package(name: StringView): bool {
+    return name.starts_with("studio_") || name == "agni_studio";
+}
+
+fn collect_agni_files(dir_path: StringView, out: &mut ArrayList<String>) {
+    let entries = match fs::read_dir(dir_path) {
+        ok(list) => move list,
+        err(_) => { return; },
+    };
+    var i: usize = 0;
+    while (i < entries.len()) {
+        let name = entries[i].name.to_string_lossy();
+        let name_v = name.view();
+        if (name_v == "." || name_v == ".." || name_v == ".agni") {
+            i += 1;
+            continue;
+        }
+        let full = join_path(dir_path, name_v);
+        let is_dir = match entries[i].kind { .directory => true, _ => false, };
+        let is_file = match entries[i].kind { .file => true, _ => false, };
+        if (is_dir) {
+            collect_agni_files(full.view(), out);
+        } else if (is_file && name_v.ends_with(".agni")) {
+            out.push(move full);
+        }
+        i += 1;
+    }
+}
+
+/// Performs 3-color DFS cycle detection across parsed package dependency graph.
+pub fn detect_dependency_cycles(
+    pkg_names: Slice<String>,
+    dep_map: &Map<String, ArrayList<String>>
+): ArrayList<BoundaryViolation> {
+    var cycles = ArrayList<BoundaryViolation>::new();
+    // 0 = unvisited, 1 = visiting, 2 = done
+    var color = Map<String, u8>::new();
+    var i: usize = 0;
+    while (i < pkg_names.len()) {
+        color.insert(String::from(pkg_names[i].view()), 0);
+        i += 1;
+    }
+
+    var stack_pkg = ArrayList<String>::new();
+    var stack_idx = ArrayList<usize>::new();
+
+    i = 0;
+    while (i < pkg_names.len()) {
+        let start = pkg_names[i].view();
+        var start_color: u8 = 0;
+        if let cv = color.get_str(start) {
+            start_color = *cv;
+        }
+        if (start_color != 0) {
+            i += 1;
+            continue;
+        }
+        color.insert(String::from(start), 1);
+        stack_pkg.push(String::from(start));
+        stack_idx.push(0);
+
+        while (!stack_pkg.is_empty()) {
+            let top = stack_pkg.len() - 1;
+            let cur_pkg = String::from(stack_pkg[top].view());
+            let idx = stack_idx[top];
+            var found_next = false;
+
+            if let deps_ref = dep_map.get(&cur_pkg) {
+                if (idx < deps_ref.len()) {
+                    stack_idx[top] = idx + 1;
+                    let dep_view = deps_ref[idx].view();
+                    if let c_opt = color.get_str(dep_view) {
+                        let c = *c_opt;
+                        if (c == 1) {
+                            cycles.push(BoundaryViolation {
+                                kind: .circular_package_dep,
+                                package_name: String::from(cur_pkg.view()),
+                                file_path: String::from("agni.toml"),
+                                line: 0,
+                                target: String::from(dep_view),
+                                reason: String::from("circular workspace package dependency detected"),
+                            });
+                        } else if (c == 0) {
+                            color.insert(String::from(dep_view), 1);
+                            stack_pkg.push(String::from(dep_view));
+                            stack_idx.push(0);
+                        }
+                    }
+                    found_next = true;
+                }
+            }
+
+            if (!found_next) {
+                color.insert(String::from(cur_pkg.view()), 2);
+                stack_pkg.pop();
+                stack_idx.pop();
+            }
+        }
+        i += 1;
+    }
+
+    return cycles;
+}
+
+/// Scans `<repo_root>/packages/*/agni.toml` and `src/**/*.agni` to enforce
+/// Section 2.1 architectural import boundaries and zero circular dependencies.
+pub fn verify_workspace_import_boundaries(repo_root: StringView): ImportGuardReport {
+    var source_violations = ArrayList<BoundaryViolation>::new();
+    var manifest_violations = ArrayList<BoundaryViolation>::new();
+    var manifest_warnings = ArrayList<BoundaryViolation>::new();
+    var pkg_names = ArrayList<String>::new();
+    var dep_map = Map<String, ArrayList<String>>::new();
+    var packages_scanned: usize = 0;
+    var files_scanned: usize = 0;
+
+    let packages_dir = join_path(repo_root, "packages");
+    let entries = match fs::read_dir(packages_dir.view()) {
+        ok(list) => move list,
+        err(_) => {
+            return ImportGuardReport {
+                packages_scanned: 0,
+                files_scanned: 0,
+                source_violations: move source_violations,
+                manifest_violations: move manifest_violations,
+                cycle_violations: ArrayList<BoundaryViolation>::new(),
+                manifest_warnings: move manifest_warnings,
+            };
+        },
+    };
+
+    var i: usize = 0;
+    while (i < entries.len()) {
+        let entry_is_dir = match entries[i].kind { .directory => true, _ => false, };
+        if (!entry_is_dir) {
+            i += 1;
+            continue;
+        }
+        let dir_name = entries[i].name.to_string_lossy();
+        let pkg_dir = join_path(packages_dir.view(), dir_name.view());
+        let manifest_path = join_path(pkg_dir.view(), "agni.toml");
+        var manifest_text = String::new();
+        var has_manifest = false;
+        match fs::read_to_string(manifest_path.view()) {
+            ok(s) => {
+                manifest_text = move s;
+                has_manifest = true;
+            },
+            err(_) => {},
+        }
+        if (!has_manifest) {
+            i += 1;
+            continue;
+        }
+        packages_scanned += 1;
+        let parsed = parse_manifest_text(manifest_text.view());
+        let pkg_name = if (parsed.name.is_empty()) {
+            String::from(dir_name.view())
+        } else {
+            String::from(parsed.name.view())
+        };
+        let pkg_v = pkg_name.view();
+
+        var src_files = ArrayList<String>::new();
+        let src_dir = join_path(pkg_dir.view(), "src");
+        collect_agni_files(src_dir.view(), &mut src_files);
+
+        var src_imports_veyl = false;
+        var f: usize = 0;
+        while (f < src_files.len()) {
+            files_scanned += 1;
+            var src_text = String::new();
+            var has_src = false;
+            match fs::read_to_string(src_files[f].view()) {
+                ok(s) => {
+                    src_text = move s;
+                    has_src = true;
+                },
+                err(_) => {},
+            }
+            if (!has_src) {
+                f += 1;
+                continue;
+            }
+            let imps = parse_source_imports(src_text.view());
+            var m: usize = 0;
+            while (m < imps.len()) {
+                let root_v = imps[m].root_module.view();
+                if (root_v == "veyl") {
+                    src_imports_veyl = true;
+                }
+                if (is_non_ui_package(pkg_v) && is_ui_host_dep(root_v)) {
+                    source_violations.push(BoundaryViolation {
+                        kind: .forbidden_source_import,
+                        package_name: String::from(pkg_v),
+                        file_path: String::from(src_files[f].view()),
+                        line: imps[m].line,
+                        target: String::from(root_v),
+                        reason: String::from("non-UI package must not import UI/GPU host modules (spec 2.1)"),
+                    });
+                } else if (pkg_v == "studio_protocol" && is_studio_package(root_v) && root_v != "studio_protocol") {
+                    source_violations.push(BoundaryViolation {
+                        kind: .forbidden_source_import,
+                        package_name: String::from(pkg_v),
+                        file_path: String::from(src_files[f].view()),
+                        line: imps[m].line,
+                        target: String::from(root_v),
+                        reason: String::from("studio_protocol must depend only on stdlib and transport abstractions (spec 2.1)"),
+                    });
+                }
+                m += 1;
+            }
+            f += 1;
+        }
+
+        // Check manifest [dependencies]
+        var d: usize = 0;
+        while (d < parsed.deps.len()) {
+            let dep_v = parsed.deps[d].view();
+            if (is_non_ui_package(pkg_v) && is_ui_host_dep(dep_v)) {
+                if (pkg_v == "studio_editor_model" && dep_v == "veyl" && !src_imports_veyl) {
+                    manifest_warnings.push(BoundaryViolation {
+                        kind: .manifest_warning,
+                        package_name: String::from(pkg_v),
+                        file_path: String::from(manifest_path.view()),
+                        line: 0,
+                        target: String::from(dep_v),
+                        reason: String::from("bench/adapter dep only: src/ does not import veyl"),
+                    });
+                } else {
+                    manifest_violations.push(BoundaryViolation {
+                        kind: .forbidden_manifest_dep,
+                        package_name: String::from(pkg_v),
+                        file_path: String::from(manifest_path.view()),
+                        line: 0,
+                        target: String::from(dep_v),
+                        reason: String::from("non-UI package manifest must not depend on UI/GPU host (spec 2.1)"),
+                    });
+                }
+            } else if (pkg_v == "studio_protocol" && is_studio_package(dep_v) && dep_v != "studio_protocol") {
+                manifest_violations.push(BoundaryViolation {
+                    kind: .forbidden_manifest_dep,
+                    package_name: String::from(pkg_v),
+                    file_path: String::from(manifest_path.view()),
+                    line: 0,
+                    target: String::from(dep_v),
+                    reason: String::from("studio_protocol manifest must not depend on other studio_* packages (spec 2.1)"),
+                });
+            }
+            d += 1;
+        }
+
+        pkg_names.push(String::from(pkg_v));
+        dep_map.insert(move pkg_name, move parsed.deps);
+        i += 1;
+    }
+
+    let cycle_violations = detect_dependency_cycles(pkg_names.as_slice(), &dep_map);
+
+    return ImportGuardReport {
+        packages_scanned: packages_scanned,
+        files_scanned: files_scanned,
+        source_violations: move source_violations,
+        manifest_violations: move manifest_violations,
+        cycle_violations: move cycle_violations,
+        manifest_warnings: move manifest_warnings,
+    };
+}

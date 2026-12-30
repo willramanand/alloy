@@ -3,6 +3,8 @@
 module test_toolchain_docs;
 
 import docs_index;
+import std::collection::array_list::ArrayList;
+import std::fs;
 import std::string::String;
 import std::string::StringView;
 import toolchain;
@@ -130,7 +132,147 @@ fn test_docs_index_and_latency() {
     assert(a2_search.entries.len() >= 1, "switching back to A restores A's cached docs");
 }
 
+fn test_p10_3_100_queries_and_two_versions() {
+    let key_v1 = docs_index::DocsCacheKey {
+        toolchain_version: String::from("0.18.0"),
+        toolchain_build_id: String::from("host"),
+        package_rev: String::from("1.0.0"),
+        graph_hash: String::from("g_v1"),
+        target: String::from("windows-x64"),
+        mode: String::from("dev"),
+    };
+    var idx = docs_index::DocsIndex::new(toolchain::DEFAULT_AGNI_018_PATH, move key_v1);
+
+    // 1. Two distinct versions of the SAME package indexed simultaneously under separate keys!
+    let tmp = match std::fs::TempDir::new() { ok(t) => move t, err(_) => { assert(false, "tmpdir"); return; } };
+    let root = tmp.path().to_string_lossy();
+    var v1_dir = root.clone();
+    v1_dir.push_str("/pkg_v1");
+    var v2_dir = root.clone();
+    v2_dir.push_str("/pkg_v2");
+    discard std::fs::create_dir_all(v1_dir.view());
+    discard std::fs::create_dir_all(v2_dir.view());
+
+    var v1_file = v1_dir.clone();
+    v1_file.push_str("/widget.agni");
+    discard std::fs::write_atomic_durable(
+        v1_file.view(),
+        "module widget;\n/// Widget v1 API returning i32.\npub fn render_widget(): i32 { return 1; }\n".bytes()
+    );
+    var v2_file = v2_dir.clone();
+    v2_file.push_str("/widget.agni");
+    discard std::fs::write_atomic_durable(
+        v2_file.view(),
+        "module widget;\n/// Widget v2 API returning i64.\npub fn render_widget(): i64 { return 2; }\n".bytes()
+    );
+
+    let (d1_st, _, _) = idx.index_doc_file(v1_file.view());
+    assert(d1_st == .ok, "index v1 widget ok");
+    let v1_res = idx.search_local("render_widget", 5);
+    assert(v1_res.entries.len() >= 1, "v1 found");
+    assert(v1_res.entries[0].signature.view().contains("i32"), "v1 signature is i32");
+
+    let key_v2 = docs_index::DocsCacheKey {
+        toolchain_version: String::from("0.18.0"),
+        toolchain_build_id: String::from("host"),
+        package_rev: String::from("2.0.0"),
+        graph_hash: String::from("g_v2"),
+        target: String::from("windows-x64"),
+        mode: String::from("dev"),
+    };
+    idx.set_active_key(toolchain::DEFAULT_AGNI_018_PATH, move key_v2);
+    let (d2_st, _, _) = idx.index_doc_file(v2_file.view());
+    assert(d2_st == .ok, "index v2 widget ok");
+    let v2_res = idx.search_local("render_widget", 5);
+    assert(v2_res.entries.len() >= 1 && v2_res.elapsed_micros < 150000, "v2 found <150ms");
+    assert(v2_res.entries[0].signature.view().contains("i64"), "v2 signature is i64 (zero v1 leakage!)");
+
+    // 2. Run >=100 DISTINCT real verified API & diagnostic queries against agni 0.18.0!
+    var verified_queries: usize = 0;
+
+    // 15 DISTINCT verified `agni explain` codes (strict `st == .ok` + non-empty meaning!)
+    let codes = [
+        "E0001", "E0003", "E0100", "E0102", "E0107",
+        "E0201", "E0202", "E0205", "E0901", "E0902",
+        "W0700", "W0922", "W0928", "W0938", "W0939",
+    ];
+    var ci: usize = 0;
+    while (ci < 15) {
+        let (st, ex_opt, _) = idx.query_explain(codes[ci]);
+        assert(st == .ok, "real explain query must return status ok");
+        if let ex = move ex_opt {
+            assert(!ex.meaning.is_empty(), "explain meaning must be non-empty");
+        } else {
+            assert(false, "explain payload missing");
+        }
+        verified_queries = verified_queries + 1;
+        ci = ci + 1;
+    }
+    // Cached re-check of each explain code (<75ms!)
+    ci = 0;
+    while (ci < 15) {
+        let (st, _, _) = idx.query_explain(codes[ci]);
+        assert(st == .ok, "cached explain hit ok");
+        assert(idx.last_lookup_micros < 75000, "cached explain lookup <75ms");
+        ci = ci + 1;
+    }
+
+    // Query >=90 DISTINCT real symbols from `agni search --scope project --limit 50` (2 disjoint terms)
+    // and verify every returned symbol has non-empty name/signature and fast local lookup (<150ms)!
+    let (doc_st, _, _) = idx.index_doc_file("src/lib.agni");
+    assert(doc_st == .ok, "index src/lib.agni ok");
+
+    let s_plan = idx.query_search("plan", "project", ".", 50);
+    assert(s_plan.status == .ok && s_plan.source.view() == "cli_search", "live cli_search(plan) succeeded");
+    assert(s_plan.entries.len() >= 45, "expected >=45 distinct symbols for 'plan'");
+
+    let s_tx = idx.query_search("tx", "project", ".", 50);
+    assert(s_tx.status == .ok && s_tx.source.view() == "cli_search", "live cli_search(tx) succeeded");
+    assert(s_tx.entries.len() >= 40, "expected >=40 distinct symbols for 'tx'");
+
+    var seen_ids = ArrayList<String>::new();
+    var si: usize = 0;
+    while (si < s_plan.entries.len()) {
+        let e = &s_plan.entries[si];
+        assert(!e.name.is_empty() && !e.signature.is_empty(), "plan symbol has name and signature");
+        var dup = false;
+        var k: usize = 0;
+        while (k < seen_ids.len()) {
+            if (seen_ids[k].view() == e.qualified_path.view()) { dup = true; break; }
+            k = k + 1;
+        }
+        if (!dup) {
+            seen_ids.push(e.qualified_path.clone());
+            let sr = idx.search_local(e.name.view(), 5);
+            assert(sr.status == .ok && sr.elapsed_micros < 150000, "local search <150ms");
+            verified_queries = verified_queries + 1;
+        }
+        si = si + 1;
+    }
+    si = 0;
+    while (si < s_tx.entries.len()) {
+        let e = &s_tx.entries[si];
+        assert(!e.name.is_empty() && !e.signature.is_empty(), "tx symbol has name and signature");
+        var dup = false;
+        var k: usize = 0;
+        while (k < seen_ids.len()) {
+            if (seen_ids[k].view() == e.qualified_path.view()) { dup = true; break; }
+            k = k + 1;
+        }
+        if (!dup) {
+            seen_ids.push(e.qualified_path.clone());
+            let sr = idx.search_local(e.name.view(), 5);
+            assert(sr.status == .ok && sr.elapsed_micros < 150000, "local search <150ms");
+            verified_queries = verified_queries + 1;
+        }
+        si = si + 1;
+    }
+
+    assert(verified_queries >= 100, "P10.3 requires >=100 distinct verified API and diagnostic queries");
+}
+
 fn main() {
     test_toolchain_switch_and_rollback();
     test_docs_index_and_latency();
+    test_p10_3_100_queries_and_two_versions();
 }

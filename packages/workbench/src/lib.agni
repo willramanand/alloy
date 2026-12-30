@@ -40,6 +40,14 @@ pub import commands::PaletteCategory;
 pub import commands::parse_palette_query;
 pub import commands::unwind_escape;
 
+pub import diff_terminal_views::DiffDocumentModel;
+pub import diff_terminal_views::DiffRow;
+pub import diff_terminal_views::DiffRowKind;
+pub import diff_terminal_views::DiffViewMode;
+pub import diff_terminal_views::DiffViewport;
+pub import diff_terminal_views::TermCell;
+pub import diff_terminal_views::TerminalGridSurface;
+
 pub import ime_a11y::A11yLineSpan;
 pub import ime_a11y::EditorA11ySnapshot;
 pub import ime_a11y::ImeCommitTransaction;
@@ -90,6 +98,7 @@ import veyl::NodeId;
 import veyl::ParagraphReq;
 import veyl::ShapedParagraph;
 import veyl::TextBackend;
+import veyl::a11y::tree::ROLE_CANVAS;
 import veyl::a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
 
 @target::os("windows")
@@ -167,9 +176,22 @@ fn create_text_backend(headless: bool): StudioTextBackend fails SeamError {
     }
 }
 
+/// Result returned by `recover_surface_after_gpu_loss` (`P03.4`, `6.4`).
+pub struct SurfaceGpuRecoveryReport: Copy {
+    pub generation: u64;
+    pub preserved_docs: usize;
+    pub dirty_docs: usize;
+    pub primary_rebound: bool;
+    pub secondary_rebound: bool;
+    pub diff_rebound: bool;
+    pub terminal_rebound: bool;
+    pub ok: bool;
+}
+
 /// Unified Agni Studio workbench owning a `SeamApp` (native Win32 D3D12 or headless),
 /// persistent `.uix` root, shared `EditorDocument`s, two independent `EditorViewport` panes,
-/// per-pane IME composition state, platform text backend, and the typed `CommandDispatcher`.
+/// virtualized diff surface, dedicated terminal grid surface, per-pane IME composition state,
+/// platform text backend, and the typed `CommandDispatcher`.
 pub struct StudioWorkbench {
     pub app: SeamApp;
     pub shell: WorkbenchShell;
@@ -177,15 +199,24 @@ pub struct StudioWorkbench {
     pub docs: ArrayList<EditorDocument>;
     pub primary_view: EditorViewport;
     pub secondary_view: EditorViewport;
+    pub diff_model: DiffDocumentModel;
+    pub diff_view: DiffViewport;
+    pub terminal_view: TerminalGridSurface;
     pub primary_ime: ImeCompositionState;
     pub secondary_ime: ImeCompositionState;
     pub primary_canvas: NodeId;
     pub secondary_canvas: NodeId;
+    pub diff_canvas: NodeId;
+    pub terminal_canvas: NodeId;
     pub text_backend: StudioTextBackend;
     pub next_doc_id: u64;
     pub next_open_gen: u64;
     /// Root `NodeId` captured right after initial UIX mount to detect real reloads/remounts.
     pub mounted_root: NodeId;
+    /// Monotonic GPU/surface generation bumped on device-lost or surface-lost recovery.
+    pub surface_generation: u64;
+    /// Total completed GPU/surface recovery operations.
+    pub gpu_recovery_count: u64;
     /// Real `.uix` recompile count detected after initial mount (must stay 0 during edits/scrolls).
     pub uix_recompiles: u64;
     /// Counts total committed typing inputs routed into the active pane.
@@ -233,11 +264,19 @@ pub fn build_studio_app(
     let mounted_root = sc.root;
     let primary_cid = sc.canvas_by_id("editor-primary");
     let secondary_cid = sc.canvas_by_id("editor-secondary");
+    let diff_cid = sc.canvas_by_id("diff-surface");
+    let term_cid = sc.canvas_by_id("terminal-surface");
     if (primary_cid.is_valid()) {
         sc.set_canvas_a11y(primary_cid, "Primary code editor", ROLE_MULTILINE_TEXT_INPUT);
     }
     if (secondary_cid.is_valid()) {
         sc.set_canvas_a11y(secondary_cid, "Secondary code editor", ROLE_MULTILINE_TEXT_INPUT);
+    }
+    if (diff_cid.is_valid()) {
+        sc.set_canvas_a11y(diff_cid, "Diff viewer", ROLE_CANVAS);
+    }
+    if (term_cid.is_valid()) {
+        sc.set_canvas_a11y(term_cid, "Terminal grid", ROLE_CANVAS);
     }
 
     let editor_w = if (width > 480) { (width - 440) as f32 } else { 400.0 };
@@ -250,14 +289,21 @@ pub fn build_studio_app(
         docs: ArrayList<EditorDocument>::new(),
         primary_view: EditorViewport::new(1, 0, editor_w, editor_h),
         secondary_view: EditorViewport::new(2, 0, editor_w * 0.5, editor_h),
+        diff_model: DiffDocumentModel::new_virtual("diff", 0),
+        diff_view: DiffViewport::new(editor_w, editor_h, DiffViewMode::side_by_side),
+        terminal_view: TerminalGridSurface::new(80, 12),
         primary_ime: ImeCompositionState::new(1),
         secondary_ime: ImeCompositionState::new(2),
         primary_canvas: primary_cid,
         secondary_canvas: secondary_cid,
+        diff_canvas: diff_cid,
+        terminal_canvas: term_cid,
         text_backend: move text_backend,
         next_doc_id: 1,
         next_open_gen: 1,
         mounted_root: mounted_root,
+        surface_generation: 1,
+        gpu_recovery_count: 0,
         uix_recompiles: 0,
         committed_inputs: 0,
         missed_inputs: 0,
@@ -265,6 +311,109 @@ pub fn build_studio_app(
     };
     wb.shell.sync_to_host(&mut wb.app.host);
     return ok(wb);
+}
+
+/// Handles GPU device-lost or swapchain surface-lost recovery (`P03.4`, `6.4`).
+/// Preserves ALL document contents, dirty revisions, undo stacks, and anchors while
+/// bumping view/surface generations, clearing GPU-bound shaped caches, and rebinding canvases.
+pub mut fn StudioWorkbench.recover_surface_after_gpu_loss(
+    new_dpi_scale: f32,
+): SurfaceGpuRecoveryReport {
+    self.surface_generation += 1;
+    self.gpu_recovery_count += 1;
+    self.primary_view.invalidate_for_gpu_recovery(new_dpi_scale);
+    self.secondary_view.invalidate_for_gpu_recovery(new_dpi_scale);
+
+    var dirty_count: usize = 0;
+    for (i in 0..self.docs.len()) {
+        if (self.docs[i].dirty) {
+            dirty_count += 1;
+        }
+    }
+
+    let metrics = self.app.metrics();
+    self.shell.apply_dpi_breakpoints(metrics.physical_width, metrics.physical_height, new_dpi_scale);
+    self.shell.invalidate_sync_shadow();
+
+    let sc = self.app.host.scene_mut();
+    self.mounted_root = sc.root;
+    self.primary_canvas = sc.canvas_by_id("editor-primary");
+    self.secondary_canvas = sc.canvas_by_id("editor-secondary");
+    self.diff_canvas = sc.canvas_by_id("diff-surface");
+    self.terminal_canvas = sc.canvas_by_id("terminal-surface");
+    let primary_ok = self.primary_canvas.is_valid();
+    let secondary_ok = self.secondary_canvas.is_valid();
+    let diff_ok = self.diff_canvas.is_valid();
+    let term_ok = self.terminal_canvas.is_valid();
+    if (primary_ok) {
+        sc.set_canvas_a11y(self.primary_canvas, "Primary code editor", ROLE_MULTILINE_TEXT_INPUT);
+        sc.mark_canvas_dirty(self.primary_canvas);
+    }
+    if (secondary_ok) {
+        sc.set_canvas_a11y(self.secondary_canvas, "Secondary code editor", ROLE_MULTILINE_TEXT_INPUT);
+        sc.mark_canvas_dirty(self.secondary_canvas);
+    }
+    if (diff_ok) {
+        sc.set_canvas_a11y(self.diff_canvas, "Diff viewer", ROLE_CANVAS);
+        sc.mark_canvas_dirty(self.diff_canvas);
+    }
+    if (term_ok) {
+        sc.set_canvas_a11y(self.terminal_canvas, "Terminal grid", ROLE_CANVAS);
+        sc.mark_canvas_dirty(self.terminal_canvas);
+    }
+    self.shell.sync_to_host(&mut self.app.host);
+
+    return SurfaceGpuRecoveryReport {
+        generation: self.surface_generation,
+        preserved_docs: self.docs.len(),
+        dirty_docs: dirty_count,
+        primary_rebound: primary_ok,
+        secondary_rebound: secondary_ok,
+        diff_rebound: diff_ok,
+        terminal_rebound: term_ok,
+        ok: primary_ok && (!self.shell.split_open || secondary_ok),
+    };
+}
+
+/// Searches forward in the primary document for literal `query` starting at byte 0.
+/// Returns the matching byte offset if found and moves caret there.
+pub mut fn StudioWorkbench.search_primary(query: StringView): usize? {
+    if (query.bytes().is_empty()) {
+        return null;
+    }
+    if let idx = self.find_doc_index(self.primary_view.doc_id) {
+        let total_lines = self.docs[idx].line_count();
+        let qb = query.bytes();
+        for (var line: usize = 0; line < total_lines; line += 1) {
+            let ls = self.docs[idx].line_start_byte(line);
+            let le = self.docs[idx].line_end_byte_no_eol(line);
+            if (le <= ls || le - ls < qb.len()) {
+                continue;
+            }
+            let text = self.docs[idx].slice_utf8(ls, le);
+            let tb = text.view().bytes();
+            for (var j: usize = 0; j + qb.len() <= tb.len(); j += 1) {
+                var matched = true;
+                for (k in 0..qb.len()) {
+                    if (tb[j + k] != qb[k]) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched) {
+                    let hit = ls + j;
+                    self.primary_view.set_selection(&self.docs[idx], hit, hit + qb.len());
+                    self.primary_view.ensure_caret_visible(&self.docs[idx]);
+                    let lc = self.docs[idx].byte_to_line_col(self.primary_view.caret_byte);
+                    self.shell.status.caret_line = lc[0] + 1;
+                    self.shell.status.caret_col = lc[1] + 1;
+                    self.shell.sync_to_host(&mut self.app.host);
+                    return hit;
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// Checks whether the live Veyl scene root changed unexpectedly (indicating a UIX remount/recompile).
@@ -277,6 +426,8 @@ pub mut fn StudioWorkbench.observe_scene_root() {
         let sc = self.app.host.scene_mut();
         self.primary_canvas = sc.canvas_by_id("editor-primary");
         self.secondary_canvas = sc.canvas_by_id("editor-secondary");
+        self.diff_canvas = sc.canvas_by_id("diff-surface");
+        self.terminal_canvas = sc.canvas_by_id("terminal-surface");
     }
 }
 
@@ -288,6 +439,8 @@ pub mut fn StudioWorkbench.hot_reload_shell(src: StringView): HotReloadReport {
     self.mounted_root = sc.root;
     self.primary_canvas = sc.canvas_by_id("editor-primary");
     self.secondary_canvas = sc.canvas_by_id("editor-secondary");
+    self.diff_canvas = sc.canvas_by_id("diff-surface");
+    self.terminal_canvas = sc.canvas_by_id("terminal-surface");
     self.shell.invalidate_sync_shadow();
     self.shell.sync_to_host(&mut self.app.host);
     return rep;
@@ -372,7 +525,7 @@ pub mut fn StudioWorkbench.type_into_primary(text: StringView): bool {
             self.committed_inputs += 1;
             self.propagate_edit_to_siblings(delta, self.primary_view.pane_id);
             self.shell.promote_preview_on_edit(self.primary_view.doc_id, self.docs[idx].dirty);
-            let lc = self.docs[idx].doc.byte_to_line_col(self.primary_view.caret_byte);
+            let lc = self.docs[idx].byte_to_line_col(self.primary_view.caret_byte);
             self.shell.status.caret_line = lc[0] + 1;
             self.shell.status.caret_col = lc[1] + 1;
             self.shell.sync_to_host(&mut self.app.host);
@@ -408,7 +561,13 @@ pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
         } else {
             discard self.split_secondary_to_doc(self.primary_view.doc_id);
         }
+    } else if (action_id == CMD_FILE_SAVE) {
+        self.shell.save_intent_count += 1;
+        if let idx = self.find_doc_index(self.primary_view.doc_id) {
+            self.shell.last_saved_revision = self.docs[idx].revision;
+        }
     } else if (action_id == CMD_PALETTE_COMMANDS || action_id == CMD_PALETTE_FILES) {
+        self.shell.push_modal_focus("studio-palette");
         self.shell.palette_open = true;
         self.shell.palette_query = if (action_id == CMD_PALETTE_COMMANDS) {
             String::from(">")
@@ -429,12 +588,15 @@ pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
             },
             .popup => {
                 self.shell.popup_open = false;
+                self.shell.pop_modal_focus();
             },
             .palette => {
                 self.shell.palette_open = false;
+                self.shell.pop_modal_focus();
             },
             .dialog => {
                 self.shell.dialog_open = false;
+                self.shell.pop_modal_focus();
             },
             .panel => {
                 self.shell.bottom_panel_open = false;
@@ -442,7 +604,13 @@ pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
             .none => {},
         };
     } else if (action_id == CMD_TAB_RESTORE) {
-        discard self.shell.restore_closed_tab();
+        if let restored_tid = self.shell.restore_closed_tab() {
+            if let tidx = self.shell.find_tab_index(restored_tid) {
+                let doc_id = self.shell.tabs[tidx].doc_id;
+                self.primary_view.doc_id = doc_id;
+                self.shell.focus_region = String::from("editor-primary");
+            }
+        }
     }
     self.shell.sync_to_host(&mut self.app.host);
 }
@@ -510,6 +678,7 @@ pub mut fn StudioWorkbench.drain_shell_events() {
             self.shell.sync_to_host(&mut self.app.host);
         } else if (name == "studio_palette_close") {
             self.shell.palette_open = false;
+            self.shell.pop_modal_focus();
             self.shell.sync_to_host(&mut self.app.host);
         }
     }
@@ -556,6 +725,20 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
                 sc.mark_canvas_dirty(self.secondary_canvas);
             }
         }
+    }
+    if (self.shell.diff_open && self.diff_canvas.is_valid()) {
+        let sc = self.app.host.scene_mut();
+        if let dl = sc.canvas_draw_list_mut(self.diff_canvas) {
+            self.diff_view.paint_into_canvas(&self.diff_model, dl);
+        }
+        sc.mark_canvas_dirty(self.diff_canvas);
+    }
+    if (self.shell.bottom_panel_open && self.terminal_canvas.is_valid()) {
+        let sc = self.app.host.scene_mut();
+        if let dl = sc.canvas_draw_list_mut(self.terminal_canvas) {
+            self.terminal_view.paint_into_canvas<StudioTextBackend>(dl, &mut self.text_backend);
+        }
+        sc.mark_canvas_dirty(self.terminal_canvas);
     }
     let drew = try self.app.step_frame(now_ms);
     self.drain_shell_events();

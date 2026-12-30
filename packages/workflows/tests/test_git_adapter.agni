@@ -342,10 +342,227 @@ fn test_virtual_100k_line_diff() {
     assert(page_ms < 100, "P12.2 first page must be <100ms");
 }
 
+fn assert_independent_raw_status_parity(repo_view: PathView) {
+    let raw_args: StringView[5] = ["status", "--porcelain=v2", "-z", "--branch", "--ignored=matching"];
+    let raw = match run_git(repo_view, raw_args[0..5]) { ok(b) => move b, err(_e) => { assert(false, "raw git"); return; }, };
+    let direct = match git_status(repo_view) { ok(s) => move s, err(_e) => { assert(false, "direct"); return; }, };
+
+    // Independent NUL-delimited record walker (does NOT call parse_status_porcelain_v2_z!).
+    let buf = raw.as_slice();
+    var pos: usize = 0;
+    var raw_entry_count: usize = 0;
+    var raw_detached = false;
+    var raw_initial = false;
+    var idx: usize = 0;
+    while (pos < buf.len()) {
+        var nul = pos;
+        while (nul < buf.len() && buf[nul] != 0) { nul += 1; }
+        let rec = buf[pos..nul];
+        pos = if (nul < buf.len()) { nul + 1 } else { nul };
+        if (rec.len() == 0) { continue; }
+        if (rec[0] == 35) {
+            if (bytes_eq(rec, "# branch.head (detached)".bytes())) { raw_detached = true; }
+            if (bytes_eq(rec, "# branch.oid (initial)".bytes())) { raw_initial = true; }
+        } else if (rec[0] == 49 || rec[0] == 50 || rec[0] == 117 || rec[0] == 63 || rec[0] == 33) {
+            // Independently extract trailing path field (after N spaces: 8 for '1', 9 for '2', 10 for 'u', 1 for '?'/'!').
+            let need_spaces: usize = if (rec[0] == 49) { 8 } else if (rec[0] == 50) { 9 } else if (rec[0] == 117) { 10 } else { 1 };
+            var sp_seen: usize = 0;
+            var pstart: usize = 0;
+            while (pstart < rec.len() && sp_seen < need_spaces) {
+                if (rec[pstart] == 32) { sp_seen += 1; }
+                pstart += 1;
+            }
+            let raw_path = rec[pstart..rec.len()];
+            assert(idx < direct.entries.len(), "raw has more entries than direct");
+            assert(bytes_eq(direct.entries[idx].path_bytes.as_slice(), raw_path), "1:1 exact path bytes parity");
+            if (rec[0] == 50) {
+                var onul = pos;
+                while (onul < buf.len() && buf[onul] != 0) { onul += 1; }
+                let orig_path = buf[pos..onul];
+                pos = if (onul < buf.len()) { onul + 1 } else { onul };
+                assert(bytes_eq(direct.entries[idx].orig_path_bytes.as_slice(), orig_path), "1:1 orig rename path parity");
+            }
+            raw_entry_count += 1;
+            idx += 1;
+        }
+    }
+    assert(raw_entry_count == direct.entries.len(), "1:1 independent entry count parity");
+    assert(raw_detached == direct.is_detached && raw_initial == direct.is_initial, "1:1 independent head flags parity");
+}
+
+fn test_thirty_real_git_fixture_repos() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_e) => { assert(false, "tempdir 30"); return; }, };
+    var verified_count: usize = 0;
+
+    var r: usize = 0;
+    while (r < 30) {
+        var rname = String::from("fx_");
+        rname.push_str(u64_to_str(r as u64).view());
+        let rs = join_p(tmp.path(), rname.view());
+        git_init_repo(rs.view());
+        let rp = Path::from(rs.view());
+
+        let case_id = r % 10;
+        if (case_id == 0) {
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx unborn"); return; }, };
+            assert(st.is_initial && st.entries.len() == 0, "unborn clean");
+        } else if (case_id == 1) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "added.txt").view()).as_path_view(), "a\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx1 w1"); }, }
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "loose.txt").view()).as_path_view(), "l\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx1 w2"); }, }
+            let add1: StringView[2] = ["add", "added.txt"];
+            discard run_git(rp.as_path_view(), add1[0..2]);
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx1 st"); return; }, };
+            assert(st.entries.len() == 2, "fx1 len 2");
+        } else if (case_id == 2) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "p.txt").view()).as_path_view(), "v1\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx2 w1"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "c1"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "p.txt").view()).as_path_view(), "v2\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx2 w2"); }, }
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "p.txt").view()).as_path_view(), "v3\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx2 w3"); }, }
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx2 st"); return; }, };
+            assert(st.entries.len() == 1 && st.entries[0].index_status == 77 && st.entries[0].worktree_status == 77, "fx2 MM");
+        } else if (case_id == 3) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "d.txt").view()).as_path_view(), "del\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx3 w1"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "c1"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            let det: StringView[3] = ["checkout", "--detach", "HEAD"];
+            discard run_git(rp.as_path_view(), det[0..3]);
+            discard fs::remove_file(Path::from(join_p(rp.as_path_view(), "d.txt").view()).as_path_view());
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx3 st"); return; }, };
+            assert(st.is_detached && st.entries.len() == 1 && st.entries[0].worktree_status == 68, "fx3 detached+.D");
+        } else if (case_id == 4) {
+            let fname = "my (note) [v1] café.txt";
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), fname).view()).as_path_view(), "unicode\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx4 w1"); }, }
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx4 st"); return; }, };
+            assert(st.entries.len() == 1 && bytes_eq(st.entries[0].path_bytes.as_slice(), fname.bytes()), "fx4 exact unicode bytes");
+        } else if (case_id == 5) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "old.txt").view()).as_path_view(), "same body content 123456\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx5 w1"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "c1"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            let mv: StringView[3] = ["mv", "old.txt", "new name.txt"];
+            discard run_git(rp.as_path_view(), mv[0..3]);
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx5 st"); return; }, };
+            assert(st.entries.len() == 1 && st.entries[0].kind == StatusEntryKind::renamed_or_copied, "fx5 rename");
+        } else if (case_id == 6) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), ".gitignore").view()).as_path_view(), "*.tmp\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx6 w1"); }, }
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "src.txt").view()).as_path_view(), "a\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx6 w2"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "c1"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "cache.tmp").view()).as_path_view(), "x".bytes()) { ok() => {}, err(_e) => { assert(false, "fx6 w3"); }, }
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "src.txt").view()).as_path_view(), "b\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx6 w4"); }, }
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx6 st"); return; }, };
+            assert(st.entries.len() == 2, "fx6 ignored+mod");
+        } else if (case_id == 7) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "base.txt").view()).as_path_view(), "b\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx7 w1"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "base"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            let br: StringView[3] = ["checkout", "-b", "side"];
+            discard run_git(rp.as_path_view(), br[0..3]);
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "clash.txt").view()).as_path_view(), "side\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx7 w2"); }, }
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let cs: StringView[3] = ["commit", "-m", "side"];
+            discard run_git(rp.as_path_view(), cs[0..3]);
+            let cm: StringView[2] = ["checkout", "main"];
+            discard run_git(rp.as_path_view(), cm[0..2]);
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "clash.txt").view()).as_path_view(), "main\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx7 w3"); }, }
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let cmc: StringView[3] = ["commit", "-m", "main"];
+            discard run_git(rp.as_path_view(), cmc[0..3]);
+            let mg: StringView[2] = ["merge", "side"];
+            discard run_git(rp.as_path_view(), mg[0..2]);
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx7 st"); return; }, };
+            assert(st.entries.len() == 1 && st.entries[0].kind == StatusEntryKind::unmerged, "fx7 unmerged");
+        } else if (case_id == 8) {
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "rm_me.txt").view()).as_path_view(), "bye\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx8 w1"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "c1"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            let grm: StringView[2] = ["rm", "rm_me.txt"];
+            discard run_git(rp.as_path_view(), grm[0..2]);
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "add_me.txt").view()).as_path_view(), "hi\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx8 w2"); }, }
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx8 st"); return; }, };
+            assert(st.entries.len() == 2, "fx8 D+A");
+        } else {
+            var wtname = String::from("fx_wt_");
+            wtname.push_str(u64_to_str(r as u64).view());
+            let wts = join_p(tmp.path(), wtname.view());
+            match fs::write_file(Path::from(join_p(rp.as_path_view(), "w.txt").view()).as_path_view(), "wt\n".bytes()) { ok() => {}, err(_e) => { assert(false, "fx9 w1"); }, }
+            let a_all: StringView[2] = ["add", "-A"];
+            discard run_git(rp.as_path_view(), a_all[0..2]);
+            let c1: StringView[3] = ["commit", "-m", "c1"];
+            discard run_git(rp.as_path_view(), c1[0..3]);
+            let wt_add: StringView[4] = ["worktree", "add", "--detach", wts.view()];
+            discard run_git(rp.as_path_view(), wt_add[0..4]);
+            let wtp = Path::from(wts.view());
+            let st = match git_status(wtp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "fx9 st"); return; }, };
+            assert(st.is_detached, "fx9 linked worktree detached");
+            assert_independent_raw_status_parity(wtp.as_path_view());
+        }
+
+        assert_independent_raw_status_parity(rp.as_path_view());
+        verified_count += 1;
+        r += 1;
+    }
+    assert(verified_count == 30, "verified 30 real git repos");
+    var msg = String::from("P12.1 VERIFIED_REAL_GIT_REPOS=");
+    msg.push_str(u64_to_str(verified_count as u64).view());
+    discard stdio::println(msg.view());
+}
+
+fn test_m_scale_status_refresh_budget() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_e) => { assert(false, "tempdir M"); return; }, };
+    let rs = join_p(tmp.path(), "repo_m_500");
+    git_init_repo(rs.view());
+    let rp = Path::from(rs.view());
+
+    var i: usize = 0;
+    while (i < 500) {
+        var fn_s = String::from("f_");
+        fn_s.push_str(u64_to_str(i as u64).view());
+        fn_s.push_str(".agni");
+        match fs::write_file(Path::from(join_p(rp.as_path_view(), fn_s.view()).view()).as_path_view(), "fn f(): i32 { return 1; }\n".bytes()) {
+            ok() => {}, err(_e) => { assert(false, "write m"); },
+        }
+        i += 1;
+    }
+    let a_all: StringView[2] = ["add", "-A"];
+    discard run_git(rp.as_path_view(), a_all[0..2]);
+    let c1: StringView[3] = ["commit", "-m", "m500"];
+    discard run_git(rp.as_path_view(), c1[0..3]);
+
+    // Modify 1 file and measure real status refresh.
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "f_250.agni").view()).as_path_view(), "fn f(): i32 { return 2; }\n".bytes()) {
+        ok() => {}, err(_e) => { assert(false, "mod m"); },
+    }
+    let t0 = Instant::now();
+    let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "status m"); return; }, };
+    let ms = t0.elapsed().as_millis();
+    assert(st.entries.len() == 1 && st.entries[0].worktree_status == 77, "M detects 1 mod");
+    var msg = String::from("P12.2 M_500_STATUS_MS=");
+    msg.push_str(u64_to_str(ms).view());
+    discard stdio::println(msg.view());
+    assert(ms < 500, "P12.2 M status refresh must be <500ms");
+}
+
 fn main() {
     test_porcelain_v2_z_edge_cases();
     test_real_git_fixtures_worktree_conflict_and_rename();
     test_selective_hunk_stage_unstage_and_stale_guard();
+    test_thirty_real_git_fixture_repos();
+    test_m_scale_status_refresh_budget();
     test_virtual_100k_line_diff();
     discard stdio::println("TEST_GIT_ADAPTER: OK");
 }

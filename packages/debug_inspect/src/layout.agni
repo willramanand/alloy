@@ -5,6 +5,7 @@ module layout;
 
 import std::collection::array_list::ArrayList;
 import std::fs;
+import std::json::document as json;
 import std::ops::Eq;
 import std::process::Command;
 import std::process::Stdio;
@@ -515,6 +516,100 @@ pub fn compare_target_layouts(a: &TypeLayout, b: &TypeLayout): TargetLayoutCompa
         offsets_equal: off_eq,
         reason: String::new(),
     };
+}
+
+/// Parses real `agni build --emit-layout PATH.json` output into `TypeLayout` records
+/// tagged with `LayoutEvidence::compiler_export`.
+pub fn parse_emit_layout_json(json_text: StringView, target: &LayoutTarget): ArrayList<TypeLayout> fails String {
+    let doc = match json::parse(json_text) {
+        ok(d) => move d,
+        err(_e) => { return err(String::from("failed to parse --emit-layout JSON")); },
+    };
+    var out = ArrayList<TypeLayout>::new();
+    let recs = doc.root().get("records");
+    if (recs.kind() != .array) {
+        return ok(move out);
+    }
+    var it = recs.items();
+    while (true) {
+        if let rec = it.next() {
+            var name = String::new();
+            if let n = rec.get("name").as_str() { name = String::from(n); }
+            var kind_s = String::from("struct");
+            if let k = rec.get("kind").as_str() { kind_s = String::from(k); }
+            var sz: usize = 0;
+            if let sv = rec.get("size").as_u64() { sz = sv as usize; }
+            var al: usize = 1;
+            if let av = rec.get("align").as_u64() { al = av as usize; }
+
+            var fields = ArrayList<FieldLayout>::new();
+            var cursor: usize = 0;
+            var internal_pad: usize = 0;
+            let f_arr = rec.get("fields");
+            if (f_arr.kind() == .array) {
+                var fit = f_arr.items();
+                while (true) {
+                    if let fv = fit.next() {
+                        var fname = String::new();
+                        if let fn_s = fv.get("name").as_str() { fname = String::from(fn_s); }
+                        var foff: usize = 0;
+                        if let fo = fv.get("offset").as_u64() { foff = fo as usize; }
+                        var fsz: usize = 0;
+                        if let fs_v = fv.get("size").as_u64() { fsz = fs_v as usize; }
+                        var fal: usize = 1;
+                        if let fa_v = fv.get("align").as_u64() { fal = fa_v as usize; }
+                        var pad_before: usize = 0;
+                        if (foff > cursor) {
+                            pad_before = foff - cursor;
+                            internal_pad += pad_before;
+                        }
+                        cursor = foff + fsz;
+                        fields.push(FieldLayout {
+                            name: move fname,
+                            type_name: String::new(),
+                            offset: foff,
+                            size: fsz,
+                            align: fal,
+                            padding_before: pad_before,
+                            is_known: true,
+                        });
+                    } else {
+                        break;
+                    }
+                }
+            }
+            var tail_pad: usize = 0;
+            if (sz > cursor) {
+                tail_pad = sz - cursor;
+            }
+            var ev_kind: LayoutEvidence = .computed_abi;
+            var verified_flag = false;
+            if (target.qualified) {
+                ev_kind = .compiler_export;
+                verified_flag = true;
+            }
+            out.push(TypeLayout {
+                type_name: move name,
+                target_name: target.name.clone(),
+                size: sz,
+                align: al,
+                internal_padding: internal_pad,
+                tail_padding: tail_pad,
+                fields: move fields,
+                variants: ArrayList<VariantLayout>::new(),
+                repr_kind: move kind_s,
+                is_concrete: true,
+                is_symbolic: false,
+                is_unstable: !target.qualified,
+                evidence: ev_kind,
+                verified_against_native: verified_flag,
+                unknown_reason: if (target.qualified) { String::new() } else { String::from("target not qualified for host --emit-layout export") },
+            });
+        } else {
+            break;
+        }
+    }
+    return ok(move out);
 }
 
 /// Parses stdout lines emitted by a real Agni native layout probe binary.
