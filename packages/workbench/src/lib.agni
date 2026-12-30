@@ -136,6 +136,7 @@ pub import surface::DiagUnderline;
 pub import surface::EditDelta;
 pub import surface::EditorDocument;
 pub import surface::EditorViewport;
+pub import surface::FindBarState;
 pub import surface::GitBarKind;
 pub import surface::HoverOverlay;
 pub import surface::InlinePill;
@@ -152,6 +153,7 @@ pub import surface::byte_col_to_visual_col;
 pub import surface::make_shaped_line_key;
 pub import surface::slice_bounded_line_window;
 pub import surface::visual_col_to_byte_col;
+pub import surface::vk_to_typed_text;
 
 pub import theme_tokens::FONT_CODE;
 pub import theme_tokens::FONT_SIZE_LG;
@@ -229,7 +231,6 @@ import veyl::SceneHost;
 import veyl::ShapedParagraph;
 import veyl::TextBackend;
 import veyl::a11y::tree::ROLE_CANVAS;
-import veyl::a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
 
 @target::os("windows")
 import veyl::DirectWriteBackend;
@@ -435,6 +436,34 @@ pub struct StudioWorkbench {
     pub pending_debug_cmd: String;
     /// Set when `CMD_FILE_SAVE` runs via shortcut or command palette.
     pub pending_save_doc: bool;
+    /// Synced host CapsLock state used by `vk_to_typed_text`.
+    pub caps_lock_active: bool;
+    /// Timestamp of last user keyboard/click input for solid-then-blink caret.
+    pub last_input_ms: u64;
+    /// Latest frame timestamp passed to `paint_and_step`.
+    pub last_paint_ms: u64;
+    /// Pending text to write to OS clipboard (`Ctrl+C` / `Ctrl+X`).
+    pub pending_clipboard_copy: String;
+    /// True when `Ctrl+V` requested pasting OS clipboard text into active editor.
+    pub pending_clipboard_paste: bool;
+    /// True when `Ctrl+Space` requested code completions.
+    pub pending_request_completions: bool;
+    /// Raw stdin bytes queued from focused `terminal_canvas` keyboard events.
+    pub pending_terminal_input: ArrayList<u8>;
+    /// True when user clicked the top-bar workspace folder picker.
+    pub pending_open_folder: bool;
+    /// Exact breakpoint active state after a gutter toggle click (prevents double-toggle).
+    pub pending_toggle_bp_active: bool;
+    /// True when Command Palette query changed via keyboard input.
+    pub pending_palette_query_changed: bool;
+    /// Command/file query submitted when user presses `Enter` inside Command Palette.
+    pub pending_palette_execute: String;
+    /// `"file:line"` location requested when clicking a row in Bottom Tool `Problems`.
+    pub pending_open_problem_location: String;
+    /// True when user pressed `F12` or `Ctrl+Click` for Go To Definition.
+    pub pending_goto_def: bool;
+    /// True when user pressed `Alt+Enter` for Quick Fix / Context Action.
+    pub pending_quick_fix: bool;
     /// Responsive hover state across all canvases.
     pub hover: UiHoverState;
 }
@@ -510,10 +539,11 @@ pub fn build_studio_app(
         sc.set_canvas_a11y(status_cid, "Status bar", ROLE_CANVAS);
     }
     if (primary_cid.is_valid()) {
-        sc.set_canvas_a11y(primary_cid, "Primary code editor", ROLE_MULTILINE_TEXT_INPUT);
+        sc.set_canvas_a11y(primary_cid, "Primary code editor", ROLE_CANVAS);
+        discard sc.focus.focus(&sc.store, primary_cid, true);
     }
     if (secondary_cid.is_valid()) {
-        sc.set_canvas_a11y(secondary_cid, "Secondary code editor", ROLE_MULTILINE_TEXT_INPUT);
+        sc.set_canvas_a11y(secondary_cid, "Secondary code editor", ROLE_CANVAS);
     }
     if (diff_cid.is_valid()) {
         sc.set_canvas_a11y(diff_cid, "Diff viewer", ROLE_CANVAS);
@@ -595,6 +625,20 @@ pub fn build_studio_app(
         pending_open_git_diff_path: String::new(),
         pending_debug_cmd: String::new(),
         pending_save_doc: false,
+        caps_lock_active: false,
+        last_input_ms: 0,
+        last_paint_ms: 0,
+        pending_clipboard_copy: String::new(),
+        pending_clipboard_paste: false,
+        pending_request_completions: false,
+        pending_terminal_input: ArrayList<u8>::new(),
+        pending_open_folder: false,
+        pending_toggle_bp_active: false,
+        pending_palette_query_changed: false,
+        pending_palette_execute: String::new(),
+        pending_open_problem_location: String::new(),
+        pending_goto_def: false,
+        pending_quick_fix: false,
         hover: UiHoverState::none(),
     };
     wb.shell.sync_to_host(&mut wb.app.host);
@@ -675,19 +719,11 @@ pub mut fn StudioWorkbench.recover_surface_after_gpu_loss(
         sc.mark_canvas_dirty(self.statusbar_canvas);
     }
     if (primary_ok) {
-        sc.set_canvas_a11y(
-            self.primary_canvas,
-            "Primary code editor",
-            ROLE_MULTILINE_TEXT_INPUT
-        );
+        sc.set_canvas_a11y(self.primary_canvas, "Primary code editor", ROLE_CANVAS);
         sc.mark_canvas_dirty(self.primary_canvas);
     }
     if (secondary_ok) {
-        sc.set_canvas_a11y(
-            self.secondary_canvas,
-            "Secondary code editor",
-            ROLE_MULTILINE_TEXT_INPUT
-        );
+        sc.set_canvas_a11y(self.secondary_canvas, "Secondary code editor", ROLE_CANVAS);
         sc.mark_canvas_dirty(self.secondary_canvas);
     }
     if (diff_ok) {
@@ -1282,6 +1318,9 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             self.shell.left_dock_tab = LeftDockTab::git;
                             self.left_tool.mode = LeftToolViewMode::git;
                         },
+                        .open_folder => {
+                            self.pending_open_folder = true;
+                        },
                         _ => {},
                     };
                 },
@@ -1454,6 +1493,14 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                 self.shell.active_tab_id = tid;
                                 self.primary_view.doc_id = self.shell.tabs[hit.1].doc_id;
                                 self.pending_tab_switched = true;
+                                if (self.primary_canvas.is_valid()) {
+                                    let sc = self.app.host.scene_mut();
+                                    discard sc.focus.focus(
+                                        &sc.store,
+                                        self.primary_canvas,
+                                        true
+                                    );
+                                }
                                 self.shell.sync_to_host(&mut self.app.host);
                             }
                         },
@@ -1467,6 +1514,14 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                     self.primary_view.doc_id = self.shell.tabs[tidx].doc_id;
                                 }
                                 self.pending_tab_switched = true;
+                                if (self.primary_canvas.is_valid()) {
+                                    let sc = self.app.host.scene_mut();
+                                    discard sc.focus.focus(
+                                        &sc.store,
+                                        self.primary_canvas,
+                                        true
+                                    );
+                                }
                                 self.shell.sync_to_host(&mut self.app.host);
                             }
                         },
@@ -1584,21 +1639,648 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
         if (!ev_buf.is_empty()) {
             if let pidx = self.find_doc_index(self.primary_view.doc_id) {
                 var changed = false;
+                var edited = false;
                 for (i in 0..ev_buf.len()) {
-                    match ev_buf[i].kind {
+                    let ev = ev_buf[i];
+                    match ev.kind {
                         .pointer_move => {
                             self.clear_hover_except(0);
+                        },
+                        .pointer_down => {
+                            let sc = self.app.host.scene_mut();
+                            discard sc.focus.focus(&sc.store, self.primary_canvas, true);
+                            self.docs[pidx].break_undo_group();
+                            if ((ev.mods & 2) != 0) {
+                                self.pending_goto_def = true;
+                            }
+                        },
+                        .key_down => {
+                            let shift = (ev.mods & 1) != 0;
+                            let ctrl = (ev.mods & 2) != 0;
+                            let alt = (ev.mods & 4) != 0;
+                            // Priority 1: Command Palette / Quick Open live typing
+                            if (self.shell.palette_open) {
+                                if (ev.key == 0x1B) {
+                                    self.execute_action(CMD_ESCAPE_UNWIND);
+                                } else if (ev.key == 0x0D) {
+                                    self.pending_palette_execute = String::from(
+                                        self.shell.palette_query.view()
+                                    );
+                                    self.shell.palette_open = false;
+                                    self.shell.pop_modal_focus();
+                                    self.shell.sync_to_host(&mut self.app.host);
+                                } else if (ev.key == 0x08) {
+                                    let qlen = self.shell.palette_query.view().bytes().len();
+                                    if (qlen > 0) {
+                                        var trim = qlen - 1;
+                                        let qb = self.shell.palette_query.view().bytes();
+                                        while (trim > 0 && (qb[trim] & 0xC0) == 0x80) {
+                                            trim -= 1;
+                                        }
+                                        let next_q = String::from(
+                                            self.shell.palette_query.view().slice(0, trim)
+                                        );
+                                        self.shell.palette_query = move next_q;
+                                        self.pending_palette_query_changed = true;
+                                        self.shell.sync_to_host(&mut self.app.host);
+                                    }
+                                } else {
+                                    let typed = vk_to_typed_text(
+                                        ev.key,
+                                        ev.mods,
+                                        self.caps_lock_active
+                                    );
+                                    if (!typed.is_empty()) {
+                                        self.shell.palette_query.push_str(typed.view());
+                                        self.pending_palette_query_changed = true;
+                                        self.shell.sync_to_host(&mut self.app.host);
+                                    }
+                                }
+                                continue;
+                            }
+                            // Priority 2: Live in-editor Find Bar
+                            if (self.primary_view.find_bar.visible) {
+                                if (ev.key == 0x1B) {
+                                    self.primary_view.find_bar.visible = false;
+                                    changed = true;
+                                    continue;
+                                } else if (ev.key == 0x0D || ev.key == 0x72) {
+                                    if (shift) {
+                                        discard self.primary_view.find_prev_match(
+                                            &self.docs[pidx]
+                                        );
+                                    } else {
+                                        discard self.primary_view.find_next_match(
+                                            &self.docs[pidx]
+                                        );
+                                    }
+                                    changed = true;
+                                    continue;
+                                } else if (ev.key == 0x08 && !ctrl) {
+                                    let qlen = self.primary_view.find_bar.query.view().bytes().len();
+                                    if (qlen > 0) {
+                                        var trim = qlen - 1;
+                                        let qb = self.primary_view.find_bar.query.view().bytes();
+                                        while (trim > 0 && (qb[trim] & 0xC0) == 0x80) {
+                                            trim -= 1;
+                                        }
+                                        let next_q = String::from(
+                                            self.primary_view.find_bar.query.view().slice(0, trim)
+                                        );
+                                        self.primary_view.find_bar.query = move next_q;
+                                        self.primary_view.recompute_find_matches(
+                                            &self.docs[pidx]
+                                        );
+                                    }
+                                    changed = true;
+                                    continue;
+                                } else if (!ctrl && !alt) {
+                                    let typed = vk_to_typed_text(
+                                        ev.key,
+                                        ev.mods,
+                                        self.caps_lock_active
+                                    );
+                                    if (!typed.is_empty()) {
+                                        self.primary_view.find_bar.query.push_str(
+                                            typed.view()
+                                        );
+                                        self.primary_view.recompute_find_matches(
+                                            &self.docs[pidx]
+                                        );
+                                        if (!self.primary_view.find_bar.match_offsets.is_empty()) {
+                                            let off = self.primary_view.find_bar.match_offsets[0];
+                                            let fl = self.primary_view.find_bar.query.view().bytes().len();
+                                            self.primary_view.find_bar.active_match_idx = 0;
+                                            self.primary_view.set_selection(
+                                                &self.docs[pidx],
+                                                off,
+                                                off + fl
+                                            );
+                                            self.primary_view.ensure_caret_visible(
+                                                &self.docs[pidx]
+                                            );
+                                        }
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Priority 3: Interactive Autocomplete Popup
+                            if (
+                                self.primary_view.completion_popup.visible && !ctrl && !alt
+                            ) {
+                                if (ev.key == 0x1B) {
+                                    self.primary_view.completion_popup.visible = false;
+                                    changed = true;
+                                    continue;
+                                } else if (ev.key == 0x26) {
+                                    if (self.primary_view.completion_popup.selected_idx > 0) {
+                                        self.primary_view.completion_popup.selected_idx -= 1;
+                                    }
+                                    changed = true;
+                                    continue;
+                                } else if (ev.key == 0x28) {
+                                    let n = self.primary_view.completion_popup.items.len();
+                                    if (self.primary_view.completion_popup.selected_idx + 1 < n) {
+                                        self.primary_view.completion_popup.selected_idx += 1;
+                                    }
+                                    changed = true;
+                                    continue;
+                                } else if (ev.key == 0x0D || ev.key == 0x09) {
+                                    if let d = self.primary_view.commit_completion(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                    }
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                            if (ctrl && !alt) {
+                                if (ev.key == 0x53) {
+                                    self.execute_action(CMD_FILE_SAVE);
+                                } else if (ev.key == 0x5A) {
+                                    let res_ur = if (shift) {
+                                        self.docs[pidx].redo_with_caret()
+                                    } else {
+                                        self.docs[pidx].undo_with_caret()
+                                    };
+                                    if (res_ur.0) {
+                                        let lim = self.docs[pidx].byte_len();
+                                        if let c = res_ur.1 {
+                                            self.primary_view.set_selection(
+                                                &self.docs[pidx],
+                                                c.anchor,
+                                                c.head
+                                            );
+                                        } else {
+                                            let a = if (self.primary_view.sel_anchor_byte > lim) {
+                                                lim
+                                            } else {
+                                                self.primary_view.sel_anchor_byte
+                                            };
+                                            let h = if (self.primary_view.caret_byte > lim) {
+                                                lim
+                                            } else {
+                                                self.primary_view.caret_byte
+                                            };
+                                            self.primary_view.set_selection(
+                                                &self.docs[pidx],
+                                                a,
+                                                h
+                                            );
+                                        }
+                                        self.primary_view.ensure_caret_visible(
+                                            &self.docs[pidx]
+                                        );
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x59) {
+                                    let res_r = self.docs[pidx].redo_with_caret();
+                                    if (res_r.0) {
+                                        let lim = self.docs[pidx].byte_len();
+                                        if let c = res_r.1 {
+                                            self.primary_view.set_selection(
+                                                &self.docs[pidx],
+                                                c.anchor,
+                                                c.head
+                                            );
+                                        } else {
+                                            let a = if (self.primary_view.sel_anchor_byte > lim) {
+                                                lim
+                                            } else {
+                                                self.primary_view.sel_anchor_byte
+                                            };
+                                            let h = if (self.primary_view.caret_byte > lim) {
+                                                lim
+                                            } else {
+                                                self.primary_view.caret_byte
+                                            };
+                                            self.primary_view.set_selection(
+                                                &self.docs[pidx],
+                                                a,
+                                                h
+                                            );
+                                        }
+                                        self.primary_view.ensure_caret_visible(
+                                            &self.docs[pidx]
+                                        );
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x41) {
+                                    self.primary_view.select_all(&self.docs[pidx]);
+                                    changed = true;
+                                } else if (ev.key == 0x43) {
+                                    let sr = self.primary_view.selected_range();
+                                    if (sr[0] < sr[1]) {
+                                        self.pending_clipboard_copy = self.primary_view.selected_text(
+                                            &self.docs[pidx]
+                                        );
+                                    } else {
+                                        let lc = self.docs[pidx].byte_to_line_col(
+                                            self.primary_view.caret_byte
+                                        );
+                                        let ls = self.docs[pidx].line_start_byte(lc[0]);
+                                        let le = if (lc[0] + 1 < self.docs[pidx].line_count()) {
+                                            self.docs[pidx].line_start_byte(lc[0] + 1)
+                                        } else {
+                                            self.docs[pidx].line_end_byte_no_eol(lc[0])
+                                        };
+                                        self.pending_clipboard_copy = self.docs[pidx].slice_utf8(
+                                            ls,
+                                            le
+                                        );
+                                    }
+                                } else if (ev.key == 0x58) {
+                                    let sr = self.primary_view.selected_range();
+                                    if (sr[0] < sr[1]) {
+                                        self.pending_clipboard_copy = self.primary_view.selected_text(
+                                            &self.docs[pidx]
+                                        );
+                                        if let d = self.primary_view.delete_selection(
+                                            &mut self.docs[pidx]
+                                        ) {
+                                            self.propagate_edit_to_siblings(
+                                                d,
+                                                self.primary_view.pane_id
+                                            );
+                                            edited = true;
+                                            changed = true;
+                                        }
+                                    } else {
+                                        let lc = self.docs[pidx].byte_to_line_col(
+                                            self.primary_view.caret_byte
+                                        );
+                                        let ls = self.docs[pidx].line_start_byte(lc[0]);
+                                        let le = if (lc[0] + 1 < self.docs[pidx].line_count()) {
+                                            self.docs[pidx].line_start_byte(lc[0] + 1)
+                                        } else {
+                                            self.docs[pidx].line_end_byte_no_eol(lc[0])
+                                        };
+                                        self.pending_clipboard_copy = self.docs[pidx].slice_utf8(
+                                            ls,
+                                            le
+                                        );
+                                        if let d = self.primary_view.delete_current_line(
+                                            &mut self.docs[pidx]
+                                        ) {
+                                            self.propagate_edit_to_siblings(
+                                                d,
+                                                self.primary_view.pane_id
+                                            );
+                                            edited = true;
+                                            changed = true;
+                                        }
+                                    }
+                                } else if (ev.key == 0x56) {
+                                    self.pending_clipboard_paste = true;
+                                } else if (ev.key == 0x4B && shift) {
+                                    if let d = self.primary_view.delete_current_line(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x4B) {
+                                    self.execute_action(CMD_PALETTE_COMMANDS);
+                                } else if (ev.key == 0x20) {
+                                    self.pending_request_completions = true;
+                                } else if (ev.key == 0x42 && shift) {
+                                    self.execute_action("studio.build.check");
+                                } else if (ev.key == 0x42) {
+                                    self.execute_action(CMD_DOCK_LEFT_TOGGLE);
+                                } else if (ev.key == 0x4A) {
+                                    self.execute_action(CMD_PANEL_BOTTOM_TOGGLE);
+                                } else if (ev.key == 0xC0) {
+                                    if (
+                                        self.shell.bottom_panel_open &&
+                                            self.shell.bottom_panel_tab == BottomPanelTab::terminal
+                                    ) {
+                                        self.shell.bottom_panel_open = false;
+                                    } else {
+                                        self.shell.bottom_panel_open = true;
+                                        self.shell.bottom_panel_tab = BottomPanelTab::terminal;
+                                    }
+                                    self.shell.sync_to_host(&mut self.app.host);
+                                } else if (ev.key == 0x57) {
+                                    let tid = self.shell.active_tab_id;
+                                    discard self.shell.close_tab(tid);
+                                    if let tidx = self.shell.find_tab_index(
+                                        self.shell.active_tab_id
+                                    ) {
+                                        self.primary_view.doc_id = self.shell.tabs[tidx].doc_id;
+                                    }
+                                    self.pending_tab_switched = true;
+                                    self.shell.sync_to_host(&mut self.app.host);
+                                } else if (ev.key == 0x54 && shift) {
+                                    self.execute_action(CMD_TAB_RESTORE);
+                                    self.pending_tab_switched = true;
+                                } else if (ev.key == 0x46 && shift) {
+                                    self.shell.left_dock_open = true;
+                                    self.shell.left_dock_tab = LeftDockTab::search;
+                                    self.left_tool.mode = LeftToolViewMode::search;
+                                    self.shell.sync_to_host(&mut self.app.host);
+                                } else if (ev.key == 0x46) {
+                                    let sel_t = self.primary_view.selected_text(
+                                        &self.docs[pidx]
+                                    );
+                                    if (
+                                        !sel_t.is_empty() && !sel_t.view().contains("\n") &&
+                                            !sel_t.view().contains("\r")
+                                    ) {
+                                        self.primary_view.find_bar.query = move sel_t;
+                                    }
+                                    self.primary_view.find_bar.visible = true;
+                                    self.primary_view.recompute_find_matches(
+                                        &self.docs[pidx]
+                                    );
+                                    changed = true;
+                                } else if (ev.key == 0xBF) {
+                                    if let d = self.primary_view.toggle_line_comment(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x44) {
+                                    if let d = self.primary_view.duplicate_line_or_selection(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x25) {
+                                    self.docs[pidx].break_undo_group();
+                                    self.primary_view.move_word_left(
+                                        &self.docs[pidx],
+                                        shift
+                                    );
+                                    changed = true;
+                                } else if (ev.key == 0x27) {
+                                    self.docs[pidx].break_undo_group();
+                                    self.primary_view.move_word_right(
+                                        &self.docs[pidx],
+                                        shift
+                                    );
+                                    changed = true;
+                                } else if (ev.key == 0x24) {
+                                    self.docs[pidx].break_undo_group();
+                                    self.primary_view.move_doc_start(
+                                        &self.docs[pidx],
+                                        shift
+                                    );
+                                    changed = true;
+                                } else if (ev.key == 0x23) {
+                                    self.docs[pidx].break_undo_group();
+                                    self.primary_view.move_doc_end(&self.docs[pidx], shift);
+                                    changed = true;
+                                } else if (ev.key == 0x08) {
+                                    if let d = self.primary_view.delete_word_backward(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x2E) {
+                                    if let d = self.primary_view.delete_word_forward(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (ev.key == 0x74) {
+                                    self.execute_action(CMD_BUILD_RUN);
+                                }
+                            } else if (alt && !ctrl && (ev.key == 0x26 || ev.key == 0x28)) {
+                                let mdir: i64 = if (ev.key == 0x26) { -1 } else { 1 };
+                                if let d = self.primary_view.move_current_line(
+                                    &mut self.docs[pidx],
+                                    mdir
+                                ) {
+                                    self.propagate_edit_to_siblings(
+                                        d,
+                                        self.primary_view.pane_id
+                                    );
+                                    self.committed_inputs += 1;
+                                    edited = true;
+                                    changed = true;
+                                }
+                            } else if (alt && !ctrl && ev.key == 0x0D) {
+                                self.pending_quick_fix = true;
+                            } else if (ev.key == 0x72) {
+                                if (shift) {
+                                    discard self.primary_view.find_prev_match(
+                                        &self.docs[pidx]
+                                    );
+                                } else {
+                                    discard self.primary_view.find_next_match(
+                                        &self.docs[pidx]
+                                    );
+                                }
+                                changed = true;
+                            } else if (ev.key == 0x7B) {
+                                self.pending_goto_def = true;
+                            } else if (ev.key == 0x74) {
+                                if (shift) {
+                                    self.pending_debug_cmd = String::from("stop");
+                                    self.execute_action(CMD_DEBUG_STOP);
+                                } else if (self.bottom_tool.debug_status.view().starts_with(
+                                    "PAUSED"
+                                )) {
+                                    self.pending_debug_cmd = String::from("continue");
+                                } else {
+                                    self.execute_action(CMD_DEBUG_START);
+                                }
+                            } else if (ev.key == 0x78) {
+                                let line = self.docs[pidx].byte_to_line_col(
+                                    self.primary_view.caret_byte
+                                )[0];
+                                let active = self.primary_view.toggle_breakpoint_on_line(line);
+                                self.pending_toggle_bp_line = (line + 1) as u32;
+                                self.pending_toggle_bp_active = active;
+                                changed = true;
+                            } else if (ev.key == 0x79) {
+                                self.pending_debug_cmd = String::from("next");
+                            } else if (ev.key == 0x7A) {
+                                self.pending_debug_cmd = if (shift) {
+                                    String::from("stepOut")
+                                } else {
+                                    String::from("stepIn")
+                                };
+                            } else if (ev.key == 0x1B) {
+                                self.execute_action(CMD_ESCAPE_UNWIND);
+                            } else if (ev.key == 0x25) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_left(&self.docs[pidx], shift);
+                                changed = true;
+                            } else if (ev.key == 0x27) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_right(&self.docs[pidx], shift);
+                                changed = true;
+                            } else if (ev.key == 0x26) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_vertical(
+                                    &self.docs[pidx],
+                                    -1,
+                                    shift
+                                );
+                                changed = true;
+                            } else if (ev.key == 0x28) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_vertical(
+                                    &self.docs[pidx],
+                                    1,
+                                    shift
+                                );
+                                changed = true;
+                            } else if (ev.key == 0x24) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_line_start(&self.docs[pidx], shift);
+                                changed = true;
+                            } else if (ev.key == 0x23) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_line_end(&self.docs[pidx], shift);
+                                changed = true;
+                            } else if (ev.key == 0x21) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_vertical(
+                                    &self.docs[pidx],
+                                    -15,
+                                    shift
+                                );
+                                changed = true;
+                            } else if (ev.key == 0x22) {
+                                self.docs[pidx].break_undo_group();
+                                self.primary_view.move_vertical(
+                                    &self.docs[pidx],
+                                    15,
+                                    shift
+                                );
+                                changed = true;
+                            } else if (ev.key == 0x08) {
+                                if let d = self.primary_view.delete_backward(
+                                    &mut self.docs[pidx]
+                                ) {
+                                    self.propagate_edit_to_siblings(
+                                        d,
+                                        self.primary_view.pane_id
+                                    );
+                                    self.committed_inputs += 1;
+                                    edited = true;
+                                    changed = true;
+                                }
+                            } else if (ev.key == 0x2E) {
+                                if let d = self.primary_view.delete_forward(
+                                    &mut self.docs[pidx]
+                                ) {
+                                    self.propagate_edit_to_siblings(
+                                        d,
+                                        self.primary_view.pane_id
+                                    );
+                                    self.committed_inputs += 1;
+                                    edited = true;
+                                    changed = true;
+                                }
+                            } else if (ev.key == 0x0D) {
+                                if let d = self.primary_view.insert_newline_auto_indent(
+                                    &mut self.docs[pidx]
+                                ) {
+                                    self.propagate_edit_to_siblings(
+                                        d,
+                                        self.primary_view.pane_id
+                                    );
+                                    self.committed_inputs += 1;
+                                    edited = true;
+                                    changed = true;
+                                }
+                            } else if (ev.key == 0x09) {
+                                if (shift) {
+                                    if let d = self.primary_view.outdent_current_line(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    }
+                                } else if (self.type_into_primary("    ")) {
+                                    edited = true;
+                                    changed = true;
+                                }
+                            } else {
+                                let typed = vk_to_typed_text(
+                                    ev.key,
+                                    ev.mods,
+                                    self.caps_lock_active
+                                );
+                                if (!typed.is_empty()) {
+                                    let pair_res = self.primary_view.insert_text_with_pairs(
+                                        &mut self.docs[pidx],
+                                        typed.view()
+                                    );
+                                    if let d = pair_res.0 {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        self.committed_inputs += 1;
+                                        edited = true;
+                                        changed = true;
+                                    } else if (pair_res.1) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            continue;
                         },
                         _ => {},
                     };
                     let act = self.primary_view.handle_canvas_event<StudioTextBackend>(
                         &self.docs[pidx],
-                        &ev_buf[i],
+                        &ev,
                         &mut self.text_backend,
                     );
                     match act {
                         .toggle_breakpoint { line } => {
                             self.pending_toggle_bp_line = (line + 1) as u32;
+                            self.pending_toggle_bp_active = self.primary_view.has_breakpoint_on_line(
+                                line
+                            );
                             changed = true;
                         },
                         .move_caret { byte_off: _ } => {
@@ -1610,10 +2292,59 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         .none => {},
                     };
                 }
+                if (edited) {
+                    self.shell.promote_preview_on_edit(
+                        self.primary_view.doc_id,
+                        self.docs[pidx].dirty
+                    );
+                }
                 if (changed) {
+                    let lc = self.docs[pidx].byte_to_line_col(self.primary_view.caret_byte);
+                    self.shell.status.caret_line = lc[0] + 1;
+                    self.shell.status.caret_col = lc[1] + 1;
+                    self.last_input_ms = self.last_paint_ms;
+                    self.primary_view.caret_visible = true;
+                    self.shell.sync_to_host(&mut self.app.host);
                     self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+                    if (self.statusbar_canvas.is_valid()) {
+                        self.app.host.scene_mut().mark_canvas_dirty(self.statusbar_canvas);
+                    }
                 }
             }
+        }
+    }
+    // Terminal canvas keyboard forwarding into ConPTY stdin queue
+    if (self.terminal_canvas.is_valid()) {
+        self.app.host.scene_mut().drain_canvas_events(self.terminal_canvas, &mut ev_buf);
+        for (i in 0..ev_buf.len()) {
+            let tev = ev_buf[i];
+            match tev.kind {
+                .pointer_down => {
+                    let sc = self.app.host.scene_mut();
+                    discard sc.focus.focus(&sc.store, self.terminal_canvas, true);
+                },
+                .key_down => {
+                    let ctrl = (tev.mods & 2) != 0;
+                    if (ctrl && tev.key == 0x43) {
+                        self.pending_terminal_input.push(0x03);
+                    } else if (tev.key == 0x0D) {
+                        self.pending_terminal_input.push(0x0D);
+                    } else if (tev.key == 0x08) {
+                        self.pending_terminal_input.push(0x08);
+                    } else {
+                        let ts = vk_to_typed_text(
+                            tev.key,
+                            tev.mods,
+                            self.caps_lock_active
+                        );
+                        let tb = ts.view().bytes();
+                        for (bi in 0..tb.len()) {
+                            self.pending_terminal_input.push(tb[bi]);
+                        }
+                    }
+                },
+                _ => {},
+            };
         }
     }
     // Left tool window canvas
@@ -1813,6 +2544,11 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             self.pending_select_frame = hit.1 as i32;
                         } else if (self.bottom_tool.mode == BottomToolViewMode::problems) {
                             self.bottom_tool.selected_problem_idx = hit.1;
+                            if (hit.1 < self.bottom_tool.problems.len()) {
+                                self.pending_open_problem_location = String::from(
+                                    self.bottom_tool.problems[hit.1].location.view()
+                                );
+                            }
                         }
                         self.app.host.scene_mut().mark_canvas_dirty(self.bottom_tool_canvas);
                     }
@@ -1918,6 +2654,17 @@ pub mut fn StudioWorkbench.drain_shell_events() {
 /// drains custom UIX/command events, and verifies scene root identity.
 /// @fails Propagates `SeamError` from `SeamApp.step_frame`.
 pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
+    self.last_paint_ms = now_ms;
+    let prev_blink = self.primary_view.caret_visible;
+    let next_blink = if (now_ms <= self.last_input_ms + 600) {
+        true
+    } else {
+        (((now_ms - self.last_input_ms - 600) / 530) % 2) == 1
+    };
+    self.primary_view.caret_visible = next_blink;
+    if (next_blink != prev_blink && self.primary_canvas.is_valid()) {
+        self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+    }
     var err_cnt: u32 = 0;
     var warn_cnt: u32 = 0;
     for (i in 0..self.bottom_tool.problems.len()) {

@@ -1,0 +1,475 @@
+module uix_inspector;
+
+import multilingual;
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+pub struct UixStateField {
+    pub type_name: String;
+    pub name: String;
+    pub default_val: String;
+    pub line: u32;
+}
+
+pub struct UixEventDecl {
+    pub name: String;
+    pub params: String;
+    pub line: u32;
+}
+
+pub struct UixElementNode {
+    pub tag: String;
+    pub id_attr: String;
+    pub class_attr: String;
+    pub depth: u32;
+    pub line: u32;
+}
+
+pub struct UixInspectionSummary {
+    pub ui_version: String;
+    pub component_name: String;
+    pub states: ArrayList<UixStateField>;
+    pub events: ArrayList<UixEventDecl>;
+    pub elements: ArrayList<UixElementNode>;
+    pub css_rule_count: u32;
+    pub has_negated_class_binding: bool;
+}
+
+// ------------------------------------------------------------------ UTF-8 safe byte helpers
+
+fn is_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+fn is_hws(b: u8): bool {
+    return b == b' ' || b == b'\t';
+}
+
+fn is_tag_char(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+        b == b'-' || b == b'_' || b == b':' || b == b'.';
+}
+
+fn trim_hws(bytes: Slice<u8>, s: usize, e: usize): (usize, usize) {
+    var a = s;
+    var b = e;
+    while (a < b && is_hws(bytes[a])) {
+        a += 1;
+    }
+    while (b > a && is_hws(bytes[b - 1])) {
+        b -= 1;
+    }
+    return (a, b);
+}
+
+fn starts_with(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s < lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn eq_lit(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s != lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn read_token(bytes: Slice<u8>, pos: usize, end: usize): (usize, usize) {
+    var s = pos;
+    while (s < end && is_hws(bytes[s])) {
+        s += 1;
+    }
+    var e = s;
+    while (
+        e < end && !is_hws(bytes[e]) && bytes[e] != b'=' && bytes[e] != b'(' && bytes[e] != b')'
+    ) {
+        e += 1;
+    }
+    return (s, e);
+}
+
+fn extract_attr_value(
+    bytes: Slice<u8>,
+    s: usize,
+    e: usize,
+    attr_name: StringView
+): String {
+    let ab = attr_name.bytes();
+    var i = s;
+    while (i + ab.len() + 2 < e) {
+        if (
+            starts_with(bytes, i, e, attr_name) && bytes[i + ab.len()] == b'=' &&
+                bytes[i + ab.len() + 1] == b'"'
+        ) {
+            let prev_ok = i == s || is_hws(bytes[i - 1]);
+            if (prev_ok) {
+                let vs = i + ab.len() + 2;
+                var ve = vs;
+                while (ve < e && bytes[ve] != b'"') {
+                    ve += 1;
+                }
+                return String::from_utf8_lossy(bytes[vs..ve]);
+            }
+        }
+        i += 1;
+    }
+    return String::new();
+}
+
+fn line_has_negated_class_binding(bytes: Slice<u8>, s: usize, e: usize): bool {
+    var i = s;
+    while (i + 7 < e) {
+        if (starts_with(bytes, i, e, "class:")) {
+            var p = i + 6;
+            while (p < e && is_tag_char(bytes[p])) {
+                p += 1;
+            }
+            if (p + 2 < e && bytes[p] == b'=' && bytes[p + 1] == b'"') {
+                var vs = p + 2;
+                while (vs < e && is_hws(bytes[vs])) {
+                    vs += 1;
+                }
+                if (vs < e && bytes[vs] == b'!') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Parses a Veyl `.uix` component file into structured `@ui`, `@component`, `@state`,
+/// `@event`, element tree, CSS rule count, and negated class-binding warning.
+pub fn inspect_uix_source(source: StringView): UixInspectionSummary {
+    var ui_version = String::new();
+    var component_name = String::new();
+    var states = ArrayList<UixStateField>::new();
+    var events = ArrayList<UixEventDecl>::new();
+    var elements = ArrayList<UixElementNode>::new();
+    var css_rule_count: u32 = 0;
+    var has_negated_class_binding = false;
+
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    var elem_depth: u32 = 0;
+    var in_style = false;
+    var style_brace_depth: i32 = 0;
+
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < n && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (ts == te) {
+            continue;
+        }
+
+        if (in_style) {
+            if (starts_with(bytes, ts, te, "</style")) {
+                in_style = false;
+                continue;
+            }
+            var p = ts;
+            while (p < te) {
+                if (bytes[p] == b'/' && p + 1 < te && bytes[p + 1] == b'/') {
+                    break;
+                }
+                if (bytes[p] == b'{') {
+                    if (style_brace_depth == 0) {
+                        css_rule_count += 1;
+                    }
+                    style_brace_depth += 1;
+                } else if (bytes[p] == b'}' && style_brace_depth > 0) {
+                    style_brace_depth -= 1;
+                }
+                p += 1;
+            }
+            continue;
+        }
+
+        if (starts_with(bytes, ts, te, "//")) {
+            continue;
+        }
+
+        if (line_has_negated_class_binding(bytes, ts, te)) {
+            has_negated_class_binding = true;
+        }
+
+        if (starts_with(bytes, ts, te, "@ui")) {
+            let (vs, ve) = read_token(bytes, ts + 3, te);
+            ui_version = String::from_utf8_lossy(bytes[vs..ve]);
+            continue;
+        }
+        if (starts_with(bytes, ts, te, "@component")) {
+            let (cs, ce) = read_token(bytes, ts + 10, te);
+            component_name = String::from_utf8_lossy(bytes[cs..ce]);
+            continue;
+        }
+        if (starts_with(bytes, ts, te, "@state")) {
+            let (tys, tye) = read_token(bytes, ts + 6, te);
+            let (ns, ne) = read_token(bytes, tye, te);
+            var def_val = String::new();
+            var p = ne;
+            while (p < te && bytes[p] != b'=') {
+                p += 1;
+            }
+            if (p < te && bytes[p] == b'=') {
+                let (ds, de) = trim_hws(bytes, p + 1, te);
+                def_val = String::from_utf8_lossy(bytes[ds..de]);
+            }
+            if (ne > ns) {
+                states.push(
+                    UixStateField {
+                        type_name: String::from_utf8_lossy(bytes[tys..tye]),
+                        name: String::from_utf8_lossy(bytes[ns..ne]),
+                        default_val: move def_val,
+                        line: line_no,
+                    }
+                );
+            }
+            continue;
+        }
+        if (starts_with(bytes, ts, te, "@event")) {
+            let (ns, ne) = read_token(bytes, ts + 6, te);
+            var params = String::new();
+            var p = ne;
+            while (p < te && bytes[p] != b'(') {
+                p += 1;
+            }
+            if (p < te && bytes[p] == b'(') {
+                let ps = p + 1;
+                var pe = ps;
+                while (pe < te && bytes[pe] != b')') {
+                    pe += 1;
+                }
+                let (ps2, pe2) = trim_hws(bytes, ps, pe);
+                params = String::from_utf8_lossy(bytes[ps2..pe2]);
+            }
+            if (ne > ns) {
+                events.push(
+                    UixEventDecl {
+                        name: String::from_utf8_lossy(bytes[ns..ne]),
+                        params: move params,
+                        line: line_no,
+                    }
+                );
+            }
+            continue;
+        }
+
+        // XML/UIX element tags
+        if (bytes[ts] == b'<') {
+            if (ts + 1 < te && bytes[ts + 1] == b'/') {
+                if (elem_depth > 0) {
+                    elem_depth -= 1;
+                }
+                continue;
+            }
+            if (ts + 1 < te && !is_ws(bytes[ts + 1]) && bytes[ts + 1] != b'!') {
+                let tag_s = ts + 1;
+                var tag_e = tag_s;
+                while (tag_e < te && is_tag_char(bytes[tag_e])) {
+                    tag_e += 1;
+                }
+                if (eq_lit(bytes, tag_s, tag_e, "style")) {
+                    in_style = true;
+                    style_brace_depth = 0;
+                    continue;
+                }
+                // Find closing `>` of opening tag on this line.
+                var tag_close = te;
+                var p = tag_e;
+                var in_q = false;
+                while (p < te) {
+                    if (bytes[p] == b'"') {
+                        in_q = !in_q;
+                    } else if (bytes[p] == b'>' && !in_q) {
+                        tag_close = p;
+                        break;
+                    }
+                    p += 1;
+                }
+                let self_closing = tag_close > ts && bytes[tag_close - 1] == b'/';
+                // Check inline matching close tag like `<text>Close</text>`
+                var has_inline_close = false;
+                if (!self_closing && tag_close + 1 < te) {
+                    var q = tag_close + 1;
+                    while (q + 1 < te) {
+                        if (bytes[q] == b'<' && bytes[q + 1] == b'/') {
+                            has_inline_close = true;
+                            break;
+                        }
+                        q += 1;
+                    }
+                }
+                let id_val = extract_attr_value(bytes, tag_e, tag_close, "id");
+                let class_val = extract_attr_value(bytes, tag_e, tag_close, "class");
+                if (tag_e > tag_s) {
+                    elements.push(
+                        UixElementNode {
+                            tag: String::from_utf8_lossy(bytes[tag_s..tag_e]),
+                            id_attr: move id_val,
+                            class_attr: move class_val,
+                            depth: elem_depth,
+                            line: line_no,
+                        }
+                    );
+                }
+                if (!self_closing && !has_inline_close) {
+                    elem_depth += 1;
+                }
+            }
+        }
+    }
+
+    return UixInspectionSummary {
+        ui_version: move ui_version,
+        component_name: move component_name,
+        states: move states,
+        events: move events,
+        elements: move elements,
+        css_rule_count: css_rule_count,
+        has_negated_class_binding: has_negated_class_binding,
+    };
+}
+
+/// Converts a `UixInspectionSummary` into structured `MarkdownPreviewBlock` nodes
+/// ready for Alloy's GPU-rendered Right Dock inspector.
+pub fn format_uix_inspector_markdown(
+    summary: &UixInspectionSummary
+): ArrayList<multilingual::MarkdownPreviewBlock> {
+    var blocks = ArrayList<multilingual::MarkdownPreviewBlock>::new();
+    let title = if (!summary.component_name.is_empty()) {
+        summary.component_name.clone()
+    } else {
+        String::from("UIX Component")
+    };
+    blocks.push(
+        multilingual::MarkdownPreviewBlock {
+            kind: .h1,
+            text: move title,
+            meta: summary.ui_version.clone(),
+            line: 1,
+        }
+    );
+    if (summary.has_negated_class_binding) {
+        blocks.push(
+            multilingual::MarkdownPreviewBlock {
+                kind: .quote,
+                text: String::from(
+                    "WARNING: negated class:...=\"!...\" binding detected; use positive bool state"
+                ),
+                meta: String::from("warning"),
+                line: 1,
+            }
+        );
+    }
+    blocks.push(
+        multilingual::MarkdownPreviewBlock {
+            kind: .h2,
+            text: String::from("@state Fields"),
+            meta: String::new(),
+            line: 1,
+        }
+    );
+    for (i in 0..summary.states.len()) {
+        let st = &summary.states[i];
+        var txt = st.type_name.clone();
+        txt.push_str(" ");
+        txt.push_str(st.name.view());
+        if (!st.default_val.is_empty()) {
+            txt.push_str(" = ");
+            txt.push_str(st.default_val.view());
+        }
+        blocks.push(
+            multilingual::MarkdownPreviewBlock {
+                kind: .bullet,
+                text: move txt,
+                meta: String::from("state"),
+                line: st.line,
+            }
+        );
+    }
+    blocks.push(
+        multilingual::MarkdownPreviewBlock {
+            kind: .h2,
+            text: String::from("@event Handlers"),
+            meta: String::new(),
+            line: 1,
+        }
+    );
+    for (i in 0..summary.events.len()) {
+        let ev = &summary.events[i];
+        var txt = ev.name.clone();
+        txt.push_str("(");
+        txt.push_str(ev.params.view());
+        txt.push_str(")");
+        blocks.push(
+            multilingual::MarkdownPreviewBlock {
+                kind: .bullet,
+                text: move txt,
+                meta: String::from("event"),
+                line: ev.line,
+            }
+        );
+    }
+    blocks.push(
+        multilingual::MarkdownPreviewBlock {
+            kind: .h2,
+            text: String::from("Element Tree & Canvas IDs"),
+            meta: String::new(),
+            line: 1,
+        }
+    );
+    for (i in 0..summary.elements.len()) {
+        let el = &summary.elements[i];
+        if (!el.id_attr.is_empty() || el.depth <= 2) {
+            var txt = el.tag.clone();
+            if (!el.id_attr.is_empty()) {
+                txt.push_str(" #");
+                txt.push_str(el.id_attr.view());
+            }
+            if (!el.class_attr.is_empty()) {
+                txt.push_str(" .");
+                txt.push_str(el.class_attr.view());
+            }
+            blocks.push(
+                multilingual::MarkdownPreviewBlock {
+                    kind: .bullet,
+                    text: move txt,
+                    meta: String::from("element"),
+                    line: el.line,
+                }
+            );
+        }
+    }
+    return blocks;
+}

@@ -1,0 +1,197 @@
+module test_external_lsp_and_uix;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json;
+import std::process;
+import std::string::String;
+import std::string::StringView;
+import studio_language::context::str_eq;
+import studio_language::external_lsp::ExternalLspSession;
+import studio_language::external_lsp::lsp_language_id;
+import studio_language::multilingual::AlloyLangId;
+import studio_language::multilingual::MdBlockKind;
+import studio_language::uix_inspector::format_uix_inspector_markdown;
+import studio_language::uix_inspector::inspect_uix_source;
+
+fn main() {
+    // 1. Inspect REAL packages/workbench/ui/studio_shell.uix
+    let uix_path = "c:\\repos\\agni-studio\\packages\\workbench\\ui\\studio_shell.uix";
+    let uix_src = match fs::read_to_string(uix_path) {
+        ok(s) => move s,
+        err(_) => {
+            assert(false, "failed to read real studio_shell.uix");
+            return;
+        },
+    };
+    let summary = inspect_uix_source(uix_src.view());
+    assert(str_eq(summary.ui_version.view(), "1"), "ui_version must be 1");
+    assert(
+        str_eq(summary.component_name.view(), "studio.WorkbenchShell"),
+        "component_name must be studio.WorkbenchShell"
+    );
+    assert(summary.states.len() >= 30, "studio_shell.uix must have >=30 @state fields");
+    assert(summary.events.len() >= 6, "studio_shell.uix must have >=6 @event declarations");
+    assert(summary.css_rule_count > 0, "studio_shell.uix must count CSS rules in <style>");
+    assert(
+        !summary.has_negated_class_binding,
+        "real studio_shell.uix must have no negated class bindings"
+    );
+
+    var found_editor_primary = false;
+    var found_bottom_header = false;
+    for (i in 0..summary.elements.len()) {
+        let id = summary.elements[i].id_attr.view();
+        if (str_eq(id, "editor-primary")) {
+            found_editor_primary = true;
+        }
+        if (str_eq(id, "bottom-header-canvas")) {
+            found_bottom_header = true;
+        }
+    }
+    assert(found_editor_primary, "must find #editor-primary element");
+    assert(found_bottom_header, "must find #bottom-header-canvas element");
+
+    // Format inspector markdown blocks
+    let md_blocks = format_uix_inspector_markdown(&summary);
+    assert(md_blocks.len() > 20, "format_uix_inspector_markdown must emit structured blocks");
+    assert(
+        md_blocks[0].kind == .h1 && str_eq(
+            md_blocks[0].text.view(),
+            "studio.WorkbenchShell"
+        ),
+        "first block must be h1 component name"
+    );
+
+    // 2. Synthetic .uix with negated class binding triggers warning
+    let bad_uix = "@ui 1\n@component demo.Bad\n@state bool open = true\n<box class=\"p\" class:is-hidden=\"!open\"/>\n";
+    let bad_sum = inspect_uix_source(bad_uix);
+    assert(bad_sum.has_negated_class_binding, "must detect negated class:is-hidden=\"!open\"");
+    let bad_md = format_uix_inspector_markdown(&bad_sum);
+    var saw_warn = false;
+    for (i in 0..bad_md.len()) {
+        if (
+            bad_md[i].kind == .quote && str_eq(bad_md[i].meta.view(), "warning")
+        ) {
+            saw_warn = true;
+        }
+    }
+    assert(saw_warn, "inspector markdown must emit warning quote for negated class binding");
+
+    // 3. ExternalLspSession handles unavailable languages cleanly (no crash, honest status)
+    var json_lsp = ExternalLspSession::try_start(.json, "c:\\repos\\agni-studio");
+    assert(
+        !json_lsp.is_live() && str_eq(json_lsp.status.view(), "not_installed"),
+        "JSON must report not_installed cleanly"
+    );
+    assert(
+        json_lsp.hover("c:\\repos\\agni-studio\\agni.toml", 0, 0, 500) == null,
+        "hover on non-live session must safely return null"
+    );
+    json_lsp.shutdown();
+
+    // Test a P3 language probe cleanly (may be available or not_installed depending on host)
+    var rs_lsp = ExternalLspSession::try_start(.rust, "c:\\repos\\agni-studio");
+    assert(
+        str_eq(
+            rs_lsp.status.view(),
+            "running"
+        ) || str_eq(
+            rs_lsp.status.view(),
+            "not_installed"
+        ) || str_eq(rs_lsp.status.view(), "init_failed"),
+        "ExternalLspSession status must be honest"
+    );
+    rs_lsp.shutdown();
+    assert(!rs_lsp.is_live(), "shutdown must mark ExternalLspSession not live");
+
+    // 4. Verify standard lowercase LSP languageId mappings
+    assert(str_eq(lsp_language_id(.cpp), "cpp"), "C++ LSP languageId must be cpp");
+    assert(
+        str_eq(lsp_language_id(.csharp), "csharp"),
+        "C# LSP languageId must be csharp"
+    );
+    assert(
+        str_eq(lsp_language_id(.typescript), "typescript"),
+        "TypeScript LSP languageId must be typescript"
+    );
+    assert(
+        str_eq(lsp_language_id(.bash), "shellscript"),
+        "Bash LSP languageId must be shellscript"
+    );
+    assert(str_eq(lsp_language_id(.rust), "rust"), "Rust LSP languageId must be rust");
+    assert(str_eq(lsp_language_id(.c_lang), "c"), "C LSP languageId must be c");
+    assert(
+        str_eq(lsp_language_id(.python), "python"),
+        "Python LSP languageId must be python"
+    );
+    assert(
+        str_eq(lsp_language_id(.plain_text), "plaintext"),
+        "PlainText LSP languageId must be plaintext"
+    );
+
+    // 5. Exercise REAL live ExternalLspSession path: did_open -> did_change -> hover -> shutdown!
+    let agni_exe = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+    var tmp_dir = String::from("C:\\Users\\willr\\AppData\\Local\\Temp\\agni_studio_extlsp_");
+    let pid = process::id();
+    var pstr = String::new();
+    var pv = pid;
+    if (pv == 0) {
+        pstr.push_str("0");
+    } else {
+        var rev = ArrayList<u8>::new();
+        while (pv > 0) {
+            rev.push(b'0' + ((pv % 10) as u8));
+            pv /= 10;
+        }
+        var out = ArrayList<u8>::with_capacity(rev.len());
+        var ri = rev.len();
+        while (ri > 0) {
+            ri -= 1;
+            out.push(rev[ri]);
+        }
+        pstr = String::from_utf8_lossy(out.as_slice());
+    }
+    tmp_dir.push_str(pstr.view());
+    discard fs::remove_dir_all(tmp_dir.view());
+    discard fs::create_dir_all(tmp_dir.view());
+    var live_file = tmp_dir.clone();
+    live_file.push_str("\\live_ext.agni");
+    let v1 = "module live_ext;\npub fn compute(x: i32): i32 {\n    return x + 1;\n}\n";
+    let v2 = "module live_ext;\npub fn compute(x: i32): i32 {\n    return x + 42;\n}\n";
+    discard fs::write_file(live_file.view(), v1.bytes());
+
+    var args = ArrayList<String>::new();
+    args.push(String::from("lsp"));
+    args.push(String::from("--stdio"));
+    var live_ext = ExternalLspSession::start_with_executable(
+        .agni,
+        agni_exe,
+        args.as_slice(),
+        tmp_dir.view()
+    );
+    assert(
+        live_ext.is_live() && str_eq(live_ext.status.view(), "running"),
+        "ExternalLspSession::start_with_executable must launch live agni lsp"
+    );
+    live_ext.did_open(live_file.view(), v1);
+    live_ext.did_change(live_file.view(), 2, v2);
+    let hov_opt = live_ext.hover(live_file.view(), 1, 9, 5000);
+    assert(hov_opt != null, "live ExternalLspSession hover must return response");
+    if let hov_json = move hov_opt {
+        var has_res = false;
+        match json::parse(hov_json.view()) {
+            ok(doc) => {
+                has_res = doc.root().get("result").get("contents").get("value").as_str() != null;
+            },
+            err(_) => {},
+        };
+        assert(has_res, "live ExternalLspSession hover must contain contents.value");
+    }
+    live_ext.shutdown();
+    assert(
+        !live_ext.is_live() && str_eq(live_ext.status.view(), "stopped"),
+        "shutdown must stop live ExternalLspSession cleanly"
+    );
+    discard fs::remove_dir_all(tmp_dir.view());
+}

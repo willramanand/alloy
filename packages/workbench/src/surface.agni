@@ -190,6 +190,28 @@ pub struct CompletionOverlay {
     pub items: ArrayList<PopupItem>;
 }
 
+/// Live in-editor Find Bar state (`Ctrl+F`).
+pub struct FindBarState {
+    pub visible: bool;
+    pub query: String;
+    pub match_offsets: ArrayList<usize>;
+    pub active_match_idx: usize;
+    pub match_doc_id: u64;
+    pub match_revision: u64;
+}
+
+/// Creates a hidden empty `FindBarState`.
+pub fn FindBarState::empty(): FindBarState {
+    return FindBarState {
+        visible: false,
+        query: String::new(),
+        match_offsets: ArrayList<usize>::new(),
+        active_match_idx: 0,
+        match_doc_id: 0,
+        match_revision: 0,
+    };
+}
+
 /// Creates a hidden empty `CompletionOverlay`.
 pub fn CompletionOverlay::empty(): CompletionOverlay {
     return CompletionOverlay {
@@ -440,22 +462,38 @@ pub mut fn EditorDocument.delete(start: usize, end: usize): bool {
     return self.apply_single_change(start, end, "", EditOrigin::user_delete, start);
 }
 
+/// Undoes the latest edit group, returning the restored primary caret if present.
+pub mut fn EditorDocument.undo_with_caret(): (bool, Caret?) {
+    if let carets = self.buffer.undo() {
+        self.sync_meta();
+        if (!carets.is_empty()) {
+            return (true, carets[0]);
+        }
+        return (true, null);
+    }
+    return (false, null);
+}
+
 /// Undoes the latest edit group, incrementing `revision` so consumers observe a fresh revision.
 pub mut fn EditorDocument.undo(): bool {
-    if let _carets = self.buffer.undo() {
+    return self.undo_with_caret().0;
+}
+
+/// Redoes the latest undone edit group, returning the restored primary caret if present.
+pub mut fn EditorDocument.redo_with_caret(): (bool, Caret?) {
+    if let carets = self.buffer.redo() {
         self.sync_meta();
-        return true;
+        if (!carets.is_empty()) {
+            return (true, carets[0]);
+        }
+        return (true, null);
     }
-    return false;
+    return (false, null);
 }
 
 /// Redoes the latest undone edit group, incrementing `revision`.
 pub mut fn EditorDocument.redo(): bool {
-    if let _carets = self.buffer.redo() {
-        self.sync_meta();
-        return true;
-    }
-    return false;
+    return self.redo_with_caret().0;
 }
 
 /// Ends the active undo coalescing window (call on navigation, focus change, save).
@@ -952,6 +990,14 @@ pub struct EditorViewport {
     cached_mono_advance: f32;
     cached_mono_fs_x100: u32;
     cached_mono_dpi_x1000: u32;
+    /// True while primary pointer is dragging inside text area to extend selection.
+    pub is_dragging_selection: bool;
+    /// True while primary pointer is dragging the right-edge vertical scrollbar track.
+    pub is_dragging_scrollbar: bool;
+    /// Live in-editor Find Bar state (`Ctrl+F`).
+    pub find_bar: FindBarState;
+    /// Controls caret visibility during blink cycle.
+    pub caret_visible: bool;
     /// Instrumentation counters.
     pub counters: SurfaceCounters;
 }
@@ -997,6 +1043,10 @@ pub fn EditorViewport::new(
         cached_mono_advance: 0.0,
         cached_mono_fs_x100: 0,
         cached_mono_dpi_x1000: 0,
+        is_dragging_selection: false,
+        is_dragging_scrollbar: false,
+        find_bar: FindBarState::empty(),
+        caret_visible: true,
         counters: SurfaceCounters::zero(),
     };
 }
@@ -1069,8 +1119,93 @@ pub mut fn EditorViewport.toggle_breakpoint_on_line(line: usize): bool {
     return true;
 }
 
+/// Reports whether an active breakpoint marker exists on 0-based `line`.
+pub fn EditorViewport.has_breakpoint_on_line(line: usize): bool {
+    for (i in 0..self.gutter_meta.len()) {
+        if (self.gutter_meta[i].line == line) {
+            return self.gutter_meta[i].bp != BreakpointMarkerKind::none;
+        }
+    }
+    return false;
+}
+
+/// Maps a Win32/US-QWERTY virtual key code (`vk`) + modifier bitmask (`1=Shift, 2=Ctrl, 4=Alt`)
+/// + `caps_lock` into typed UTF-8 text. Returns `""` when Ctrl/Alt is held or key is non-printable.
+pub fn vk_to_typed_text(vk: u32, mods: u8, caps_lock: bool): String {
+    var out = String::new();
+    if ((mods & (2 | 4)) != 0) {
+        return out;
+    }
+    let shift = (mods & 1) != 0;
+    if (vk >= 0x41 && vk <= 0x5A) {
+        let upper = shift != caps_lock;
+        let ch: u8 = if (upper) { vk as u8 } else { (vk + 32) as u8 };
+        out.push_byte(ch);
+        return out;
+    }
+    if (vk >= 0x30 && vk <= 0x39) {
+        if (!shift) {
+            out.push_byte(vk as u8);
+            return out;
+        }
+        let s = match vk {
+            0x30 => ")",
+            0x31 => "!",
+            0x32 => "@",
+            0x33 => "#",
+            0x34 => "$",
+            0x35 => "%",
+            0x36 => "^",
+            0x37 => "&",
+            0x38 => "*",
+            0x39 => "(",
+            _ => "",
+        };
+        out.push_str(s);
+        return out;
+    }
+    if (vk == 0x20) {
+        out.push_byte(b' ');
+        return out;
+    }
+    if (vk >= 0x60 && vk <= 0x69) {
+        out.push_byte((b'0' + ((vk - 0x60) as u8)));
+        return out;
+    }
+    let np = match vk {
+        0x6A => "*",
+        0x6B => "+",
+        0x6D => "-",
+        0x6E => ".",
+        0x6F => "/",
+        _ => "",
+    };
+    if (!np.is_empty()) {
+        out.push_str(np);
+        return out;
+    }
+    let p = match vk {
+        0xBA => if (shift) { ":" } else { ";" },
+        0xBB => if (shift) { "+" } else { "=" },
+        0xBC => if (shift) { "<" } else { "," },
+        0xBD => if (shift) { "_" } else { "-" },
+        0xBE => if (shift) { ">" } else { "." },
+        0xBF => if (shift) { "?" } else { "/" },
+        0xC0 => if (shift) { "~" } else { "`" },
+        0xDB => if (shift) { "{" } else { "[" },
+        0xDC => if (shift) { "|" } else { "\\" },
+        0xDD => if (shift) { "}" } else { "]" },
+        0xDE => if (shift) { "\"" } else { "'" },
+        _ => "",
+    };
+    if (!p.is_empty()) {
+        out.push_str(p);
+    }
+    return out;
+}
+
 /// Handles a real `veyl::CanvasEvent` on the editor canvas:
-/// gutter click toggles breakpoint, text click moves caret via hit-test, wheel scrolls.
+/// gutter click toggles breakpoint, text click/drag moves caret & selection, wheel scrolls.
 pub mut fn EditorViewport.handle_canvas_event<B: TextBackend>(
     doc: &EditorDocument,
     ev: &CanvasEvent,
@@ -1080,6 +1215,24 @@ pub mut fn EditorViewport.handle_canvas_event<B: TextBackend>(
         .pointer_down => {
             let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
             let lc = doc.line_count();
+            let vis_cap = self.visible_line_capacity();
+            // Right-edge scrollbar track click/drag
+            if (
+                ev.local_x >= self.viewport_w - 14.0 && lc > vis_cap && self.viewport_h > 20.0
+            ) {
+                var ratio = ev.local_y / self.viewport_h;
+                if (ratio < 0.0) {
+                    ratio = 0.0;
+                }
+                if (ratio > 1.0) {
+                    ratio = 1.0;
+                }
+                let max_scroll = lc - vis_cap;
+                self.scroll_line = ((max_scroll as f32) * ratio) as usize;
+                self.scroll_sub_y = 0.0;
+                self.is_dragging_scrollbar = true;
+                return CanvasClickAction::scrolled { delta_lines: 0 };
+            }
             var line = self.scroll_line + (((if (ev.local_y > 0.0) { ev.local_y } else { 0.0 }) + self.scroll_sub_y) / lh) as usize;
             if (lc > 0 && line >= lc) {
                 line = lc - 1;
@@ -1090,8 +1243,50 @@ pub mut fn EditorViewport.handle_canvas_event<B: TextBackend>(
                 return CanvasClickAction::toggle_breakpoint { line: line };
             }
             let hit_b = self.hit_test_point<B>(doc, ev.local_x, ev.local_y, backend);
-            self.set_caret(doc, hit_b);
+            let extend = (ev.mods & 1) != 0;
+            if (extend) {
+                self.set_selection(doc, self.sel_anchor_byte, hit_b);
+            } else {
+                self.set_caret(doc, hit_b);
+            }
+            self.is_dragging_selection = true;
             return CanvasClickAction::move_caret { byte_off: hit_b };
+        },
+        .pointer_move => {
+            if (self.is_dragging_scrollbar) {
+                let lc = doc.line_count();
+                let vis_cap = self.visible_line_capacity();
+                if (lc > vis_cap && self.viewport_h > 20.0) {
+                    var ratio = ev.local_y / self.viewport_h;
+                    if (ratio < 0.0) {
+                        ratio = 0.0;
+                    }
+                    if (ratio > 1.0) {
+                        ratio = 1.0;
+                    }
+                    let max_scroll = lc - vis_cap;
+                    let target_line = ((max_scroll as f32) * ratio) as usize;
+                    if (target_line != self.scroll_line) {
+                        self.scroll_line = target_line;
+                        self.scroll_sub_y = 0.0;
+                        return CanvasClickAction::scrolled { delta_lines: 0 };
+                    }
+                }
+                return CanvasClickAction::none;
+            }
+            if (self.is_dragging_selection) {
+                let hit_b = self.hit_test_point<B>(doc, ev.local_x, ev.local_y, backend);
+                if (hit_b != self.caret_byte) {
+                    self.set_selection(doc, self.sel_anchor_byte, hit_b);
+                    return CanvasClickAction::move_caret { byte_off: hit_b };
+                }
+            }
+            return CanvasClickAction::none;
+        },
+        .pointer_up => {
+            self.is_dragging_selection = false;
+            self.is_dragging_scrollbar = false;
+            return CanvasClickAction::none;
         },
         .wheel => {
             let lines: i64 = if (ev.delta_y > 0) {
@@ -1469,6 +1664,668 @@ pub mut fn EditorViewport.move_right(doc: &EditorDocument, extend_selection: boo
     self.ensure_caret_visible(doc);
 }
 
+/// Moves caret to Smart Home: first non-whitespace byte of current line, or column 0 if already there.
+pub mut fn EditorViewport.move_line_start(doc: &EditorDocument, extend_selection: bool) {
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    var first_ns = ls;
+    if (le > ls) {
+        let line_txt = doc.slice_utf8(ls, le);
+        let lb = line_txt.view().bytes();
+        var k: usize = 0;
+        while (k < lb.len() && (lb[k] == b' ' || lb[k] == b'\t')) {
+            k += 1;
+        }
+        first_ns = ls + k;
+    }
+    let target = if (self.caret_byte == first_ns) { ls } else { first_ns };
+    self.caret_byte = target;
+    if (!extend_selection) {
+        self.sel_anchor_byte = target;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+fn is_word_byte(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+        b == b'_';
+}
+
+fn is_inline_space(b: u8): bool => b == b' ' || b == b'\t';
+
+fn word_left_boundary(doc: &EditorDocument, pos: usize): usize {
+    if (pos == 0) {
+        return 0;
+    }
+    let lc = doc.byte_to_line_col(pos);
+    let ls = doc.line_start_byte(lc[0]);
+    if (pos == ls) {
+        let step = prev_cursor_step(&doc.buffer.doc, pos);
+        return if (pos > step) { pos - step } else { 0 };
+    }
+    let slice = doc.slice_utf8(ls, pos);
+    let b = slice.view().bytes();
+    var i = b.len();
+    while (i > 0 && is_inline_space(b[i - 1])) {
+        i -= 1;
+    }
+    if (i == 0) {
+        return ls;
+    }
+    if (is_word_byte(b[i - 1])) {
+        while (i > 0 && is_word_byte(b[i - 1])) {
+            i -= 1;
+        }
+    } else {
+        while (i > 0 && !is_word_byte(b[i - 1]) && !is_inline_space(b[i - 1])) {
+            i -= 1;
+        }
+    }
+    return ls + i;
+}
+
+fn word_right_boundary(doc: &EditorDocument, pos: usize): usize {
+    let lim = doc.byte_len();
+    if (pos >= lim) {
+        return lim;
+    }
+    let lc = doc.byte_to_line_col(pos);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    if (pos >= le) {
+        let step = next_cursor_step(&doc.buffer.doc, pos, lim);
+        return if (pos + step > lim) { lim } else { pos + step };
+    }
+    let slice = doc.slice_utf8(pos, le);
+    let b = slice.view().bytes();
+    var i: usize = 0;
+    if (i < b.len() && is_word_byte(b[i])) {
+        while (i < b.len() && is_word_byte(b[i])) {
+            i += 1;
+        }
+    } else if (i < b.len() && !is_inline_space(b[i])) {
+        while (i < b.len() && !is_word_byte(b[i]) && !is_inline_space(b[i])) {
+            i += 1;
+        }
+    }
+    while (i < b.len() && is_inline_space(b[i])) {
+        i += 1;
+    }
+    return pos + i;
+}
+
+/// Moves caret left by one word boundary (`Ctrl+Left` / `Ctrl+Shift+Left`).
+pub mut fn EditorViewport.move_word_left(doc: &EditorDocument, extend_selection: bool) {
+    let next_b = word_left_boundary(doc, self.caret_byte);
+    self.caret_byte = next_b;
+    if (!extend_selection) {
+        self.sel_anchor_byte = next_b;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Moves caret right by one word boundary (`Ctrl+Right` / `Ctrl+Shift+Right`).
+pub mut fn EditorViewport.move_word_right(doc: &EditorDocument, extend_selection: bool) {
+    let next_b = word_right_boundary(doc, self.caret_byte);
+    self.caret_byte = next_b;
+    if (!extend_selection) {
+        self.sel_anchor_byte = next_b;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Moves caret to the start of the document (`Ctrl+Home` / `Ctrl+Shift+Home`).
+pub mut fn EditorViewport.move_doc_start(doc: &EditorDocument, extend_selection: bool) {
+    self.caret_byte = 0;
+    if (!extend_selection) {
+        self.sel_anchor_byte = 0;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Moves caret to the end of the document (`Ctrl+End` / `Ctrl+Shift+End`).
+pub mut fn EditorViewport.move_doc_end(doc: &EditorDocument, extend_selection: bool) {
+    let lim = doc.byte_len();
+    self.caret_byte = lim;
+    if (!extend_selection) {
+        self.sel_anchor_byte = lim;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Selects the identifier word around the caret (used for double-click word select).
+pub mut fn EditorViewport.select_word_at_caret(doc: &EditorDocument) {
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    if (le <= ls) {
+        return;
+    }
+    let slice = doc.slice_utf8(ls, le);
+    let b = slice.view().bytes();
+    var rel = if (self.caret_byte > ls) { self.caret_byte - ls } else { 0 };
+    if (rel >= b.len()) {
+        rel = b.len() - 1;
+    }
+    if (!is_word_byte(b[rel]) && rel > 0 && is_word_byte(b[rel - 1])) {
+        rel -= 1;
+    }
+    if (!is_word_byte(b[rel])) {
+        while (rel > 0 && (b[rel] & 0xC0) == 0x80) {
+            rel -= 1;
+        }
+        let step = next_cursor_step(&doc.buffer.doc, ls + rel, le);
+        let end_b = if (ls + rel + step > le) { le } else { ls + rel + step };
+        self.set_selection(doc, ls + rel, end_b);
+        return;
+    }
+    var s = rel;
+    var e = rel + 1;
+    while (s > 0 && is_word_byte(b[s - 1])) {
+        s -= 1;
+    }
+    while (e < b.len() && is_word_byte(b[e])) {
+        e += 1;
+    }
+    self.set_selection(doc, ls + s, ls + e);
+}
+
+/// Moves caret to the end of the current logical line (before EOL).
+pub mut fn EditorViewport.move_line_end(doc: &EditorDocument, extend_selection: bool) {
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    self.caret_byte = le;
+    if (!extend_selection) {
+        self.sel_anchor_byte = le;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Selects the entire document.
+pub mut fn EditorViewport.select_all(doc: &EditorDocument) {
+    self.sel_anchor_byte = 0;
+    self.caret_byte = doc.byte_len();
+    self.refresh_preferred_visual_col(doc);
+}
+
+/// Returns the currently selected UTF-8 text (empty when selection is collapsed).
+pub fn EditorViewport.selected_text(doc: &EditorDocument): String {
+    let sel = self.selected_range();
+    if (sel[0] >= sel[1]) {
+        return String::new();
+    }
+    return doc.slice_utf8(sel[0], sel[1]);
+}
+
+/// Deletes the active selection atomically and returns its `EditDelta`.
+pub mut fn EditorViewport.delete_selection(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    if (sel[0] >= sel[1]) {
+        return null;
+    }
+    let lim = doc.byte_len();
+    let at = if (sel[0] > lim) { lim } else { sel[0] };
+    let end = if (sel[1] > lim) { lim } else { sel[1] };
+    if (at >= end) {
+        return null;
+    }
+    let deleted_txt = doc.slice_utf8(at, end);
+    let del_lfs = count_lf_bytes(deleted_txt.view());
+    let old_lc = doc.byte_to_line_col(at);
+    if (!doc.apply_single_change(at, end, "", EditOrigin::user_delete, at)) {
+        return null;
+    }
+    self.caret_byte = at;
+    self.sel_anchor_byte = at;
+    self.ensure_caret_visible(doc);
+    self.refresh_preferred_visual_col(doc);
+    return EditDelta {
+        doc_id: doc.doc_id,
+        edit_byte: at,
+        old_len: end - at,
+        new_len: 0,
+        edit_line: old_lc[0],
+        line_delta: -del_lfs,
+    };
+}
+
+/// Backspace: deletes active selection, empty auto-pair (`()`, `[]`, `{}`, `""`),
+/// or one UTF-8 scalar / CRLF before caret.
+pub mut fn EditorViewport.delete_backward(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    if (sel[0] < sel[1]) {
+        return self.delete_selection(doc);
+    }
+    if (self.caret_byte == 0) {
+        return null;
+    }
+    let lim = doc.byte_len();
+    if (self.caret_byte < lim) {
+        let pair = doc.slice_utf8(self.caret_byte - 1, self.caret_byte + 1);
+        let pv = pair.view();
+        if (pv == "()" || pv == "[]" || pv == "{}" || pv == "\"\"") {
+            self.set_selection(doc, self.caret_byte - 1, self.caret_byte + 1);
+            return self.delete_selection(doc);
+        }
+    }
+    let step = prev_cursor_step(&doc.buffer.doc, self.caret_byte);
+    let start = if (self.caret_byte > step) { self.caret_byte - step } else { 0 };
+    self.set_selection(doc, start, self.caret_byte);
+    return self.delete_selection(doc);
+}
+
+/// Deletes backward by one word boundary (`Ctrl+Backspace`).
+pub mut fn EditorViewport.delete_word_backward(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    if (sel[0] < sel[1]) {
+        return self.delete_selection(doc);
+    }
+    let start = word_left_boundary(doc, self.caret_byte);
+    if (start >= self.caret_byte) {
+        return null;
+    }
+    self.set_selection(doc, start, self.caret_byte);
+    return self.delete_selection(doc);
+}
+
+/// Deletes forward by one word boundary (`Ctrl+Delete`).
+pub mut fn EditorViewport.delete_word_forward(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    if (sel[0] < sel[1]) {
+        return self.delete_selection(doc);
+    }
+    let end = word_right_boundary(doc, self.caret_byte);
+    if (end <= self.caret_byte) {
+        return null;
+    }
+    self.set_selection(doc, self.caret_byte, end);
+    return self.delete_selection(doc);
+}
+
+/// Handles smart auto-closing pairs (`()`, `[]`, `{}`, `""`), wrapping selections,
+/// and skip-over when typing a closing delimiter that already sits after the caret.
+/// Returns `(delta, handled)`.
+pub mut fn EditorViewport.insert_text_with_pairs(
+    doc: &mut EditorDocument,
+    typed: StringView,
+): (EditDelta?, bool) {
+    let sel = self.selected_range();
+    let has_sel = sel[0] < sel[1];
+    let closer = if (typed == "(") {
+        ")"
+    } else if (typed == "[") {
+        "]"
+    } else if (typed == "{") {
+        "}"
+    } else if (typed == "\"") {
+        "\""
+    } else {
+        ""
+    };
+    if (has_sel && !closer.is_empty()) {
+        let inner = doc.slice_utf8(sel[0], sel[1]);
+        var wrapped = String::from(typed);
+        wrapped.push_str(inner.view());
+        wrapped.push_str(closer);
+        if let d = self.commit_insert_with_delta(doc, wrapped.view()) {
+            self.set_selection(
+                doc,
+                sel[0] + typed.bytes().len(),
+                sel[0] + typed.bytes().len() + inner.view().bytes().len()
+            );
+            return (d, true);
+        }
+        return (null, false);
+    }
+    if (!has_sel && (typed == ")" || typed == "]" || typed == "}" || typed == "\"")) {
+        let lim = doc.byte_len();
+        if (self.caret_byte < lim) {
+            let nxt = doc.slice_utf8(self.caret_byte, self.caret_byte + 1);
+            if (nxt.view() == typed) {
+                self.set_caret(doc, self.caret_byte + 1);
+                return (null, true);
+            }
+        }
+    }
+    if (!has_sel && !closer.is_empty()) {
+        var pair = String::from(typed);
+        pair.push_str(closer);
+        if let d = self.commit_insert_with_delta(doc, pair.view()) {
+            self.set_caret(doc, sel[0] + typed.bytes().len());
+            return (d, true);
+        }
+        return (null, false);
+    }
+    if let d = self.commit_insert_with_delta(doc, typed) {
+        return (d, true);
+    }
+    return (null, false);
+}
+
+/// Duplicates the active selection inline, or duplicates the current line below keeping column (`Ctrl+D`).
+pub mut fn EditorViewport.duplicate_line_or_selection(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    if (sel[0] < sel[1]) {
+        let dup = doc.slice_utf8(sel[0], sel[1]);
+        let insert_at = sel[1];
+        self.set_caret(doc, insert_at);
+        if let d = self.commit_insert_with_delta(doc, dup.view()) {
+            self.set_selection(doc, insert_at, insert_at + dup.view().bytes().len());
+            return d;
+        }
+        return null;
+    }
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    let col = self.caret_byte - ls;
+    let line_txt = doc.slice_utf8(ls, le);
+    var ins = String::from("\n");
+    ins.push_str(line_txt.view());
+    let orig_caret = self.caret_byte;
+    self.set_caret(doc, le);
+    if let d = self.commit_insert_with_delta(doc, ins.view()) {
+        let next_caret = le + 1 + col;
+        let lim = doc.byte_len();
+        self.set_caret(doc, if (next_caret > lim) { lim } else { next_caret });
+        discard orig_caret;
+        return d;
+    }
+    return null;
+}
+
+/// Deletes the entire current line including its line terminator (`Ctrl+Shift+K`).
+pub mut fn EditorViewport.delete_current_line(doc: &mut EditorDocument): EditDelta? {
+    let total = doc.line_count();
+    if (total == 0) {
+        return null;
+    }
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let line = lc[0];
+    let ls = doc.line_start_byte(line);
+    var del_s = ls;
+    var del_e = doc.line_end_byte_no_eol(line);
+    if (line + 1 < total) {
+        del_e = doc.line_start_byte(line + 1);
+    } else if (ls > 0) {
+        let step = prev_cursor_step(&doc.buffer.doc, ls);
+        del_s = ls - step;
+    }
+    self.set_selection(doc, del_s, del_e);
+    return self.delete_selection(doc);
+}
+
+/// Removes up to 4 leading spaces or 1 leading tab from the current line (`Shift+Tab`).
+pub mut fn EditorViewport.outdent_current_line(doc: &mut EditorDocument): EditDelta? {
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    if (le <= ls) {
+        return null;
+    }
+    let line_txt = doc.slice_utf8(ls, le);
+    let lb = line_txt.view().bytes();
+    var rem: usize = 0;
+    if (lb[0] == b'\t') {
+        rem = 1;
+    } else {
+        while (rem < lb.len() && rem < 4 && lb[rem] == b' ') {
+            rem += 1;
+        }
+    }
+    if (rem == 0) {
+        return null;
+    }
+    let old_caret = self.caret_byte;
+    self.set_selection(doc, ls, ls + rem);
+    if let d = self.delete_selection(doc) {
+        let next_c = if (old_caret >= ls + rem) { old_caret - rem } else { ls };
+        self.set_caret(doc, next_c);
+        return d;
+    }
+    return null;
+}
+
+/// Toggles `// ` line comment prefix on the current line or all lines in selection (`Ctrl+/`).
+pub mut fn EditorViewport.toggle_line_comment(doc: &mut EditorDocument): EditDelta? {
+    let total = doc.line_count();
+    if (total == 0) {
+        return null;
+    }
+    let sel = self.selected_range();
+    let l0 = doc.byte_to_line_col(sel[0])[0];
+    var l1 = doc.byte_to_line_col(sel[1])[0];
+    if (sel[1] > sel[0] && l1 > l0 && sel[1] == doc.line_start_byte(l1)) {
+        l1 -= 1;
+    }
+    let block_s = doc.line_start_byte(l0);
+    let block_e = doc.line_end_byte_no_eol(l1);
+    let block = doc.slice_utf8(block_s, block_e);
+    let bb = block.view().bytes();
+
+    // Check whether all non-empty lines already start with `//` (after optional indent).
+    var all_commented = true;
+    var saw_non_empty = false;
+    var min_indent: usize = 10000;
+    var idx: usize = 0;
+    while (idx <= bb.len()) {
+        var end = idx;
+        while (end < bb.len() && bb[end] != b'\n') {
+            end += 1;
+        }
+        var content_end = end;
+        if (content_end > idx && bb[content_end - 1] == b'\r') {
+            content_end -= 1;
+        }
+        var k = idx;
+        while (k < content_end && is_inline_space(bb[k])) {
+            k += 1;
+        }
+        if (k < content_end) {
+            saw_non_empty = true;
+            let ind = k - idx;
+            if (ind < min_indent) {
+                min_indent = ind;
+            }
+            if (!(k + 1 < content_end && bb[k] == b'/' && bb[k + 1] == b'/')) {
+                all_commented = false;
+            }
+        }
+        if (end >= bb.len()) {
+            break;
+        }
+        idx = end + 1;
+    }
+    if (!saw_non_empty) {
+        min_indent = 0;
+        all_commented = false;
+    }
+
+    var out = String::with_capacity(bb.len() + (l1 - l0 + 1) * 4);
+    var first_removed: usize = 0;
+    idx = 0;
+    while (idx <= bb.len()) {
+        var end = idx;
+        while (end < bb.len() && bb[end] != b'\n') {
+            end += 1;
+        }
+        var content_end = end;
+        var has_cr = false;
+        if (content_end > idx && bb[content_end - 1] == b'\r') {
+            content_end -= 1;
+            has_cr = true;
+        }
+        if (all_commented) {
+            var k = idx;
+            while (k < content_end && is_inline_space(bb[k])) {
+                k += 1;
+            }
+            out.push_str(block.view().slice(idx, k));
+            if (k + 1 < content_end && bb[k] == b'/' && bb[k + 1] == b'/') {
+                var after = k + 2;
+                if (after < content_end && bb[after] == b' ') {
+                    after += 1;
+                }
+                if (idx == 0) {
+                    first_removed = after - k;
+                }
+                out.push_str(block.view().slice(after, content_end));
+            } else {
+                out.push_str(block.view().slice(k, content_end));
+            }
+        } else if (content_end > idx) {
+            let split_at = if (idx + min_indent <= content_end) { idx + min_indent } else { idx };
+            out.push_str(block.view().slice(idx, split_at));
+            out.push_str("// ");
+            out.push_str(block.view().slice(split_at, content_end));
+        }
+        if (has_cr) {
+            out.push('\r');
+        }
+        if (end < bb.len()) {
+            out.push('\n');
+            idx = end + 1;
+        } else {
+            break;
+        }
+    }
+    let old_len = block_e - block_s;
+    let new_len = out.view().bytes().len();
+    if (!doc.apply_single_change(
+        block_s,
+        block_e,
+        out.view(),
+        EditOrigin::user_typing,
+        block_s + new_len
+    )) {
+        return null;
+    }
+    if (sel[0] < sel[1]) {
+        self.set_selection(doc, block_s, block_s + new_len);
+    } else {
+        var next_c = self.caret_byte + 3;
+        if (all_commented) {
+            next_c = if (self.caret_byte >= block_s + first_removed) {
+                self.caret_byte - first_removed
+            } else {
+                block_s
+            };
+        }
+        let lim = doc.byte_len();
+        if (next_c > lim) {
+            next_c = lim;
+        }
+        if (next_c > block_s && next_c < block_s + new_len) {
+            let ob = out.view().bytes();
+            let rel = clamp_utf8_boundary_bwd(ob, next_c - block_s);
+            next_c = block_s + rel;
+        }
+        self.set_caret(doc, next_c);
+    }
+    return EditDelta {
+        doc_id: doc.doc_id,
+        edit_byte: block_s,
+        old_len: old_len,
+        new_len: new_len,
+        edit_line: l0,
+        line_delta: 0,
+    };
+}
+
+/// Swaps the current line up (`dir = -1`) or down (`dir = +1`) preserving caret column (`Alt+Up`/`Alt+Down`).
+pub mut fn EditorViewport.move_current_line(doc: &mut EditorDocument, dir: i64): EditDelta? {
+    let total = doc.line_count();
+    if (total < 2 || dir == 0) {
+        return null;
+    }
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let cur = lc[0];
+    if ((dir < 0 && cur == 0) || (dir > 0 && cur + 1 >= total)) {
+        return null;
+    }
+    let col = self.caret_byte - doc.line_start_byte(cur);
+    let first = if (dir < 0) { cur - 1 } else { cur };
+    let second = first + 1;
+    let s0 = doc.line_start_byte(first);
+    let e0 = doc.line_end_byte_no_eol(first);
+    let s1 = doc.line_start_byte(second);
+    let e1 = doc.line_end_byte_no_eol(second);
+    let t0 = doc.slice_utf8(s0, e0);
+    let t1 = doc.slice_utf8(s1, e1);
+    var combined = String::from(t1.view());
+    combined.push('\n');
+    combined.push_str(t0.view());
+    let old_len = e1 - s0;
+    let new_len = combined.view().bytes().len();
+    let target_start = if (dir < 0) { s0 } else { s0 + t1.view().bytes().len() + 1 };
+    let target_max = if (dir < 0) {
+        t1.view().bytes().len()
+    } else {
+        t0.view().bytes().len()
+    };
+    let next_caret = target_start + (if (col > target_max) { target_max } else { col });
+    if (!doc.apply_single_change(
+        s0,
+        e1,
+        combined.view(),
+        EditOrigin::user_typing,
+        next_caret
+    )) {
+        return null;
+    }
+    self.set_caret(doc, next_caret);
+    self.ensure_caret_visible(doc);
+    return EditDelta {
+        doc_id: doc.doc_id,
+        edit_byte: s0,
+        old_len: old_len,
+        new_len: new_len,
+        edit_line: first,
+        line_delta: 0,
+    };
+}
+
+/// Delete: deletes active selection, else deletes one UTF-8 scalar or CRLF after caret.
+pub mut fn EditorViewport.delete_forward(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    if (sel[0] < sel[1]) {
+        return self.delete_selection(doc);
+    }
+    let lim = doc.byte_len();
+    if (self.caret_byte >= lim) {
+        return null;
+    }
+    let step = next_cursor_step(&doc.buffer.doc, self.caret_byte, lim);
+    let end = if (self.caret_byte + step > lim) { lim } else { self.caret_byte + step };
+    self.set_selection(doc, self.caret_byte, end);
+    return self.delete_selection(doc);
+}
+
+/// Enter: inserts `\n` plus the leading spaces/tabs of the current line (up to caret).
+pub mut fn EditorViewport.insert_newline_auto_indent(doc: &mut EditorDocument): EditDelta? {
+    let sel = self.selected_range();
+    let cur_pos = if (sel[0] > doc.byte_len()) { doc.byte_len() } else { sel[0] };
+    let lc = doc.byte_to_line_col(cur_pos);
+    let ls = doc.line_start_byte(lc[0]);
+    let prefix = doc.slice_utf8(ls, cur_pos);
+    let pb = prefix.view().bytes();
+    var ins = String::from("\n");
+    for (i in 0..pb.len()) {
+        if (pb[i] == b' ' || pb[i] == b'\t') {
+            ins.push_byte(pb[i]);
+        } else {
+            break;
+        }
+    }
+    return self.commit_insert_with_delta(doc, ins.view());
+}
+
 /// Hit-tests a local pointer coordinate `(local_x, local_y)` into a UTF-8 byte offset.
 pub mut fn EditorViewport.hit_test_point<B: TextBackend>(
     doc: &EditorDocument,
@@ -1590,6 +2447,125 @@ pub mut fn EditorViewport.commit_insert(doc: &mut EditorDocument, text: StringVi
     return self.commit_insert_with_delta(doc, text) != null;
 }
 
+fn ascii_lower_b(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + 32;
+    }
+    return b;
+}
+
+/// Recomputes all case-insensitive match byte offsets for `find_bar.query` inside `doc`.
+pub mut fn EditorViewport.recompute_find_matches(doc: &EditorDocument) {
+    self.find_bar.match_offsets.clear();
+    self.find_bar.match_doc_id = doc.doc_id;
+    self.find_bar.match_revision = doc.revision;
+    let qb = self.find_bar.query.view().bytes();
+    if (qb.is_empty()) {
+        self.find_bar.active_match_idx = 0;
+        return;
+    }
+    let total_lines = doc.line_count();
+    for (var line: usize = 0; line < total_lines; line += 1) {
+        let ls = doc.line_start_byte(line);
+        let le = doc.line_end_byte_no_eol(line);
+        if (le <= ls || le - ls < qb.len()) {
+            continue;
+        }
+        let ltxt = doc.slice_utf8(ls, le);
+        let tb = ltxt.view().bytes();
+        var j: usize = 0;
+        while (j + qb.len() <= tb.len()) {
+            var matched = true;
+            for (k in 0..qb.len()) {
+                if (ascii_lower_b(tb[j + k]) != ascii_lower_b(qb[k])) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                self.find_bar.match_offsets.push(ls + j);
+                j += qb.len();
+            } else {
+                j += 1;
+            }
+        }
+    }
+    if (self.find_bar.active_match_idx >= self.find_bar.match_offsets.len()) {
+        self.find_bar.active_match_idx = 0;
+    }
+}
+
+/// Selects the next find match wrapping around the document.
+pub mut fn EditorViewport.find_next_match(doc: &EditorDocument): bool {
+    if (
+        self.find_bar.match_doc_id != doc.doc_id || self.find_bar.match_revision != doc.revision
+    ) {
+        self.recompute_find_matches(doc);
+    }
+    let n = self.find_bar.match_offsets.len();
+    if (n == 0) {
+        return false;
+    }
+    self.find_bar.active_match_idx = (self.find_bar.active_match_idx + 1) % n;
+    let off = self.find_bar.match_offsets[self.find_bar.active_match_idx];
+    let qlen = self.find_bar.query.view().bytes().len();
+    self.set_selection(doc, off, off + qlen);
+    self.ensure_caret_visible(doc);
+    return true;
+}
+
+/// Selects the previous find match wrapping around the document.
+pub mut fn EditorViewport.find_prev_match(doc: &EditorDocument): bool {
+    if (
+        self.find_bar.match_doc_id != doc.doc_id || self.find_bar.match_revision != doc.revision
+    ) {
+        self.recompute_find_matches(doc);
+    }
+    let n = self.find_bar.match_offsets.len();
+    if (n == 0) {
+        return false;
+    }
+    self.find_bar.active_match_idx = if (self.find_bar.active_match_idx == 0) {
+        n - 1
+    } else {
+        self.find_bar.active_match_idx - 1
+    };
+    let off = self.find_bar.match_offsets[self.find_bar.active_match_idx];
+    let qlen = self.find_bar.query.view().bytes().len();
+    self.set_selection(doc, off, off + qlen);
+    self.ensure_caret_visible(doc);
+    return true;
+}
+
+/// Commits the selected autocomplete popup item, replacing any identifier prefix before caret.
+pub mut fn EditorViewport.commit_completion(doc: &mut EditorDocument): EditDelta? {
+    if (!self.completion_popup.visible || self.completion_popup.items.is_empty()) {
+        return null;
+    }
+    let idx = if (self.completion_popup.selected_idx < self.completion_popup.items.len()) {
+        self.completion_popup.selected_idx
+    } else {
+        0
+    };
+    let label = String::from(self.completion_popup.items[idx].label.view());
+    self.completion_popup.visible = false;
+    // Find identifier prefix start before caret on current line
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    var pfx_start = self.caret_byte;
+    if (self.caret_byte > ls) {
+        let pref = doc.slice_utf8(ls, self.caret_byte);
+        let pb = pref.view().bytes();
+        var k = pb.len();
+        while (k > 0 && is_word_byte(pb[k - 1])) {
+            k -= 1;
+        }
+        pfx_start = ls + k;
+    }
+    self.set_selection(doc, pfx_start, self.caret_byte);
+    return self.commit_insert_with_delta(doc, label.view());
+}
+
 /// Paints ONLY visible lines + bounded overscan into `dl` using the default Darcula dark palette.
 pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
     doc: &EditorDocument,
@@ -1626,6 +2602,13 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     pal: &StudioPalette,
 ) {
     dl.clear();
+    if (
+        self.find_bar.visible &&
+            (self.find_bar.match_doc_id != doc.doc_id ||
+                self.find_bar.match_revision != doc.revision)
+    ) {
+        self.recompute_find_matches(doc);
+    }
     let bg_style = CanvasShapeStyle { fill_rgba: pal.bg, stroke_rgba: 0, stroke_w: 0.0 };
     let gutter_style = CanvasShapeStyle {
         fill_rgba: pal.gutter_bg,
@@ -1906,6 +2889,45 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             guide_col += 4;
         }
 
+        if (self.find_bar.visible && !self.find_bar.query.is_empty()) {
+            let qlen = self.find_bar.query.view().bytes().len();
+            let inactive_st = CanvasShapeStyle {
+                fill_rgba: 0xF5B7_4244,
+                stroke_rgba: 0,
+                stroke_w: 0.0
+            };
+            let active_st = CanvasShapeStyle {
+                fill_rgba: 0xFF91_4D77,
+                stroke_rgba: 0,
+                stroke_w: 0.0
+            };
+            for (mi in 0..self.find_bar.match_offsets.len()) {
+                let ms = self.find_bar.match_offsets[mi];
+                let me = ms + qlen;
+                if (me > win.window_start_byte && ms < win.window_end_byte) {
+                    let f0 = if (ms > win.window_start_byte) {
+                        ms - win.window_start_byte
+                    } else {
+                        0
+                    };
+                    let f1 = if (me < win.window_end_byte) {
+                        me - win.window_start_byte
+                    } else {
+                        wbytes.len()
+                    };
+                    let fc0 = count_utf8_chars(wbytes, 0, f0);
+                    let fc1 = count_utf8_chars(wbytes, 0, f1);
+                    let fx = text_origin_x + (fc0 as f32) * mono_adv;
+                    let fw = ((fc1 - fc0) as f32) * mono_adv;
+                    dl.rect(
+                        [fx, cur_y + 1.0, if (fw > 4.0) { fw } else { 4.0 }, lh - 2.0],
+                        if (mi == self.find_bar.active_match_idx) { active_st } else { inactive_st }
+                    );
+                    self.counters.draw_calls += 1;
+                }
+            }
+        }
+
         if (has_sel && sel[1] > win.window_start_byte && sel[0] < win.window_end_byte) {
             let s0 = if (sel[0] > win.window_start_byte) {
                 sel[0] - win.window_start_byte
@@ -2170,8 +3192,10 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 );
                 self.counters.draw_calls += 2;
             }
-            dl.rect([cx, cy + 2.0, 2.0, lh - 4.0], caret_style);
-            self.counters.draw_calls += 1;
+            if (self.caret_visible) {
+                dl.rect([cx, cy + 2.0, 2.0, lh - 4.0], caret_style);
+                self.counters.draw_calls += 1;
+            }
         }
 
         cur_y += para_h;
@@ -2324,6 +3348,52 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             CanvasTextOptions { family: FONT_UI, max_width: hw - 20.0, ellipsis: true, .. }
         );
         self.counters.draw_calls += 4;
+    }
+
+    // Live in-editor Find Bar Pill (top-right, 280x32, #1B1E24, #FF914D border)
+    if (self.find_bar.visible) {
+        let fw: f32 = 280.0;
+        let fh: f32 = 32.0;
+        let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
+        let fy: f32 = 10.0;
+        dl.rounded_rect(
+            [fx, fy, fw, fh],
+            6.0,
+            CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
+        );
+        let q_disp = if (self.find_bar.query.is_empty()) {
+            "Find..."
+        } else {
+            self.find_bar.query.view()
+        };
+        let q_col = if (self.find_bar.query.is_empty()) {
+            pal.text_muted
+        } else {
+            pal.text_primary
+        };
+        dl.text_ex(
+            [fx + 10.0, fy + 8.0],
+            q_disp,
+            12.0,
+            q_col,
+            CanvasTextOptions { family: FONT_CODE, max_width: 186.0, ellipsis: true, .. }
+        );
+        var cnt_buf = String::with_capacity(20);
+        if (self.find_bar.match_offsets.is_empty()) {
+            cnt_buf.push_str("0 / 0");
+        } else {
+            append_usize_dec(&mut cnt_buf, self.find_bar.active_match_idx + 1);
+            cnt_buf.push_str(" / ");
+            append_usize_dec(&mut cnt_buf, self.find_bar.match_offsets.len());
+        }
+        dl.text_ex(
+            [fx + fw - 72.0, fy + 8.5],
+            cnt_buf.view(),
+            11.0,
+            pal.text_secondary,
+            CanvasTextOptions { family: FONT_CODE, max_width: 62.0, .. }
+        );
+        self.counters.draw_calls += 3;
     }
 
     self.counters.frames_painted += 1;

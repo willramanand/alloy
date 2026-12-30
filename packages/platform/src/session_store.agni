@@ -1,0 +1,259 @@
+/// Durable workspace session state persistence for Alloy (Wave 13).
+/// UTF-8 safe JSON encoding written atomically via `fs::write_atomic_durable`;
+/// corrupt or missing session files return `null` cleanly without panicking.
+module session_store;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+
+/// Current session JSON schema version.
+pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+/// One persisted editor breakpoint restored across Alloy restarts.
+pub struct SessionBreakpoint {
+    pub rel_path: String;
+    pub line: u32;
+    pub enabled: bool;
+    pub condition: String;
+}
+
+/// Persisted Alloy workspace session state.
+pub struct AlloySessionState {
+    pub schema_version: u32;
+    pub last_project_dir: String;
+    pub open_tabs: ArrayList<String>;
+    pub active_tab_rel: String;
+    pub caret_line: u32;
+    pub caret_col: u32;
+    pub is_light_theme: bool;
+    pub left_dock_open: bool;
+    pub right_dock_open: bool;
+    pub bottom_panel_open: bool;
+    pub breakpoints: ArrayList<SessionBreakpoint>;
+}
+
+/// Returns default clean session state.
+pub fn AlloySessionState::defaults(): AlloySessionState {
+    return AlloySessionState {
+        schema_version: SESSION_SCHEMA_VERSION,
+        last_project_dir: String::new(),
+        open_tabs: ArrayList<String>::new(),
+        active_tab_rel: String::new(),
+        caret_line: 1,
+        caret_col: 1,
+        is_light_theme: false,
+        left_dock_open: true,
+        right_dock_open: true,
+        bottom_panel_open: false,
+        breakpoints: ArrayList<SessionBreakpoint>::new(),
+    };
+}
+
+fn push_json_str_utf8(out: &mut ArrayList<u8>, s: StringView) {
+    out.push(34); // '"'
+    let b = s.bytes();
+    let hex: Slice<u8> = "0123456789abcdef".bytes();
+    for (i in 0..b.len()) {
+        let ch = b[i];
+        if (ch == 34) {
+            out.extend_from_slice("\\\"".bytes());
+        } else if (ch == 92) {
+            out.extend_from_slice("\\\\".bytes());
+        } else if (ch == 10) {
+            out.extend_from_slice("\\n".bytes());
+        } else if (ch == 13) {
+            out.extend_from_slice("\\r".bytes());
+        } else if (ch == 9) {
+            out.extend_from_slice("\\t".bytes());
+        } else if (ch < 32) {
+            out.extend_from_slice("\\u00".bytes());
+            out.push(hex[(ch >> 4) as usize]);
+            out.push(hex[(ch & 0x0F) as usize]);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push(34); // '"'
+}
+
+fn push_bool(out: &mut ArrayList<u8>, v: bool) {
+    if (v) {
+        out.extend_from_slice("true".bytes());
+    } else {
+        out.extend_from_slice("false".bytes());
+    }
+}
+
+fn push_u64(out: &mut ArrayList<u8>, v: u64) {
+    let s = file_io::format_u64(v);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Encodes `state` as UTF-8 safe JSON and writes it atomically to `path`.
+pub fn save_session_state(path: PathView, state: &AlloySessionState): bool {
+    if (path.as_bytes().is_empty()) {
+        return false;
+    }
+    if let parent = path.parent() {
+        discard fs::create_dir_all(parent);
+    }
+    var buf = ArrayList<u8>::new();
+    buf.extend_from_slice("{\"schema_version\":".bytes());
+    let ver = if (state.schema_version == 0) {
+        SESSION_SCHEMA_VERSION
+    } else {
+        state.schema_version
+    };
+    push_u64(&mut buf, ver as u64);
+    buf.extend_from_slice(",\"last_project_dir\":".bytes());
+    push_json_str_utf8(&mut buf, &state.last_project_dir);
+    buf.extend_from_slice(",\"open_tabs\":[".bytes());
+    for (i in 0..state.open_tabs.len()) {
+        if (i > 0) {
+            buf.push(44); // ','
+        }
+        push_json_str_utf8(&mut buf, &state.open_tabs[i]);
+    }
+    buf.extend_from_slice("],\"active_tab_rel\":".bytes());
+    push_json_str_utf8(&mut buf, &state.active_tab_rel);
+    buf.extend_from_slice(",\"caret_line\":".bytes());
+    push_u64(&mut buf, state.caret_line as u64);
+    buf.extend_from_slice(",\"caret_col\":".bytes());
+    push_u64(&mut buf, state.caret_col as u64);
+    buf.extend_from_slice(",\"is_light_theme\":".bytes());
+    push_bool(&mut buf, state.is_light_theme);
+    buf.extend_from_slice(",\"left_dock_open\":".bytes());
+    push_bool(&mut buf, state.left_dock_open);
+    buf.extend_from_slice(",\"right_dock_open\":".bytes());
+    push_bool(&mut buf, state.right_dock_open);
+    buf.extend_from_slice(",\"bottom_panel_open\":".bytes());
+    push_bool(&mut buf, state.bottom_panel_open);
+    buf.extend_from_slice(",\"breakpoints\":[".bytes());
+    for (i in 0..state.breakpoints.len()) {
+        if (i > 0) {
+            buf.push(44); // ','
+        }
+        let bp = &state.breakpoints[i];
+        buf.extend_from_slice("{\"rel_path\":".bytes());
+        push_json_str_utf8(&mut buf, &bp.rel_path);
+        buf.extend_from_slice(",\"line\":".bytes());
+        push_u64(&mut buf, bp.line as u64);
+        buf.extend_from_slice(",\"enabled\":".bytes());
+        push_bool(&mut buf, bp.enabled);
+        buf.extend_from_slice(",\"condition\":".bytes());
+        push_json_str_utf8(&mut buf, &bp.condition);
+        buf.push(125); // '}'
+    }
+    buf.extend_from_slice("]}\n".bytes());
+    return match fs::write_atomic_durable(path, buf.as_slice()) {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+/// Reads and parses `AlloySessionState` from `path`. Returns `null` on missing or corrupt JSON.
+pub fn load_session_state(path: PathView): AlloySessionState? {
+    if (path.as_bytes().is_empty()) {
+        return null;
+    }
+    let text = match fs::read_to_string(path) {
+        ok(s) => move s,
+        err(_e) => {
+            return null;
+        },
+    };
+    let doc = match json::parse(&text) {
+        ok(d) => move d,
+        err(_e) => {
+            return null;
+        },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        return null;
+    }
+    var state = AlloySessionState::defaults();
+    if let sv = root.get("schema_version").as_u64() {
+        if (sv == 0 || sv > 0xFFFFFFFF) {
+            return null;
+        }
+        state.schema_version = sv as u32;
+    } else {
+        return null;
+    }
+    if let lp = root.get("last_project_dir").as_str() {
+        state.last_project_dir = String::from(lp);
+    }
+    let tabs = root.get("open_tabs");
+    if (tabs.kind() == .array) {
+        var it = tabs.items();
+        while (true) {
+            if let tv = it.next() {
+                if let ts = tv.as_str() {
+                    state.open_tabs.push(String::from(ts));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    if let act = root.get("active_tab_rel").as_str() {
+        state.active_tab_rel = String::from(act);
+    }
+    if let cl = root.get("caret_line").as_u64() {
+        if (cl <= 0xFFFFFFFF) {
+            state.caret_line = cl as u32;
+        }
+    }
+    if let cc = root.get("caret_col").as_u64() {
+        if (cc <= 0xFFFFFFFF) {
+            state.caret_col = cc as u32;
+        }
+    }
+    if let v = root.get("is_light_theme").as_bool() {
+        state.is_light_theme = v;
+    }
+    if let v = root.get("left_dock_open").as_bool() {
+        state.left_dock_open = v;
+    }
+    if let v = root.get("right_dock_open").as_bool() {
+        state.right_dock_open = v;
+    }
+    if let v = root.get("bottom_panel_open").as_bool() {
+        state.bottom_panel_open = v;
+    }
+    let bps = root.get("breakpoints");
+    if (bps.kind() == .array) {
+        var bi = bps.items();
+        while (true) {
+            if let bv = bi.next() {
+                if (bv.kind() != .object) {
+                    continue;
+                }
+                let rpath = bv.get("rel_path").as_str() ?? continue;
+                let line_u = bv.get("line").as_u64() ?? 0;
+                if (line_u > 0xFFFFFFFF) {
+                    continue;
+                }
+                let en = bv.get("enabled").as_bool() ?? true;
+                let cond = bv.get("condition").as_str() ?? "";
+                state.breakpoints.push(
+                    SessionBreakpoint {
+                        rel_path: String::from(rpath),
+                        line: line_u as u32,
+                        enabled: en,
+                        condition: String::from(cond),
+                    }
+                );
+            } else {
+                break;
+            }
+        }
+    }
+    return move state;
+}

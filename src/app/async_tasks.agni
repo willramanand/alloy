@@ -1,0 +1,298 @@
+/// Non-blocking background worker tasks for Alloy desktop UI:
+/// Runs `agni check/build/run/test` and `--debug=full` + `lldb-dap.exe` off the UI thread via
+/// `std::thread::spawn_void` + `std::sync::mpsc::channel` so the Win32 message pump stays 60fps.
+module app::async_tasks;
+
+import app::inspectors;
+import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::sync::mpsc;
+import std::thread;
+import std::time::Instant;
+import studio_build_test;
+import studio_debug_inspect;
+
+/// Completed result from an asynchronous build, check, run, test, or fix command.
+pub struct AsyncBuildResult {
+    pub is_test: bool;
+    pub is_fix: bool;
+    pub command_summary: String;
+    pub stdout: String;
+    pub stderr: String;
+    pub exit_code: i32;
+    pub duration_ms: u32;
+}
+
+/// Completed result from an asynchronous `--debug=full` build + `lldb-dap.exe` launch.
+pub struct AsyncDebugResult {
+    pub ctrl: studio_debug_inspect::IdeDebugController;
+    pub status_label: String;
+    pub eval_line: String;
+    pub build_log: String;
+}
+
+/// Spawns a non-blocking background thread executing a project build/check/run/test config.
+pub fn spawn_async_build_task(
+    project_dir: StringView,
+    agni_bin: StringView,
+    cfg_id: StringView,
+    is_test: bool,
+): mpsc::Receiver<AsyncBuildResult> {
+    var ch = mpsc::channel<AsyncBuildResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+
+    let proj = inspectors::clone_str(project_dir);
+    let bin = inspectors::clone_str(agni_bin);
+    let cfg = inspectors::clone_str(cfg_id);
+
+    let is_test_flag = is_test;
+
+    // Background worker is detached intentionally; completion is communicated via `rx`.
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move bin, move cfg, move is_test_flag]() {
+            let t0 = Instant::now();
+            let pm = studio_build_test::open_project(proj.view(), bin.view());
+
+            // Guard against spawning a recursive desktop IDE window when clicking Run on Alloy itself.
+            if (cfg.view() == "cfg-run" && pm.manifest.name.view() == "agni_studio") {
+                var chk_opts = studio_build_test::AgniInvocationOptions::default();
+                chk_opts.cwd = inspectors::clone_str(proj.view());
+                let rep = studio_build_test::run_agni_check(bin.view(), &chk_opts);
+                let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
+                var out = String::from(
+                    "Verified Alloy workspace with `agni check` (open another project via the workspace dropdown to Run its binary)."
+                );
+                if (!rep.stderr_raw.view().bytes().is_empty()) {
+                    out.push_str("\n");
+                    out.push_str(rep.stderr_raw.view());
+                }
+                // Receiver may have been dropped on window close; ignore send error safely.
+                discard tx.send(
+                    AsyncBuildResult {
+                        is_test: false,
+                        is_fix: false,
+                        command_summary: String::from("agni check"),
+                        stdout: move out,
+                        stderr: String::new(),
+                        exit_code: rep.exit_code,
+                        duration_ms: if (dur > 0) { dur } else { 1 },
+                    }
+                );
+                return;
+            }
+
+            let res = pm.execute_config(cfg.view());
+            let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
+            // Receiver may have been dropped on window close; ignore send error safely.
+            discard tx.send(
+                AsyncBuildResult {
+                    is_test: is_test_flag,
+                    is_fix: false,
+                    command_summary: move res.command_summary,
+                    stdout: move res.stdout,
+                    stderr: move res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: if (dur > 0) { dur } else { 1 },
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking background thread executing `agni fix` so quick-fix never stalls UI.
+pub fn spawn_async_fix_task(
+    project_dir: StringView,
+    agni_bin: StringView,
+): mpsc::Receiver<AsyncBuildResult> {
+    var ch = mpsc::channel<AsyncBuildResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let proj = inspectors::clone_str(project_dir);
+    let bin = inspectors::clone_str(agni_bin);
+
+    // Background worker is detached intentionally; completion is communicated via `rx`.
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move bin]() {
+            let t0 = Instant::now();
+            let fx = studio_build_test::run_agni_fix_apply(bin.view(), proj.view());
+            let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
+            // Receiver may have been dropped on window close; ignore send error safely.
+            discard tx.send(
+                AsyncBuildResult {
+                    is_test: false,
+                    is_fix: true,
+                    command_summary: String::from("agni fix"),
+                    stdout: move fx.summary,
+                    stderr: String::new(),
+                    exit_code: fx.exit_code,
+                    duration_ms: if (dur > 0) { dur } else { 1 },
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking background thread compiling the active file/project with `--debug=full`
+/// and launching a live `lldb-dap.exe` debug session with the user's breakpoints.
+pub fn spawn_async_project_debug(
+    project_dir: StringView,
+    agni_bin: StringView,
+    active_src_path: StringView,
+    active_src_text: StringView,
+    bp_lines: Slice<i64>,
+): mpsc::Receiver<AsyncDebugResult> {
+    var ch = mpsc::channel<AsyncDebugResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+
+    let proj = inspectors::clone_str(project_dir);
+    let bin = inspectors::clone_str(agni_bin);
+    let src_path = inspectors::clone_str(active_src_path);
+    let src_text = inspectors::clone_str(active_src_text);
+    var bps = ArrayList<i64>::with_capacity(bp_lines.len());
+    var i: usize = 0;
+    while (i < bp_lines.len()) {
+        bps.push(bp_lines[i]);
+        i += 1;
+    }
+
+    // Background worker is detached intentionally; completion is communicated via `rx`.
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move bin, move src_path, move src_text, move bps]() {
+            let out_dir = PathView::new(
+                proj.view()
+            ).join(PathView::new(".agni\\build\\debug"));
+            // Best-effort debug output directory creation; compiler check verifies artifact below.
+            discard fs::create_dir_all(out_dir.view());
+            let exe_path = out_dir.view().join(PathView::new("alloy_debug_target.exe"));
+            let exe_str = String::from_utf8_lossy(exe_path.as_bytes());
+
+            // Compile standalone active `.agni` file if it defines `fn main`, else build package.
+            let has_main = src_text.view().contains("fn main(");
+            let use_single_file = has_main && !src_path.view().bytes().is_empty() &&
+                src_path.view().ends_with(".agni");
+            let out_res = if (use_single_file) {
+                Command::new(
+                    bin.view()
+                ).arg(
+                    "build"
+                ).arg(
+                    src_path.view()
+                ).arg(
+                    "--debug=full"
+                ).arg(
+                    "-o"
+                ).arg(
+                    exe_str.view()
+                ).cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+            } else {
+                Command::new(
+                    bin.view()
+                ).arg(
+                    "build"
+                ).arg(
+                    "--debug=full"
+                ).arg(
+                    "-o"
+                ).arg(
+                    exe_str.view()
+                ).cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+            };
+
+            var build_ok = false;
+            var build_log = String::new();
+            match move out_res {
+                ok(o) => {
+                    build_ok = o.status.success();
+                    if (!o.stdout.is_empty()) {
+                        build_log.push_str(
+                            String::from_utf8_lossy(o.stdout.as_slice()).view()
+                        );
+                    }
+                    if (!o.stderr.is_empty()) {
+                        build_log.push_str(
+                            String::from_utf8_lossy(o.stderr.as_slice()).view()
+                        );
+                    }
+                },
+                err(_) => {
+                    build_log = String::from(
+                        "Failed to spawn agni compiler for --debug=full build"
+                    );
+                },
+            };
+
+            var ctrl = studio_debug_inspect::IdeDebugController::new();
+            var bi: usize = 0;
+            while (bi < bps.len()) {
+                ctrl.breakpoints.add_line(src_path.view(), bps[bi]);
+                bi += 1;
+            }
+
+            if (!build_ok) {
+                // Receiver may have been dropped on window close; ignore send error safely.
+                discard tx.send(
+                    AsyncDebugResult {
+                        ctrl: move ctrl,
+                        status_label: String::from("BUILD --debug=full FAILED (see Build panel)"),
+                        eval_line: String::from("> "),
+                        build_log: move build_log,
+                    }
+                );
+                return;
+            }
+
+            var status = String::from("LLDB-DAP START FAILED");
+            var eval_line = String::from("> ");
+            let started = ctrl.start_debug(
+                studio_debug_inspect::DEFAULT_LLDB_DAP_WIN,
+                exe_str.view(),
+                proj.view(),
+                src_path.view(),
+                src_text.view(),
+                false,
+                12000,
+            );
+            match move started {
+                ok() => {
+                    match ctrl.wait_for_pause(12000) {
+                        ok(_) => {
+                            status = String::from("PAUSED (live)");
+                        },
+                        err(_) => {
+                            status = String::from("RUNNING / EXITED");
+                        },
+                    };
+                },
+                err(_) => {
+                    status = String::from("LLDB-DAP START FAILED");
+                },
+            };
+
+            // If the UI receiver was dropped (Stop clicked, folder switched, or window closed),
+            // cleanly terminate the spawned `lldb-dap.exe` session so zero orphan processes remain.
+            match tx.send(
+                AsyncDebugResult {
+                    ctrl: move ctrl,
+                    status_label: move status,
+                    eval_line: move eval_line,
+                    build_log: move build_log,
+                }
+            ) {
+                ok() => {},
+                err(unsent) => {
+                    var u = move unsent;
+                    u.value.ctrl.stop_session(1500);
+                },
+            };
+        }
+    );
+    return rx;
+}

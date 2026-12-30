@@ -277,13 +277,15 @@ pub fn BuildDirLockManager.clone(): BuildDirLockManager {
 pub fn BuildDirLockManager.try_acquire(build_dir: StringView): BuildDirLockGuard? {
     let key = normalize_lock_key(build_dir);
     // In-process check
-    let acquired_mem = self.active.get().with(fn(m: &mut Map<String, bool>): bool {
-        if (m.contains_str(key.view())) {
-            return false;
+    let acquired_mem = self.active.get().with(
+        fn(m: &mut Map<String, bool>): bool {
+            if (m.contains_str(key.view())) {
+                return false;
+            }
+            discard m.insert(key.clone(), true);
+            return true;
         }
-        discard m.insert(key.clone(), true);
-        return true;
-    });
+    );
     if (!acquired_mem) {
         return null;
     }
@@ -309,9 +311,11 @@ pub fn BuildDirLockManager.try_acquire(build_dir: StringView): BuildDirLockGuard
                 _ => {},
             }
             if (is_busy) {
-                self.active.get().with(fn(m: &mut Map<String, bool>) {
-                    discard m.remove_str(key.view());
-                });
+                self.active.get().with(
+                    fn(m: &mut Map<String, bool>) {
+                        discard m.remove_str(key.view());
+                    }
+                );
                 return null;
             }
             // Non-lock error (e.g. read-only dir): keep in-process lock, leave f_opt null
@@ -336,9 +340,11 @@ pub mut fn BuildDirLockGuard.release() {
     }
     self.lock_file = null;
     let k = self.key.view();
-    self.registry.get().with(fn(m: &mut Map<String, bool>) {
-        discard m.remove_str(k);
-    });
+    self.registry.get().with(
+        fn(m: &mut Map<String, bool>) {
+            discard m.remove_str(k);
+        }
+    );
 }
 
 drop fn BuildDirLockGuard(self: &mut BuildDirLockGuard) {
@@ -387,7 +393,9 @@ pub fn run_job(
     }
 
     // Stale-launch check BEFORE acquiring/spawning
-    if (spec.expected_revision.len() > 0 && current_revision != spec.expected_revision.view()) {
+    if (
+        spec.expected_revision.len() > 0 && current_revision != spec.expected_revision.view()
+    ) {
         discard rec.transition(JobState::cancelled);
         rec.reason = String::from("stale_inputs");
         rec.timings.total_ms = t_queued.elapsed().as_secs_f64() * 1000.0;
@@ -480,79 +488,73 @@ pub fn run_job(
     let err_bytes_t = err_bytes_cnt.clone();
     let err_trunc_t = err_trunc_flag.clone();
 
-    let out_thread = thread::start_void(fn [
-        move out_path,
-        move out_pipe,
-        move out_bytes_t,
-        move out_trunc_t,
-        move first_res_t,
-        move disp_lim,
-        move ret_lim,
-        move t_launched
-    ]() {
-        var spool = LogSpool::create(out_path.view(), disp_lim, ret_lim);
-        if let p0 = move out_pipe {
-            var p = move p0;
-            var buf: u8[32768] = [0; 32768];
-            while (true) {
-                var n: usize = 0;
-                var read_ok = false;
-                match p.read((&mut buf)[0..32768]) {
-                    ok(k) => {
-                        n = k;
-                        read_ok = true;
-                    },
-                    err(_) => {},
+    let out_thread = thread::start_void(
+        fn [move out_path, move out_pipe, move out_bytes_t, move out_trunc_t, move first_res_t, move disp_lim, move ret_lim, move t_launched]() {
+            var spool = LogSpool::create(out_path.view(), disp_lim, ret_lim);
+            if let p0 = move out_pipe {
+                var p = move p0;
+                var buf: u8[32768] = [0; 32768];
+                while (true) {
+                    var n: usize = 0;
+                    var read_ok = false;
+                    match p.read((&mut buf)[0..32768]) {
+                        ok(k) => {
+                            n = k;
+                            read_ok = true;
+                        },
+                        err(_) => {},
+                    }
+                    if (!read_ok || n == 0) {
+                        break;
+                    }
+                    if (first_res_t.get().load_explicit(.acquire) == 0) {
+                        first_res_t.get().store_explicit(
+                            Instant::now().duration_since(t_launched).as_micros() + 1,
+                            .release
+                        );
+                    }
+                    spool.append_bytes((&buf)[0..n]);
                 }
-                if (!read_ok || n == 0) {
-                    break;
-                }
-                if (first_res_t.get().load_explicit(.acquire) == 0) {
-                    first_res_t.get().store_explicit(
-                        Instant::now().duration_since(t_launched).as_micros() + 1,
-                        .release
-                    );
-                }
-                spool.append_bytes((&buf)[0..n]);
             }
+            spool.finish();
+            out_bytes_t.get().store_explicit(spool.total_bytes_written as u64, .release);
+            out_trunc_t.get().store_explicit(
+                if (spool.display_truncated) { 1 } else { 0 },
+                .release
+            );
         }
-        spool.finish();
-        out_bytes_t.get().store_explicit(spool.total_bytes_written as u64, .release);
-        out_trunc_t.get().store_explicit(if (spool.display_truncated) { 1 } else { 0 }, .release);
-    });
+    );
 
-    let err_thread = thread::start_void(fn [
-        move err_path,
-        move err_pipe,
-        move err_bytes_t,
-        move err_trunc_t,
-        move disp_lim,
-        move ret_lim
-    ]() {
-        var spool = LogSpool::create(err_path.view(), disp_lim, ret_lim);
-        if let p0 = move err_pipe {
-            var p = move p0;
-            var buf: u8[32768] = [0; 32768];
-            while (true) {
-                var n: usize = 0;
-                var read_ok = false;
-                match p.read((&mut buf)[0..32768]) {
-                    ok(k) => {
-                        n = k;
-                        read_ok = true;
-                    },
-                    err(_) => {},
+    let err_thread = thread::start_void(
+        fn [move err_path, move err_pipe, move err_bytes_t, move err_trunc_t, move disp_lim, move ret_lim]() {
+            var spool = LogSpool::create(err_path.view(), disp_lim, ret_lim);
+            if let p0 = move err_pipe {
+                var p = move p0;
+                var buf: u8[32768] = [0; 32768];
+                while (true) {
+                    var n: usize = 0;
+                    var read_ok = false;
+                    match p.read((&mut buf)[0..32768]) {
+                        ok(k) => {
+                            n = k;
+                            read_ok = true;
+                        },
+                        err(_) => {},
+                    }
+                    if (!read_ok || n == 0) {
+                        break;
+                    }
+                    spool.append_bytes((&buf)[0..n]);
                 }
-                if (!read_ok || n == 0) {
-                    break;
-                }
-                spool.append_bytes((&buf)[0..n]);
             }
+            spool.finish();
+            err_bytes_t.get().store_explicit(spool.total_bytes_written as u64, .release);
+            err_trunc_t.get().store_explicit(
+                if (spool.display_truncated) { 1 } else { 0 },
+                .release
+            );
         }
-        spool.finish();
-        err_bytes_t.get().store_explicit(spool.total_bytes_written as u64, .release);
-        err_trunc_t.get().store_explicit(if (spool.display_truncated) { 1 } else { 0 }, .release);
-    });
+    );
 
     // Monitor child exit & cooperative cancellation
     var was_cancelled = false;

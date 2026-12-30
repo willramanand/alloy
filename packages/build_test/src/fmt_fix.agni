@@ -1,0 +1,260 @@
+/// Real `agni fmt --stdin` formatter and `agni fix` runner for Agni Studio.
+module fmt_fix;
+
+import std::collection::array_list::ArrayList;
+import std::io::stream;
+import std::process::Child;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::thread;
+
+/// Result of running `agni fmt --stdin --stdin-filepath <virtual_path>`.
+pub struct FormatResult {
+    pub ok: bool;
+    pub formatted: String;
+    pub changed: bool;
+    pub error_message: String;
+}
+
+/// Result of running `agni fix [--dry-run]`.
+pub struct FixRunResult {
+    pub ok: bool;
+    pub exit_code: i32;
+    pub summary: String;
+}
+
+fn trim_non_empty(primary: StringView, fallback: StringView): String {
+    let p = primary.trim();
+    if (p.bytes().len() > 0) {
+        return String::from(p);
+    }
+    return String::from(fallback.trim());
+}
+
+/// Formats Agni source code through real `agni fmt --stdin --stdin-filepath <virtual_path>`.
+/// Writes `source` on a dedicated thread and closes stdin so large inputs cannot deadlock pipes.
+/// On non-zero exit (for example syntax error), returns `ok: false` with original `source` unchanged.
+pub fn format_agni_source_via_stdin(
+    agni_bin: StringView,
+    virtual_path: StringView,
+    source: StringView
+): FormatResult {
+    let vpath = if (virtual_path.trim().bytes().len() > 0) { virtual_path } else { "untitled.agni" };
+    let cmd = Command::new(
+        agni_bin
+    ).arg(
+        "fmt"
+    ).arg(
+        "--stdin"
+    ).arg("--stdin-filepath").arg(vpath).stdin(.piped).stdout(.piped).stderr(.piped);
+
+    var child_opt: Child? = null;
+    match cmd.start() {
+        ok(c) => {
+            child_opt = move c;
+        },
+        err(_) => {},
+    }
+    var child_box = if let c0 = move child_opt {
+        move c0
+    } else {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: String::from("failed to spawn agni fmt --stdin"),
+        };
+    };
+    var child = move child_box;
+
+    let stdin_opt = child.take_stdin();
+    let stdout_opt = child.take_stdout();
+    let stderr_opt = child.take_stderr();
+
+    var src_bytes = ArrayList<u8>::with_capacity(source.bytes().len());
+    src_bytes.extend_from_slice(source.bytes());
+    let writer = thread::start_void(
+        fn [move stdin_opt, move src_bytes]() {
+            if let s0 = move stdin_opt {
+                var s = move s0;
+                if (src_bytes.len() > 0) {
+                    discard stream::write_all(&mut s, src_bytes.as_slice());
+                }
+                // Dropping `s` here closes the child's stdin pipe (EOF).
+            }
+        }
+    );
+
+    let out_buf_shared = AtomicShared::new(Mutex::new(ArrayList<u8>::new()));
+    let err_buf_shared = AtomicShared::new(Mutex::new(ArrayList<u8>::new()));
+    let out_buf_t = out_buf_shared.clone();
+    let err_buf_t = err_buf_shared.clone();
+
+    let out_reader = thread::start_void(
+        fn [move stdout_opt, move out_buf_t]() {
+            if let p0 = move stdout_opt {
+                var p = move p0;
+                var local = ArrayList<u8>::new();
+                var chunk: u8[16384] = [0; 16384];
+                while (true) {
+                    var n: usize = 0;
+                    var ok_r = false;
+                    match p.read((&mut chunk)[0..16384]) {
+                        ok(k) => {
+                            n = k;
+                            ok_r = true;
+                        },
+                        err(_) => {},
+                    }
+                    if (!ok_r || n == 0) {
+                        break;
+                    }
+                    local.extend_from_slice((&chunk)[0..n]);
+                }
+                out_buf_t.get().with(
+                    fn(dst: &mut ArrayList<u8>) {
+                        dst.extend_from_slice(local.as_slice());
+                    }
+                );
+            }
+        }
+    );
+
+    let err_reader = thread::start_void(
+        fn [move stderr_opt, move err_buf_t]() {
+            if let p0 = move stderr_opt {
+                var p = move p0;
+                var local = ArrayList<u8>::new();
+                var chunk: u8[16384] = [0; 16384];
+                while (true) {
+                    var n: usize = 0;
+                    var ok_r = false;
+                    match p.read((&mut chunk)[0..16384]) {
+                        ok(k) => {
+                            n = k;
+                            ok_r = true;
+                        },
+                        err(_) => {},
+                    }
+                    if (!ok_r || n == 0) {
+                        break;
+                    }
+                    local.extend_from_slice((&chunk)[0..n]);
+                }
+                err_buf_t.get().with(
+                    fn(dst: &mut ArrayList<u8>) {
+                        dst.extend_from_slice(local.as_slice());
+                    }
+                );
+            }
+        }
+    );
+
+    // Drain writer, stdout, and stderr concurrently BEFORE `child.wait()` so large outputs
+    // can never fill a pipe buffer and deadlock the child.
+    discard (move writer).join();
+    discard (move out_reader).join();
+    discard (move err_reader).join();
+
+    var wait_ok = false;
+    var exit_code: i32 = -1;
+    match child.wait() {
+        ok(st) => {
+            wait_ok = true;
+            exit_code = st.code() ?? -1;
+        },
+        err(_) => {},
+    }
+
+    let stdout_s = out_buf_shared.get().with(
+        fn(b: &mut ArrayList<u8>): String {
+            return String::from_utf8_lossy(b.as_slice());
+        }
+    );
+    let stderr_s = err_buf_shared.get().with(
+        fn(b: &mut ArrayList<u8>): String {
+            return String::from_utf8_lossy(b.as_slice());
+        }
+    );
+
+    if (!wait_ok) {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: String::from("failed waiting for agni fmt --stdin exit"),
+        };
+    }
+    if (exit_code == 0) {
+        let changed = stdout_s.view() != source;
+        return FormatResult {
+            ok: true,
+            formatted: move stdout_s,
+            changed: changed,
+            error_message: String::new(),
+        };
+    }
+    let err_msg = if (stderr_s.view().trim().bytes().len() > 0) {
+        String::from(stderr_s.view().trim())
+    } else {
+        String::from("agni fmt --stdin failed")
+    };
+    return FormatResult {
+        ok: false,
+        formatted: String::from(source),
+        changed: false,
+        error_message: move err_msg,
+    };
+}
+
+fn run_agni_fix_mode(
+    agni_bin: StringView,
+    project_dir: StringView,
+    dry_run: bool
+): FixRunResult {
+    var cmd0 = Command::new(agni_bin).arg("fix");
+    if (dry_run) {
+        let c1 = (move cmd0).arg("--dry-run");
+        cmd0 = move c1;
+    }
+    let cmd = (move cmd0).cwd(project_dir).stdout(.piped).stderr(.piped);
+    match cmd.output() {
+        ok(o) => {
+            let ec = o.status.code() ?? -1;
+            let stdout_s = String::from_utf8_lossy(o.stdout.as_slice());
+            let stderr_s = String::from_utf8_lossy(o.stderr.as_slice());
+            let summary = if (ec == 0) {
+                trim_non_empty(stdout_s.view(), stderr_s.view())
+            } else {
+                trim_non_empty(stderr_s.view(), stdout_s.view())
+            };
+            return FixRunResult { ok: ec == 0, exit_code: ec, summary: move summary, };
+        },
+        err(_) => {
+            return FixRunResult {
+                ok: false,
+                exit_code: -1,
+                summary: String::from(
+                    if (dry_run) {
+                        "failed to spawn agni fix --dry-run"
+                    } else {
+                        "failed to spawn agni fix"
+                    }
+                ),
+            };
+        },
+    }
+}
+
+/// Runs real `agni fix --dry-run` in `project_dir` without modifying files.
+pub fn run_agni_fix_preview(agni_bin: StringView, project_dir: StringView): FixRunResult {
+    return run_agni_fix_mode(agni_bin, project_dir, true);
+}
+
+/// Runs real `agni fix` in `project_dir` to apply compiler fixes.
+pub fn run_agni_fix_apply(agni_bin: StringView, project_dir: StringView): FixRunResult {
+    return run_agni_fix_mode(agni_bin, project_dir, false);
+}

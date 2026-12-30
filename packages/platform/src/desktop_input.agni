@@ -1,0 +1,323 @@
+/// Native Win32 folder picker dialog, Unicode clipboard read/write, and CapsLock state helper
+/// (Wave 12). POSIX targets return explicit `null` / `false`.
+module desktop_input;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf16;
+
+// ---- Win32 Shell / OLE / User32 / Kernel32 FFI ----
+
+@target::os("windows")
+c struct BrowseInfoW {
+    hwnd_owner: c_size;
+    pidl_root: c_size;
+    psz_display_name: u16*;
+    lpsz_title: const u16*;
+    ul_flags: u32;
+    pad0: u32;
+    lpfn: c_size;
+    lparam: isize;
+    i_image: i32;
+    pad1: i32;
+}
+
+@target::os("windows")
+@link::library("user32")
+extern C fn GetActiveWindow(): c_size;
+
+@target::os("windows")
+@link::library("shell32")
+extern C fn SHBrowseForFolderW(bi: BrowseInfoW*): c_size;
+
+@target::os("windows")
+@link::library("shell32")
+extern C fn SHGetPathFromIDListW(pidl: c_size, path: u16*): c_int;
+
+@target::os("windows")
+@link::library("ole32")
+extern C fn CoInitializeEx(reserved: void*?, flags: u32): i32;
+
+@target::os("windows")
+@link::library("ole32")
+extern C fn CoUninitialize();
+
+@target::os("windows")
+@link::library("ole32")
+extern C fn CoTaskMemFree(pv: c_size);
+
+@target::os("windows")
+@link::library("user32")
+extern C fn OpenClipboard(hwnd: c_size): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn CloseClipboard(): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn EmptyClipboard(): c_int;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn GetClipboardData(format: u32): c_size;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn SetClipboardData(format: u32, hmem: c_size): c_size;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GlobalAlloc(flags: u32, bytes: c_size): c_size;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GlobalFree(hmem: c_size): c_size;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GlobalLock(hmem: c_size): u16*?;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GlobalUnlock(hmem: c_size): c_int;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GlobalSize(hmem: c_size): c_size;
+
+@target::os("windows")
+@link::library("user32")
+extern C fn GetKeyState(vkey: c_int): i16;
+
+@target::os("windows")
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+@target::os("windows")
+const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
+@target::os("windows")
+const BIF_RETURNONLYFSDIRS: u32 = 0x00000001;
+@target::os("windows")
+const BIF_NEWDIALOGSTYLE: u32 = 0x00000040;
+@target::os("windows")
+const CF_UNICODETEXT: u32 = 13;
+@target::os("windows")
+const GMEM_MOVEABLE: u32 = 0x0002;
+@target::os("windows")
+const VK_CAPITAL: c_int = 0x14;
+@target::os("windows")
+const MAX_CLIPBOARD_UNITS: usize = 8388608; // 16 MiB UTF-16 safety cap
+
+// ---- Shared UTF-16LE conversion helpers ----
+
+/// Converts UTF-8/WTF-8 text into a NUL-terminated UTF-16LE code unit vector.
+pub fn utf8_to_utf16le_nul(text: StringView): ArrayList<u16>? {
+    let tb = text.bytes();
+    for (i in 0..tb.len()) {
+        if (tb[i] == 0) {
+            return null;
+        }
+    }
+    var units = ArrayList<u16>::new();
+    match utf16::from_wtf8(tb, &mut units) {
+        ok() => {},
+        err(_e) => {
+            return null;
+        },
+    }
+    units.push(0);
+    return move units;
+}
+
+/// Converts UTF-16LE code units (stopping at first NUL unit if present) into UTF-8 `String`.
+pub fn utf16le_to_utf8(units: Slice<u16>): String {
+    var end: usize = 0;
+    while (end < units.len() && units[end] != 0) {
+        end += 1;
+    }
+    var bytes = ArrayList<u8>::new();
+    match utf16::to_wtf8(units[0..end], &mut bytes) {
+        ok() => {},
+        err(_e) => {
+            return String::new();
+        },
+    }
+    return String::from_utf8_lossy(bytes.as_slice());
+}
+
+// ---- Windows implementations ----
+
+/// Opens the native Win32 Shell folder browser dialog and returns the selected absolute path,
+/// or `null` when cancelled or on invalid title.
+@target::os("windows")
+pub fn pick_folder_dialog(title: StringView): String? {
+    var title_w = if let tw = utf8_to_utf16le_nul(title) {
+        move tw
+    } else {
+        return null;
+    };
+    var display_buf: u16[260] = [0; 260];
+    var path_buf: u16[260] = [0; 260];
+    var selected_len: usize = 0;
+    var ok_path = false;
+    let title_slice = title_w.as_slice();
+    /// SAFETY(ffi): Initializes STA COM (`CoInitializeEx`) for `BIF_NEWDIALOGSTYLE` (dropping it on `RPC_E_CHANGED_MODE`), invokes `SHBrowseForFolderW` with NUL-terminated UTF-16 title and 260-`u16` buffers, frees any `pidl` via `CoTaskMemFree`, and balances `CoUninitialize()` iff `hr == S_OK || hr == S_FALSE`.
+    unsafe {
+        let hr = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
+        let should_uninit = (hr == 0 || hr == 1);
+        var flags: u32 = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        if (hr == RPC_E_CHANGED_MODE) {
+            flags = BIF_RETURNONLYFSDIRS;
+        } else if (hr < 0) {
+            return null;
+        }
+        var bi = BrowseInfoW {
+            hwnd_owner: GetActiveWindow(),
+            pidl_root: 0,
+            psz_display_name: &raw mut display_buf[0],
+            lpsz_title: &raw title_slice[0],
+            ul_flags: flags,
+            pad0: 0,
+            lpfn: 0,
+            lparam: 0,
+            i_image: 0,
+            pad1: 0,
+        };
+        let pidl = SHBrowseForFolderW(&raw mut bi);
+        if (pidl != 0) {
+            if (SHGetPathFromIDListW(pidl, &raw mut path_buf[0]) != 0) {
+                while (selected_len < 260 && path_buf[selected_len] != 0) {
+                    selected_len += 1;
+                }
+                ok_path = true;
+            }
+            CoTaskMemFree(pidl);
+        }
+        if (should_uninit) {
+            CoUninitialize();
+        }
+    }
+    if (!ok_path) {
+        return null;
+    }
+    let out_slice: Slice<u16> = path_buf[0..selected_len];
+    return utf16le_to_utf8(out_slice);
+}
+
+/// Reads Unicode text (`CF_UNICODETEXT`) from the native Win32 clipboard, or `null` if empty
+/// or unavailable.
+@target::os("windows")
+pub fn clipboard_get_text(): String? {
+    var units = ArrayList<u16>::new();
+    var ok_read = false;
+    /// SAFETY(ffi): Locks `CF_UNICODETEXT` handle bounded by `GlobalSize(hmem)/2` and `MAX_CLIPBOARD_UNITS`, then unlocks and closes clipboard on every path.
+    unsafe {
+        if (OpenClipboard(0) == 0) {
+            return null;
+        }
+        let hmem = GetClipboardData(CF_UNICODETEXT);
+        if (hmem != 0) {
+            let max_bytes = GlobalSize(hmem);
+            var max_units = max_bytes / 2;
+            if (max_units > MAX_CLIPBOARD_UNITS) {
+                max_units = MAX_CLIPBOARD_UNITS;
+            }
+            let ptr_opt = GlobalLock(hmem);
+            if let ptr = ptr_opt {
+                var i: usize = 0;
+                while (i < max_units) {
+                    let u = ptr.add(i).read();
+                    if (u == 0) {
+                        break;
+                    }
+                    units.push(u);
+                    i += 1;
+                }
+                discard GlobalUnlock(hmem);
+                ok_read = true;
+            }
+        }
+        discard CloseClipboard();
+    }
+    if (!ok_read) {
+        return null;
+    }
+    return utf16le_to_utf8(units.as_slice());
+}
+
+/// Writes Unicode text (`CF_UNICODETEXT`) to the native Win32 clipboard. Returns `true` on success.
+@target::os("windows")
+pub fn clipboard_set_text(text: StringView): bool {
+    var units = if let u = utf8_to_utf16le_nul(text) {
+        move u
+    } else {
+        return false;
+    };
+    let count = units.len();
+    if (count == 0 || count > MAX_CLIPBOARD_UNITS) {
+        return false;
+    }
+    let byte_len = count * 2;
+    let src = units.as_slice();
+    var ok_set = false;
+    /// SAFETY(ffi): Allocates `GMEM_MOVEABLE` buffer of `count * 2` bytes, copies NUL-terminated UTF-16LE, transfers ownership to clipboard on `SetClipboardData` success, and frees `hmem` only on failure.
+    unsafe {
+        if (OpenClipboard(0) == 0) {
+            return false;
+        }
+        if (EmptyClipboard() != 0) {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if (hmem != 0) {
+                let dst_opt = GlobalLock(hmem);
+                if let dst = dst_opt {
+                    var i: usize = 0;
+                    while (i < count) {
+                        dst.add(i).write(src[i]);
+                        i += 1;
+                    }
+                    discard GlobalUnlock(hmem);
+                    if (SetClipboardData(CF_UNICODETEXT, hmem) != 0) {
+                        ok_set = true;
+                    } else {
+                        discard GlobalFree(hmem);
+                    }
+                } else {
+                    discard GlobalFree(hmem);
+                }
+            }
+        }
+        discard CloseClipboard();
+    }
+    return ok_set;
+}
+
+/// Reports whether CapsLock is currently toggled ON (`GetKeyState(VK_CAPITAL) & 1`).
+@target::os("windows")
+pub fn is_caps_lock_on(): bool {
+    /// SAFETY(ffi): Queries toggle bit of `VK_CAPITAL` (`0x14`).
+    unsafe {
+        return (GetKeyState(VK_CAPITAL) & 1) != 0;
+    }
+}
+
+// ---- Non-Windows explicit stubs ----
+
+@target::family("posix")
+pub fn pick_folder_dialog(_title: StringView): String? {
+    return null;
+}
+
+@target::family("posix")
+pub fn clipboard_get_text(): String? {
+    return null;
+}
+
+@target::family("posix")
+pub fn clipboard_set_text(_text: StringView): bool {
+    return false;
+}
+
+@target::family("posix")
+pub fn is_caps_lock_on(): bool {
+    return false;
+}

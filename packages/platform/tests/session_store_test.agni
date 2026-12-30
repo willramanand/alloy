@@ -1,0 +1,165 @@
+module session_store_test;
+
+import studio_platform::{
+    AlloySessionState,
+    SESSION_SCHEMA_VERSION,
+    SessionBreakpoint,
+    bytes_eq,
+    load_session_state,
+    save_session_state,
+};
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::string::String;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn test_defaults() {
+    let d = AlloySessionState::defaults();
+    assert(d.schema_version == SESSION_SCHEMA_VERSION, "default schema_version == 1");
+    assert(d.caret_line == 1 && d.caret_col == 1, "default caret 1:1");
+    assert(!d.is_light_theme, "default dark theme");
+    assert(d.left_dock_open && d.right_dock_open && !d.bottom_panel_open, "default docks");
+    assert(d.open_tabs.len() == 0 && d.breakpoints.len() == 0, "default empty lists");
+}
+
+fn test_round_trip_utf8_and_breakpoints() {
+    let td = must_td();
+    let session_path = td.path().join(PathView::new("sub/session.json"));
+
+    var st = AlloySessionState::defaults();
+    st.last_project_dir = String::from("C:\\repos\\café — a😀b 日本語");
+    st.open_tabs.push(String::from("src/main.agni"));
+    st.open_tabs.push(String::from("docs/café — a😀b.md"));
+    st.open_tabs.push(String::from("shaders/tri.wgsl"));
+    st.active_tab_rel = String::from("docs/café — a😀b.md");
+    st.caret_line = 42;
+    st.caret_col = 17;
+    st.is_light_theme = true;
+    st.left_dock_open = false;
+    st.right_dock_open = true;
+    st.bottom_panel_open = true;
+    st.breakpoints.push(
+        SessionBreakpoint {
+            rel_path: String::from("src/main.agni"),
+            line: 19,
+            enabled: true,
+            condition: String::from("name == \"café\" && idx >= 3"),
+        }
+    );
+    var cond2 = String::from("line");
+    cond2.push_byte(9);
+    cond2.push_str("\\esc");
+    st.breakpoints.push(
+        SessionBreakpoint {
+            rel_path: String::from("src/café — a😀b.agni"),
+            line: 88,
+            enabled: false,
+            condition: move cond2,
+        }
+    );
+
+    assert(save_session_state(session_path.view(), &st), "save_session_state succeeded");
+
+    let loaded_opt = load_session_state(session_path.view());
+    if let loaded = move loaded_opt {
+        assert(loaded.schema_version == SESSION_SCHEMA_VERSION, "schema_version preserved");
+        assert(
+            bytes_eq(
+                loaded.last_project_dir.as_bytes(),
+                "C:\\repos\\café — a😀b 日本語".bytes()
+            ),
+            "UTF-8 last_project_dir preserved"
+        );
+        assert(loaded.open_tabs.len() == 3, "3 open_tabs preserved");
+        assert(
+            bytes_eq(loaded.open_tabs[0].as_bytes(), "src/main.agni".bytes()),
+            "tab 0 exact"
+        );
+        assert(
+            bytes_eq(loaded.open_tabs[1].as_bytes(), "docs/café — a😀b.md".bytes()),
+            "tab 1 UTF-8 exact"
+        );
+        assert(
+            bytes_eq(loaded.open_tabs[2].as_bytes(), "shaders/tri.wgsl".bytes()),
+            "tab 2 exact"
+        );
+        assert(
+            bytes_eq(loaded.active_tab_rel.as_bytes(), "docs/café — a😀b.md".bytes()),
+            "active_tab_rel exact"
+        );
+        assert(loaded.caret_line == 42 && loaded.caret_col == 17, "caret preserved");
+        assert(loaded.is_light_theme, "is_light_theme preserved");
+        assert(!loaded.left_dock_open, "left_dock_open preserved");
+        assert(loaded.right_dock_open, "right_dock_open preserved");
+        assert(loaded.bottom_panel_open, "bottom_panel_open preserved");
+        assert(loaded.breakpoints.len() == 2, "2 breakpoints preserved");
+        assert(
+            loaded.breakpoints[0].line == 19 && loaded.breakpoints[0].enabled,
+            "bp 0 meta"
+        );
+        assert(
+            bytes_eq(
+                loaded.breakpoints[0].condition.as_bytes(),
+                "name == \"café\" && idx >= 3".bytes()
+            ),
+            "bp 0 condition exact"
+        );
+        assert(
+            loaded.breakpoints[1].line == 88 && !loaded.breakpoints[1].enabled,
+            "bp 1 meta"
+        );
+        assert(
+            bytes_eq(
+                loaded.breakpoints[1].rel_path.as_bytes(),
+                "src/café — a😀b.agni".bytes()
+            ),
+            "bp 1 UTF-8 path exact"
+        );
+    } else {
+        assert(false, "load_session_state returned null on valid file");
+    }
+}
+
+fn test_missing_corrupt_and_empty() {
+    let td = must_td();
+    let missing = td.path().join(PathView::new("does_not_exist.json"));
+    assert(load_session_state(missing.view()) == null, "missing returns null");
+
+    let empty_p = PathView::new("");
+    let st = AlloySessionState::defaults();
+    assert(!save_session_state(empty_p, &st), "empty path save returns false");
+    assert(load_session_state(empty_p) == null, "empty path load returns null");
+
+    let corrupt = td.path().join(PathView::new("corrupt.json"));
+    discard fs::write_file(corrupt.view(), "{not valid json".bytes());
+    assert(load_session_state(corrupt.view()) == null, "corrupt JSON returns null");
+
+    let arr = td.path().join(PathView::new("array.json"));
+    discard fs::write_file(arr.view(), "[1, 2, 3]".bytes());
+    assert(load_session_state(arr.view()) == null, "non-object JSON returns null");
+
+    let no_ver = td.path().join(PathView::new("nover.json"));
+    discard fs::write_file(no_ver.view(), "{\"caret_line\":5}".bytes());
+    assert(
+        load_session_state(no_ver.view()) == null,
+        "missing schema_version returns null"
+    );
+}
+
+fn main() {
+    test_defaults();
+    test_round_trip_utf8_and_breakpoints();
+    test_missing_corrupt_and_empty();
+}

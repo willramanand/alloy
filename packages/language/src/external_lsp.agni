@@ -1,0 +1,184 @@
+module external_lsp;
+
+import context;
+import lsp_client;
+import multilingual;
+import syntax;
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+/// Maps an `AlloyLangId` to its standard lowercase LSP `languageId` wire value.
+pub fn lsp_language_id(lang: multilingual::AlloyLangId): StringView {
+    return match lang {
+        .agni => "agni",
+        .veyl_uix => "uix",
+        .json => "json",
+        .toml => "toml",
+        .yaml => "yaml",
+        .markdown => "markdown",
+        .c_lang => "c",
+        .cpp => "cpp",
+        .glsl => "glsl",
+        .hlsl => "hlsl",
+        .wgsl => "wgsl",
+        .slang => "slang",
+        .sql => "sql",
+        .powershell => "powershell",
+        .bash => "shellscript",
+        .python => "python",
+        .javascript => "javascript",
+        .typescript => "typescript",
+        .html => "html",
+        .css => "css",
+        .rust => "rust",
+        .go => "go",
+        .csharp => "csharp",
+        .java => "java",
+        .plain_text => "plaintext",
+    };
+}
+
+/// Generic stdio external LSP client bridge for P1–P3 languages.
+/// Honestly probes host PATH via `multilingual::probe_language_server` and
+/// never crashes or fakes availability when a server is absent.
+pub struct ExternalLspSession {
+    pub lang: multilingual::AlloyLangId;
+    pub server_name: String;
+    pub status: String;
+    pub live: bool;
+    clients: ArrayList<lsp_client::LspClient>;
+}
+
+/// Starts a stdio LSP session with an explicit executable path and arguments.
+pub fn ExternalLspSession::start_with_executable(
+    lang: multilingual::AlloyLangId,
+    exe_path: StringView,
+    args: Slice<String>,
+    workspace_root: StringView
+): ExternalLspSession {
+    let root_uri = context::path_to_file_uri(workspace_root);
+    var clients = ArrayList<lsp_client::LspClient>::new();
+    match lsp_client::LspClient::spawn_and_initialize(
+        exe_path,
+        args,
+        root_uri.view(),
+        .utf8,
+        5000
+    ) {
+        ok(c) => {
+            let sname = if (!c.server_name.is_empty()) {
+                c.server_name.clone()
+            } else {
+                String::from(exe_path)
+            };
+            clients.push(move c);
+            return ExternalLspSession {
+                lang: lang,
+                server_name: move sname,
+                status: String::from("running"),
+                live: true,
+                clients: move clients,
+            };
+        },
+        err(_) => {
+            return ExternalLspSession {
+                lang: lang,
+                server_name: String::from(exe_path),
+                status: String::from("init_failed"),
+                live: false,
+                clients: move clients,
+            };
+        },
+    };
+}
+
+pub fn ExternalLspSession::try_start(
+    lang: multilingual::AlloyLangId,
+    workspace_root: StringView
+): ExternalLspSession {
+    let probe = multilingual::probe_language_server(lang);
+    if (
+        !context::str_eq(probe.status.view(), "available") || probe.resolved_path.is_empty()
+    ) {
+        return ExternalLspSession {
+            lang: lang,
+            server_name: probe.executable.clone(),
+            status: String::from("not_installed"),
+            live: false,
+            clients: ArrayList<lsp_client::LspClient>::new(),
+        };
+    }
+    return ExternalLspSession::start_with_executable(
+        lang,
+        probe.resolved_path.view(),
+        probe.args.as_slice(),
+        workspace_root
+    );
+}
+
+pub fn ExternalLspSession.is_live(): bool {
+    return self.live && self.clients.len() > 0 && self.clients[0].alive;
+}
+
+pub mut fn ExternalLspSession.did_open(path: StringView, text: StringView) {
+    if (!self.is_live()) {
+        return;
+    }
+    let uri = context::path_to_file_uri(path);
+    match self.clients[0].did_open(uri.view(), lsp_language_id(self.lang), text) {
+        ok() => {},
+        err(_) => {
+            self.status = String::from("did_open_failed");
+        },
+    };
+}
+
+pub mut fn ExternalLspSession.did_change(path: StringView, version: i64, text: StringView) {
+    if (!self.is_live()) {
+        return;
+    }
+    discard version;
+    let uri = context::path_to_file_uri(path);
+    match self.clients[0].did_change_full(uri.view(), text) {
+        ok() => {},
+        err(_) => {
+            self.status = String::from("did_change_failed");
+        },
+    };
+}
+
+pub mut fn ExternalLspSession.hover(
+    path: StringView,
+    line: u32,
+    col: u32,
+    timeout_ms: u64
+): String? {
+    if (!self.is_live()) {
+        return null;
+    }
+    let uri = context::path_to_file_uri(path);
+    return match self.clients[0].hover(
+        uri.view(),
+        syntax::Point::new(line, col),
+        timeout_ms
+    ) {
+        ok(resp) => resp,
+        err(_) => null,
+    };
+}
+
+pub mut fn ExternalLspSession.shutdown() {
+    if let c = self.clients.pop() {
+        var client = move c;
+        client.shutdown(3000);
+    }
+    self.live = false;
+    self.status = String::from("stopped");
+}
+
+drop fn ExternalLspSession(self: &mut ExternalLspSession) {
+    if (self.clients.len() > 0) {
+        self.shutdown();
+    }
+}
