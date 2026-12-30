@@ -250,7 +250,11 @@ fn test_e2e_real_typing_ghost_box_blink_and_shortcuts() {
             assert(false, "paint_and_step open_folder click failed");
         },
     };
-    assert(wb.pending_open_folder, "clicking workspace button triggers Win32 folder picker");
+    assert(
+        wb.chrome_dropdown.visible && wb.chrome_dropdown.kind == studio_workbench::ChromeDropdownKind::folder,
+        "clicking workspace button opens Recent Projects folder dropdown",
+    );
+    wb.execute_action(studio_workbench::CMD_ESCAPE_UNWIND);
 
     // Terminal focus + keyboard stdin forwarding
     wb.shell.bottom_panel_open = true;
@@ -1158,6 +1162,238 @@ fn test_e2e_audit_remediation_all_gates() {
     };
 }
 
+fn test_e2e_wave19_squigglies_hover_def_folder_toolchains_dropdowns_dock_persist() {
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Wave 19 E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app headless failed (Wave 19)");
+            return;
+        },
+    };
+
+    // 1. P0 diagnostics across Agni, JSON, TOML, YAML, UIX + AGNI_DUP advisory
+    let bad_agni: StringView = "module bad;\nfn f(): i32 {\n    let s = \"unterminated\n";
+    let agni_diags = studio_language::validate_p0_document(
+        "bad.agni",
+        studio_language::AlloyLangId::agni,
+        bad_agni,
+    );
+    assert(!agni_diags.is_empty(), "P0 Agni validator catches unterminated string/brace");
+
+    let bad_json: StringView = "{ \"a\": 1, }\n";
+    let json_diags = studio_language::validate_p0_document(
+        "bad.json",
+        studio_language::AlloyLangId::json,
+        bad_json,
+    );
+    assert(!json_diags.is_empty(), "P0 JSON validator catches trailing comma");
+
+    let bad_toml: StringView = "[pkg\nname = \"x\"\n";
+    let toml_diags = studio_language::validate_p0_document(
+        "bad.toml",
+        studio_language::AlloyLangId::toml,
+        bad_toml,
+    );
+    assert(!toml_diags.is_empty(), "P0 TOML validator catches unclosed table header");
+
+    let bad_yaml: StringView = "items:\n  - a\n  bad: [1, 2\n";
+    let yaml_diags = studio_language::validate_p0_document(
+        "bad.yaml",
+        studio_language::AlloyLangId::yaml,
+        bad_yaml,
+    );
+    assert(!yaml_diags.is_empty(), "P0 YAML validator catches unclosed flow bracket");
+
+    let bad_uix: StringView = "<view><row></view>\n";
+    let uix_diags = studio_language::validate_p0_document(
+        "bad.uix",
+        studio_language::AlloyLangId::veyl_uix,
+        bad_uix,
+    );
+    assert(!uix_diags.is_empty(), "P0 UIX validator catches mismatched closing tag");
+
+    let dup_src: StringView = "module dup;\nfn a(x: i32): i32 {\n    let y = x + 1;\n    let z = y * 2;\n    let w = z - 3;\n    let q = w + 4;\n    return q;\n}\nfn b(x: i32): i32 {\n    let y = x + 1;\n    let z = y * 2;\n    let w = z - 3;\n    let q = w + 4;\n    return q;\n}\n";
+    let dup_advs = studio_debug_inspect::analyze_agni_file_advisories(dup_src, 16);
+    var saw_dup = false;
+    var di: usize = 0;
+    while (di < dup_advs.len()) {
+        if (dup_advs[di].code.view() == "AGNI_DUP") {
+            saw_dup = true;
+            break;
+        }
+        di += 1;
+    }
+    assert(saw_dup, "Advisor emits AGNI_DUP for duplicate block");
+
+    let did = wb.open_persistent_document("bad.agni", "bad.agni", bad_agni);
+    if let didx = wb.find_doc_index(did) {
+        var uls = ArrayList<studio_workbench::DiagUnderline>::new();
+        uls.push(
+            studio_workbench::DiagUnderline {
+                start_byte: 12,
+                end_byte: 24,
+                severity: 0,
+                code: String::from("P0_SYNTAX"),
+                message: String::from("unterminated string"),
+            }
+        );
+        wb.primary_view.set_diag_underlines(move uls, &wb.docs[didx]);
+        assert(
+            wb.primary_view.diag_underlines.len() == 1,
+            "DiagUnderline applied to primary viewport",
+        );
+    }
+
+    // 2. Rich Quick Info hover card enrichment
+    let own_notes = ArrayList<String>::new();
+    var line_diags = ArrayList<String>::new();
+    line_diags.push(String::from("AGNI_PAD: 8 B savable padding"));
+    let rich = studio_language::build_rich_hover_card(
+        "struct Packet {\n    a: u8,\n    b: u64,\n}\n",
+        "src/packet.agni",
+        studio_language::AlloyLangId::agni,
+        0,
+        7,
+        "struct Packet",
+        "Network packet header",
+        "16 B · align 8 B · 7 B padding",
+        own_notes.as_slice(),
+        line_diags.as_slice(),
+    );
+    assert(
+        !rich.layout_line.view().bytes().is_empty() && !rich.diag_lines.is_empty(),
+        "Rich hover card preserves layout and diagnostic enrichment",
+    );
+
+    // 3. Local & workspace Go-to-Definition fallback (zero LSP required)
+    var ws_files = ArrayList<studio_language::WorkspaceFileText>::new();
+    ws_files.push(
+        studio_language::WorkspaceFileText {
+            rel_path: String::from("src/helper.agni"),
+            text: String::from(
+                "module helper;\npub fn compute_total(x: i32): i32 {\n    return x * 2;\n}\n"
+            ),
+        }
+    );
+    let caller_src: StringView = "module main;\nimport helper;\nfn main(): i32 {\n    return helper::compute_total(21);\n}\n";
+    if let resolved = studio_language::resolve_local_or_workspace_definition(
+        "src/main.agni",
+        caller_src,
+        ws_files.as_slice(),
+        3,
+        20,
+    ) {
+        assert(
+            resolved.path.view() == "src/helper.agni" && resolved.line_0b == 1,
+            "Workspace Go-to-Def resolves helper::compute_total across files",
+        );
+    } else {
+        assert(false, "Expected cross-file definition resolution for compute_total");
+    }
+
+    // 4. Temp sandbox: Explorer New Folder, ToolchainConfig, RecentProjectsStore, Dock session
+    let temp_root = match env::temp_dir() {
+        ok(t) => String::from_utf8_lossy(t.as_bytes()),
+        err(_) => String::from("."),
+    };
+    let sandbox_p = PathView::new(
+        temp_root.view()
+    ).join(PathView::new("alloy_wave19_e2e_sandbox"),);
+    let sandbox_s = String::from_utf8_lossy(sandbox_p.as_bytes());
+    discard fs::create_dir_all(sandbox_p.view());
+    assert(
+        studio_platform::create_workspace_dir_atomic(sandbox_s.view(), "src/nested_mod"),
+        "New Folder creates nested directory inside workspace",
+    );
+    assert(
+        !studio_platform::create_workspace_dir_atomic(sandbox_s.view(), "../escape_dir"),
+        "New Folder rejects directory traversal outside workspace",
+    );
+
+    let tc_path = sandbox_p.view().join(PathView::new("toolchain.json"));
+    var tc_cfg = studio_platform::ToolchainConfig::empty();
+    tc_cfg.active_path = studio_platform::resolve_agni_executable("");
+    tc_cfg.custom_paths.push(tc_cfg.active_path.clone());
+    assert(
+        studio_platform::save_toolchain_config_at(tc_path.view(), &tc_cfg),
+        "save_toolchain_config_at succeeds",
+    );
+    let tc_loaded = studio_platform::load_toolchain_config_at(tc_path.view());
+    assert(
+        tc_loaded.active_path.view() == tc_cfg.active_path.view(),
+        "load_toolchain_config_at round-trips active_path",
+    );
+
+    let rp_path = sandbox_p.view().join(PathView::new("recent_projects.json"));
+    match studio_platform::RecentProjectsStore::open(rp_path.view()) {
+        ok(st_in) => {
+            var st = move st_in;
+            match st.add_recent(sandbox_s.view(), "wave19", "0.19.0") {
+                ok() => {},
+                err(_) => {
+                    assert(false, "RecentProjectsStore::add_recent failed");
+                },
+            };
+            match st.save() {
+                ok() => {},
+                err(_) => {
+                    assert(false, "RecentProjectsStore::save failed");
+                },
+            };
+        },
+        err(_) => {
+            assert(false, "RecentProjectsStore::open failed");
+        },
+    };
+    match studio_platform::RecentProjectsStore::open(rp_path.view()) {
+        ok(st2) => {
+            assert(
+                !st2.list_recent().is_empty(),
+                "RecentProjectsStore persists and reloads entries",
+            );
+        },
+        err(_) => {
+            assert(false, "RecentProjectsStore reopen failed");
+        },
+    };
+
+    let sess_path = sandbox_p.view().join(PathView::new("session.json"));
+    var ss = studio_platform::AlloySessionState::defaults();
+    ss.left_dock_width_px = 310;
+    ss.right_dock_width_px = 412;
+    ss.bottom_panel_height_px = 260;
+    ss.split_ratio_pct = 62;
+    ss.left_slot_tool = String::from("right_tool");
+    ss.right_slot_tool = String::from("left_tool");
+    ss.bottom_slot_tool = String::from("bottom_tool");
+    studio_platform::save_session_state(sess_path.view(), &ss);
+    if let loaded_ss = studio_platform::load_session_state(sess_path.view()) {
+        assert(
+            loaded_ss.left_dock_width_px == 310 && loaded_ss.right_dock_width_px == 412 && loaded_ss.bottom_panel_height_px == 260 && loaded_ss.split_ratio_pct == 62 && loaded_ss.left_slot_tool.view() == "right_tool" && loaded_ss.right_slot_tool.view() == "left_tool",
+            "Session persists dock sizes, split ratio, and swapped dock slots",
+        );
+    } else {
+        assert(false, "Failed to reload Wave-19 session state");
+    }
+
+    let targets = studio_build_test::discover_runnable_targets(".");
+    assert(!targets.is_empty(), "discover_runnable_targets finds repo targets");
+
+    assert(wb.uix_recompiles == 0, "Zero UIX recompiles across Wave 19 E2E");
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed Wave 19 assertions.
+        },
+    };
+}
+
 fn main(): i32 {
     test_e2e_real_typing_ghost_box_blink_and_shortcuts();
     test_e2e_uix_inspector_session_fmt_and_nonblocking_build();
@@ -1166,6 +1402,7 @@ fn main(): i32 {
     test_e2e_wave16_17_async_perf_palette_hover_menus_advisor_and_cursors();
     test_e2e_wave18_veyl_0_12_native_integration();
     test_e2e_audit_remediation_all_gates();
+    test_e2e_wave19_squigglies_hover_def_folder_toolchains_dropdowns_dock_persist();
     // Console test status marker; write failure does not affect assertions above.
     discard io::println("ALLOY_UI_E2E_TEST: OK (ALL LIVE INTERACTIVE JOURNEYS PASSED)");
     return 0;

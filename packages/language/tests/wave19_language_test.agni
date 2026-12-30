@@ -1,0 +1,388 @@
+module test_wave19_language;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import studio_language::context::str_eq;
+import studio_language::multilingual::LocalDiagnostic;
+import studio_language::multilingual::MdBlockKind;
+import studio_language::multilingual::md_block_kind_id;
+import studio_language::multilingual::parse_markdown_preview;
+import studio_language::multilingual::validate_p0_document;
+import studio_language::workspace_query::WorkspaceFileText;
+import studio_language::workspace_query::build_rich_hover_card;
+import studio_language::workspace_query::resolve_local_or_workspace_definition;
+
+fn has_code(diags: &ArrayList<LocalDiagnostic>, code: StringView): bool {
+    for (i in 0..diags.len()) {
+        if (str_eq(diags[i].code.view(), code)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_msg_substr(lines: &ArrayList<String>, needle: StringView): bool {
+    for (i in 0..lines.len()) {
+        if (lines[i].view().contains(needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn main() {
+    // ------------------------------------------------------------------ 1. P0-first native syntax diagnostics
+
+    // Agni: valid file -> 0 diagnostics
+    let agni_ok = "module demo;\npub fn add(a: i32, b: i32): i32 {\n    return a + b;\n}\n";
+    assert(
+        validate_p0_document("src/demo.agni", .agni, agni_ok).len() == 0,
+        "valid Agni source must produce 0 diagnostics"
+    );
+
+    // Agni: unclosed brace, unmatched paren, unterminated string/comment
+    let agni_bad = "module demo;\npub fn broken(x: i32): i32 {\n    let y = (x + 1;\n    let s = \"unterminated\n";
+    let agni_diags = validate_p0_document("src/broken.agni", .agni, agni_bad);
+    assert(agni_diags.len() >= 2, "broken Agni must report immediate syntax diagnostics");
+    assert(
+        has_code(
+            &agni_diags,
+            "AGNI_DELIM"
+        ) || has_code(&agni_diags, "AGNI_SYN") || has_code(&agni_diags, "AGNI_LEX"),
+        "broken Agni must emit AGNI_* diagnostic codes"
+    );
+
+    let agni_cmt = "module c;\n/* unclosed block comment\npub fn x(): void {}\n";
+    let agni_cmt_d = validate_p0_document("src/c.agni", .agni, agni_cmt);
+    assert(agni_cmt_d.len() >= 1, "unclosed Agni block comment must be flagged");
+
+    // Veyl UIX: valid file -> 0 diagnostics
+    let uix_ok = "@ui 1\n@component demo.Ok\n@state bool open = true\n@event clicked()\n<box class=\"root\" class:is-open=\"open\">\n  <text>Hello</text>\n</box>\n";
+    assert(
+        validate_p0_document("ui/ok.uix", .veyl_uix, uix_ok).len() == 0,
+        "valid UIX file must produce 0 diagnostics"
+    );
+
+    // Veyl UIX: unclosed tag, mismatched tag, invalid @state/@event, negated class warning, unclosed <style>
+    let uix_bad = "@ui 1\n@state broken_only_one\n@event no_parens\n<box class:is-hidden=\"!open\">\n  <text>hi</panel>\n<style>\n.a { color: red; }\n";
+    let uix_diags = validate_p0_document("ui/bad.uix", .veyl_uix, uix_bad);
+    assert(has_code(&uix_diags, "UIX_STATE"), "UIX must flag invalid @state");
+    assert(has_code(&uix_diags, "UIX_EVENT"), "UIX must flag invalid @event");
+    assert(has_code(&uix_diags, "UIX_NEG_CLASS"), "UIX must warn on negated class binding");
+    assert(has_code(&uix_diags, "UIX_TAG"), "UIX must flag mismatched/unclosed tags");
+    assert(has_code(&uix_diags, "UIX_STYLE"), "UIX must flag unclosed <style>");
+
+    // JSON: valid vs invalid with real std::json::parse locator
+    assert(
+        validate_p0_document("a.json", .json, "{\"k\": [1, 2, true]}").len() == 0,
+        "valid JSON must produce 0 diagnostics"
+    );
+    let json_diags = validate_p0_document("bad.json", .json, "{\n  \"a\": 1,\n}");
+    assert(
+        json_diags.len() == 1 && str_eq(
+            json_diags[0].code.view(),
+            "JSON_SYN"
+        ) && json_diags[0].line >= 2,
+        "invalid JSON must emit JSON_SYN with exact error line"
+    );
+
+    // TOML: valid vs duplicate header, missing '=', unclosed string, unclosed bracket
+    let toml_ok = "[package]\nname = \"demo\"\nmembers = [\n  \"pkg_a\",\n]\n";
+    assert(
+        validate_p0_document("agni.toml", .toml, toml_ok).len() == 0,
+        "valid TOML must produce 0 diagnostics"
+    );
+    let toml_bad = "[package]\nname = \"demo\"\nbad_line_no_eq\n[package]\nmsg = \"unclosed\narr = [1, 2\n";
+    let toml_diags = validate_p0_document("bad.toml", .toml, toml_bad);
+    assert(has_code(&toml_diags, "TOML_NO_EQ"), "TOML must flag missing '='");
+    assert(has_code(&toml_diags, "TOML_DUP_TABLE"), "TOML must flag duplicate table header");
+    assert(has_code(&toml_diags, "TOML_STR"), "TOML must flag unclosed string");
+    assert(has_code(&toml_diags, "TOML_BRACKET"), "TOML must flag unclosed bracket");
+
+    // YAML: valid vs tabs, unclosed quote, malformed mapping
+    let yaml_ok = "name: alloy\nitems:\n  - one\n  - two\n";
+    assert(
+        validate_p0_document("ci.yaml", .yaml, yaml_ok).len() == 0,
+        "valid YAML must produce 0 diagnostics"
+    );
+    let yaml_bad = "\tindented: true\nnot_a_mapping\nmsg: \"open\n";
+    let yaml_diags = validate_p0_document("bad.yaml", .yaml, yaml_bad);
+    assert(has_code(&yaml_diags, "YAML_TAB"), "YAML must flag tab indentation");
+    assert(has_code(&yaml_diags, "YAML_MAP"), "YAML must flag malformed mapping");
+    assert(has_code(&yaml_diags, "YAML_STR"), "YAML must flag unclosed quote");
+
+    // Markdown: valid vs unclosed fence + unclosed link
+    let md_ok = "# Title\n\nSee [Alloy](https://example.com).\n\n```agni\nlet x = 1;\n```\n";
+    assert(
+        validate_p0_document("README.md", .markdown, md_ok).len() == 0,
+        "valid Markdown must produce 0 diagnostics"
+    );
+    let md_bad = "Broken [link](https://oops\n```agni\nlet x = 1;\n";
+    let md_diags = validate_p0_document("bad.md", .markdown, md_bad);
+    assert(has_code(&md_diags, "MD_UNCLOSED_LINK"), "Markdown must flag unclosed link");
+    assert(has_code(&md_diags, "MD_UNCLOSED_FENCE"), "Markdown must flag unclosed fence");
+
+    // ------------------------------------------------------------------ 2. Visual Studio-grade RichHoverCard
+    let hov_src = "module surface;\n/// Draws a frame into the GPU swapchain.\n/// @param buf target buffer\npub fn draw_frame(buf: &mut SurfaceBuf): void {\n    draw_frame(buf);\n}\n";
+    var own_notes = ArrayList<String>::new();
+    own_notes.push(String::from("Borrows SurfaceBuf exclusively across call"));
+    var line_diags = ArrayList<String>::new();
+    line_diags.push(String::from("W0001: example warning on this line"));
+    let card = build_rich_hover_card(
+        hov_src,
+        "packages/workbench/src/surface.agni",
+        .agni,
+        3,
+        10,
+        "pub fn draw_frame(buf: &mut SurfaceBuf): void",
+        "Draws a frame into the GPU swapchain.\n@param buf target buffer",
+        "SurfaceBuf: 24 B (align 8)",
+        own_notes.as_slice(),
+        line_diags.as_slice()
+    );
+    assert(str_eq(card.kind_badge.view(), "fn"), "fn hover badge must be 'fn'");
+    assert(card.header_lines.len() >= 1, "rich hover must have header signature");
+    assert(
+        card.origin_line.view().contains(
+            "module surface"
+        ) && card.origin_line.view().contains("packages/workbench/src/surface.agni:4"),
+        "origin_line must include module name, path, and 1-based line"
+    );
+    assert(
+        card.layout_line.view().contains("24 B"),
+        "layout_line must carry provided layout summary"
+    );
+    assert(
+        has_msg_substr(
+            &card.ownership_lines,
+            "&mut"
+        ) && has_msg_substr(&card.ownership_lines, "exclusively"),
+        "ownership_lines must include borrow analysis and extra notes"
+    );
+    assert(
+        has_msg_substr(&card.diag_lines, "W0001"),
+        "diag_lines must preserve active line diagnostics"
+    );
+    assert(
+        has_msg_substr(&card.doc_lines, "GPU swapchain"),
+        "doc_lines must contain cleaned documentation"
+    );
+    assert(
+        card.action_hint.view().contains("Ctrl+Click"),
+        "action_hint must advertise Ctrl+Click navigation"
+    );
+
+    // ------------------------------------------------------------------ 3. Local + Workspace Definition Resolver
+    let def_src = "module caller;\nimport math_util::compute_total;\npub struct Counter {\n    pub value: i32;\n}\npub fn Counter.bump(delta: i32): i32 {\n    let next = self.value + delta;\n    return next;\n}\npub fn run(): i32 {\n    return math_util::compute_total(5);\n}\n";
+    var ws_files = ArrayList<WorkspaceFileText>::new();
+    ws_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/other.agni"),
+            text: String::from("module other;\npub fn unrelated(): i32 { return 0; }\n"),
+        }
+    );
+    ws_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/math_util.agni"),
+            text: String::from(
+                "module math_util;\npub fn compute_total(x: i32): i32 {\n    return x * 2;\n}\n"
+            ),
+        }
+    );
+
+    // Local `let next` reference on line 7 col 12 -> declaration on line 6
+    let r_local = resolve_local_or_workspace_definition(
+        "src/caller.agni",
+        def_src,
+        ws_files.as_slice(),
+        7,
+        12
+    );
+    assert(r_local != null, "must resolve local binding 'next'");
+    if let rl = move r_local {
+        assert(
+            rl.line_0b == 6 && str_eq(rl.path.view(), "src/caller.agni"),
+            "next decl is line 6"
+        );
+    }
+
+    // Parameter `delta` reference on line 6 col 29 -> param decl on line 5
+    let r_param = resolve_local_or_workspace_definition(
+        "src/caller.agni",
+        def_src,
+        ws_files.as_slice(),
+        6,
+        29
+    );
+    assert(r_param != null, "must resolve param 'delta'");
+    if let rp = move r_param {
+        assert(rp.line_0b == 5, "delta param decl is line 5");
+    }
+
+    // `self.value` on line 6 col 21 -> struct field on line 3
+    let r_field = resolve_local_or_workspace_definition(
+        "src/caller.agni",
+        def_src,
+        ws_files.as_slice(),
+        6,
+        21
+    );
+    assert(r_field != null, "must resolve self.value field");
+    if let rf = move r_field {
+        assert(rf.line_0b == 3, "value field decl is line 3");
+    }
+
+    // Qualified workspace `math_util::compute_total` on line 10 col 23 -> src/math_util.agni line 1
+    let r_ws = resolve_local_or_workspace_definition(
+        "src/caller.agni",
+        def_src,
+        ws_files.as_slice(),
+        10,
+        23
+    );
+    assert(r_ws != null, "must resolve qualified workspace symbol compute_total");
+    if let rw = move r_ws {
+        assert(
+            str_eq(rw.path.view(), "src/math_util.agni") && rw.line_0b == 1,
+            "compute_total must jump to src/math_util.agni:1"
+        );
+    }
+
+    // ------------------------------------------------------------------ 4. Richer Markdown Preview AST
+    let md_rich = "# Guide\n\n1. First **step**\n2. Second `item`\n\n| Name | Role |\n| :--- | ---: |\n| Alloy | **IDE** |\n| Cairn | `Compiler` |\n";
+    let blocks = parse_markdown_preview(md_rich);
+    var saw_ord1 = false;
+    var saw_ord2 = false;
+    var saw_th = false;
+    var saw_tr_count: usize = 0;
+    for (bi in 0..blocks.len()) {
+        let b = &blocks[bi];
+        if (b.kind == .bullet && str_eq(b.meta.view(), "1.")) {
+            saw_ord1 = true;
+            assert(
+                !b.text.view().contains("**") && b.text.view().contains("step"),
+                "ordered item 1 must strip ** markers"
+            );
+        } else if (b.kind == .bullet && str_eq(b.meta.view(), "2.")) {
+            saw_ord2 = true;
+            assert(
+                !b.text.view().contains("`") && b.text.view().contains("item"),
+                "ordered item 2 must strip backticks"
+            );
+        } else if (b.kind == .table_header) {
+            saw_th = true;
+            assert(md_block_kind_id(b.kind) == 8, "table_header kind id must be 8");
+            assert(
+                str_eq(b.text.view(), "Name | Role"),
+                "table_header must join trimmed cells"
+            );
+        } else if (b.kind == .table_row) {
+            saw_tr_count += 1;
+            assert(md_block_kind_id(b.kind) == 9, "table_row kind id must be 9");
+            assert(
+                !b.text.view().contains("**") && !b.text.view().contains("`"),
+                "table_row must clean inline markers"
+            );
+        }
+    }
+    assert(saw_ord1 && saw_ord2, "must preserve ordered list numbers '1.' and '2.'");
+    assert(saw_th && saw_tr_count == 2, "must emit 1 table_header, skip separator, emit 2 rows");
+
+    // ------------------------------------------------------------------ 5. Wave 19 Review Round 2 regressions
+    // Agni EOF string ending with escaped backslash `"\\"` is valid (0 diagnostics)
+    assert(
+        validate_p0_document("src/esc.agni", .agni, "let s = \"\\\\\"").len() == 0,
+        "Agni string ending with escaped backslash must not trigger AGNI_STR"
+    );
+
+    // UIX multi-line opening tag & single-line <style>...</style> -> 0 diagnostics
+    let uix_ml = "@ui 1\n@component demo.Multi\n<box\n  id=\"root\"\n  class=\"wrap\">\n  <style>.a { color: red; }</style>\n</box>\n";
+    assert(
+        validate_p0_document("ui/multi.uix", .veyl_uix, uix_ml).len() == 0,
+        "UIX multi-line opening tag and single-line <style> must produce 0 diagnostics"
+    );
+
+    // TOML multiline string containing quotes, brackets, '#' -> 0 diagnostics
+    let toml_ml = "desc = \"\"\"hello \"world\" [1] # not a comment\nline two\n\"\"\"\n";
+    assert(
+        validate_p0_document("ml.toml", .toml, toml_ml).len() == 0,
+        "valid TOML multiline string must produce 0 diagnostics"
+    );
+
+    // YAML multi-line flow collection + block scalars (|-, |+, >-, >+, | # comment) -> 0 diagnostics
+    let yaml_adv = "arr: [\n  1,\n  2,\n]\nmap: {\n  a: 1,\n}\nscript: |- # strip\n  echo hi\n  echo bye\nfold: >+\n  wrapped text\n";
+    assert(
+        validate_p0_document("adv.yaml", .yaml, yaml_adv).len() == 0,
+        "valid YAML multi-line flow and block scalars must produce 0 diagnostics"
+    );
+
+    // Definition resolver: unqualified import prioritizes matching file over competing decl
+    var comp_ws = ArrayList<WorkspaceFileText>::new();
+    comp_ws.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/decoy.agni"),
+            text: String::from("module decoy;\npub fn target_fn(): i32 { return 1; }\n"),
+        }
+    );
+    comp_ws.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/real_mod.agni"),
+            text: String::from("module real_mod;\npub fn target_fn(): i32 { return 2; }\n"),
+        }
+    );
+    let unqual_caller = "module caller;\nimport real_mod::target_fn;\npub fn go(): i32 {\n    return target_fn();\n}\n";
+    let r_unq = resolve_local_or_workspace_definition(
+        "src/caller.agni",
+        unqual_caller,
+        comp_ws.as_slice(),
+        3,
+        14
+    );
+    assert(r_unq != null, "unqualified import must resolve");
+    if let ru = move r_unq {
+        assert(
+            str_eq(ru.path.view(), "src/real_mod.agni"),
+            "unqualified import must pick real_mod.agni over decoy.agni"
+        );
+    }
+
+    // Definition resolver: mid-identifier cursor on own decl must NOT jump to self;
+    // line-0 fn param resolves; struct literal `val: 10,` is NOT treated as field decl.
+    let line0_src = "fn top(alpha: i32): i32 { return alpha; }\n";
+    let r_l0 = resolve_local_or_workspace_definition(
+        "src/l0.agni",
+        line0_src,
+        ws_files.as_slice(),
+        0,
+        35
+    );
+    assert(r_l0 != null, "line-0 fn param must resolve");
+    if let rl0 = move r_l0 {
+        assert(rl0.line_0b == 0 && rl0.col_0b == 7, "alpha param starts at col 7");
+    }
+
+    let lit_src = "module m;\npub struct S {\n    pub val: i32;\n}\npub fn mk(): S {\n    return S {\n        val: 10,\n    };\n}\n";
+    let r_mid_self = resolve_local_or_workspace_definition(
+        "src/m.agni",
+        lit_src,
+        ws_files.as_slice(),
+        2,
+        10
+    );
+    assert(
+        r_mid_self == null,
+        "mid-identifier cursor on sole field decl must not jump to self or struct literal"
+    );
+    let r_lit = resolve_local_or_workspace_definition(
+        "src/m.agni",
+        lit_src,
+        ws_files.as_slice(),
+        6,
+        9
+    );
+    assert(r_lit != null, "struct literal field reference must jump to struct decl");
+    if let rlt = move r_lit {
+        assert(rlt.line_0b == 2, "must jump to real field decl in struct S on line 2");
+    }
+}

@@ -9,10 +9,17 @@ import std::fs;
 import std::ops;
 import std::path::Path;
 import std::path::PathView;
+import std::process::Child;
+import std::process::ResourceLimits;
 import std::process::command::Command;
 import std::process::command::find_program;
 import std::string::String;
 import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::thread;
+import std::time::Duration;
+import std::time::Instant;
 
 /// Errors returned by Git operations and diff/patch parsing.
 pub enum GitError: Copy, ops::Eq {
@@ -873,6 +880,438 @@ pub fn git_commit_staged(repo_dir: StringView, message: StringView): (bool, Stri
         return (false, move out_line);
     }
     return (false, String::from("git commit failed"));
+}
+
+/// Live Git branch metadata returned by `git_list_branches`.
+pub struct GitBranchInfo {
+    pub name: String;
+    pub is_current: bool;
+    pub upstream: String;
+    pub tracking_summary: String;
+}
+
+/// Validates a Git branch name against flag injection, traversal, whitespace, control chars,
+/// and core `git check-ref-format` rules.
+pub fn is_valid_git_branch_name(name: StringView): bool {
+    let b = name.bytes();
+    if (b.len() == 0 || b.len() > 255) {
+        return false;
+    }
+    if (b[0] == 45 || b[0] == 47 || b[0] == 46) {
+        return false;
+    }
+    let last = b[b.len() - 1];
+    if (last == 47 || last == 46) {
+        return false;
+    }
+    if (name.ends_with(".lock")) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        // Reject control chars, space, DEL, ~, ^, :, ?, *, [, \.
+        if (
+            ch <= 32 || ch == 127 || ch == 126 || ch == 94 || ch == 58 || ch == 63 || ch == 42 ||
+                ch == 91 || ch == 92
+        ) {
+            return false;
+        }
+        if (i + 1 < b.len()) {
+            let next = b[i + 1];
+            if (ch == 46 && next == 46) {
+                return false;
+            }
+            if (ch == 47 && next == 47) {
+                return false;
+            }
+            if (ch == 64 && next == 123) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Runs `git` strictly non-interactively (`GIT_TERMINAL_PROMPT=0`) with a bounded wall-clock
+/// timeout (kills process tree via Job Object on timeout, drains pipes concurrently).
+fn run_git_noninteractive_timeout(
+    repo_dir: PathView,
+    args: Slice<StringView>,
+    timeout_ms: u64
+): (bool, i32, ArrayList<u8>, ArrayList<u8>) {
+    let git_bin = match resolve_git_bin() {
+        ok(p) => move p,
+        err(_e) => {
+            return (false, -1, ArrayList<u8>::new(), ArrayList<u8>::new());
+        },
+    };
+    let repo_s = repo_dir.to_string_lossy();
+    var repo_clean = repo_s.view();
+    if let stripped = repo_s.view().strip_prefix("\\\\?\\") {
+        repo_clean = stripped;
+    }
+    var cmd = Command::new(
+        git_bin.as_path_view()
+    ).arg(
+        "-c"
+    ).arg(
+        "core.quotepath=false"
+    ).arg("-C").arg(repo_clean).env("GIT_TERMINAL_PROMPT", "0").stdout(.piped).stderr(.piped);
+    var i: usize = 0;
+    while (i < args.len()) {
+        let next_cmd = (move cmd).arg(args[i]);
+        cmd = move next_cmd;
+        i += 1;
+    }
+    discard cmd.with_resource_limits(ResourceLimits::none().with_kill_on_drop(true));
+
+    var child_opt: Child? = null;
+    match cmd.start() {
+        ok(c) => {
+            child_opt = move c;
+        },
+        err(_e) => {},
+    }
+    var child = if let c0 = move child_opt {
+        move c0
+    } else {
+        return (false, -1, ArrayList<u8>::new(), ArrayList<u8>::new());
+    };
+
+    let out_pipe = child.take_stdout();
+    let err_pipe = child.take_stderr();
+    let out_shared = AtomicShared::new(Mutex::new(ArrayList<u8>::new()));
+    let err_shared = AtomicShared::new(Mutex::new(ArrayList<u8>::new()));
+    let out_t = out_shared.clone();
+    let err_t = err_shared.clone();
+
+    let out_reader = thread::start_void(
+        fn [move out_pipe, move out_t]() {
+            if let p0 = move out_pipe {
+                var p = move p0;
+                var local = ArrayList<u8>::new();
+                var buf: u8[16384] = [0; 16384];
+                while (true) {
+                    var n: usize = 0;
+                    var ok_r = false;
+                    match p.read((&mut buf)[0..16384]) {
+                        ok(k) => {
+                            n = k;
+                            ok_r = true;
+                        },
+                        err(_e) => {},
+                    }
+                    if (!ok_r || n == 0) {
+                        break;
+                    }
+                    local.extend_from_slice((&buf)[0..n]);
+                }
+                out_t.get().with(
+                    fn(dst: &mut ArrayList<u8>) {
+                        dst.extend_from_slice(local.as_slice());
+                    }
+                );
+            }
+        }
+    );
+
+    let err_reader = thread::start_void(
+        fn [move err_pipe, move err_t]() {
+            if let p0 = move err_pipe {
+                var p = move p0;
+                var local = ArrayList<u8>::new();
+                var buf: u8[16384] = [0; 16384];
+                while (true) {
+                    var n: usize = 0;
+                    var ok_r = false;
+                    match p.read((&mut buf)[0..16384]) {
+                        ok(k) => {
+                            n = k;
+                            ok_r = true;
+                        },
+                        err(_e) => {},
+                    }
+                    if (!ok_r || n == 0) {
+                        break;
+                    }
+                    local.extend_from_slice((&buf)[0..n]);
+                }
+                err_t.get().with(
+                    fn(dst: &mut ArrayList<u8>) {
+                        dst.extend_from_slice(local.as_slice());
+                    }
+                );
+            }
+        }
+    );
+
+    let started = Instant::now();
+    var timed_out = false;
+    var exit_code: i32 = -1;
+    var waited = false;
+    while (true) {
+        match child.try_wait() {
+            ok(st_opt) => {
+                if let st = st_opt {
+                    exit_code = st.code() ?? -1;
+                    waited = true;
+                    break;
+                }
+            },
+            err(_e) => {
+                discard child.kill();
+                break;
+            },
+        }
+        if (started.elapsed().as_millis() >= timeout_ms) {
+            timed_out = true;
+            discard child.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if (!waited) {
+        match child.wait() {
+            ok(st) => {
+                exit_code = st.code() ?? -1;
+            },
+            err(_e) => {},
+        }
+    }
+    discard (move out_reader).join();
+    discard (move err_reader).join();
+
+    let out_bytes = out_shared.get().with(
+        fn(b: &mut ArrayList<u8>): ArrayList<u8> {
+            return copy_bytes(b.as_slice());
+        }
+    );
+    let err_bytes = err_shared.get().with(
+        fn(b: &mut ArrayList<u8>): ArrayList<u8> {
+            return copy_bytes(b.as_slice());
+        }
+    );
+    if (timed_out) {
+        return (false, -1, move out_bytes, move err_bytes);
+    }
+    return (exit_code == 0, exit_code, move out_bytes, move err_bytes);
+}
+
+fn find_pipe_byte(bytes: Slice<u8>, start: usize): usize {
+    var i = start;
+    while (i < bytes.len()) {
+        if (bytes[i] == 124) {
+            return i;
+        }
+        i += 1;
+    }
+    return bytes.len();
+}
+
+/// Lists all local Git branches with current branch first followed by remaining branches.
+pub fn git_list_branches(repo_root: PathView): ArrayList<GitBranchInfo> fails GitError {
+    let args: StringView[2] = [
+        "branch",
+        "--format=%(HEAD)|%(refname:short)|%(upstream:short)|%(upstream:trackshort)"
+    ];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        _stderr_b
+    ) = run_git_noninteractive_timeout(repo_root, args[0..2], 10000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    var current = ArrayList<GitBranchInfo>::new();
+    var others = ArrayList<GitBranchInfo>::new();
+    let bs = stdout_b.as_slice();
+    var pos: usize = 0;
+    while (pos < bs.len()) {
+        var nl = pos;
+        while (nl < bs.len() && bs[nl] != 10) {
+            nl += 1;
+        }
+        var end = nl;
+        if (end > pos && bs[end - 1] == 13) {
+            end -= 1;
+        }
+        let line = bs[pos..end];
+        pos = if (nl < bs.len()) { nl + 1 } else { bs.len() };
+        if (line.len() == 0) {
+            continue;
+        }
+        let p0 = find_pipe_byte(line, 0);
+        if (p0 >= line.len()) {
+            continue;
+        }
+        let is_cur = line[0..p0].len() == 1 && line[0] == 42;
+        let s1 = p0 + 1;
+        let p1 = find_pipe_byte(line, s1);
+        let name_s = String::from_utf8_lossy(line[s1..p1]);
+        var upstream_s = String::new();
+        var track_s = String::new();
+        if (p1 < line.len()) {
+            let s2 = p1 + 1;
+            let p2 = find_pipe_byte(line, s2);
+            upstream_s = String::from_utf8_lossy(line[s2..p2]);
+            if (p2 < line.len()) {
+                track_s = String::from_utf8_lossy(line[(p2 + 1)..line.len()]);
+            }
+        }
+        let info = GitBranchInfo {
+            name: move name_s,
+            is_current: is_cur,
+            upstream: move upstream_s,
+            tracking_summary: move track_s,
+        };
+        if (is_cur) {
+            current.push(move info);
+        } else {
+            others.push(move info);
+        }
+    }
+    var out = ArrayList<GitBranchInfo>::with_capacity(current.len() + others.len());
+    var ci: usize = 0;
+    while (ci < current.len()) {
+        out.push(
+            GitBranchInfo {
+                name: current[ci].name.clone(),
+                is_current: current[ci].is_current,
+                upstream: current[ci].upstream.clone(),
+                tracking_summary: current[ci].tracking_summary.clone(),
+            }
+        );
+        ci += 1;
+    }
+    var oi: usize = 0;
+    while (oi < others.len()) {
+        out.push(
+            GitBranchInfo {
+                name: others[oi].name.clone(),
+                is_current: others[oi].is_current,
+                upstream: others[oi].upstream.clone(),
+                tracking_summary: others[oi].tracking_summary.clone(),
+            }
+        );
+        oi += 1;
+    }
+    return ok(out);
+}
+
+fn format_git_op_summary(
+    stdout_b: Slice<u8>,
+    stderr_b: Slice<u8>,
+    fallback: StringView
+): String {
+    let s1 = first_summary_line(stdout_b);
+    if (!s1.is_empty()) {
+        return s1;
+    }
+    let s2 = first_summary_line(stderr_b);
+    if (!s2.is_empty()) {
+        return s2;
+    }
+    return String::from(fallback);
+}
+
+/// Switches to an existing local branch (validating `branch_name` strictly against flag injection).
+pub fn git_checkout_branch(
+    repo_root: PathView,
+    branch_name: StringView
+): String fails GitError {
+    if (!is_valid_git_branch_name(branch_name)) {
+        return err(GitError::command_failed);
+    }
+    let args: StringView[2] = ["checkout", branch_name];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_root, args[0..2], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), branch_name)
+    );
+}
+
+/// Creates and checks out a new local branch (`git checkout -b <branch_name>`).
+pub fn git_create_and_checkout_branch(
+    repo_root: PathView,
+    branch_name: StringView
+): String fails GitError {
+    if (!is_valid_git_branch_name(branch_name)) {
+        return err(GitError::command_failed);
+    }
+    let args: StringView[3] = ["checkout", "-b", branch_name];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_root, args[0..3], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), branch_name)
+    );
+}
+
+/// Non-interactive `git fetch` with bounded timeout.
+pub fn git_fetch(repo_root: PathView): String fails GitError {
+    let args: StringView[1] = ["fetch"];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_root, args[0..1], 30000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), "fetch complete")
+    );
+}
+
+/// Non-interactive `git pull` with bounded timeout.
+pub fn git_pull(repo_root: PathView): String fails GitError {
+    let args: StringView[1] = ["pull"];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_root, args[0..1], 30000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), "pull complete")
+    );
+}
+
+/// Non-interactive `git push` with bounded timeout.
+pub fn git_push(repo_root: PathView): String fails GitError {
+    let args: StringView[1] = ["push"];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_root, args[0..1], 30000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), "push complete")
+    );
 }
 
 /// Lists all worktrees in `repo_dir`.

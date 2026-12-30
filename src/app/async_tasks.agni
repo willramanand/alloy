@@ -74,6 +74,7 @@ pub struct AsyncGitResult {
     pub total_untracked: usize;
     pub total_conflicts: usize;
     pub items: ArrayList<studio_workbench::GitEntry>;
+    pub branches: ArrayList<studio_workflows::GitBranchInfo>;
     pub action_summary: String;
     pub action_ok: bool;
     pub has_action_summary: bool;
@@ -111,6 +112,13 @@ pub struct AsyncStartupDiscoveryResult {
     pub test_discovery_complete: bool;
     pub test_discovery_error: String;
     pub agni_version_label: String;
+    pub run_targets: ArrayList<studio_build_test::RunnableTarget>;
+}
+
+/// Result from asynchronous multi-source Agni toolchain scan (`W19.7`).
+pub struct AsyncToolchainScanResult {
+    pub ws_gen: u64;
+    pub rows: ArrayList<studio_platform::DiscoveredToolchain>;
 }
 
 /// Result from asynchronous full-workspace text search with dirty overlays (P05).
@@ -530,6 +538,18 @@ fn collect_git_status_bg(
         ci += 1;
     }
 
+    var branches = ArrayList<studio_workflows::GitBranchInfo>::new();
+    if (snap.is_git_repo) {
+        match studio_workflows::git_list_branches(PathView::new(repo_dir)) {
+            ok(blist) => {
+                branches = move blist;
+            },
+            err(_) => {
+                // Non-fatal: detached/empty repos or git errors keep existing empty list.
+            },
+        };
+    }
+
     return AsyncGitResult {
         op_id: op_id,
         ws_gen: ws_gen,
@@ -544,6 +564,7 @@ fn collect_git_status_bg(
         total_untracked: snap.total_untracked,
         total_conflicts: snap.total_conflicts,
         items: move items,
+        branches: move branches,
         action_summary: move action_summary,
         action_ok: action_ok,
         has_action_summary: has_action_summary,
@@ -678,6 +699,156 @@ pub fn spawn_async_git_commit(
                 ws_gen,
                 move csum,
                 cok,
+                true,
+            );
+            discard tx.send(move res);
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git branch checkout + status refresh (`W19.5`).
+pub fn spawn_async_git_checkout(
+    repo_dir: StringView,
+    branch_name: StringView,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let br = inspectors::clone_str(branch_name);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move br, move op_id, move ws_gen]() {
+            var ok_op = false;
+            var summary = String::new();
+            match studio_workflows::git_checkout_branch(
+                PathView::new(repo.view()),
+                br.view()
+            ) {
+                ok(msg) => {
+                    ok_op = true;
+                    summary = if (msg.view().bytes().is_empty()) {
+                        String::from("Checked out branch")
+                    } else {
+                        move msg
+                    };
+                },
+                err(_) => {
+                    summary = String::from("Failed to checkout branch ");
+                    summary.push_str(br.view());
+                },
+            };
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                move summary,
+                ok_op,
+                true,
+            );
+            discard tx.send(move res);
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git branch create-and-checkout + status refresh (`W19.5`).
+pub fn spawn_async_git_create_branch(
+    repo_dir: StringView,
+    branch_name: StringView,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let br = inspectors::clone_str(branch_name);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move br, move op_id, move ws_gen]() {
+            var ok_op = false;
+            var summary = String::new();
+            match studio_workflows::git_create_and_checkout_branch(
+                PathView::new(repo.view()),
+                br.view(),
+            ) {
+                ok(msg) => {
+                    ok_op = true;
+                    summary = if (msg.view().bytes().is_empty()) {
+                        String::from("Created branch")
+                    } else {
+                        move msg
+                    };
+                },
+                err(_) => {
+                    summary = String::from("Failed to create branch ");
+                    summary.push_str(br.view());
+                },
+            };
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                move summary,
+                ok_op,
+                true,
+            );
+            discard tx.send(move res);
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git remote operation (`"fetch"`, `"pull"`, `"push"`) + refresh (`W19.5`).
+pub fn spawn_async_git_remote_op(
+    repo_dir: StringView,
+    op_kind: StringView,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let op = inspectors::clone_str(op_kind);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move op, move op_id, move ws_gen]() {
+            var ok_op = false;
+            var summary = String::new();
+            let pv = PathView::new(repo.view());
+            let r = if (op.view() == "pull") {
+                studio_workflows::git_pull(pv)
+            } else if (op.view() == "push") {
+                studio_workflows::git_push(pv)
+            } else {
+                studio_workflows::git_fetch(pv)
+            };
+            match move r {
+                ok(msg) => {
+                    ok_op = true;
+                    summary = if (msg.view().bytes().is_empty()) {
+                        var okm = String::from("git ");
+                        okm.push_str(op.view());
+                        okm.push_str(" ok");
+                        move okm
+                    } else {
+                        move msg
+                    };
+                },
+                err(_) => {
+                    summary = String::from("git ");
+                    summary.push_str(op.view());
+                    summary.push_str(" failed");
+                },
+            };
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                move summary,
+                ok_op,
                 true,
             );
             discard tx.send(move res);
@@ -970,6 +1141,8 @@ pub fn spawn_async_startup_discovery(
                 },
             };
 
+            let run_targets = studio_build_test::discover_runnable_targets(proj.view());
+
             discard tx.send(
                 AsyncStartupDiscoveryResult {
                     op_id: 0,
@@ -981,6 +1154,7 @@ pub fn spawn_async_startup_discovery(
                     test_discovery_complete: ws_disc.complete,
                     test_discovery_error: move ws_disc.discovery_error,
                     agni_version_label: move ver_label,
+                    run_targets: move run_targets,
                 }
             );
         }
@@ -1156,6 +1330,140 @@ pub fn spawn_async_workspace_search(
                     truncated: res.truncated || walk_truncated,
                 }
             );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a cancellable command for a discovered `RunnableTarget`, honoring `package_dir`,
+/// `entry_path`, `kind`, and active `build_profile` (`Debug`, `Release`, `Test`, `Check`, `Bench`).
+pub fn spawn_async_runnable_target(
+    target_cwd: StringView,
+    entry_path: StringView,
+    target_kind: studio_build_test::RunnableTargetKind,
+    build_profile: StringView,
+    agni_bin: StringView,
+    op_id: u64,
+    ws_gen: u64,
+    cancel: studio_platform::CancelToken,
+): mpsc::Receiver<AsyncBuildResult> {
+    var ch = mpsc::channel<AsyncBuildResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let cwd = inspectors::clone_str(target_cwd);
+    let entry = inspectors::clone_str(entry_path);
+    let prof = inspectors::clone_str(build_profile);
+    let bin = inspectors::clone_str(agni_bin);
+
+    let _worker = thread::start_void(
+        fn [move tx, move cwd, move entry, move target_kind, move prof, move bin, move op_id, move ws_gen, move cancel]() {
+            let t0 = Instant::now();
+            let is_test = target_kind == studio_build_test::RunnableTargetKind::test_suite ||
+                prof.view() == "Test";
+            let is_release = prof.view() == "Release" || prof.view() == "Bench";
+            let is_check = target_kind == studio_build_test::RunnableTargetKind::workspace_check ||
+                prof.view() == "Check";
+            var argv = ArrayList<String>::new();
+            var summary = String::from("agni ");
+            if (is_check) {
+                argv.push(String::from("check"));
+                summary.push_str("check");
+            } else if (is_test) {
+                argv.push(String::from("test"));
+                summary.push_str("test");
+                if (is_release) {
+                    argv.push(String::from("--release"));
+                    summary.push_str(" --release");
+                }
+                if (
+                    target_kind == studio_build_test::RunnableTargetKind::test_suite &&
+                        !entry.view().bytes().is_empty()
+                ) {
+                    argv.push(inspectors::clone_str(entry.view()));
+                    summary.push_str(" ");
+                    summary.push_str(entry.view());
+                }
+            } else {
+                argv.push(String::from("build"));
+                summary.push_str("build");
+                if (is_release) {
+                    argv.push(String::from("--release"));
+                    summary.push_str(" --release");
+                }
+                if (
+                    target_kind == studio_build_test::RunnableTargetKind::example &&
+                        !entry.view().bytes().is_empty()
+                ) {
+                    argv.push(inspectors::clone_str(entry.view()));
+                    summary.push_str(" ");
+                    summary.push_str(entry.view());
+                }
+            }
+
+            let pres = run_cancellable_agni_cmd(
+                bin.view(),
+                cwd.view(),
+                move argv,
+                300000,
+                &cancel,
+            );
+            let dur = t0.elapsed().as_millis() as u32;
+            let was_cancelled = pres.cancelled || cancel.is_cancelled();
+            let out_s = String::from_utf8_lossy(pres.stdout.bytes.as_slice());
+            var err_s = String::from_utf8_lossy(pres.stderr.bytes.as_slice());
+            if (err_s.is_empty() && !pres.error_message.is_empty()) {
+                err_s = inspectors::clone_str(pres.error_message.view());
+            }
+            let code = if (was_cancelled) {
+                -1
+            } else {
+                pres.exit_code ?? (if (pres.succeeded) { 0 } else { -1 })
+            };
+            var outcomes = ArrayList<studio_build_test::ParsedTestCase>::new();
+            var trunc_abort = was_cancelled || pres.timed_out || pres.stdout.truncated;
+            if (is_test) {
+                let parsed = studio_build_test::parse_agni_test_output(
+                    out_s.view(),
+                    err_s.view(),
+                    code,
+                );
+                outcomes = move parsed.cases;
+                trunc_abort = trunc_abort || parsed.truncated_or_aborted;
+            }
+            discard tx.send(
+                AsyncBuildResult {
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: was_cancelled,
+                    command_summary: move summary,
+                    stdout: move out_s,
+                    stderr: move err_s,
+                    exit_code: code,
+                    duration_ms: if (dur > 0) { dur } else { 1 },
+                    is_test: is_test,
+                    is_fix: false,
+                    test_outcomes: move outcomes,
+                    truncated_or_aborted: trunc_abort,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns an off-thread multi-source Agni toolchain scan (`W19.7`).
+pub fn spawn_async_toolchain_scan(
+    explicit_override: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncToolchainScanResult> {
+    var ch = mpsc::channel<AsyncToolchainScanResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let ov = inspectors::clone_str(explicit_override);
+    let _worker = thread::start_void(
+        fn [move tx, move ov, move ws_gen]() {
+            let rows = studio_platform::discover_all_agni_toolchains(ov.view());
+            discard tx.send(AsyncToolchainScanResult { ws_gen: ws_gen, rows: move rows, });
         }
     );
     return rx;

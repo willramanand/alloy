@@ -174,17 +174,22 @@ fn is_doc_id_tracked(tracked: &ArrayList<OpenDocTrack>, doc_id: u64): bool {
     return false;
 }
 
-/// Diffs `wb.docs` against `tracked`, sending `LspWorkerReq::close_doc` for removed documents
-/// and updating `tracked` in place (`D04`, `L07`).
+/// Diffs `wb.docs` against `tracked`, sending `LspWorkerReq::close_doc` and clearing
+/// diagnostic store partitions for removed documents (`D04`, `L07`, `W19.2`).
 fn sync_tracked_docs_and_notify_lsp_close(
-    wb: &studio_workbench::StudioWorkbench,
+    wb: &mut studio_workbench::StudioWorkbench,
     tracked: &mut ArrayList<OpenDocTrack>,
+    diag_store_ref: &mut diag_store::WorkspaceDiagStore,
     async_lsp_opt: (&async_lsp::AsyncLspClient)?,
 ) {
+    var removed_any = false;
     var ti: usize = 0;
     while (ti < tracked.len()) {
         let tid = tracked[ti].doc_id;
         if (wb.find_doc_index(tid) == null) {
+            let ckey = studio_platform::canonical_file_key(tracked[ti].path.view());
+            diag_store_ref.clear_file(ckey.view());
+            removed_any = true;
             if let cli = async_lsp_opt {
                 cli.send(
                     async_lsp::LspWorkerReq::close_doc {
@@ -197,6 +202,10 @@ fn sync_tracked_docs_and_notify_lsp_close(
             continue;
         }
         ti += 1;
+    }
+    if (removed_any) {
+        wb.bottom_tool.problems = diag_store_ref.project_problems();
+        wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 11);
     }
     var di: usize = 0;
     while (di < wb.docs.len()) {
@@ -255,6 +264,13 @@ fn open_file_via_lifecycle(
                 probe_cache,
                 diag_store_ref,
             );
+            let no_lsp_diags = ArrayList<studio_language::IdeDiagnostic>::new();
+            inspectors::sync_editor_squigglies(
+                wb,
+                did,
+                analysis_cache,
+                no_lsp_diags.as_slice(),
+            );
             if (!existed_before) {
                 if let cli = async_lsp_opt {
                     let full_txt = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
@@ -268,7 +284,12 @@ fn open_file_via_lifecycle(
                     );
                 }
             }
-            sync_tracked_docs_and_notify_lsp_close(wb, tracked_docs, async_lsp_opt);
+            sync_tracked_docs_and_notify_lsp_close(
+                wb,
+                tracked_docs,
+                diag_store_ref,
+                async_lsp_opt,
+            );
         }
         return did;
     }
@@ -613,6 +634,7 @@ fn apply_startup_discovery(
         wb.wizard.toolchain_label = inspectors::clone_str(res.agni_version_label.view());
         wb.shell.status.compiler_version = move res.agni_version_label;
     }
+    controller::populate_run_targets_dropdown(wb, &res.run_targets);
     wb.rebuild_palette_catalog();
     wb.dirty_canvases = wb.dirty_canvases | (1 << 0) | (1 << 4) | (1 << 9) | (1 << 11);
 }
@@ -702,7 +724,7 @@ pub fn run_interactive_desktop_ex(
     safe_mode: bool,
 ) fails seam::SeamError {
     let win_title: StringView = "Alloy";
-    let agni_bin = controller::resolve_agni_bin();
+    var agni_bin = controller::resolve_agni_bin();
     var wb = try studio_workbench::build_studio_app(
         win_title,
         1440,
@@ -742,6 +764,7 @@ pub fn run_interactive_desktop_ex(
         project_dir,
         &mut bp_store
     );
+    controller::load_recent_projects_dropdown(&mut wb, project_dir);
     let restored_count = lifecycle.replay_recovery_into_workbench(&mut wb);
     if (restored_count > 0) {
         var rmsg = String::from("Recovered ");
@@ -758,7 +781,12 @@ pub fn run_interactive_desktop_ex(
     }
 
     let no_lsp: (&async_lsp::AsyncLspClient)? = null;
-    sync_tracked_docs_and_notify_lsp_close(&wb, &mut tracked_docs, no_lsp);
+    sync_tracked_docs_and_notify_lsp_close(
+        &mut wb,
+        &mut tracked_docs,
+        &mut diag_store_state,
+        no_lsp,
+    );
 
     // Paint the FIRST real frame BEFORE spawning any background worker (`P01`).
     wb.mark_all_canvases_dirty();
@@ -783,8 +811,13 @@ pub fn run_interactive_desktop_ex(
     var fmt_rx_opt: mpsc::Receiver<async_tasks::AsyncFmtResult>? = null;
     var build_rx_opt: mpsc::Receiver<async_tasks::AsyncBuildResult>? = null;
     var search_rx_opt: mpsc::Receiver<async_tasks::AsyncSearchResult>? = null;
+    var toolchain_rx_opt: mpsc::Receiver<async_tasks::AsyncToolchainScanResult>? = null;
+    var discovered_run_targets = ArrayList<studio_build_test::RunnableTarget>::new();
+    var active_lsp_diags = ArrayList<studio_language::IdeDiagnostic>::new();
+    var active_lsp_diags_doc_id: u64 = 0;
 
     if (!safe_mode) {
+        toolchain_rx_opt = async_tasks::spawn_async_toolchain_scan(agni_bin.view(), ws_gen,);
         startup_rx_opt = async_tasks::spawn_async_startup_discovery(
             project_dir,
             agni_bin.view(),
@@ -880,8 +913,11 @@ pub fn run_interactive_desktop_ex(
         }
 
         // Paint & step with GPU-loss recovery + emergency recovery journal flush (`W04`).
+        var drew_frame = false;
         match wb.paint_and_step(now_ms) {
-            ok(_) => {},
+            ok(d) => {
+                drew_frame = d;
+            },
             err(paint_err) => {
                 lifecycle.flush_all_dirty_to_journal(&wb);
                 append_output_line(
@@ -890,7 +926,8 @@ pub fn run_interactive_desktop_ex(
                 );
                 let _rec = wb.recover_surface_after_gpu_loss(wb.shell.dpi_scale);
                 match wb.paint_and_step(veyl::monotonic_ms()) {
-                    ok(_) => {
+                    ok(d2) => {
+                        drew_frame = d2;
                         append_output_line(&mut wb, "Render surface recovered");
                     },
                     err(_e2) => {
@@ -993,7 +1030,37 @@ pub fn run_interactive_desktop_ex(
                 ok(sres) => {
                     clear_startup_rx = true;
                     if (sres.ws_gen == ws_gen && !sres.cancelled) {
+                        let ver_hint = inspectors::clone_str(
+                            sres.agni_version_label.view(),
+                        );
+                        discovered_run_targets.clear();
+                        var rti: usize = 0;
+                        while (rti < sres.run_targets.len()) {
+                            let rt = &sres.run_targets[rti];
+                            discovered_run_targets.push(
+                                studio_build_test::RunnableTarget {
+                                    id: inspectors::clone_str(rt.id.view()),
+                                    label: inspectors::clone_str(rt.label.view()),
+                                    package_name: inspectors::clone_str(
+                                        rt.package_name.view(),
+                                    ),
+                                    package_dir: inspectors::clone_str(
+                                        rt.package_dir.view(),
+                                    ),
+                                    entry_path: inspectors::clone_str(
+                                        rt.entry_path.view(),
+                                    ),
+                                    kind: rt.kind,
+                                }
+                            );
+                            rti += 1;
+                        }
                         apply_startup_discovery(&mut wb, move sres);
+                        controller::record_recent_project(
+                            &mut wb,
+                            active_project.view(),
+                            ver_hint.view(),
+                        );
                     }
                 },
                 err(_) => {
@@ -1003,6 +1070,26 @@ pub fn run_interactive_desktop_ex(
         }
         if (clear_startup_rx) {
             startup_rx_opt = null;
+        }
+
+        // 0a2. Poll non-blocking Agni Toolchain Manager scan (`W19.7`).
+        var clear_tc_rx = false;
+        if let tcrx = &mut toolchain_rx_opt {
+            match tcrx.try_recv() {
+                ok(tcres) => {
+                    clear_tc_rx = true;
+                    if (tcres.ws_gen == ws_gen) {
+                        controller::populate_toolchain_rows(&mut wb, &tcres.rows);
+                        wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 16);
+                    }
+                },
+                err(_) => {
+                    // Toolchain scan still running off-thread; keep UI responsive.
+                },
+            };
+        }
+        if (clear_tc_rx) {
+            toolchain_rx_opt = null;
         }
 
         // 0b. Poll non-blocking background LSP responses (`L07`, `L08`).
@@ -1098,6 +1185,14 @@ pub fn run_interactive_desktop_ex(
                                     wb.rebuild_palette_catalog();
                                     wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
                                 }
+                                active_lsp_diags = move diags;
+                                active_lsp_diags_doc_id = doc_id;
+                                inspectors::sync_editor_squigglies(
+                                    &mut wb,
+                                    doc_id,
+                                    &analysis_cache,
+                                    active_lsp_diags.as_slice(),
+                                );
                             }
                         }
                         wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 8) | (1 << 11);
@@ -1106,8 +1201,14 @@ pub fn run_interactive_desktop_ex(
                         doc_id,
                         rev,
                         query_gen,
+                        kind_badge,
                         header_lines,
+                        origin_line,
+                        layout_line,
+                        ownership_lines,
+                        diag_lines,
                         body_lines,
+                        action_hint,
                         has_content,
                     } => {
                         if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
@@ -1115,8 +1216,14 @@ pub fn run_interactive_desktop_ex(
                                 wb.docs[didx].doc_id == doc_id && wb.docs[didx].revision == rev &&
                                     query_gen == wb.primary_view.hover_query_gen
                             ) {
+                                wb.primary_view.hover_tooltip_state.kind_badge = move kind_badge;
                                 wb.primary_view.hover_tooltip_state.header_lines = move header_lines;
+                                wb.primary_view.hover_tooltip_state.origin_line = move origin_line;
+                                wb.primary_view.hover_tooltip_state.layout_line = move layout_line;
+                                wb.primary_view.hover_tooltip_state.ownership_lines = move ownership_lines;
+                                wb.primary_view.hover_tooltip_state.diag_lines = move diag_lines;
                                 wb.primary_view.hover_tooltip_state.body_lines = move body_lines;
+                                wb.primary_view.hover_tooltip_state.action_hint = move action_hint;
                                 wb.primary_view.hover_tooltip_state.title.clear();
                                 wb.primary_view.hover_tooltip_state.body.clear();
                                 wb.primary_view.hover_tooltip_state.visible = has_content;
@@ -1131,13 +1238,20 @@ pub fn run_interactive_desktop_ex(
                                     wb.docs[didx].doc_id == doc_id &&
                                         wb.docs[didx].revision == rev && query_gen == def_query_gen
                                 ) {
-                                    let target_path = controller::file_uri_to_local_path(
-                                        uri.view()
+                                    let target_path = if (uri.view().starts_with("file://")) {
+                                        controller::file_uri_to_local_path(uri.view())
+                                    } else {
+                                        inspectors::clone_str(uri.view())
+                                    };
+                                    let cur_key = studio_platform::canonical_file_key(
+                                        wb.docs[didx].path.view(),
                                     );
-                                    let cur_p = wb.docs[didx].path.view();
+                                    let tgt_key = studio_platform::canonical_file_key(
+                                        target_path.view(),
+                                    );
                                     if (
                                         !target_path.view().bytes().is_empty() &&
-                                            target_path.view() != cur_p
+                                            tgt_key.view() != cur_key.view()
                                     ) {
                                         wb.pending_open_explorer_path = move target_path;
                                     }
@@ -1223,6 +1337,7 @@ pub fn run_interactive_desktop_ex(
                             wb.shell.git_branch.view()
                         );
                         wb.left_tool.git_items = move gres.items;
+                        controller::populate_git_branches_dropdown(&mut wb, &gres.branches);
                         wb.left_tool.clamp_scroll(24);
                         if (
                             !gres.refresh_ok && !gres.refresh_error.view().bytes().is_empty()
@@ -1560,7 +1675,23 @@ pub fn run_interactive_desktop_ex(
             }
         }
 
-        // 1. Live Win32 Folder Picker (`[folder] workspace v` click or `Project: Open Folder...`)
+        // 1. Live Win32 Folder Picker & Recent Projects Dropdown (`W19.5`).
+        if (!wb.pending_recent_project_path.view().bytes().is_empty()) {
+            let rp = inspectors::clone_str(wb.pending_recent_project_path.view());
+            wb.pending_recent_project_path.clear();
+            if (rp.view() == "__open_folder__") {
+                wb.pending_open_folder = true;
+            } else if (rp.view() == "__new_project__") {
+                wb.shell.wizard_open = true;
+                wb.mark_all_canvases_dirty();
+            } else if (has_any_dirty_doc(&mut wb)) {
+                pending_switch_dir = move rp;
+                wb.request_close_prompt(studio_workbench::ClosePromptReason::open_folder);
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 8);
+            } else {
+                do_switch_to = move rp;
+            }
+        }
         if (wb.pending_open_folder) {
             wb.pending_open_folder = false;
             if let chosen_dir = studio_platform::pick_folder_dialog(
@@ -1611,6 +1742,9 @@ pub fn run_interactive_desktop_ex(
             wb.reset_workspace_state();
             diag_store_state.clear_all();
             bp_store.clear();
+            discovered_run_targets.clear();
+            active_lsp_diags.clear();
+            active_lsp_diags_doc_id = 0;
             analysis_cache = inspectors::CachedDocAnalysis::empty();
             layout_field_lines.clear();
             tracked_docs.clear();
@@ -1647,7 +1781,12 @@ pub fn run_interactive_desktop_ex(
                 append_output_line(&mut wb, rmsg.view());
             }
             let no_lsp2: (&async_lsp::AsyncLspClient)? = null;
-            sync_tracked_docs_and_notify_lsp_close(&wb, &mut tracked_docs, no_lsp2);
+            sync_tracked_docs_and_notify_lsp_close(
+                &mut wb,
+                &mut tracked_docs,
+                &mut diag_store_state,
+                no_lsp2,
+            );
             if (safe_mode) {
                 wb.shell.status.trust = studio_workbench::TrustBadge::untrusted;
                 wb.shell.lsp_status = String::from("Safe mode (optional services paused)");
@@ -1835,24 +1974,56 @@ pub fn run_interactive_desktop_ex(
             }
         }
 
-        // 3d. Non-Blocking `F12` / `Ctrl+Click` Go-to-Definition (tagged with `def_query_gen`).
+        // 3d. Non-Blocking `F12` / `Ctrl+Click` Go-to-Definition with local fallback (`W19.4`).
         if (wb.pending_goto_def) {
             wb.pending_goto_def = false;
             if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
                 def_query_gen += 1;
                 let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                let cur_path = inspectors::clone_str(wb.docs[didx].path.view());
+                let cur_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
                 if let cli = &async_lsp_opt {
                     cli.send(
                         async_lsp::LspWorkerReq::definition {
                             doc_id: wb.docs[didx].doc_id,
                             rev: wb.docs[didx].revision,
                             query_gen: def_query_gen,
-                            path: inspectors::clone_str(wb.docs[didx].path.view()),
-                            text: wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len()),
+                            path: move cur_path,
+                            text: move cur_src,
                             line: lc[0] as u32, // doc line fits u32
                             col: lc[1] as u32, // doc col fits u32
                         }
                     );
+                } else {
+                    var open_files = ArrayList<studio_language::WorkspaceFileText>::new();
+                    var odi: usize = 0;
+                    while (odi < wb.docs.len()) {
+                        open_files.push(
+                            studio_language::WorkspaceFileText {
+                                rel_path: inspectors::clone_str(
+                                    wb.docs[odi].path.view()
+                                ),
+                                text: wb.docs[odi].buffer.doc.text(),
+                            }
+                        );
+                        odi += 1;
+                    }
+                    if let resolved = studio_language::resolve_local_or_workspace_definition(
+                        cur_path.view(),
+                        cur_src.view(),
+                        open_files.as_slice(),
+                        lc[0] as u32,
+                        lc[1] as u32,
+                    ) {
+                        let cur_key = studio_platform::canonical_file_key(cur_path.view());
+                        let tgt_key = studio_platform::canonical_file_key(
+                            resolved.path.view(),
+                        );
+                        if (tgt_key.view() != cur_key.view()) {
+                            wb.pending_open_explorer_path = move resolved.path;
+                        }
+                        wb.pending_jump_line = resolved.line_0b + 1;
+                    }
                 }
             }
         }
@@ -1882,7 +2053,7 @@ pub fn run_interactive_desktop_ex(
             }
         }
 
-        // 3f. Non-Blocking Hover Tooltip Query (tagged with `hover_query_gen`, `L08`).
+        // 3f. Rich Quick Info Hover Tooltip Query (tagged with `hover_query_gen`, `W19.3`).
         if (wb.pending_hover_query) {
             wb.pending_hover_query = false;
             let hline = wb.pending_hover_line;
@@ -1892,24 +2063,39 @@ pub fn run_interactive_desktop_ex(
                 let fpath = inspectors::clone_str(wb.docs[didx].path.view());
                 let full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
                 let lang = studio_language::detect_alloy_language(fpath.view());
-                if let card = studio_language::extract_hover_card_at_pos(
+                let hovered_word = inspectors::ident_at_line_col(
                     full_src.view(),
-                    lang,
                     hline as usize,
                     hcol as usize,
-                ) {
-                    let fmt_local = studio_language::format_hover_card(
-                        card.title.view(),
-                        card.body.view(),
-                        56,
-                    );
-                    wb.primary_view.hover_tooltip_state.header_lines = move fmt_local.header_lines;
-                    wb.primary_view.hover_tooltip_state.body_lines = move fmt_local.body_lines;
-                    wb.primary_view.hover_tooltip_state.title.clear();
-                    wb.primary_view.hover_tooltip_state.body.clear();
-                    wb.primary_view.hover_tooltip_state.visible = true;
-                    wb.dirty_canvases = wb.dirty_canvases | (1 << 5);
-                }
+                );
+                let empty_hover_diags = ArrayList<studio_language::IdeDiagnostic>::new();
+                let lsp_slice = if (active_lsp_diags_doc_id == wb.docs[didx].doc_id) {
+                    active_lsp_diags.as_slice()
+                } else {
+                    empty_hover_diags.as_slice()
+                };
+                let enrich = inspectors::build_hover_enrichment(
+                    &analysis_cache,
+                    hovered_word.view(),
+                    hline,
+                    lsp_slice,
+                );
+                let layout_sum = move enrich.0;
+                let own_notes = move enrich.1;
+                let line_diags = move enrich.2;
+                let rich_local = studio_language::build_rich_hover_card(
+                    full_src.view(),
+                    fpath.view(),
+                    lang,
+                    hline,
+                    hcol,
+                    "",
+                    "",
+                    layout_sum.view(),
+                    own_notes.as_slice(),
+                    line_diags.as_slice(),
+                );
+                inspectors::apply_rich_hover_to_workbench(&mut wb, move rich_local);
                 if let cli = &async_lsp_opt {
                     cli.send(
                         async_lsp::LspWorkerReq::hover {
@@ -1920,6 +2106,9 @@ pub fn run_interactive_desktop_ex(
                             text: move full_src,
                             line: hline,
                             col: hcol,
+                            layout_summary: move layout_sum,
+                            ownership_notes: move own_notes,
+                            line_diags: move line_diags,
                         }
                     );
                 }
@@ -1993,7 +2182,21 @@ pub fn run_interactive_desktop_ex(
             wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
         }
 
-        // 3i. Explorer File CRUD via exact path-boundary `DocLifecycleManager` (`D05`).
+        // 3i. Explorer File & Folder CRUD via exact path-boundary `DocLifecycleManager` (`D05`, `W19.6`).
+        if (!wb.pending_create_folder_path.view().bytes().is_empty()) {
+            let new_dir = inspectors::clone_str(wb.pending_create_folder_path.view());
+            wb.pending_create_folder_path.clear();
+            if (studio_platform::create_workspace_dir_atomic(
+                active_project.view(),
+                new_dir.view(),
+            )) {
+                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
+            } else {
+                var dmsg = String::from("Failed to create folder: ");
+                dmsg.push_str(new_dir.view());
+                append_output_line(&mut wb, dmsg.view());
+            }
+        }
         if (!wb.pending_create_file_path.view().bytes().is_empty()) {
             let new_rel = inspectors::clone_str(wb.pending_create_file_path.view());
             wb.pending_create_file_path.clear();
@@ -2061,7 +2264,12 @@ pub fn run_interactive_desktop_ex(
                 if let _c = &async_lsp_opt {
                     sync_lsp_ref = _c;
                 }
-                sync_tracked_docs_and_notify_lsp_close(&wb, &mut tracked_docs, sync_lsp_ref);
+                sync_tracked_docs_and_notify_lsp_close(
+                    &mut wb,
+                    &mut tracked_docs,
+                    &mut diag_store_state,
+                    sync_lsp_ref,
+                );
                 analysis_cache = inspectors::CachedDocAnalysis::empty();
                 inspectors::load_project_explorer(&mut wb, active_project.view(), false);
                 wb.pending_open_explorer_path = move new_rel;
@@ -2084,7 +2292,12 @@ pub fn run_interactive_desktop_ex(
                 if let _c = &async_lsp_opt {
                     sync_lsp_ref = _c;
                 }
-                sync_tracked_docs_and_notify_lsp_close(&wb, &mut tracked_docs, sync_lsp_ref);
+                sync_tracked_docs_and_notify_lsp_close(
+                    &mut wb,
+                    &mut tracked_docs,
+                    &mut diag_store_state,
+                    sync_lsp_ref,
+                );
                 analysis_cache = inspectors::CachedDocAnalysis::empty();
                 inspectors::load_project_explorer(&mut wb, active_project.view(), false);
             } else {
@@ -2124,7 +2337,12 @@ pub fn run_interactive_desktop_ex(
             if let _c = &async_lsp_opt {
                 sync_lsp_ref = _c;
             }
-            sync_tracked_docs_and_notify_lsp_close(&wb, &mut tracked_docs, sync_lsp_ref);
+            sync_tracked_docs_and_notify_lsp_close(
+                &mut wb,
+                &mut tracked_docs,
+                &mut diag_store_state,
+                sync_lsp_ref,
+            );
         }
 
         // 3l. Debounced Recovery Journal Checkpoint for active dirty document (`D03`).
@@ -2381,6 +2599,235 @@ pub fn run_interactive_desktop_ex(
             }
         }
 
+        // 6b. Git Branch & Remote Dropdowns (`W19.5`) + Build Profile & Run Target (`W19.5`)
+        //     + Toolchain Manager (`W19.7`).
+        if (!wb.pending_git_checkout_branch.view().bytes().is_empty()) {
+            let br = inspectors::clone_str(wb.pending_git_checkout_branch.view());
+            wb.pending_git_checkout_branch.clear();
+            if (git_allowed) {
+                git_rx_opt = async_tasks::spawn_async_git_checkout(
+                    active_project.view(),
+                    br.view(),
+                    next_id(&mut next_op_id),
+                    ws_gen,
+                );
+            } else {
+                deny_untrusted(&mut wb);
+            }
+        }
+        if (!wb.pending_git_create_branch.view().bytes().is_empty()) {
+            let br = inspectors::clone_str(wb.pending_git_create_branch.view());
+            wb.pending_git_create_branch.clear();
+            if (git_allowed) {
+                git_rx_opt = async_tasks::spawn_async_git_create_branch(
+                    active_project.view(),
+                    br.view(),
+                    next_id(&mut next_op_id),
+                    ws_gen,
+                );
+            } else {
+                deny_untrusted(&mut wb);
+            }
+        }
+        if (!wb.pending_git_remote_op.view().bytes().is_empty()) {
+            let rop = inspectors::clone_str(wb.pending_git_remote_op.view());
+            wb.pending_git_remote_op.clear();
+            if (git_allowed) {
+                git_rx_opt = async_tasks::spawn_async_git_remote_op(
+                    active_project.view(),
+                    rop.view(),
+                    next_id(&mut next_op_id),
+                    ws_gen,
+                );
+            } else {
+                deny_untrusted(&mut wb);
+            }
+        }
+        if (!wb.pending_build_profile.view().bytes().is_empty()) {
+            let prof = inspectors::clone_str(wb.pending_build_profile.view());
+            wb.pending_build_profile.clear();
+            wb.shell.build_profile = inspectors::clone_str(prof.view());
+            wb.shell.run_config_label = move prof;
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 0) | (1 << 4);
+        }
+        if (!wb.pending_run_target_id.view().bytes().is_empty()) {
+            let tid = inspectors::clone_str(wb.pending_run_target_id.view());
+            wb.pending_run_target_id.clear();
+            if (tid.view() == "studio.debug.start") {
+                wb.last_action_id = String::from(studio_workbench::CMD_DEBUG_START);
+            } else if (!trust_allows(&lifecycle, active_project.view(), .run_build)) {
+                deny_untrusted(&mut wb);
+            } else if (
+                tid.view() == "cfg-check" || tid.view() == "cfg-build-dev" ||
+                    tid.view() == "cfg-build-rel" || tid.view() == "cfg-test" ||
+                    tid.view() == "cfg-lint" || tid.view() == "cfg-fmt"
+            ) {
+                let is_t = tid.view() == "cfg-test";
+                build_rx_opt = spawn_build_command(
+                    &mut wb,
+                    active_project.view(),
+                    agni_bin.view(),
+                    tid.view(),
+                    is_t,
+                    "",
+                    next_id(&mut next_op_id),
+                    ws_gen,
+                    &mut build_cancel,
+                    &mut bg_task_start_ms,
+                    now_ms,
+                );
+            } else {
+                var matched_idx: usize? = null;
+                var rti: usize = 0;
+                while (rti < discovered_run_targets.len()) {
+                    if (discovered_run_targets[rti].id.view() == tid.view()) {
+                        matched_idx = rti;
+                        break;
+                    }
+                    rti += 1;
+                }
+                if let mi = matched_idx {
+                    let rt = &discovered_run_targets[mi];
+                    let target_cwd = if (!rt.package_dir.view().bytes().is_empty()) {
+                        rt.package_dir.view()
+                    } else {
+                        active_project.view()
+                    };
+                    let prof = if (wb.shell.build_profile.view().bytes().is_empty()) {
+                        wb.shell.run_config_label.view()
+                    } else {
+                        wb.shell.build_profile.view()
+                    };
+                    build_cancel.cancel();
+                    build_cancel = studio_platform::CancelToken::new();
+                    wb.shell.bottom_panel_open = true;
+                    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::build;
+                    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::build;
+                    wb.bottom_tool.build_duration_ms = 0;
+                    wb.bottom_tool.build_lines.clear();
+                    var start_msg = String::from("$ Running target ");
+                    start_msg.push_str(rt.label.view());
+                    wb.bottom_tool.build_lines.push(move start_msg);
+                    wb.shell.bg_task_label = inspectors::clone_str(rt.label.view());
+                    bg_task_start_ms = now_ms;
+                    wb.shell.status.analysis_progress = String::from("running...");
+                    build_rx_opt = async_tasks::spawn_async_runnable_target(
+                        target_cwd,
+                        rt.entry_path.view(),
+                        rt.kind,
+                        prof,
+                        agni_bin.view(),
+                        next_id(&mut next_op_id),
+                        ws_gen,
+                        build_cancel.clone(),
+                    );
+                    wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 8) | (1 << 11);
+                } else {
+                    var um = String::from("Unknown run target: ");
+                    um.push_str(tid.view());
+                    append_output_line(&mut wb, um.view());
+                }
+            }
+        }
+        if (wb.pending_scan_toolchains) {
+            wb.pending_scan_toolchains = false;
+            wb.toolchain_model.status_msg = String::from("Scanning toolchains...");
+            toolchain_rx_opt = async_tasks::spawn_async_toolchain_scan(
+                agni_bin.view(),
+                ws_gen,
+            );
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 16);
+        }
+        if (!wb.pending_select_toolchain_path.view().bytes().is_empty()) {
+            let sel_tc = inspectors::clone_str(wb.pending_select_toolchain_path.view());
+            wb.pending_select_toolchain_path.clear();
+            let probed = studio_platform::probe_agni_toolchain(sel_tc.view(), "selected");
+            if (probed.is_valid) {
+                var cfg = studio_platform::load_toolchain_config();
+                cfg.active_path = inspectors::clone_str(probed.path.view());
+                let saved_ok = studio_platform::save_toolchain_config(&cfg);
+                agni_bin = inspectors::clone_str(probed.path.view());
+                wb.shell.status.compiler_version = inspectors::clone_str(
+                    probed.version.view(),
+                );
+                wb.wizard.toolchain_label = inspectors::clone_str(probed.version.view());
+                if let old_lsp = &mut async_lsp_opt {
+                    old_lsp.shutdown_and_wait();
+                }
+                async_lsp_opt = null;
+                if (
+                    !safe_mode &&
+                        trust_allows(&lifecycle, active_project.view(), .launch_lsp)
+                ) {
+                    let cli = async_lsp::spawn_async_lsp_worker(
+                        agni_bin.view(),
+                        active_project.view(),
+                    );
+                    var di: usize = 0;
+                    while (di < wb.docs.len()) {
+                        cli.send(
+                            async_lsp::LspWorkerReq::open_doc {
+                                doc_id: wb.docs[di].doc_id,
+                                rev: wb.docs[di].revision,
+                                path: inspectors::clone_str(wb.docs[di].path.view()),
+                                text: wb.docs[di].buffer.doc.text(),
+                            }
+                        );
+                        di += 1;
+                    }
+                    async_lsp_opt = move cli;
+                }
+                var tmsg = String::from("Switched Agni toolchain to ");
+                tmsg.push_str(probed.version.view());
+                if (!saved_ok) {
+                    tmsg.push_str(" (warning: failed to persist toolchain.json)");
+                }
+                append_output_line(&mut wb, tmsg.view());
+                toolchain_rx_opt = async_tasks::spawn_async_toolchain_scan(
+                    agni_bin.view(),
+                    ws_gen,
+                );
+            } else {
+                append_output_line(&mut wb, "Selected Agni toolchain is invalid");
+            }
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 11) | (1 << 16);
+        }
+        if (!wb.pending_add_custom_toolchain_path.view().bytes().is_empty()) {
+            let custom_tc = inspectors::clone_str(
+                wb.pending_add_custom_toolchain_path.view(),
+            );
+            wb.pending_add_custom_toolchain_path.clear();
+            let probed = studio_platform::probe_agni_toolchain(custom_tc.view(), "custom");
+            if (probed.is_valid) {
+                var cfg = studio_platform::load_toolchain_config();
+                var exists = false;
+                let pk = studio_platform::canonical_file_key(probed.path.view());
+                var ci: usize = 0;
+                while (ci < cfg.custom_paths.len()) {
+                    if (studio_platform::canonical_file_key(
+                        cfg.custom_paths[ci].view(),
+                    ).view() == pk.view()) {
+                        exists = true;
+                        break;
+                    }
+                    ci += 1;
+                }
+                if (!exists) {
+                    cfg.custom_paths.push(inspectors::clone_str(probed.path.view()));
+                }
+                let _ok = studio_platform::save_toolchain_config(&cfg);
+                wb.toolchain_model.status_msg = String::from("Added custom toolchain");
+                toolchain_rx_opt = async_tasks::spawn_async_toolchain_scan(
+                    agni_bin.view(),
+                    ws_gen,
+                );
+            } else {
+                wb.toolchain_model.status_msg = String::from("Invalid Agni executable");
+                append_output_line(&mut wb, "Custom Agni executable failed version probe");
+            }
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 11) | (1 << 16);
+        }
+
         // 7. Instant Tab switch (cached inspectors + closed-doc LSP notification).
         if (wb.pending_tab_switched || wb.primary_view.doc_id != last_doc_id) {
             wb.pending_tab_switched = false;
@@ -2390,7 +2837,12 @@ pub fn run_interactive_desktop_ex(
             if let _c = &async_lsp_opt {
                 sync_lsp_ref = _c;
             }
-            sync_tracked_docs_and_notify_lsp_close(&wb, &mut tracked_docs, sync_lsp_ref);
+            sync_tracked_docs_and_notify_lsp_close(
+                &mut wb,
+                &mut tracked_docs,
+                &mut diag_store_state,
+                sync_lsp_ref,
+            );
             if let didx = wb.find_doc_index(last_doc_id) {
                 let p_view = inspectors::clone_str(wb.docs[didx].path.view());
                 let cur_rev = wb.docs[didx].revision;
@@ -2408,11 +2860,31 @@ pub fn run_interactive_desktop_ex(
                     &mut probe_cache,
                     &mut diag_store_state,
                 );
+                let empty_tab_diags = ArrayList<studio_language::IdeDiagnostic>::new();
+                let tab_lsp_sq = if (active_lsp_diags_doc_id == last_doc_id) {
+                    active_lsp_diags.as_slice()
+                } else {
+                    empty_tab_diags.as_slice()
+                };
+                inspectors::sync_editor_squigglies(
+                    &mut wb,
+                    last_doc_id,
+                    &analysis_cache,
+                    tab_lsp_sq,
+                );
                 last_doc_rev = cur_rev;
                 last_caret_line = lc[0];
                 pending_inspector_sync = false;
                 pending_lsp_edit_send = false;
                 wb.a11y_snapshot_primary();
+            } else {
+                // Last tab closed: clear stale underlines/syntax/LSP diagnostics (`W19.2`).
+                wb.primary_view.diag_underlines.clear();
+                wb.primary_view.syntax_spans.clear();
+                active_lsp_diags.clear();
+                active_lsp_diags_doc_id = 0;
+                analysis_cache = inspectors::CachedDocAnalysis::empty();
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 5) | (1 << 11);
             }
         }
 
@@ -2426,6 +2898,14 @@ pub fn run_interactive_desktop_ex(
                 wb.primary_view.scroll_line = if (target_line > 3) { target_line - 3 } else { 0 };
                 wb.dirty_canvases = wb.dirty_canvases | (1 << 5);
                 wb.a11y_snapshot_primary();
+            } else {
+                // Last tab closed: clear stale underlines/syntax/LSP diagnostics (`W19.2`).
+                wb.primary_view.diag_underlines.clear();
+                wb.primary_view.syntax_spans.clear();
+                active_lsp_diags.clear();
+                active_lsp_diags_doc_id = 0;
+                analysis_cache = inspectors::CachedDocAnalysis::empty();
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 5) | (1 << 11);
             }
         }
         if (wb.pending_show_layout_in_editor) {
@@ -2662,6 +3142,18 @@ pub fn run_interactive_desktop_ex(
                     &mut probe_cache,
                     &mut diag_store_state,
                 );
+                let empty_sync_diags = ArrayList<studio_language::IdeDiagnostic>::new();
+                let lsp_sq = if (active_lsp_diags_doc_id == cur_did) {
+                    active_lsp_diags.as_slice()
+                } else {
+                    empty_sync_diags.as_slice()
+                };
+                inspectors::sync_editor_squigglies(
+                    &mut wb,
+                    cur_did,
+                    &analysis_cache,
+                    lsp_sq,
+                );
                 wb.a11y_snapshot_primary();
                 if (pending_lsp_edit_send) {
                     pending_lsp_edit_send = false;
@@ -2855,7 +3347,9 @@ pub fn run_interactive_desktop_ex(
                         "cfg-lint"
                     } else if (act == studio_workbench::CMD_BUILD_FMT) {
                         "cfg-fmt"
-                    } else if (wb.shell.run_config_label.view() == "Release") {
+                    } else if (wb.shell.run_config_label.view() == "Release" ||
+                        wb.shell.run_config_label.view() == "Bench" ||
+                        wb.shell.build_profile.view() == "Bench") {
                         "cfg-build-rel"
                     } else if (wb.shell.run_config_label.view() == "Check") {
                         "cfg-check"
@@ -2974,7 +3468,15 @@ pub fn run_interactive_desktop_ex(
             }
         }
 
-        wb.app.host.wait_idle(16);
+        // Event-driven 60fps+ idle wait (4ms while async work active, 16ms when idle, W19.1).
+        if (!drew_frame && wb.dirty_canvases == 0) {
+            let has_async = build_rx_opt != null || dbg_active || pty_opt != null ||
+                git_rx_opt != null || diff_rx_opt != null || timeline_rx_opt != null ||
+                fmt_rx_opt != null || search_rx_opt != null || startup_rx_opt != null ||
+                toolchain_rx_opt != null;
+            let wait_ms: u32 = if (has_async) { 4 } else { 16 };
+            wb.app.host.wait_idle(wait_ms);
+        }
     }
 
     // Guaranteed idempotent teardown (`W04`, `C06`, `P07`, `D03`).

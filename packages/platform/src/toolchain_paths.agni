@@ -8,11 +8,38 @@ import process;
 import std::collection::array_list::ArrayList;
 import std::env;
 import std::fs;
+import std::json;
 import std::path::Path;
 import std::path::PathView;
 import std::process::find_program;
 import std::string::String;
 import std::string::StringView;
+
+/// Metadata for one discovered `agni` compiler toolchain.
+pub struct DiscoveredToolchain {
+    pub path: String;
+    pub version: String;
+    pub source: String;
+    pub is_valid: bool;
+    pub is_active: bool;
+    pub has_lsp: bool;
+    pub has_fmt: bool;
+    pub has_lint: bool;
+}
+
+/// Persisted user-controlled Agni toolchain selection and custom paths.
+pub struct ToolchainConfig {
+    pub active_path: String;
+    pub custom_paths: ArrayList<String>;
+}
+
+/// Returns an empty default `ToolchainConfig`.
+pub fn ToolchainConfig::empty(): ToolchainConfig {
+    return ToolchainConfig {
+        active_path: String::new(),
+        custom_paths: ArrayList<String>::new(),
+    };
+}
 
 fn has_nul(bytes: Slice<u8>): bool {
     for (i in 0..bytes.len()) {
@@ -82,6 +109,33 @@ fn join_path_str(base: StringView, leaf: StringView): String {
     return file_io::strip_verbatim_prefix(&String::from_utf8_lossy(joined.as_bytes()));
 }
 
+fn push_json_str_utf8(out: &mut ArrayList<u8>, s: StringView) {
+    out.push(34); // '"'
+    let b = s.bytes();
+    let hex: Slice<u8> = "0123456789abcdef".bytes();
+    for (i in 0..b.len()) {
+        let ch = b[i];
+        if (ch == 34) {
+            out.extend_from_slice("\\\"".bytes());
+        } else if (ch == 92) {
+            out.extend_from_slice("\\\\".bytes());
+        } else if (ch == 10) {
+            out.extend_from_slice("\\n".bytes());
+        } else if (ch == 13) {
+            out.extend_from_slice("\\r".bytes());
+        } else if (ch == 9) {
+            out.extend_from_slice("\\t".bytes());
+        } else if (ch < 32) {
+            out.extend_from_slice("\\u00".bytes());
+            out.push(hex[(ch >> 4) as usize]);
+            out.push(hex[(ch & 0x0F) as usize]);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push(34); // '"'
+}
+
 fn first_non_empty_line(bytes: Slice<u8>): String? {
     var start: usize = 0;
     let n = bytes.len();
@@ -100,8 +154,158 @@ fn first_non_empty_line(bytes: Slice<u8>): String? {
     return null;
 }
 
+fn contains_ascii_ci(hay: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0) {
+        return true;
+    }
+    if (needle.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + needle.len() <= hay.len()) {
+        var matched = true;
+        for (j in 0..needle.len()) {
+            var a = hay[i + j];
+            var b = needle[j];
+            if (a >= 65 && a <= 90) {
+                a += 32;
+            }
+            if (b >= 65 && b <= 90) {
+                b += 32;
+            }
+            if (a != b) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn parse_u32_at(bytes: Slice<u8>, start: usize): (u32, usize, bool) {
+    var p = start;
+    var val: u32 = 0;
+    var digits: usize = 0;
+    while (p < bytes.len() && bytes[p] >= 48 && bytes[p] <= 57) {
+        if (digits < 9 && val <= 429496728) {
+            val = val * 10 + ((bytes[p] - 48) as u32);
+        }
+        digits += 1;
+        p += 1;
+    }
+    return (val, p, digits > 0);
+}
+
+fn parse_semver(version_text: StringView): (u32, u32, u32, bool) {
+    let b = version_text.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] >= 48 && b[i] <= 57) {
+            let maj = parse_u32_at(b, i);
+            if (maj.2 && maj.1 < b.len() && b[maj.1] == 46) {
+                let min = parse_u32_at(b, maj.1 + 1);
+                if (min.2) {
+                    var patch: u32 = 0;
+                    if (min.1 < b.len() && b[min.1] == 46) {
+                        let pat = parse_u32_at(b, min.1 + 1);
+                        if (pat.2) {
+                            patch = pat.0;
+                        }
+                    }
+                    return (maj.0, min.0, patch, true);
+                }
+            }
+            i = maj.1;
+            continue;
+        }
+        i += 1;
+    }
+    return (0, 0, 0, false);
+}
+
+fn probe_subcommand_help(
+    runner: &process::ProcessRunner,
+    exe_path: StringView,
+    sub: StringView
+): bool {
+    var spec = process::ProcessSpec::new(exe_path);
+    spec.arg(sub);
+    spec.arg("--help");
+    spec.timeout_ms = 3000;
+    spec.max_stdout_bytes = 4096;
+    spec.max_stderr_bytes = 4096;
+    let res = runner.run_internal(&spec, null);
+    return res.succeeded;
+}
+
+/// Probes one candidate `agni` executable for version, validity, and LSP/fmt/lint support.
+pub fn probe_agni_toolchain(
+    exe_path: StringView,
+    source_label: StringView
+): DiscoveredToolchain {
+    let trimmed = trim_ascii_whitespace(exe_path.bytes());
+    if (trimmed.is_empty() || !is_existing_file(&trimmed)) {
+        return DiscoveredToolchain {
+            path: move trimmed,
+            version: String::new(),
+            source: String::from(source_label),
+            is_valid: false,
+            is_active: false,
+            has_lsp: false,
+            has_fmt: false,
+            has_lint: false,
+        };
+    }
+    let runner = process::ProcessRunner::new();
+    var spec = process::ProcessSpec::new(&trimmed);
+    spec.arg("--version");
+    spec.timeout_ms = 5000;
+    spec.max_stdout_bytes = 4096;
+    spec.max_stderr_bytes = 4096;
+    let res = runner.run_internal(&spec, null);
+    if (!res.succeeded) {
+        return DiscoveredToolchain {
+            path: move trimmed,
+            version: String::new(),
+            source: String::from(source_label),
+            is_valid: false,
+            is_active: false,
+            has_lsp: false,
+            has_fmt: false,
+            has_lint: false,
+        };
+    }
+    let ver_line = first_non_empty_line(
+        res.stdout.bytes.as_slice()
+    ) ?? trim_ascii_whitespace(res.stdout.bytes.as_slice());
+    let is_valid = contains_ascii_ci(ver_line.as_bytes(), "agni".bytes());
+    var has_lsp = false;
+    var has_fmt = false;
+    var has_lint = false;
+    if (is_valid) {
+        has_lsp = probe_subcommand_help(&runner, &trimmed, "lsp");
+        has_fmt = probe_subcommand_help(&runner, &trimmed, "fmt");
+        has_lint = probe_subcommand_help(&runner, &trimmed, "lint");
+    }
+    return DiscoveredToolchain {
+        path: move trimmed,
+        version: move ver_line,
+        source: String::from(source_label),
+        is_valid: is_valid,
+        is_active: false,
+        has_lsp: has_lsp,
+        has_fmt: has_fmt,
+        has_lint: has_lint,
+    };
+}
+
 @target::os("windows")
-fn lookup_on_path(program: StringView): String? {
+fn lookup_all_on_path(program: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
     let runner = process::ProcessRunner::new();
     var spec = process::ProcessSpec::new("where.exe");
     spec.arg(program);
@@ -110,7 +314,7 @@ fn lookup_on_path(program: StringView): String? {
     spec.max_stderr_bytes = 4096;
     let res = runner.run_internal(&spec, null);
     if (res.succeeded) {
-        var bytes = res.stdout.bytes.as_slice();
+        let bytes = res.stdout.bytes.as_slice();
         var start: usize = 0;
         let n = bytes.len();
         for (i in 0..=n) {
@@ -120,73 +324,182 @@ fn lookup_on_path(program: StringView): String? {
             if (i > start) {
                 let line = trim_ascii_whitespace(bytes[start..i]);
                 if (is_existing_file(&line)) {
-                    return line;
+                    out.push(move line);
                 }
             }
             start = i + 1;
         }
     }
-    match find_program(program) {
-        ok(found_opt) => {
-            if let p = move found_opt {
-                let s = String::from_utf8_lossy(p.as_bytes());
-                if (is_existing_file(&s)) {
-                    return s;
+    if (out.len() == 0) {
+        match find_program(program) {
+            ok(found_opt) => {
+                if let p = move found_opt {
+                    let s = String::from_utf8_lossy(p.as_bytes());
+                    if (is_existing_file(&s)) {
+                        out.push(move s);
+                    }
                 }
-            }
-        },
-        err(_e) => {
-            // PATH lookup miss simply returns null so callers continue to next fallback.
-        },
+            },
+            err(_e) => {
+                // PATH lookup miss simply leaves result list empty for fallback candidates.
+            },
+        }
     }
-    return null;
+    return out;
 }
 
 @target::family("posix")
-fn lookup_on_path(program: StringView): String? {
-    match find_program(program) {
-        ok(found_opt) => {
-            if let p = move found_opt {
-                let s = String::from_utf8_lossy(p.as_bytes());
-                if (is_existing_file(&s)) {
-                    return move s;
+fn lookup_all_on_path(program: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    if let path_val = env_non_empty("PATH") {
+        let pb = path_val.as_bytes();
+        var start: usize = 0;
+        let n = pb.len();
+        for (i in 0..=n) {
+            if (i < n && pb[i] != 58) { // ':'
+                continue;
+            }
+            if (i > start) {
+                let dir_s = String::from_utf8_lossy(pb[start..i]);
+                let cand = join_path_str(&dir_s, program);
+                if (is_existing_file(&cand)) {
+                    out.push(cand);
                 }
             }
-        },
-        err(_e) => {},
-    }
-    let runner = process::ProcessRunner::new();
-    var spec = process::ProcessSpec::new("which");
-    spec.arg(program);
-    spec.timeout_ms = 5000;
-    spec.max_stdout_bytes = 65536;
-    spec.max_stderr_bytes = 4096;
-    let res = runner.run_internal(&spec, null);
-    if (res.succeeded) {
-        if let line = first_non_empty_line(res.stdout.bytes.as_slice()) {
-            if (is_existing_file(&line)) {
-                return move line;
-            }
+            start = i + 1;
         }
+    }
+    if (out.len() == 0) {
+        match find_program(program) {
+            ok(found_opt) => {
+                if let p = move found_opt {
+                    let s = String::from_utf8_lossy(p.as_bytes());
+                    if (is_existing_file(&s)) {
+                        out.push(move s);
+                    }
+                }
+            },
+            err(_e) => {
+                // PATH lookup miss simply leaves result list empty for fallback candidates.
+            },
+        }
+    }
+    return out;
+}
+
+fn lookup_on_path(program: StringView): String? {
+    let all = lookup_all_on_path(program);
+    if (all.len() > 0) {
+        return all[0].clone();
     }
     return null;
 }
 
-fn default_agni_install_candidate(): String? {
+struct ToolchainCandidate {
+    path: String;
+    source: String;
+}
+
+fn agni_exe_leaf(): StringView {
+    @target::os("windows") {
+        return "agni.exe";
+    }
+    @target::family("posix") {
+        return "agni";
+    }
+}
+
+fn push_if_file(
+    out: &mut ArrayList<ToolchainCandidate>,
+    path_text: StringView,
+    source_label: StringView
+) {
+    if (is_existing_file(path_text)) {
+        out.push(
+            ToolchainCandidate {
+                path: String::from(path_text),
+                source: String::from(source_label),
+            }
+        );
+    }
+}
+
+fn scan_toolchains_dir(
+    tc_dir: StringView,
+    exe_leaf: StringView,
+    source_label: StringView,
+    out: &mut ArrayList<ToolchainCandidate>
+) {
+    let entries = match fs::read_dir(PathView::new(tc_dir)) {
+        ok(es) => move es,
+        err(_e) => {
+            return;
+        },
+    };
+    for (i in 0..entries.len()) {
+        let name = String::from_utf8_lossy(entries[i].name.as_bytes());
+        let sub = join_path_str(tc_dir, &name);
+        let bin_dir = join_path_str(&sub, "bin");
+        let bin_exe = join_path_str(&bin_dir, exe_leaf);
+        push_if_file(out, &bin_exe, source_label);
+        let flat_exe = join_path_str(&sub, exe_leaf);
+        push_if_file(out, &flat_exe, source_label);
+    }
+}
+
+fn collect_standard_agni_candidates(out: &mut ArrayList<ToolchainCandidate>) {
+    let leaf = agni_exe_leaf();
     @target::os("windows") {
         if let local = env_non_empty("LOCALAPPDATA") {
-            let cand = join_path_str(&local, "agni\\bin\\agni.exe");
-            if (is_existing_file(&cand)) {
-                return cand;
-            }
+            let p1 = join_path_str(&local, "agni\\bin\\agni.exe");
+            push_if_file(out, &p1, "localappdata");
+            let tc1 = join_path_str(&local, "agni\\toolchains");
+            scan_toolchains_dir(&tc1, leaf, "localappdata-toolchain", out);
+            let p_prog = join_path_str(&local, "Programs\\Agni\\bin\\agni.exe");
+            push_if_file(out, &p_prog, "localappdata-programs");
+        }
+        if let profile = env_non_empty("USERPROFILE") {
+            let p2 = join_path_str(&profile, ".agni\\bin\\agni.exe");
+            push_if_file(out, &p2, "userprofile");
+            let tc2 = join_path_str(&profile, ".agni\\toolchains");
+            scan_toolchains_dir(&tc2, leaf, "userprofile-toolchain", out);
+            let p_local = join_path_str(&profile, ".local\\bin\\agni.exe");
+            push_if_file(out, &p_local, "userprofile-local");
+        }
+        if let pf = env_non_empty("ProgramFiles") {
+            let p_pf = join_path_str(&pf, "Agni\\bin\\agni.exe");
+            push_if_file(out, &p_pf, "programfiles");
         }
     }
     @target::family("posix") {
         if let home = env_non_empty("HOME") {
-            let cand = join_path_str(&home, ".local/bin/agni");
-            if (is_existing_file(&cand)) {
-                return move cand;
-            }
+            let p1 = join_path_str(&home, ".agni/bin/agni");
+            push_if_file(out, &p1, "home-agni");
+            let tc1 = join_path_str(&home, ".agni/toolchains");
+            scan_toolchains_dir(&tc1, leaf, "home-toolchain", out);
+            let p_local = join_path_str(&home, ".local/bin/agni");
+            push_if_file(out, &p_local, "home-local");
+        }
+        push_if_file(out, "/usr/local/bin/agni", "system");
+        push_if_file(out, "/usr/bin/agni", "system");
+    }
+}
+
+fn default_agni_install_candidate(): String? {
+    var cands = ArrayList<ToolchainCandidate>::new();
+    collect_standard_agni_candidates(&mut cands);
+    if (cands.len() > 0) {
+        return cands[0].path.clone();
+    }
+    return null;
+}
+
+fn agni_home_candidate(): String? {
+    if let home = env_non_empty("AGNI_HOME") {
+        let bin_dir = join_path_str(&home, "bin");
+        let cand = join_path_str(&bin_dir, agni_exe_leaf());
+        if (is_existing_file(&cand)) {
+            return cand;
         }
     }
     return null;
@@ -210,27 +523,341 @@ fn default_lldb_dap_install_candidate(): String? {
     return null;
 }
 
+/// Path to persisted user toolchain configuration (`<user_config_dir>/toolchain.json`).
+pub fn toolchain_config_path(): String {
+    let cfg_dir = resolve_user_config_dir();
+    return join_path_str(&cfg_dir, "toolchain.json");
+}
+
+/// Loads `ToolchainConfig` from an explicit JSON file path (returns empty on missing/corrupt).
+pub fn load_toolchain_config_at(path: PathView): ToolchainConfig {
+    if (path.as_bytes().is_empty()) {
+        return ToolchainConfig::empty();
+    }
+    let text = match fs::read_to_string(path) {
+        ok(s) => move s,
+        err(_e) => {
+            return ToolchainConfig::empty();
+        },
+    };
+    let doc = match json::parse(&text) {
+        ok(d) => move d,
+        err(_e) => {
+            return ToolchainConfig::empty();
+        },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        return ToolchainConfig::empty();
+    }
+    var cfg = ToolchainConfig::empty();
+    if let act = root.get("active_path").as_str() {
+        cfg.active_path = String::from(act);
+    }
+    let customs = root.get("custom_paths");
+    if (customs.kind() == .array) {
+        var it = customs.items();
+        while (true) {
+            if let v = it.next() {
+                if let s = v.as_str() {
+                    let trimmed = trim_ascii_whitespace(s.bytes());
+                    if (!trimmed.is_empty()) {
+                        cfg.custom_paths.push(move trimmed);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    return cfg;
+}
+
+/// Saves `ToolchainConfig` atomically as UTF-8 JSON to an explicit path.
+pub fn save_toolchain_config_at(path: PathView, cfg: &ToolchainConfig): bool {
+    if (path.as_bytes().is_empty()) {
+        return false;
+    }
+    if let parent = path.parent() {
+        match fs::create_dir_all(parent) {
+            ok() => {},
+            err(_e) => {
+                // Non-fatal: write_atomic_durable below will surface any real I/O failure.
+            },
+        }
+    }
+    var buf = ArrayList<u8>::new();
+    buf.extend_from_slice("{\"active_path\":".bytes());
+    push_json_str_utf8(&mut buf, &cfg.active_path);
+    buf.extend_from_slice(",\"custom_paths\":[".bytes());
+    for (i in 0..cfg.custom_paths.len()) {
+        if (i > 0) {
+            buf.push(44); // ','
+        }
+        push_json_str_utf8(&mut buf, &cfg.custom_paths[i]);
+    }
+    buf.extend_from_slice("]}\n".bytes());
+    return match fs::write_atomic_durable(path, buf.as_slice()) {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+/// Loads persisted user `ToolchainConfig` from `toolchain_config_path()`.
+pub fn load_toolchain_config(): ToolchainConfig {
+    let p = toolchain_config_path();
+    return load_toolchain_config_at(PathView::new(&p));
+}
+
+/// Saves user `ToolchainConfig` atomically to `toolchain_config_path()`.
+pub fn save_toolchain_config(cfg: &ToolchainConfig): bool {
+    let p = toolchain_config_path();
+    return save_toolchain_config_at(PathView::new(&p), cfg);
+}
+
+fn tc_better(a: &DiscoveredToolchain, b: &DiscoveredToolchain): bool {
+    if (a.is_valid != b.is_valid) {
+        return a.is_valid;
+    }
+    let sa = parse_semver(&a.version);
+    let sb = parse_semver(&b.version);
+    if (sa.3 != sb.3) {
+        return sa.3;
+    }
+    if (sa.3 && sb.3) {
+        if (sa.0 != sb.0) {
+            return sa.0 > sb.0;
+        }
+        if (sa.1 != sb.1) {
+            return sa.1 > sb.1;
+        }
+        if (sa.2 != sb.2) {
+            return sa.2 > sb.2;
+        }
+    }
+    return false;
+}
+
+/// Discovers ALL installed `agni` toolchains from override, persisted config, env vars,
+/// ALL matches on `PATH`, and standard OS locations. Deduplicates by `canonical_file_key`,
+/// probes each binary, marks the active toolchain `is_active = true`, and sorts valid
+/// toolchains highest semver first.
+pub fn discover_all_agni_toolchains(
+    explicit_override: StringView
+): ArrayList<DiscoveredToolchain> {
+    var raw = ArrayList<ToolchainCandidate>::new();
+
+    // (a) explicit override
+    let ov = trim_ascii_whitespace(explicit_override.bytes());
+    if (!ov.is_empty()) {
+        push_if_file(&mut raw, &ov, "override");
+    }
+
+    // (b) persisted user config
+    let cfg = load_toolchain_config();
+    if (!cfg.active_path.is_empty()) {
+        push_if_file(&mut raw, &cfg.active_path, "config-active");
+    }
+    for (i in 0..cfg.custom_paths.len()) {
+        push_if_file(&mut raw, &cfg.custom_paths[i], "config-custom");
+    }
+
+    // (c) AGNI_BIN env var
+    if let env_bin = env_non_empty("AGNI_BIN") {
+        push_if_file(&mut raw, &env_bin, "env:AGNI_BIN");
+    }
+
+    // (d) AGNI_HOME env var
+    if let home_cand = agni_home_candidate() {
+        push_if_file(&mut raw, &home_cand, "env:AGNI_HOME");
+    }
+
+    // (e) ALL matches on PATH
+    let path_hits = lookup_all_on_path("agni");
+    for (i in 0..path_hits.len()) {
+        push_if_file(&mut raw, &path_hits[i], "PATH");
+    }
+
+    // (f) standard OS install locations
+    collect_standard_agni_candidates(&mut raw);
+
+    // Deduplicate by canonical_file_key while preserving highest-priority source label.
+    var seen_keys = ArrayList<String>::new();
+    var probed = ArrayList<DiscoveredToolchain>::new();
+    for (i in 0..raw.len()) {
+        let key = file_io::canonical_file_key(&raw[i].path);
+        var dup = false;
+        for (k in 0..seen_keys.len()) {
+            if (seen_keys[k].view() == key.view()) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        seen_keys.push(move key);
+        probed.push(probe_agni_toolchain(&raw[i].path, &raw[i].source));
+    }
+
+    // Sort valid toolchains highest semver first via stable index insertion sort.
+    let n = probed.len();
+    var order = ArrayList<usize>::new();
+    for (i in 0..n) {
+        var pos = order.len();
+        while (pos > 0 && tc_better(&probed[i], &probed[order[pos - 1]])) {
+            pos -= 1;
+        }
+        order.insert(pos, i);
+    }
+    var sorted = ArrayList<DiscoveredToolchain>::new();
+    for (k in 0..order.len()) {
+        let src = &probed[order[k]];
+        sorted.push(
+            DiscoveredToolchain {
+                path: src.path.clone(),
+                version: src.version.clone(),
+                source: src.source.clone(),
+                is_valid: src.is_valid,
+                is_active: false,
+                has_lsp: src.has_lsp,
+                has_fmt: src.has_fmt,
+                has_lint: src.has_lint,
+            }
+        );
+    }
+
+    // Mark active toolchain: explicit override -> config active -> AGNI_BIN -> AGNI_HOME -> highest valid semver.
+    var active_key = String::new();
+    if (!ov.is_empty() && is_existing_file(&ov)) {
+        active_key = file_io::canonical_file_key(&ov);
+    } else if (!cfg.active_path.is_empty() && is_existing_file(&cfg.active_path)) {
+        active_key = file_io::canonical_file_key(&cfg.active_path);
+    } else if let env_bin = env_non_empty("AGNI_BIN") {
+        if (is_existing_file(&env_bin)) {
+            active_key = file_io::canonical_file_key(&env_bin);
+        }
+    }
+    if (active_key.is_empty()) {
+        if let home_cand = agni_home_candidate() {
+            active_key = file_io::canonical_file_key(&home_cand);
+        }
+    }
+    if (!active_key.is_empty()) {
+        for (i in 0..sorted.len()) {
+            let pk = file_io::canonical_file_key(&sorted[i].path);
+            if (pk.view() == active_key.view()) {
+                sorted[i].is_active = true;
+                break;
+            }
+        }
+    } else if (sorted.len() > 0 && sorted[0].is_valid) {
+        sorted[0].is_active = true;
+    }
+    return sorted;
+}
+
+fn probe_agni_version_quick(
+    runner: &process::ProcessRunner,
+    exe_path: StringView
+): (bool, (u32, u32, u32, bool)) {
+    var spec = process::ProcessSpec::new(exe_path);
+    spec.arg("--version");
+    spec.timeout_ms = 3000;
+    spec.max_stdout_bytes = 4096;
+    spec.max_stderr_bytes = 4096;
+    let res = runner.run_internal(&spec, null);
+    if (!res.succeeded) {
+        return (false, (0, 0, 0, false));
+    }
+    let ver_line = first_non_empty_line(
+        res.stdout.bytes.as_slice()
+    ) ?? trim_ascii_whitespace(res.stdout.bytes.as_slice());
+    if (!contains_ascii_ci(ver_line.as_bytes(), "agni".bytes())) {
+        return (false, (0, 0, 0, false));
+    }
+    return (true, parse_semver(&ver_line));
+}
+
+fn semver_strictly_better(a: (u32, u32, u32, bool), b: (u32, u32, u32, bool)): bool {
+    if (a.3 != b.3) {
+        return a.3;
+    }
+    if (a.3 && b.3) {
+        if (a.0 != b.0) {
+            return a.0 > b.0;
+        }
+        if (a.1 != b.1) {
+            return a.1 > b.1;
+        }
+        if (a.2 != b.2) {
+            return a.2 > b.2;
+        }
+    }
+    return false;
+}
+
 /// Resolves the `agni` compiler executable portably:
 /// 1. `override_path` if non-empty and exists as a file
-/// 2. `AGNI_BIN` environment variable if set and exists as a file
-/// 3. `%LOCALAPPDATA%\agni\bin\agni.exe` (Windows) or `$HOME/.local/bin/agni` (POSIX)
-/// 4. PATH lookup via `where.exe agni` (Windows) / `find_program`/`which` (POSIX)
-/// 5. Fallback literal `"agni"`
+/// 2. persisted `load_toolchain_config().active_path` if exists as a file
+/// 3. `AGNI_BIN` environment variable if set and exists as a file
+/// 4. `AGNI_HOME/bin/agni(.exe)` if set and exists as a file
+/// 5. Highest valid Agni semver across ALL `PATH` matches + standard OS install locations
+/// 6. Fallback literal `"agni"`
 pub fn resolve_agni_executable(override_path: StringView): String {
     let ov = trim_ascii_whitespace(override_path.bytes());
     if (!ov.is_empty() && is_existing_file(&ov)) {
         return ov;
+    }
+    let cfg = load_toolchain_config();
+    if (!cfg.active_path.is_empty() && is_existing_file(&cfg.active_path)) {
+        return cfg.active_path;
     }
     if let env_bin = env_non_empty("AGNI_BIN") {
         if (is_existing_file(&env_bin)) {
             return env_bin;
         }
     }
-    if let std_cand = default_agni_install_candidate() {
-        return std_cand;
+    if let home_cand = agni_home_candidate() {
+        return home_cand;
     }
-    if let on_path = lookup_on_path("agni") {
-        return on_path;
+    // Collect ALL candidates from PATH + standard locations and pick highest valid Agni semver.
+    var raw = ArrayList<ToolchainCandidate>::new();
+    let path_hits = lookup_all_on_path("agni");
+    for (i in 0..path_hits.len()) {
+        push_if_file(&mut raw, &path_hits[i], "PATH");
+    }
+    collect_standard_agni_candidates(&mut raw);
+    var seen = ArrayList<String>::new();
+    let runner = process::ProcessRunner::new();
+    var best_path = String::new();
+    var best_ver: (u32, u32, u32, bool) = (0, 0, 0, false);
+    var have_best = false;
+    for (i in 0..raw.len()) {
+        let key = file_io::canonical_file_key(&raw[i].path);
+        var dup = false;
+        for (k in 0..seen.len()) {
+            if (seen[k].view() == key.view()) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        seen.push(move key);
+        let q = probe_agni_version_quick(&runner, &raw[i].path);
+        if (q.0 && (!have_best || semver_strictly_better(q.1, best_ver))) {
+            best_path = raw[i].path.clone();
+            best_ver = q.1;
+            have_best = true;
+        }
+    }
+    if (have_best) {
+        return best_path;
+    }
+    if (raw.len() > 0) {
+        return raw[0].path.clone();
     }
     return String::from("agni");
 }
@@ -239,7 +866,7 @@ pub fn resolve_agni_executable(override_path: StringView): String {
 /// 1. `override_path` if non-empty and exists as a file
 /// 2. `LLDB_DAP_BIN` environment variable if set and exists as a file
 /// 3. `%ProgramFiles%\LLVM\bin\lldb-dap.exe` (Windows) or `/usr/bin/lldb-dap` (POSIX)
-/// 4. PATH lookup via `where.exe lldb-dap` (Windows) / `find_program`/`which` (POSIX)
+/// 4. PATH lookup via `where.exe lldb-dap` (Windows) / PATH scan (POSIX)
 /// Returns empty string when no installed `lldb-dap` binary is found.
 pub fn resolve_lldb_dap_executable(override_path: StringView): String {
     let ov = trim_ascii_whitespace(override_path.bytes());

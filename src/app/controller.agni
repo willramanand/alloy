@@ -23,6 +23,8 @@ import studio_debug_inspect;
 import studio_language;
 import studio_platform;
 import studio_workbench;
+import studio_workflows;
+import veyl::NodeId;
 
 /// Default logical Agni toolchain command name (resolved dynamically via `resolve_agni_bin()`).
 pub const DEFAULT_AGNI_BIN: StringView = "agni";
@@ -655,7 +657,393 @@ pub fn parse_problem_location(loc: StringView): (String, u32) {
     return (inspectors::clone_str(loc), 0);
 }
 
-/// Converts a `file:///C:/foo/bar.agni` LSP URI back to a local Windows/POSIX path.
+fn hex_nibble_val(b: u8): i32 {
+    if (b >= b'0' && b <= b'9') {
+        return (b - b'0') as i32;
+    }
+    if (b >= b'A' && b <= b'F') {
+        return (10 + (b - b'A')) as i32;
+    }
+    if (b >= b'a' && b <= b'f') {
+        return (10 + (b - b'a')) as i32;
+    }
+    return -1;
+}
+
+fn slot_tool_to_content(name: StringView, fallback: u8): u8 {
+    if (name == "left_tool" || name == "files" || name == "explorer") {
+        return 0;
+    }
+    if (name == "right_tool" || name == "inspector") {
+        return 1;
+    }
+    if (name == "bottom_tool" || name == "panel") {
+        return 2;
+    }
+    return fallback;
+}
+
+fn content_to_slot_tool(content: u8): String {
+    if (content == 0) {
+        return String::from("left_tool");
+    }
+    if (content == 1) {
+        return String::from("right_tool");
+    }
+    return String::from("bottom_tool");
+}
+
+fn apply_dock_node_px(
+    wb: &mut studio_workbench::StudioWorkbench,
+    canvas_id: NodeId,
+    is_width: bool,
+    px: f32,
+) {
+    if (!canvas_id.is_valid()) {
+        return;
+    }
+    let sc = wb.app.host.scene_mut();
+    var target = canvas_id;
+    if (!is_width) {
+        match sc.store.parent(canvas_id) {
+            ok(pid) => {
+                if (pid.is_valid()) {
+                    target = pid;
+                }
+            },
+            err(_) => {
+                // Detached canvas node skipped safely.
+            },
+        };
+    }
+    match sc.store.style_mut(target) {
+        ok(st) => {
+            if (is_width) {
+                st.set_width_px(px);
+            } else {
+                st.set_height_px(px);
+            }
+        },
+        err(_) => {
+            // Node may not be mounted yet; shell fields retain the restored size.
+        },
+    };
+}
+
+/// Applies restored dock widths, bottom height, and split ratio to live Veyl nodes (`W19.8`).
+pub fn apply_restored_dock_layout(wb: &mut studio_workbench::StudioWorkbench) {
+    apply_dock_node_px(wb, wb.left_tool_canvas, true, wb.shell.left_dock_width_px);
+    apply_dock_node_px(wb, wb.right_tool_canvas, true, wb.shell.right_dock_width_px);
+    apply_dock_node_px(wb, wb.bottom_tool_canvas, false, wb.shell.bottom_panel_height_px);
+    if (wb.shell.split_open) {
+        let total_w = wb.primary_view.viewport_w + wb.secondary_view.viewport_w;
+        if (total_w > 200.0) {
+            let pw = total_w * wb.shell.split_ratio;
+            let sw = total_w - pw;
+            apply_dock_node_px(wb, wb.primary_canvas, true, pw);
+            apply_dock_node_px(wb, wb.secondary_canvas, true, sw);
+            wb.primary_view.viewport_w = pw;
+            wb.secondary_view.viewport_w = sw;
+        }
+    }
+}
+
+/// Returns the user-config path for `recent_projects.json` (outside any Git checkout).
+pub fn recent_projects_file_path(): String {
+    let cfg_dir = studio_platform::resolve_user_config_dir();
+    let joined = PathView::new(cfg_dir.view()).join(PathView::new("recent_projects.json"));
+    return String::from_utf8_lossy(joined.as_bytes());
+}
+
+/// Populates `wb.recent_projects` from persisted `RecentProjectsStore` (`W19.5`).
+pub fn load_recent_projects_dropdown(
+    wb: &mut studio_workbench::StudioWorkbench,
+    active_project: StringView,
+) {
+    wb.recent_projects.clear();
+    let active_key = studio_platform::canonical_file_key(active_project);
+    let rpath = recent_projects_file_path();
+    match studio_platform::RecentProjectsStore::open(PathView::new(rpath.view())) {
+        ok(store) => {
+            let entries = store.list_recent();
+            var i: usize = 0;
+            while (i < entries.len()) {
+                let e = &entries[i];
+                let ekey = studio_platform::canonical_file_key(e.path.view());
+                wb.recent_projects.push(
+                    studio_workbench::ChromeDropdownItem {
+                        id: inspectors::clone_str(e.path.view()),
+                        label: inspectors::clone_str(e.name.view()),
+                        detail: inspectors::clone_str(e.path.view()),
+                        badge: inspectors::clone_str(e.toolchain_hint.view()),
+                        is_active: ekey.view() == active_key.view(),
+                        is_separator: false,
+                    }
+                );
+                i += 1;
+            }
+        },
+        err(_) => {
+            // Unreadable recent store falls back cleanly to actions below.
+        },
+    };
+    if (!wb.recent_projects.is_empty()) {
+        wb.recent_projects.push(
+            studio_workbench::ChromeDropdownItem {
+                id: String::new(),
+                label: String::new(),
+                detail: String::new(),
+                badge: String::new(),
+                is_active: false,
+                is_separator: true,
+            }
+        );
+    }
+    wb.recent_projects.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("__open_folder__"),
+            label: String::from("Open Folder..."),
+            detail: String::from("Browse for a workspace directory"),
+            badge: String::new(),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.recent_projects.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("__new_project__"),
+            label: String::from("New Project..."),
+            detail: String::from("Create from Alloy template wizard"),
+            badge: String::new(),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+}
+
+/// Records `project_dir` into persisted `RecentProjectsStore` and refreshes `wb.recent_projects`.
+pub fn record_recent_project(
+    wb: &mut studio_workbench::StudioWorkbench,
+    project_dir: StringView,
+    toolchain_hint: StringView,
+) {
+    if (project_dir.bytes().is_empty()) {
+        return;
+    }
+    let cfg_dir = studio_platform::resolve_user_config_dir();
+    match fs::create_dir_all(PathView::new(cfg_dir.view())) {
+        ok() => {},
+        err(_) => {
+            // Best-effort config dir creation; open below handles failure safely.
+        },
+    };
+    let rpath = recent_projects_file_path();
+    match studio_platform::RecentProjectsStore::open(PathView::new(rpath.view())) {
+        ok(store_in) => {
+            var store = move store_in;
+            let name = folder_basename(project_dir);
+            match store.add_recent(project_dir, name.view(), toolchain_hint) {
+                ok() => {
+                    match store.save() {
+                        ok() => {},
+                        err(_) => {
+                            // Non-fatal: in-memory dropdown still refreshes below.
+                        },
+                    };
+                },
+                err(_) => {
+                    // Invalid path rejected by RecentProjectsStore.
+                },
+            };
+        },
+        err(_) => {
+            // Store unavailable; dropdown retains action entries.
+        },
+    };
+    load_recent_projects_dropdown(wb, project_dir);
+}
+
+/// Populates `wb.git_branches` dropdown items from `studio_workflows::GitBranchInfo` (`W19.5`).
+pub fn populate_git_branches_dropdown(
+    wb: &mut studio_workbench::StudioWorkbench,
+    branches: &ArrayList<studio_workflows::GitBranchInfo>,
+) {
+    wb.git_branches.clear();
+    var i: usize = 0;
+    while (i < branches.len()) {
+        let b = &branches[i];
+        var detail = inspectors::clone_str(b.upstream.view());
+        if (!b.tracking_summary.view().bytes().is_empty()) {
+            if (!detail.view().bytes().is_empty()) {
+                detail.push_str(" ");
+            }
+            detail.push_str(b.tracking_summary.view());
+        }
+        wb.git_branches.push(
+            studio_workbench::ChromeDropdownItem {
+                id: inspectors::clone_str(b.name.view()),
+                label: inspectors::clone_str(b.name.view()),
+                detail: move detail,
+                badge: if (b.is_current) { String::from("HEAD") } else { String::new() },
+                is_active: b.is_current,
+                is_separator: false,
+            }
+        );
+        i += 1;
+    }
+}
+
+/// Populates `wb.run_targets` dropdown items from `discover_runnable_targets` (`W19.5`).
+pub fn populate_run_targets_dropdown(
+    wb: &mut studio_workbench::StudioWorkbench,
+    targets: &ArrayList<studio_build_test::RunnableTarget>,
+) {
+    wb.run_targets.clear();
+    var i: usize = 0;
+    while (i < targets.len()) {
+        let t = &targets[i];
+        let badge: StringView = match t.kind {
+            .binary => "BIN",
+            .library => "LIB",
+            .test_suite => "TEST",
+            .example => "EX",
+            .workspace_check => "CHK",
+        };
+        wb.run_targets.push(
+            studio_workbench::ChromeDropdownItem {
+                id: inspectors::clone_str(t.id.view()),
+                label: inspectors::clone_str(t.label.view()),
+                detail: inspectors::clone_str(t.entry_path.view()),
+                badge: String::from(badge),
+                is_active: i == 0,
+                is_separator: false,
+            }
+        );
+        i += 1;
+    }
+    if (!wb.run_targets.is_empty()) {
+        wb.run_targets.push(
+            studio_workbench::ChromeDropdownItem {
+                id: String::new(),
+                label: String::new(),
+                detail: String::new(),
+                badge: String::new(),
+                is_active: false,
+                is_separator: true,
+            }
+        );
+    }
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("cfg-check"),
+            label: String::from("Check Workspace"),
+            detail: String::from("agni check"),
+            badge: String::from("CHK"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("cfg-build-dev"),
+            label: String::from("Build (Dev)"),
+            detail: String::from("agni build"),
+            badge: String::from("BLD"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("cfg-build-rel"),
+            label: String::from("Build (Release)"),
+            detail: String::from("agni build --release"),
+            badge: String::from("REL"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("cfg-test"),
+            label: String::from("Run All Tests"),
+            detail: String::from("agni test --release"),
+            badge: String::from("TEST"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("cfg-lint"),
+            label: String::from("Lint Workspace"),
+            detail: String::from("agni lint --test"),
+            badge: String::from("LINT"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("cfg-fmt"),
+            label: String::from("Format Workspace"),
+            detail: String::from("agni fmt src tests"),
+            badge: String::from("FMT"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+    wb.run_targets.push(
+        studio_workbench::ChromeDropdownItem {
+            id: String::from("studio.debug.start"),
+            label: String::from("Debug Active File"),
+            detail: String::from("lldb-dap (--debug=full)"),
+            badge: String::from("DBG"),
+            is_active: false,
+            is_separator: false,
+        }
+    );
+}
+
+/// Populates `wb.toolchain_model.rows` from discovered Agni toolchains (`W19.7`).
+pub fn populate_toolchain_rows(
+    wb: &mut studio_workbench::StudioWorkbench,
+    rows: &ArrayList<studio_platform::DiscoveredToolchain>,
+) {
+    wb.toolchain_model.rows.clear();
+    var active_ver = String::new();
+    var i: usize = 0;
+    while (i < rows.len()) {
+        let r = &rows[i];
+        if (r.is_active && !r.version.view().bytes().is_empty()) {
+            active_ver = inspectors::clone_str(r.version.view());
+        }
+        wb.toolchain_model.rows.push(
+            studio_workbench::ToolchainRow {
+                path: inspectors::clone_str(r.path.view()),
+                version: inspectors::clone_str(r.version.view()),
+                source: inspectors::clone_str(r.source.view()),
+                is_valid: r.is_valid,
+                is_active: r.is_active,
+                has_lsp: r.has_lsp,
+                has_fmt: r.has_fmt,
+                has_lint: r.has_lint,
+            }
+        );
+        i += 1;
+    }
+    if (!active_ver.view().bytes().is_empty()) {
+        wb.wizard.toolchain_label = inspectors::clone_str(active_ver.view());
+        wb.shell.status.compiler_version = move active_ver;
+    }
+    var msg = String::from("Found ");
+    msg.push_str(studio_platform::format_u64(rows.len() as u64).view());
+    msg.push_str(" Agni toolchain(s)");
+    wb.toolchain_model.status_msg = move msg;
+}
+
+/// Converts a `file:///C:/foo/bar.agni` LSP URI back to a local Windows/POSIX path,
+/// decoding all `%XX` hex escapes cleanly (`W19.4`).
 pub fn file_uri_to_local_path(uri: StringView): String {
     var s = uri;
     if (s.starts_with("file:///")) {
@@ -668,16 +1056,10 @@ pub fn file_uri_to_local_path(uri: StringView): String {
     var i: usize = 0;
     while (i < bs.len()) {
         if (bs[i] == b'%' && i + 2 < bs.len()) {
-            // Decode common %3A (`:`) and %20 (` `) escapes in file URIs.
-            let h1 = bs[i + 1];
-            let h2 = bs[i + 2];
-            if ((h1 == b'3') && (h2 == b'A' || h2 == b'a')) {
-                out.push(b':');
-                i += 3;
-                continue;
-            }
-            if (h1 == b'2' && h2 == b'0') {
-                out.push(b' ');
+            let hi = hex_nibble_val(bs[i + 1]);
+            let lo = hex_nibble_val(bs[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push(((hi << 4) | lo) as u8);
                 i += 3;
                 continue;
             }
@@ -713,6 +1095,16 @@ pub fn restore_workspace_session(
         wb.shell.left_dock_open = st.left_dock_open;
         wb.shell.right_dock_open = st.right_dock_open;
         wb.shell.bottom_panel_open = st.bottom_panel_open;
+        wb.shell.resize_left_dock(st.left_dock_width_px as f32);
+        wb.shell.resize_right_dock(st.right_dock_width_px as f32);
+        wb.shell.resize_bottom_panel(st.bottom_panel_height_px as f32);
+        if (st.split_ratio_pct >= 15 && st.split_ratio_pct <= 85) {
+            wb.shell.split_ratio = (st.split_ratio_pct as f32) / 100.0;
+        }
+        wb.shell.left_dock_content = slot_tool_to_content(st.left_slot_tool.view(), 0);
+        wb.shell.right_dock_content = slot_tool_to_content(st.right_slot_tool.view(), 1);
+        wb.shell.bottom_dock_content = slot_tool_to_content(st.bottom_slot_tool.view(), 2);
+        apply_restored_dock_layout(wb);
         if (st.is_light_theme) {
             wb.shell.is_light_theme = true;
             wb.shell.theme_label = String::from("Light");
@@ -770,6 +1162,13 @@ pub fn persist_workspace_session(
     st.left_dock_open = wb.shell.left_dock_open;
     st.right_dock_open = wb.shell.right_dock_open;
     st.bottom_panel_open = wb.shell.bottom_panel_open;
+    st.left_dock_width_px = wb.shell.left_dock_width_px as u32;
+    st.right_dock_width_px = wb.shell.right_dock_width_px as u32;
+    st.bottom_panel_height_px = wb.shell.bottom_panel_height_px as u32;
+    st.split_ratio_pct = ((wb.shell.split_ratio * 100.0) + 0.5) as u32;
+    st.left_slot_tool = content_to_slot_tool(wb.shell.left_dock_content);
+    st.right_slot_tool = content_to_slot_tool(wb.shell.right_dock_content);
+    st.bottom_slot_tool = content_to_slot_tool(wb.shell.bottom_dock_content);
     st.caret_line = wb.shell.status.caret_line as u32;
     st.caret_col = wb.shell.status.caret_col as u32;
 

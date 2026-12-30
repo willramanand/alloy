@@ -113,6 +113,12 @@ pub struct AdvisorSuggestion {
     pub code: String;
     /// 1-based source line where the advisory originates.
     pub line: u32;
+    /// 1-based inclusive ending line of the offending span.
+    pub end_line: u32;
+    /// 0-based byte start column within `line`.
+    pub start_col: u32;
+    /// 0-based exclusive byte end column within `end_line` (`0` = highlight trimmed line content).
+    pub end_col: u32;
     /// Short summary title.
     pub title: String;
     /// Detailed explanation including measured byte savings or line spans.
@@ -169,6 +175,8 @@ struct NormLine {
 struct VarDeclEntry {
     name: String;
     line: u32;
+    start_col: u32;
+    end_col: u32;
     fn_start_line: u32;
     fn_end_line: u32;
 }
@@ -1622,6 +1630,47 @@ fn push_u64_dec(out: &mut String, v: u64) {
     out.fmt_unsigned(v, 0, b'D', 0);
 }
 
+fn find_token_span_in_line(raw_code: StringView, token: StringView): (u32, u32) {
+    if (token.is_empty()) {
+        return (0, 0);
+    }
+    if let idx = raw_code.find(token) {
+        let end_idx = idx + token.byte_len();
+        // Bounded: source line byte offsets fit in u32.
+        return (idx as u32, end_idx as u32);
+    }
+    return (0, 0);
+}
+
+fn find_ident_span_in_line(raw_code: StringView, ident: StringView): (u32, u32) {
+    let ib = ident.bytes();
+    let lb = raw_code.bytes();
+    if (ib.len() == 0 || ib.len() > lb.len()) {
+        return (0, 0);
+    }
+    var i: usize = 0;
+    while (i + ib.len() <= lb.len()) {
+        var matched = true;
+        for (j in 0..ib.len()) {
+            if (lb[i + j] != ib[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            let left_ok = i == 0 || !is_ident_char(lb[i - 1]);
+            let after_i = i + ib.len();
+            let right_ok = after_i >= lb.len() || !is_ident_char(lb[after_i]);
+            if (left_ok && right_ok) {
+                // Bounded: source line byte offsets fit in u32.
+                return (i as u32, after_i as u32);
+            }
+        }
+        i += 1;
+    }
+    return (0, 0);
+}
+
 fn next_pow2_min64(min_val: usize): usize {
     var cap: usize = 64;
     while (cap < min_val) {
@@ -1703,6 +1752,9 @@ fn scan_duplicates_from_norm_lines(
                                 severity_is_warn: true,
                                 code: String::from("AGNI_DUP"),
                                 line: b_start,
+                                end_line: b_end,
+                                start_col: 0,
+                                end_col: 0,
                                 title: String::from("Duplicate code block detected"),
                                 detail: move detail,
                                 fix_hint: String::from("Extract shared helper function"),
@@ -1812,12 +1864,19 @@ pub fn analyze_agni_file_advisories(
                 var hint = String::from("Reorder fields: ");
                 hint.push_str(opt.field_order_summary.view());
 
+                let sp = find_ident_span_in_line(
+                    structs[i].raw_header_line.view(),
+                    opt.struct_name.view()
+                );
                 out.push(
                     AdvisorSuggestion {
                         kind: .layout_padding,
                         severity_is_warn: false,
                         code: String::from("AGNI_PAD"),
                         line: opt.struct_start_line,
+                        end_line: opt.struct_start_line,
+                        start_col: sp.0,
+                        end_col: sp.1,
                         title: move title,
                         detail: move detail,
                         fix_hint: move hint,
@@ -1918,12 +1977,16 @@ pub fn analyze_agni_file_advisories(
                 out.len() < max_items && masked.starts_with("return ") &&
                     masked.contains(".clone()")
             ) {
+                let sp = find_token_span_in_line(parts.0, ".clone()");
                 out.push(
                     AdvisorSuggestion {
                         kind: .ownership_hint,
                         severity_is_warn: false,
                         code: String::from("AGNI_OWN"),
                         line: line_no,
+                        end_line: line_no,
+                        start_col: sp.0,
+                        end_col: sp.1,
                         title: String::from("Redundant .clone() before return"),
                         detail: String::from(
                             "Returning a cloned local allocates unnecessarily; transfer ownership directly"
@@ -1943,10 +2006,13 @@ pub fn analyze_agni_file_advisories(
                         ne += 1;
                     }
                     let vname = after.slice(0, ne);
+                    let vsp = find_ident_span_in_line(parts.0, vname);
                     var_decls.push(
                         VarDeclEntry {
                             name: String::from(vname),
                             line: line_no,
+                            start_col: vsp.0,
+                            end_col: vsp.1,
                             fn_start_line: fn_start,
                             fn_end_line: 0,
                         }
@@ -1962,12 +2028,16 @@ pub fn analyze_agni_file_advisories(
                         var title = String::from("Struct '");
                         title.push_str(sname);
                         title.push_str("' should use PascalCase");
+                        let sp = find_ident_span_in_line(parts.0, sname);
                         out.push(
                             AdvisorSuggestion {
                                 kind: .naming_convention,
                                 severity_is_warn: false,
                                 code: String::from("AGNI_NAME"),
                                 line: line_no,
+                                end_line: line_no,
+                                start_col: sp.0,
+                                end_col: sp.1,
                                 title: move title,
                                 detail: String::from(
                                     "Agni convention requires struct names to start with an uppercase ASCII letter"
@@ -1981,12 +2051,16 @@ pub fn analyze_agni_file_advisories(
                         var title = String::from("Enum '");
                         title.push_str(ename);
                         title.push_str("' should use PascalCase");
+                        let sp = find_ident_span_in_line(parts.0, ename);
                         out.push(
                             AdvisorSuggestion {
                                 kind: .naming_convention,
                                 severity_is_warn: false,
                                 code: String::from("AGNI_NAME"),
                                 line: line_no,
+                                end_line: line_no,
+                                start_col: sp.0,
+                                end_col: sp.1,
                                 title: move title,
                                 detail: String::from(
                                     "Agni convention requires enum names to start with an uppercase ASCII letter"
@@ -2000,12 +2074,16 @@ pub fn analyze_agni_file_advisories(
                         var title = String::from("Function '");
                         title.push_str(fname);
                         title.push_str("' should use snake_case");
+                        let sp = find_ident_span_in_line(parts.0, fname);
                         out.push(
                             AdvisorSuggestion {
                                 kind: .naming_convention,
                                 severity_is_warn: false,
                                 code: String::from("AGNI_NAME"),
                                 line: line_no,
+                                end_line: line_no,
+                                start_col: sp.0,
+                                end_col: sp.1,
                                 title: move title,
                                 detail: String::from(
                                     "Agni convention requires free function names to use lowercase snake_case"
@@ -2092,6 +2170,9 @@ pub fn analyze_agni_file_advisories(
                     severity_is_warn: false,
                     code: String::from("AGNI_OWN"),
                     line: vd.line,
+                    end_line: vd.line,
+                    start_col: vd.start_col,
+                    end_col: vd.end_col,
                     title: move title,
                     detail: move detail,
                     fix_hint: String::from("prefer immutable 'let'"),

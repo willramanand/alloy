@@ -37,6 +37,7 @@ pub struct CachedDocAnalysis {
     pub md_preview_rows: ArrayList<studio_workbench::MarkdownPreviewRow>;
     pub uix_component_name: String;
     pub uix_has_negated: bool;
+    pub local_diags: ArrayList<studio_language::LocalDiagnostic>;
 }
 
 /// Creates an empty invalidated `CachedDocAnalysis`.
@@ -57,6 +58,7 @@ pub fn CachedDocAnalysis::empty(): CachedDocAnalysis {
         md_preview_rows: ArrayList<studio_workbench::MarkdownPreviewRow>::new(),
         uix_component_name: String::new(),
         uix_has_negated: false,
+        local_diags: ArrayList<studio_language::LocalDiagnostic>::new(),
     };
 }
 
@@ -599,6 +601,351 @@ fn publish_uix_parity_diagnostics(
     wb.bottom_tool.problems = diag_store_ref.project_problems();
 }
 
+fn line_col_to_byte_clamped(
+    doc: &studio_workbench::EditorDocument,
+    line_0b: usize,
+    col_0b: usize,
+): usize {
+    let ls = doc.line_start_byte(line_0b);
+    let le = doc.line_end_byte_no_eol(line_0b);
+    let target = ls + col_0b;
+    if (target > le) {
+        return le;
+    }
+    return target;
+}
+
+/// Converts local P0 diagnostics, Agni Smart Advisor spans, and live LSP diagnostics into
+/// sorted byte-ranged wavy underlines in `wb.primary_view` (`W19.2`).
+pub fn sync_editor_squigglies(
+    wb: &mut studio_workbench::StudioWorkbench,
+    doc_id: u64,
+    cache: &CachedDocAnalysis,
+    lsp_diags: Slice<studio_language::IdeDiagnostic>,
+) {
+    let didx = wb.find_doc_index(doc_id) ?? return;
+    let doc_len = wb.docs[didx].byte_len();
+    var underlines = ArrayList<studio_workbench::DiagUnderline>::new();
+
+    // 1. P0 local diagnostics (Agni, UIX, Markdown, TOML, YAML, JSON)
+    var li: usize = 0;
+    while (li < cache.local_diags.len()) {
+        let d = &cache.local_diags[li];
+        var sb = if (d.start_byte < doc_len) {
+            d.start_byte
+        } else {
+            line_col_to_byte_clamped(&wb.docs[didx], d.line as usize, d.col as usize)
+        };
+        var eb = if (d.end_byte > sb && d.end_byte <= doc_len) {
+            d.end_byte
+        } else {
+            line_col_to_byte_clamped(
+                &wb.docs[didx],
+                d.end_line as usize,
+                d.end_col as usize
+            )
+        };
+        if (eb <= sb) {
+            let le = wb.docs[didx].line_end_byte_no_eol(d.line as usize);
+            if (le > sb) {
+                eb = le;
+            } else if (sb < doc_len) {
+                eb = sb + 1;
+            } else if (sb > 0) {
+                sb -= 1;
+                eb = doc_len;
+            }
+        }
+        if (eb > sb) {
+            underlines.push(
+                studio_workbench::DiagUnderline {
+                    start_byte: sb,
+                    end_byte: eb,
+                    severity: d.severity,
+                    code: clone_str(d.code.view()),
+                    message: clone_str(d.message.view()),
+                }
+            );
+        }
+        li += 1;
+    }
+
+    // 2. Agni Smart Advisor spans (`AGNI_DUP`, `AGNI_PAD`, `AGNI_NAME`, `AGNI_OWN`)
+    var ai: usize = 0;
+    while (ai < cache.advisories.len()) {
+        let adv = &cache.advisories[ai];
+        let s_line0: usize = if (adv.line > 0) { (adv.line - 1) as usize } else { 0 };
+        let e_line0: usize = if (adv.end_line >= adv.line && adv.end_line > 0) {
+            (adv.end_line - 1) as usize
+        } else {
+            s_line0
+        };
+        let ls = wb.docs[didx].line_start_byte(s_line0);
+        let le_end = wb.docs[didx].line_end_byte_no_eol(e_line0);
+        var sb = line_col_to_byte_clamped(
+            &wb.docs[didx],
+            s_line0,
+            adv.start_col as usize
+        );
+        var eb = if (adv.end_col > 0) {
+            line_col_to_byte_clamped(&wb.docs[didx], e_line0, adv.end_col as usize)
+        } else {
+            le_end
+        };
+        // Trim leading whitespace on whole-line highlights for crisp squigglies.
+        if (adv.start_col == 0 && adv.end_col == 0 && eb > ls) {
+            let line_txt = wb.docs[didx].slice_utf8(
+                ls,
+                wb.docs[didx].line_end_byte_no_eol(s_line0)
+            );
+            let lb = line_txt.view().bytes();
+            var skip: usize = 0;
+            while (skip < lb.len() && (lb[skip] == b' ' || lb[skip] == b'\t')) {
+                skip += 1;
+            }
+            if (ls + skip < eb) {
+                sb = ls + skip;
+            }
+        }
+        if (eb <= sb) {
+            let le = wb.docs[didx].line_end_byte_no_eol(s_line0);
+            if (le > sb) {
+                eb = le;
+            } else if (sb < doc_len) {
+                eb = sb + 1;
+            }
+        }
+        if (eb > sb) {
+            let sev: u8 = if (adv.severity_is_warn) { 1 } else { 2 };
+            underlines.push(
+                studio_workbench::DiagUnderline {
+                    start_byte: sb,
+                    end_byte: eb,
+                    severity: sev,
+                    code: clone_str(adv.code.view()),
+                    message: clone_str(adv.title.view()),
+                }
+            );
+        }
+        ai += 1;
+    }
+
+    // 3. Live LSP diagnostics
+    var ki: usize = 0;
+    while (ki < lsp_diags.len()) {
+        let d = &lsp_diags[ki];
+        var sb = line_col_to_byte_clamped(
+            &wb.docs[didx],
+            d.line as usize,
+            d.col as usize
+        );
+        var eb = line_col_to_byte_clamped(
+            &wb.docs[didx],
+            d.end_line as usize,
+            d.end_col as usize
+        );
+        if (eb <= sb) {
+            let le = wb.docs[didx].line_end_byte_no_eol(d.line as usize);
+            if (le > sb) {
+                eb = le;
+            } else if (sb < doc_len) {
+                eb = sb + 1;
+            } else if (sb > 0) {
+                sb -= 1;
+                eb = doc_len;
+            }
+        }
+        if (eb > sb) {
+            let sev: u8 = if (d.severity <= 1) { 0 } else if (d.severity == 2) { 1 } else { 2 };
+            underlines.push(
+                studio_workbench::DiagUnderline {
+                    start_byte: sb,
+                    end_byte: eb,
+                    severity: sev,
+                    code: clone_str(d.code.view()),
+                    message: clone_str(d.message.view()),
+                }
+            );
+        }
+        ki += 1;
+    }
+
+    wb.primary_view.set_diag_underlines(move underlines, &wb.docs[didx]);
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 5);
+}
+
+/// Extracts word identifier at `(line_0b, col_0b)` for hover enrichment lookups.
+pub fn ident_at_line_col(src: StringView, line_0b: usize, col_0b: usize): String {
+    let bs = src.bytes();
+    var cur_line: usize = 0;
+    var i: usize = 0;
+    var ls: usize = 0;
+    var le: usize = 0;
+    while (i <= bs.len()) {
+        if (i == bs.len() || bs[i] == b'\n') {
+            if (cur_line == line_0b) {
+                le = i;
+                if (le > ls && bs[le - 1] == b'\r') {
+                    le -= 1;
+                }
+                break;
+            }
+            ls = i + 1;
+            cur_line += 1;
+        }
+        i += 1;
+    }
+    if (cur_line != line_0b || ls >= le) {
+        return String::new();
+    }
+    let pos = if (ls + col_0b < le) { ls + col_0b } else { le - 1 };
+    var a = pos;
+    while (a > ls) {
+        let ch = bs[a - 1];
+        let is_id = (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') ||
+            (ch >= b'0' && ch <= b'9') || ch == b'_';
+        if (!is_id) {
+            break;
+        }
+        a -= 1;
+    }
+    var b = pos;
+    while (b < le) {
+        let ch = bs[b];
+        let is_id = (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') ||
+            (ch >= b'0' && ch <= b'9') || ch == b'_';
+        if (!is_id) {
+            break;
+        }
+        b += 1;
+    }
+    if (b <= a) {
+        return String::new();
+    }
+    return String::from_utf8_lossy(bs[a..b]);
+}
+
+/// Builds real layout summary, ownership notes, and active line diagnostics for
+/// `studio_language::build_rich_hover_card` (`W19.3`).
+pub fn build_hover_enrichment(
+    cache: &CachedDocAnalysis,
+    hovered_word: StringView,
+    line_0b: u32,
+    lsp_diags: Slice<studio_language::IdeDiagnostic>,
+): (String, ArrayList<String>, ArrayList<String>) {
+    var layout_summary = String::new();
+    var si: usize = 0;
+    while (si < cache.analyzed_structs.len()) {
+        let st = &cache.analyzed_structs[si];
+        let matched = (!hovered_word.bytes().is_empty() &&
+            st.layout.type_name.view() == hovered_word) ||
+            (st.decl_line > 0 && (st.decl_line - 1) == line_0b);
+        if (matched) {
+            layout_summary.push_str(
+                studio_platform::format_u64(st.layout.size as u64).view()
+            );
+            layout_summary.push_str(" B · align ");
+            layout_summary.push_str(
+                studio_platform::format_u64(st.layout.align as u64).view()
+            );
+            layout_summary.push_str(" B");
+            if let plan = &cache.struct_plans[si] {
+                if (plan.saved_bytes > 0) {
+                    layout_summary.push_str(" · ");
+                    layout_summary.push_str(
+                        studio_platform::format_u64(plan.saved_bytes).view(),
+                    );
+                    layout_summary.push_str(" B savable padding");
+                }
+            }
+            break;
+        }
+        si += 1;
+    }
+
+    var ownership_notes = ArrayList<String>::new();
+    var oi: usize = 0;
+    while (oi < cache.ownership_events.len() && ownership_notes.len() < 4) {
+        let ev = &cache.ownership_events[oi];
+        if (
+            !hovered_word.bytes().is_empty() && ev.place.view().contains(hovered_word)
+        ) {
+            var note = clone_str(ev.event_kind.view());
+            note.push_str(" ");
+            note.push_str(ev.place.view());
+            if (!ev.range_label.view().bytes().is_empty()) {
+                note.push_str(" (");
+                note.push_str(ev.range_label.view());
+                note.push_str(")");
+            }
+            ownership_notes.push(move note);
+        }
+        oi += 1;
+    }
+
+    var line_diags = ArrayList<String>::new();
+    let target_1b = line_0b + 1;
+    var li: usize = 0;
+    while (li < cache.local_diags.len() && line_diags.len() < 4) {
+        if (cache.local_diags[li].line == line_0b) {
+            var dm = clone_str(cache.local_diags[li].code.view());
+            dm.push_str(": ");
+            dm.push_str(cache.local_diags[li].message.view());
+            line_diags.push(move dm);
+        }
+        li += 1;
+    }
+    var ai: usize = 0;
+    while (ai < cache.advisories.len() && line_diags.len() < 4) {
+        if (
+            target_1b >= cache.advisories[ai].line &&
+                target_1b <= (if (cache.advisories[ai].end_line >= cache.advisories[ai].line) {
+                    cache.advisories[ai].end_line
+                } else {
+                    cache.advisories[ai].line
+                })
+        ) {
+            var dm = clone_str(cache.advisories[ai].code.view());
+            dm.push_str(": ");
+            dm.push_str(cache.advisories[ai].title.view());
+            line_diags.push(move dm);
+        }
+        ai += 1;
+    }
+    var ki: usize = 0;
+    while (ki < lsp_diags.len() && line_diags.len() < 6) {
+        if (lsp_diags[ki].line == line_0b) {
+            var dm = clone_str(lsp_diags[ki].code.view());
+            dm.push_str(": ");
+            dm.push_str(lsp_diags[ki].message.view());
+            line_diags.push(move dm);
+        }
+        ki += 1;
+    }
+    return (move layout_summary, move ownership_notes, move line_diags);
+}
+
+/// Applies a `studio_language::RichHoverCard` onto all fields of `wb.primary_view.hover_tooltip_state`.
+pub fn apply_rich_hover_to_workbench(
+    wb: &mut studio_workbench::StudioWorkbench,
+    card: studio_language::RichHoverCard,
+) {
+    let has_c = !card.header_lines.is_empty() || !card.doc_lines.is_empty() ||
+        !card.diag_lines.is_empty() || !card.layout_line.view().bytes().is_empty();
+    wb.primary_view.hover_tooltip_state.kind_badge = move card.kind_badge;
+    wb.primary_view.hover_tooltip_state.header_lines = move card.header_lines;
+    wb.primary_view.hover_tooltip_state.origin_line = move card.origin_line;
+    wb.primary_view.hover_tooltip_state.layout_line = move card.layout_line;
+    wb.primary_view.hover_tooltip_state.ownership_lines = move card.ownership_lines;
+    wb.primary_view.hover_tooltip_state.diag_lines = move card.diag_lines;
+    wb.primary_view.hover_tooltip_state.body_lines = move card.doc_lines;
+    wb.primary_view.hover_tooltip_state.action_hint = move card.action_hint;
+    wb.primary_view.hover_tooltip_state.title.clear();
+    wb.primary_view.hover_tooltip_state.body.clear();
+    wb.primary_view.hover_tooltip_state.visible = has_c;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 5);
+}
+
 /// Revision-cached inspector synchronizer (`P03`, `L02`, `L03`, `L09`).
 /// When `cache.doc_id == doc_id && cache.revision == rev && cache.path == rel_or_abs_path`,
 /// performs ZERO `slice_utf8`, ZERO re-highlighting, ZERO full parse, and ZERO advisor rescan;
@@ -644,6 +991,34 @@ pub fn sync_inspectors_cached(
         cache.path = clone_str(rel_or_abs_path);
         cache.lang_id = lang_id;
         cache.tokens = studio_language::highlight_any_file(rel_or_abs_path, src_view);
+        cache.local_diags = studio_language::validate_p0_document(
+            rel_or_abs_path,
+            lang_id,
+            src_view,
+        );
+        // Publish P0 local diagnostics into dedicated `"p0_local"` partition (`W19.2`).
+        var p0_rows = ArrayList<studio_workbench::ProblemRow>::with_capacity(
+            cache.local_diags.len(),
+        );
+        var p0i: usize = 0;
+        while (p0i < cache.local_diags.len()) {
+            let d = &cache.local_diags[p0i];
+            var loc = clone_str(rel_or_abs_path);
+            loc.push(':');
+            loc.push_str(studio_platform::format_u64((d.line + 1) as u64).view());
+            p0_rows.push(
+                studio_workbench::ProblemRow {
+                    is_error: d.severity == 0,
+                    code: clone_str(d.code.view()),
+                    message: clone_str(d.message.view()),
+                    location: move loc,
+                }
+            );
+            p0i += 1;
+        }
+        let p0_ckey = studio_platform::canonical_file_key(rel_or_abs_path);
+        diag_store_ref.set_partition("p0_local", p0_ckey.view(), rev, move p0_rows);
+        wb.bottom_tool.problems = diag_store_ref.project_problems();
         cache.outline.clear();
         cache.analyzed_structs.clear();
         cache.struct_plans.clear();

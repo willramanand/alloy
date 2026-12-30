@@ -1,0 +1,216 @@
+/// Wave 19 verification for live Git branch dropdown & non-interactive remote ops:
+/// - `is_valid_git_branch_name` rejects flag injection, traversal, whitespace, control chars, `.lock`
+/// - `git_list_branches` returns current branch first + all local branches
+/// - `git_create_and_checkout_branch` creates & activates new branch
+/// - `git_checkout_branch` switches cleanly back
+/// - `git_fetch` / `git_pull` / `git_push` return honest `GitError` when no remote configured,
+///   AND succeed cleanly against a real local bare remote repository!
+module test_git_branches_and_remotes;
+
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_workflows::git_checkout_branch;
+import studio_workflows::git_create_and_checkout_branch;
+import studio_workflows::git_fetch;
+import studio_workflows::git_list_branches;
+import studio_workflows::git_pull;
+import studio_workflows::git_push;
+import studio_workflows::is_valid_git_branch_name;
+import studio_workflows::run_git;
+
+fn git_ok(repo: PathView, args: Slice<StringView>) {
+    match run_git(repo, args) {
+        ok(_b) => {},
+        err(_e) => {
+            assert(false, "git command failed in branch/remote test");
+        },
+    }
+}
+
+fn write_text(repo: PathView, rel: StringView, content: StringView) {
+    let full = repo.join(rel);
+    match fs::write_file(full.as_path_view(), content.bytes()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "write_text failed");
+        },
+    }
+}
+
+fn main() {
+    // 1. Strict branch-name validation (flag injection, traversal, control chars, .lock)
+    assert(is_valid_git_branch_name("main"), "main valid");
+    assert(is_valid_git_branch_name("feature/wave-19_ok"), "feature/wave-19_ok valid");
+    assert(!is_valid_git_branch_name(""), "empty rejected");
+    assert(!is_valid_git_branch_name("-b"), "leading - rejected");
+    assert(!is_valid_git_branch_name("--upload-pack=evil"), "leading -- rejected");
+    assert(!is_valid_git_branch_name("a..b"), ".. rejected");
+    assert(!is_valid_git_branch_name("bad branch"), "space rejected");
+    assert(!is_valid_git_branch_name("bad\nbranch"), "newline rejected");
+    assert(!is_valid_git_branch_name("bad~1"), "tilde rejected");
+    assert(!is_valid_git_branch_name("bad.lock"), ".lock suffix rejected");
+    assert(!is_valid_git_branch_name("/leading"), "leading / rejected");
+    assert(!is_valid_git_branch_name("trailing/"), "trailing / rejected");
+
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let root = tmp.path();
+    let repo_p = root.join("repo_branches");
+    let bare_p = root.join("remote_bare.git");
+    match fs::create_dir_all(repo_p.as_path_view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "mkdir repo failed");
+        },
+    }
+    match fs::create_dir_all(bare_p.as_path_view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "mkdir bare failed");
+        },
+    }
+
+    let repo = repo_p.as_path_view();
+    let bare = bare_p.as_path_view();
+    let init_a: StringView[3] = ["init", "-b", "main"];
+    git_ok(repo, init_a[0..3]);
+    let cfg_n: StringView[3] = ["config", "user.name", "Alloy Test"];
+    git_ok(repo, cfg_n[0..3]);
+    let cfg_e: StringView[3] = ["config", "user.email", "alloy@example.com"];
+    git_ok(repo, cfg_e[0..3]);
+    write_text(repo, "README.md", "# Alloy Branch Test\n");
+    let add_a: StringView[2] = ["add", "."];
+    git_ok(repo, add_a[0..2]);
+    let c1: StringView[3] = ["commit", "-m", "initial commit"];
+    git_ok(repo, c1[0..3]);
+
+    // 2. Reject invalid branch names before calling git
+    match git_create_and_checkout_branch(repo, "-bad") {
+        ok(_s) => {
+            assert(false, "create must reject leading dash");
+        },
+        err(_e) => {},
+    }
+    match git_checkout_branch(repo, "a..b") {
+        ok(_s) => {
+            assert(false, "checkout must reject ..");
+        },
+        err(_e) => {},
+    }
+
+    // 3. Create & checkout feature branch, verify git_list_branches puts current FIRST
+    match git_create_and_checkout_branch(repo, "feature/test-switch") {
+        ok(msg) => {
+            assert(msg.len() > 0, "create branch returns summary");
+        },
+        err(_e) => {
+            assert(false, "git_create_and_checkout_branch failed");
+        },
+    }
+    match git_list_branches(repo) {
+        ok(bs) => {
+            assert(bs.len() == 2, "expected 2 local branches");
+            assert(bs[0].is_current, "current branch must be first");
+            assert(
+                bs[0].name.view() == "feature/test-switch",
+                "current branch == feature/test-switch"
+            );
+            assert(
+                !bs[1].is_current && bs[1].name.view() == "main",
+                "second branch == main"
+            );
+        },
+        err(_e) => {
+            assert(false, "git_list_branches failed");
+        },
+    }
+
+    // 4. Switch back to main
+    match git_checkout_branch(repo, "main") {
+        ok(_msg) => {},
+        err(_e) => {
+            assert(false, "git_checkout_branch main failed");
+        },
+    }
+    match git_list_branches(repo) {
+        ok(bs) => {
+            assert(
+                bs.len() == 2 && bs[0].is_current && bs[0].name.view() == "main",
+                "switched back to main"
+            );
+        },
+        err(_e) => {
+            assert(false, "git_list_branches after checkout failed");
+        },
+    }
+
+    // 5. Honest errors when no remote is configured (pull/push fail cleanly; fetch returns ok or err)
+    match git_push(repo) {
+        ok(_s) => {
+            assert(false, "push without remote must fail");
+        },
+        err(_e) => {},
+    }
+    match git_pull(repo) {
+        ok(_s) => {
+            assert(false, "pull without remote must fail");
+        },
+        err(_e) => {},
+    }
+
+    // 6. Real local bare remote round-trip (push upstream -> fetch -> pull)
+    let bare_init: StringView[2] = ["init", "--bare"];
+    git_ok(bare, bare_init[0..2]);
+    let bare_s = bare.to_string_lossy();
+    let remote_add: StringView[4] = ["remote", "add", "origin", bare_s.view()];
+    git_ok(repo, remote_add[0..4]);
+    let push_up: StringView[4] = ["push", "-u", "origin", "main"];
+    git_ok(repo, push_up[0..4]);
+
+    match git_fetch(repo) {
+        ok(msg) => {
+            assert(msg.len() > 0, "git_fetch summary non-empty");
+        },
+        err(_e) => {
+            assert(false, "git_fetch against bare origin failed");
+        },
+    }
+    match git_pull(repo) {
+        ok(msg) => {
+            assert(msg.len() > 0, "git_pull summary non-empty");
+        },
+        err(_e) => {
+            assert(false, "git_pull against bare origin failed");
+        },
+    }
+    write_text(repo, "README.md", "# Alloy Branch Test v2\n");
+    git_ok(repo, add_a[0..2]);
+    let c2: StringView[3] = ["commit", "-m", "v2 commit"];
+    git_ok(repo, c2[0..3]);
+    match git_push(repo) {
+        ok(msg) => {
+            assert(msg.len() > 0, "git_push summary non-empty");
+        },
+        err(_e) => {
+            assert(false, "git_push against bare origin failed");
+        },
+    }
+    match git_list_branches(repo) {
+        ok(bs) => {
+            assert(
+                bs[0].upstream.view() == "origin/main",
+                "upstream tracking populated"
+            );
+        },
+        err(_e) => {
+            assert(false, "git_list_branches tracking check failed");
+        },
+    }
+}

@@ -22,6 +22,7 @@ import theme_tokens::FONT_UI;
 import theme_tokens::StudioPalette;
 import theme_tokens::TOK_COMMENT;
 import theme_tokens::TOK_DOC_COMMENT;
+import theme_tokens::TOK_PLAIN;
 import veyl::CanvasDrawList;
 import veyl::CanvasEvent;
 import veyl::CanvasEventKind;
@@ -236,6 +237,12 @@ pub struct HoverTooltipState {
     pub body: String;
     pub header_lines: ArrayList<String>;
     pub body_lines: ArrayList<String>;
+    pub kind_badge: String;
+    pub origin_line: String;
+    pub layout_line: String;
+    pub ownership_lines: ArrayList<String>;
+    pub diag_lines: ArrayList<String>;
+    pub action_hint: String;
 }
 
 /// Creates a hidden empty `HoverTooltipState`.
@@ -248,6 +255,12 @@ pub fn HoverTooltipState::empty(): HoverTooltipState {
         body: String::new(),
         header_lines: ArrayList<String>::new(),
         body_lines: ArrayList<String>::new(),
+        kind_badge: String::new(),
+        origin_line: String::new(),
+        layout_line: String::new(),
+        ownership_lines: ArrayList<String>::new(),
+        diag_lines: ArrayList<String>::new(),
+        action_hint: String::new(),
     };
 }
 
@@ -1790,7 +1803,7 @@ fn find_gutter_meta(meta: Slice<LineGutterMeta>, line: usize): LineGutterMeta? {
     return null;
 }
 
-/// Emits a wavy underline polyline matching JetBrains diagnostic squiggles.
+/// Emits a crisp zigzag diagnostic squiggle matching VS / JetBrains underlines.
 fn draw_wavy_underline(
     dl: &mut CanvasDrawList,
     x0: f32,
@@ -1798,12 +1811,12 @@ fn draw_wavy_underline(
     base_y: f32,
     color_rgba: u32,
 ) {
-    let end_x = if (x1 > x0 + 4.0) { x1 } else { x0 + 4.0 };
+    let end_x = if (x1 > x0 + 6.0) { x1 } else { x0 + 6.0 };
     var pts = ArrayList<f32[2]>::new();
     var x = x0;
     var up = false;
     while (x < end_x) {
-        let dy: f32 = if (up) { -2.0 } else { 0.0 };
+        let dy: f32 = if (up) { -2.6 } else { 0.0 };
         pts.push([x, base_y + dy]);
         up = !up;
         x += 3.0;
@@ -1812,10 +1825,76 @@ fn draw_wavy_underline(
     if (pts.len() >= 2) {
         dl.polyline(
             pts.as_slice(),
-            CanvasStroke { width: 1.2, color_rgba: color_rgba },
+            CanvasStroke { width: 1.35, color_rgba: color_rgba },
             false
         );
     }
+}
+
+/// Replaces `diag_underlines`, sorts them by `start_byte`, and syncs `gutter_meta.diag_severity`.
+pub mut fn EditorViewport.set_diag_underlines(
+    raw_underlines: ArrayList<DiagUnderline>,
+    doc: &EditorDocument,
+) {
+    var underlines = move raw_underlines;
+    // Insertion sort by (start_byte, end_byte).
+    let n = underlines.len();
+    for (var i: usize = 1; i < n; i += 1) {
+        var j = i;
+        while (j > 0) {
+            let swap = underlines[j - 1].start_byte > underlines[j].start_byte ||
+                (underlines[j - 1].start_byte == underlines[j].start_byte &&
+                    underlines[j - 1].end_byte > underlines[j].end_byte);
+            if (!swap) {
+                break;
+            }
+            let moved = underlines.remove(j);
+            underlines.insert(j - 1, move moved);
+            j -= 1;
+        }
+    }
+    // Clear existing gutter severities before syncing.
+    for (gi in 0..self.gutter_meta.len()) {
+        self.gutter_meta[gi].diag_severity = 0;
+    }
+    for (ui in 0..underlines.len()) {
+        let lc = doc.byte_to_line_col(underlines[ui].start_byte);
+        let ln = lc[0];
+        let sev_rank: u8 = if (underlines[ui].severity == 0) {
+            2
+        } else if (underlines[ui].severity == 1) {
+            1
+        } else {
+            0
+        };
+        if (sev_rank == 0) {
+            continue;
+        }
+        var found = false;
+        for (gi in 0..self.gutter_meta.len()) {
+            if (self.gutter_meta[gi].line == ln) {
+                if (sev_rank > self.gutter_meta[gi].diag_severity) {
+                    self.gutter_meta[gi].diag_severity = sev_rank;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            self.gutter_meta.push(
+                LineGutterMeta {
+                    line: ln,
+                    bp: BreakpointMarkerKind::none,
+                    is_exec_line: false,
+                    diag_severity: sev_rank,
+                    git_bar: GitBarKind::none,
+                    is_fold_start: false,
+                    is_folded: false,
+                }
+            );
+        }
+    }
+    self.diag_underlines = move underlines;
 }
 
 /// Returns `true` if `b` is a bracket character for matching-bracket highlighting.
@@ -3660,6 +3739,12 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.diag_underlines.as_slice(),
         first_win_byte
     );
+    var gutter_ys = ArrayList<f32>::new();
+    var gutter_hs = ArrayList<f32>::new();
+    let has_outer_code_clip = code_clip_w > 0.0;
+    if (has_outer_code_clip) {
+        dl.push_clip([self.gutter_width + 1.0, 0.0, code_clip_w, self.viewport_h]);
+    }
 
     for (var line = range[0]; line < range[1]; line += 1) {
         let focus_b = if (line == caret_line) {
@@ -3673,40 +3758,44 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         }
         self.counters.bytes_sliced += win.text.view().bytes().len() as u64;
 
-        let key = make_shaped_line_key(
-            win.text.view(),
-            self.dpi_scale,
-            wrap_w,
-            self.tab_width,
-            self.font_size,
-        );
         var cache_idx: usize = 0;
-        if let hit_idx = self.line_cache.lookup_index(&key) {
+        var vis_lines: usize = 1;
+        if (self.wrap_enabled) {
+            let key = make_shaped_line_key(
+                win.text.view(),
+                self.dpi_scale,
+                wrap_w,
+                self.tab_width,
+                self.font_size,
+            );
+            if let hit_idx = self.line_cache.lookup_index(&key) {
+                self.counters.cache_hits += 1;
+                cache_idx = hit_idx;
+            } else {
+                self.counters.cache_misses += 1;
+                let req = ParagraphReq {
+                    text: win.text.view(),
+                    font_id: FontId::default_ui(),
+                    font_family: self.mono_font_family.view(),
+                    font_size: self.font_size,
+                    line_height: lh,
+                    max_width: if (wrap_w > 0.0) { wrap_w } else { null },
+                    nowrap: false,
+                    dpi_scale: self.dpi_scale,
+                };
+                backend.shape_paragraph(&req, &mut scratch_para);
+                self.counters.runs_shaped += 1;
+                cache_idx = self.line_cache.insert(clone_shaped_entry(key, &scratch_para));
+            }
+            let cached = self.line_cache.get(cache_idx);
+            vis_lines = if (cached.visual_lines == 0) { 1 } else { cached.visual_lines as usize };
+        } else {
+            // Fast path: non-wrapped monospace code uses cached mono_adv with zero DirectWrite shaping calls.
             self.counters.cache_hits += 1;
-            cache_idx = hit_idx;
-        } else {
-            self.counters.cache_misses += 1;
-            let req = ParagraphReq {
-                text: win.text.view(),
-                font_id: FontId::default_ui(),
-                font_family: self.mono_font_family.view(),
-                font_size: self.font_size,
-                line_height: lh,
-                max_width: if (wrap_w > 0.0) { wrap_w } else { null },
-                nowrap: !self.wrap_enabled,
-                dpi_scale: self.dpi_scale,
-            };
-            backend.shape_paragraph(&req, &mut scratch_para);
-            self.counters.runs_shaped += 1;
-            cache_idx = self.line_cache.insert(clone_shaped_entry(key, &scratch_para));
         }
-        let cached = self.line_cache.get(cache_idx);
-        let vis_lines: usize = if (cached.visual_lines == 0) {
-            1
-        } else {
-            cached.visual_lines as usize
-        };
         let para_h = (vis_lines as f32) * lh;
+        gutter_ys.push(cur_y);
+        gutter_hs.push(para_h);
         let gmeta_opt = find_gutter_meta(self.gutter_meta.as_slice(), line);
         var is_exec = false;
         if let gm = gmeta_opt {
@@ -3737,131 +3826,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             self.counters.draw_calls += 1;
         }
 
-        // Gutter markers: git stripe, breakpoint circle/diamond, execution arrow, diag dot, fold chevron.
-        if let gm = gmeta_opt {
-            if (gm.git_bar != GitBarKind::none) {
-                let gcol = match gm.git_bar {
-                    .added => pal.git_added,
-                    .modified => pal.git_modified,
-                    .deleted => pal.git_deleted,
-                    .none => 0,
-                };
-                dl.rect(
-                    [1.0, cur_y + 1.0, 3.0, para_h - 2.0],
-                    CanvasShapeStyle { fill_rgba: gcol, stroke_rgba: 0, stroke_w: 0.0 }
-                );
-                self.counters.draw_calls += 1;
-            }
-            if (gm.bp != BreakpointMarkerKind::none) {
-                let b_y = cur_y + lh * 0.5;
-                match gm.bp {
-                    .active => {
-                        dl.circle(
-                            [11.0, b_y],
-                            4.8,
-                            CanvasShapeStyle {
-                                fill_rgba: pal.bp_active,
-                                stroke_rgba: 0,
-                                stroke_w: 0.0
-                            }
-                        );
-                    },
-                    .disabled => {
-                        dl.circle(
-                            [11.0, b_y],
-                            4.5,
-                            CanvasShapeStyle {
-                                fill_rgba: 0,
-                                stroke_rgba: pal.bp_disabled,
-                                stroke_w: 1.5
-                            }
-                        );
-                    },
-                    .conditional => {
-                        dl.circle(
-                            [11.0, b_y],
-                            4.8,
-                            CanvasShapeStyle {
-                                fill_rgba: pal.bp_conditional,
-                                stroke_rgba: 0,
-                                stroke_w: 0.0
-                            }
-                        );
-                    },
-                    .logpoint => {
-                        dl.rect(
-                            [7.0, b_y - 4.0, 8.0, 8.0],
-                            CanvasShapeStyle {
-                                fill_rgba: pal.bp_logpoint,
-                                stroke_rgba: 0,
-                                stroke_w: 0.0
-                            }
-                        );
-                    },
-                    .unverified => {
-                        dl.circle(
-                            [11.0, b_y],
-                            4.5,
-                            CanvasShapeStyle {
-                                fill_rgba: 0,
-                                stroke_rgba: pal.text_muted,
-                                stroke_w: 1.5
-                            }
-                        );
-                    },
-                    .none => {},
-                };
-                self.counters.draw_calls += 1;
-            }
-            if (gm.is_exec_line) {
-                let ey = cur_y + lh * 0.5;
-                let arrow_pts: f32[2][3] = [
-                    [6.0, ey - 4.0],
-                    [15.0, ey],
-                    [6.0, ey + 4.0]
-                ];
-                dl.polyline(
-                    &arrow_pts[..],
-                    CanvasStroke { width: 2.0, color_rgba: pal.exec_arrow },
-                    true
-                );
-                self.counters.draw_calls += 1;
-            }
-            if (gm.diag_severity == 1 || gm.diag_severity == 2) {
-                let dc = if (gm.diag_severity == 1) { pal.error } else { pal.warning };
-                dl.circle(
-                    [self.gutter_width - 13.0, cur_y + lh * 0.5],
-                    2.5,
-                    CanvasShapeStyle { fill_rgba: dc, stroke_rgba: 0, stroke_w: 0.0 }
-                );
-                self.counters.draw_calls += 1;
-            }
-            if (gm.is_fold_start) {
-                let chev = if (gm.is_folded) { ">" } else { "v" };
-                dl.text_ex(
-                    [self.gutter_width - 9.0, cur_y + 4.0],
-                    chev,
-                    10.0,
-                    pal.text_muted,
-                    CanvasTextOptions { .. }
-                );
-                self.counters.draw_calls += 1;
-            }
-        }
-
-        // Right-aligned line number in gutter.
-        line_num_buf.clear();
-        append_usize_dec(&mut line_num_buf, line + 1);
-        let num_x = self.gutter_width - 18.0 - (line_num_buf.view().bytes().len() as f32) * (mono_adv * 0.9);
-        dl.text_ex(
-            [if (num_x > 16.0) { num_x } else { 16.0 }, cur_y + 3.0],
-            line_num_buf.view(),
-            self.font_size - 1.0,
-            if (line == caret_line) { pal.text_primary } else { pal.gutter_text },
-            CanvasTextOptions { family: mono_fam, .. },
-        );
-        self.counters.draw_calls += 1;
-
         let wbytes = win.text.view().bytes();
         // Same-identifier subtle whole-word occurrence highlight (when no selection), clipped past gutter.
         if (
@@ -3872,7 +3836,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 stroke_rgba: 0x3B82_F644,
                 stroke_w: 1.0
             };
-            dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
             var oi: usize = 0;
             while (oi + ab.len() <= wbytes.len()) {
                 var m = true;
@@ -3902,7 +3865,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 }
                 oi += 1;
             }
-            dl.pop_clip();
         }
         // Subtle vertical indent guides every 4 leading spaces.
         let lead_cols = count_leading_indent_cols(wbytes, self.tab_width);
@@ -3986,11 +3948,11 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
 
         // Pixel-accurate monospace syntax highlighting emitting EVERY gap and token in exact char-column order.
         if (!win.text.is_empty()) {
-            dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
             let tlen = wbytes.len();
-            if (self.wrap_enabled && cached.lines.len() > 1) {
-                for (vi in 0..cached.lines.len()) {
-                    let ln = cached.lines[vi];
+            if (self.wrap_enabled && vis_lines > 1) {
+                let cached_w = self.line_cache.get(cache_idx);
+                for (vi in 0..cached_w.lines.len()) {
+                    let ln = cached_w.lines[vi];
                     let b0 = if ((ln.byte_start as usize) > tlen) {
                         tlen
                     } else {
@@ -4015,6 +3977,9 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             } else if (!self.syntax_spans.is_empty()) {
                 var cursor_rel: usize = 0;
                 var char_col: usize = 0;
+                var in_plain_run = false;
+                var plain_start_rel: usize = 0;
+                var plain_start_col: usize = 0;
                 let first_si = syntax_lower_bound(
                     self.syntax_spans.as_slice(),
                     win.window_start_byte
@@ -4042,46 +4007,75 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                     if (re > tlen) {
                         re = tlen;
                     }
-                    // Emit ANY uncovered gap (punctuation like ':', ',', ';', '(', ')', spaces) in plain color!
+                    // Accumulate gap into current contiguous plain run.
                     if (rs > cursor_rel && cursor_rel < tlen) {
-                        dl.text_ex(
-                            [text_origin_x + (char_col as f32) * mono_adv, cur_y + 3.0],
-                            win.text.view().slice(cursor_rel, rs),
-                            self.font_size,
-                            pal.tok_plain,
-                            CanvasTextOptions { family: mono_fam, .. },
-                        );
-                        self.counters.emitted_text_bytes += (rs - cursor_rel) as u64;
-                        self.counters.plain_gap_runs_emitted += 1;
+                        if (!in_plain_run) {
+                            in_plain_run = true;
+                            plain_start_rel = cursor_rel;
+                            plain_start_col = char_col;
+                        }
                         char_col += count_utf8_chars(wbytes, cursor_rel, rs);
                         cursor_rel = rs;
-                        self.counters.draw_calls += 1;
                     }
                     if (re > rs) {
-                        let is_italic = sp.kind == TOK_COMMENT || sp.kind == TOK_DOC_COMMENT;
-                        dl.text_ex(
-                            [text_origin_x + (char_col as f32) * mono_adv, cur_y + 3.0],
-                            win.text.view().slice(rs, re),
-                            self.font_size,
-                            pal.syntax_color(sp.kind),
-                            CanvasTextOptions { family: mono_fam, italic: is_italic, .. },
-                        );
-                        self.counters.emitted_text_bytes += (re - rs) as u64;
-                        char_col += count_utf8_chars(wbytes, rs, re);
-                        cursor_rel = re;
-                        self.counters.draw_calls += 1;
-                        self.counters.syntax_runs_emitted += 1;
+                        if (sp.kind == TOK_PLAIN) {
+                            if (!in_plain_run) {
+                                in_plain_run = true;
+                                plain_start_rel = rs;
+                                plain_start_col = char_col;
+                            }
+                            char_col += count_utf8_chars(wbytes, rs, re);
+                            cursor_rel = re;
+                        } else {
+                            if (in_plain_run && rs > plain_start_rel) {
+                                dl.text_ex(
+                                    [
+                                        text_origin_x + (plain_start_col as f32) * mono_adv,
+                                        cur_y + 3.0
+                                    ],
+                                    win.text.view().slice(plain_start_rel, rs),
+                                    self.font_size,
+                                    pal.tok_plain,
+                                    CanvasTextOptions { family: mono_fam, .. },
+                                );
+                                self.counters.emitted_text_bytes += (rs - plain_start_rel) as u64;
+                                self.counters.plain_gap_runs_emitted += 1;
+                                self.counters.draw_calls += 1;
+                                in_plain_run = false;
+                            }
+                            let is_italic = sp.kind == TOK_COMMENT || sp.kind == TOK_DOC_COMMENT;
+                            dl.text_ex(
+                                [text_origin_x + (char_col as f32) * mono_adv, cur_y + 3.0],
+                                win.text.view().slice(rs, re),
+                                self.font_size,
+                                pal.syntax_color(sp.kind),
+                                CanvasTextOptions { family: mono_fam, italic: is_italic, .. },
+                            );
+                            self.counters.emitted_text_bytes += (re - rs) as u64;
+                            char_col += count_utf8_chars(wbytes, rs, re);
+                            cursor_rel = re;
+                            self.counters.draw_calls += 1;
+                            self.counters.syntax_runs_emitted += 1;
+                        }
                     }
                 }
                 if (cursor_rel < tlen) {
+                    if (!in_plain_run) {
+                        in_plain_run = true;
+                        plain_start_rel = cursor_rel;
+                        plain_start_col = char_col;
+                    }
+                    cursor_rel = tlen;
+                }
+                if (in_plain_run && cursor_rel > plain_start_rel) {
                     dl.text_ex(
-                        [text_origin_x + (char_col as f32) * mono_adv, cur_y + 3.0],
-                        win.text.view().slice(cursor_rel, tlen),
+                        [text_origin_x + (plain_start_col as f32) * mono_adv, cur_y + 3.0],
+                        win.text.view().slice(plain_start_rel, cursor_rel),
                         self.font_size,
                         pal.tok_plain,
                         CanvasTextOptions { family: mono_fam, .. },
                     );
-                    self.counters.emitted_text_bytes += (tlen - cursor_rel) as u64;
+                    self.counters.emitted_text_bytes += (cursor_rel - plain_start_rel) as u64;
                     self.counters.plain_gap_runs_emitted += 1;
                     self.counters.draw_calls += 1;
                 }
@@ -4096,7 +4090,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 self.counters.emitted_text_bytes += tlen as u64;
                 self.counters.draw_calls += 1;
             }
-            dl.pop_clip();
         }
 
         // Wavy diagnostic underlines intersecting this line (O(log M + visible)).
@@ -4123,12 +4116,12 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 };
                 let dc0 = count_utf8_chars(wbytes, 0, d0);
                 let dc1 = count_utf8_chars(wbytes, 0, d1);
-                let ucol = if (du.severity == 0) {
-                    pal.error
+                let ucol: u32 = if (du.severity == 0) {
+                    0xF14C_4CFF
                 } else if (du.severity == 1) {
-                    pal.warning
+                    0xE5C0_7BFF
                 } else {
-                    pal.info
+                    0x4EC9_B0FF
                 };
                 draw_wavy_underline(
                     dl,
@@ -4166,7 +4159,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 }
             }
             if (draw_bp || draw_pt) {
-                dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
                 if (draw_bp) {
                     let bc = count_utf8_chars(wbytes, 0, rb1);
                     dl.rect(
@@ -4193,7 +4185,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                     );
                     self.counters.draw_calls += 1;
                 }
-                dl.pop_clip();
             }
         }
 
@@ -4218,13 +4209,11 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 };
                 let uc0 = count_utf8_chars(wbytes, 0, u0);
                 let uc1 = count_utf8_chars(wbytes, 0, u1);
-                dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
                 dl.line(
                     [text_origin_x + (uc0 as f32) * mono_adv, cur_y + lh - 2.0],
                     [text_origin_x + (uc1 as f32) * mono_adv, cur_y + lh - 2.0],
                     CanvasStroke { width: 1.5, color_rgba: 0x58A6_FFFF }
                 );
-                dl.pop_clip();
                 self.counters.draw_calls += 1;
             }
         }
@@ -4304,6 +4293,138 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         }
 
         cur_y += para_h;
+    }
+    if (has_outer_code_clip) {
+        dl.pop_clip();
+    }
+
+    // Pass 2 (outside outer code clip): gutter markers & right-aligned line numbers.
+    for (var gi: usize = 0; gi < gutter_ys.len(); gi += 1) {
+        let gline = range[0] + gi;
+        let gy = gutter_ys[gi];
+        let gh = gutter_hs[gi];
+        let gm_opt = find_gutter_meta(self.gutter_meta.as_slice(), gline);
+        if let gm = gm_opt {
+            if (gm.git_bar != GitBarKind::none) {
+                let gcol = match gm.git_bar {
+                    .added => pal.git_added,
+                    .modified => pal.git_modified,
+                    .deleted => pal.git_deleted,
+                    .none => 0,
+                };
+                dl.rect(
+                    [1.0, gy + 1.0, 3.0, gh - 2.0],
+                    CanvasShapeStyle { fill_rgba: gcol, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                self.counters.draw_calls += 1;
+            }
+            if (gm.bp != BreakpointMarkerKind::none) {
+                let b_y = gy + lh * 0.5;
+                match gm.bp {
+                    .active => {
+                        dl.circle(
+                            [11.0, b_y],
+                            4.8,
+                            CanvasShapeStyle {
+                                fill_rgba: pal.bp_active,
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                    },
+                    .disabled => {
+                        dl.circle(
+                            [11.0, b_y],
+                            4.5,
+                            CanvasShapeStyle {
+                                fill_rgba: 0,
+                                stroke_rgba: pal.bp_disabled,
+                                stroke_w: 1.5
+                            }
+                        );
+                    },
+                    .conditional => {
+                        dl.circle(
+                            [11.0, b_y],
+                            4.8,
+                            CanvasShapeStyle {
+                                fill_rgba: pal.bp_conditional,
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                    },
+                    .logpoint => {
+                        dl.rect(
+                            [7.0, b_y - 4.0, 8.0, 8.0],
+                            CanvasShapeStyle {
+                                fill_rgba: pal.bp_logpoint,
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                    },
+                    .unverified => {
+                        dl.circle(
+                            [11.0, b_y],
+                            4.5,
+                            CanvasShapeStyle {
+                                fill_rgba: 0,
+                                stroke_rgba: pal.text_muted,
+                                stroke_w: 1.5
+                            }
+                        );
+                    },
+                    .none => {},
+                };
+                self.counters.draw_calls += 1;
+            }
+            if (gm.is_exec_line) {
+                let ey = gy + lh * 0.5;
+                let arrow_pts: f32[2][3] = [
+                    [6.0, ey - 4.0],
+                    [15.0, ey],
+                    [6.0, ey + 4.0]
+                ];
+                dl.polyline(
+                    &arrow_pts[..],
+                    CanvasStroke { width: 2.0, color_rgba: pal.exec_arrow },
+                    true
+                );
+                self.counters.draw_calls += 1;
+            }
+            if (gm.diag_severity == 1 || gm.diag_severity == 2) {
+                let dc = if (gm.diag_severity == 1) { pal.error } else { pal.warning };
+                dl.circle(
+                    [self.gutter_width - 13.0, gy + lh * 0.5],
+                    2.5,
+                    CanvasShapeStyle { fill_rgba: dc, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                self.counters.draw_calls += 1;
+            }
+            if (gm.is_fold_start) {
+                let chev = if (gm.is_folded) { ">" } else { "v" };
+                dl.text_ex(
+                    [self.gutter_width - 9.0, gy + 4.0],
+                    chev,
+                    10.0,
+                    pal.text_muted,
+                    CanvasTextOptions { .. }
+                );
+                self.counters.draw_calls += 1;
+            }
+        }
+        line_num_buf.clear();
+        append_usize_dec(&mut line_num_buf, gline + 1);
+        let num_x = self.gutter_width - 18.0 - (line_num_buf.view().bytes().len() as f32) * (mono_adv * 0.9);
+        dl.text_ex(
+            [if (num_x > 16.0) { num_x } else { 16.0 }, gy + 3.0],
+            line_num_buf.view(),
+            self.font_size - 1.0,
+            if (gline == caret_line) { pal.text_primary } else { pal.gutter_text },
+            CanvasTextOptions { family: mono_fam, .. },
+        );
+        self.counters.draw_calls += 1;
     }
 
     // Crisp vertical scrollbar thumb on the right edge of the editor canvas.
@@ -4618,8 +4739,29 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         }
         let hw: f32 = if (self.viewport_w > 480.0) { 460.0 } else { self.viewport_w - 20.0 };
         let hdr_h: f32 = 12.0 + (hdr.len() as f32) * 18.0;
+        let has_origin = !self.hover_tooltip_state.origin_line.is_empty();
+        let has_layout = !self.hover_tooltip_state.layout_line.is_empty();
+        let own_n = self.hover_tooltip_state.ownership_lines.len();
+        let diag_n = self.hover_tooltip_state.diag_lines.len();
+        let has_hint = !self.hover_tooltip_state.action_hint.is_empty();
+        var extra_h: f32 = 0.0;
+        if (has_origin) {
+            extra_h += 17.0;
+        }
+        if (has_layout) {
+            extra_h += 17.0;
+        }
+        if (own_n > 0) {
+            extra_h += 6.0 + (own_n as f32) * 16.0;
+        }
+        if (diag_n > 0) {
+            extra_h += 8.0 + (diag_n as f32) * 16.0;
+        }
+        if (has_hint) {
+            extra_h += 22.0;
+        }
         let bdy_h: f32 = if (bdy.is_empty()) { 0.0 } else { 14.0 + (bdy.len() as f32) * 17.0 };
-        let hh: f32 = hdr_h + bdy_h + 4.0;
+        let hh: f32 = hdr_h + bdy_h + extra_h + 6.0;
         var hx = self.hover_tooltip_state.x;
         if (hx + hw > self.viewport_w - 8.0) {
             hx = if (self.viewport_w > hw + 16.0) { self.viewport_w - hw - 16.0 } else { 8.0 };
@@ -4644,30 +4786,120 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             5.0,
             CanvasShapeStyle { fill_rgba: 0x1416_1BFF, stroke_rgba: 0, stroke_w: 0.0 }
         );
+        var hdr_tx = hx + 10.0;
+        if (!self.hover_tooltip_state.kind_badge.is_empty()) {
+            dl.rounded_rect(
+                [hx + 8.0, hy + 6.0, 26.0, 15.0],
+                3.0,
+                CanvasShapeStyle {
+                    fill_rgba: 0x262B_36FF,
+                    stroke_rgba: 0x3A40_50FF,
+                    stroke_w: 1.0
+                }
+            );
+            dl.text_ex(
+                [hx + 13.0, hy + 7.5],
+                self.hover_tooltip_state.kind_badge.view(),
+                9.5,
+                0x569C_D6FF,
+                CanvasTextOptions { family: FONT_CODE, weight: 700, .. }
+            );
+            hdr_tx = hx + 40.0;
+        }
         var cy = hy + 7.0;
         for (hi in 0..hdr.len()) {
+            let tx = if (hi == 0) { hdr_tx } else { hx + 10.0 };
             dl.text_ex(
-                [hx + 10.0, cy],
+                [tx, cy],
                 hdr[hi].view(),
                 11.5,
                 0xFF91_4DFF,
                 CanvasTextOptions {
                     family: FONT_CODE,
                     weight: 600,
-                    max_width: hw - 20.0,
+                    max_width: hw - (tx - hx) - 10.0,
                     ellipsis: true,
                     ..
                 }
             );
             cy += 18.0;
         }
-        if (!bdy.is_empty()) {
+        var by = hy + hdr_h;
+        if (has_origin || has_layout || own_n > 0 || diag_n > 0 || !bdy.is_empty()) {
             dl.line(
-                [hx + 1.0, hy + hdr_h],
-                [hx + hw - 1.0, hy + hdr_h],
+                [hx + 1.0, by],
+                [hx + hw - 1.0, by],
                 CanvasStroke { width: 1.0, color_rgba: 0x3034_3CFF }
             );
-            var by = hy + hdr_h + 7.0;
+            by += 6.0;
+        }
+        if (has_origin) {
+            dl.text_ex(
+                [hx + 10.0, by],
+                self.hover_tooltip_state.origin_line.view(),
+                10.0,
+                0x8E93_9EFF,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: hw - 20.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            by += 17.0;
+        }
+        if (has_layout) {
+            dl.text_ex(
+                [hx + 10.0, by],
+                self.hover_tooltip_state.layout_line.view(),
+                10.5,
+                0x4EC9_B0FF,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: hw - 20.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            by += 17.0;
+        }
+        if (own_n > 0) {
+            for (oi in 0..own_n) {
+                dl.text_ex(
+                    [hx + 10.0, by],
+                    self.hover_tooltip_state.ownership_lines[oi].view(),
+                    10.5,
+                    0xCE91_78FF,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: hw - 20.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                by += 16.0;
+            }
+            by += 4.0;
+        }
+        if (diag_n > 0) {
+            for (di in 0..diag_n) {
+                dl.text_ex(
+                    [hx + 10.0, by],
+                    self.hover_tooltip_state.diag_lines[di].view(),
+                    10.5,
+                    0xF14C_4CFF,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        max_width: hw - 20.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                by += 16.0;
+            }
+            by += 6.0;
+        }
+        if (!bdy.is_empty()) {
             for (bi in 0..bdy.len()) {
                 dl.text_ex(
                     [hx + 10.0, by],
@@ -4684,7 +4916,22 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 by += 17.0;
             }
         }
-        self.counters.draw_calls += 3 + (hdr.len() as u64) + (bdy.len() as u64);
+        if (has_hint) {
+            let hint_y = hy + hh - 20.0;
+            dl.line(
+                [hx + 1.0, hint_y - 3.0],
+                [hx + hw - 1.0, hint_y - 3.0],
+                CanvasStroke { width: 1.0, color_rgba: 0x262B_36FF }
+            );
+            dl.text_ex(
+                [hx + 10.0, hint_y + 1.0],
+                self.hover_tooltip_state.action_hint.view(),
+                9.5,
+                0x8E93_9EFF,
+                CanvasTextOptions { family: FONT_UI, max_width: hw - 20.0, ellipsis: true, .. }
+            );
+        }
+        self.counters.draw_calls += 3 + (hdr.len() as u64) + (bdy.len() as u64) + (own_n as u64) + (diag_n as u64);
     }
 
     // Right-click 6-item Context Menu

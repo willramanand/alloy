@@ -8,6 +8,8 @@ module app::async_lsp;
 
 import app::inspectors;
 import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
 import std::sync::arc::AtomicShared;
 import std::string::String;
 import std::string::StringView;
@@ -51,6 +53,9 @@ pub enum LspWorkerReq {
         pub text: String,
         pub line: u32,
         pub col: u32,
+        pub layout_summary: String,
+        pub ownership_notes: ArrayList<String>,
+        pub line_diags: ArrayList<String>,
     },
     definition {
         pub doc_id: u64,
@@ -90,8 +95,14 @@ pub enum LspWorkerResp {
         pub doc_id: u64,
         pub rev: u64,
         pub query_gen: u64,
+        pub kind_badge: String,
         pub header_lines: ArrayList<String>,
+        pub origin_line: String,
+        pub layout_line: String,
+        pub ownership_lines: ArrayList<String>,
+        pub diag_lines: ArrayList<String>,
         pub body_lines: ArrayList<String>,
+        pub action_hint: String,
         pub has_content: bool,
     },
     def_ready {
@@ -418,6 +429,80 @@ fn has_later_edit_for_doc(
     return false;
 }
 
+fn collect_agni_ws_files_rec(
+    root: StringView,
+    rel_prefix: StringView,
+    depth: usize,
+    out: &mut ArrayList<studio_language::WorkspaceFileText>,
+) {
+    if (depth > 8 || out.len() >= 200) {
+        return;
+    }
+    let dir_path = if (rel_prefix.bytes().len() == 0) {
+        PathView::new(root).join(".")
+    } else {
+        PathView::new(root).join(rel_prefix)
+    };
+    let entries = match fs::read_dir(&dir_path) {
+        ok(es) => move es,
+        err(_) => {
+            // Unreadable directory during definition fallback scan skipped safely.
+            return;
+        },
+    };
+    var i: usize = 0;
+    while (i < entries.len() && out.len() < 200) {
+        let name_s = entries[i].name.to_string_lossy();
+        let name_v = name_s.view();
+        if (
+            name_v == "." || name_v == ".." || name_v == ".git" || name_v == ".agni" ||
+                name_v == "build" || name_v == "target" || name_v == "node_modules"
+        ) {
+            i += 1;
+            continue;
+        }
+        var rel = String::new();
+        if (rel_prefix.bytes().len() > 0) {
+            rel.push_str(rel_prefix);
+            rel.push_byte(b'/');
+        }
+        rel.push_str(name_v);
+        match entries[i].kind {
+            .directory => {
+                collect_agni_ws_files_rec(root, rel.view(), depth + 1, out);
+            },
+            .file => {
+                if (name_v.ends_with(".agni")) {
+                    let full = PathView::new(root).join(rel.view());
+                    match fs::read_to_string(&full) {
+                        ok(txt) => {
+                            out.push(
+                                studio_language::WorkspaceFileText {
+                                    rel_path: String::from_utf8_lossy(full.as_bytes()),
+                                    text: move txt,
+                                }
+                            );
+                        },
+                        err(_) => {
+                            // Unreadable or non-UTF-8 source file skipped cleanly.
+                        },
+                    };
+                }
+            },
+            _ => {},
+        };
+        i += 1;
+    }
+}
+
+fn collect_agni_ws_files(root: StringView): ArrayList<studio_language::WorkspaceFileText> {
+    var out = ArrayList<studio_language::WorkspaceFileText>::new();
+    if (!root.bytes().is_empty()) {
+        collect_agni_ws_files_rec(root, "", 0, &mut out);
+    }
+    return out;
+}
+
 fn run_lsp_worker_loop(
     ctrl_rx: mpsc::Receiver<LspWorkerReq>,
     req_rx: mpsc::Receiver<LspWorkerReq>,
@@ -683,7 +768,18 @@ fn run_lsp_worker_loop(
                         }
                     }
                 },
-                .hover { doc_id, rev, query_gen, path, text, line, col } => {
+                .hover {
+                    doc_id,
+                    rev,
+                    query_gen,
+                    path,
+                    text,
+                    line,
+                    col,
+                    layout_summary,
+                    ownership_notes,
+                    line_diags,
+                } => {
                     let lang = studio_language::detect_alloy_language(path.view());
                     var raw_title = String::new();
                     var raw_body = String::new();
@@ -717,26 +813,20 @@ fn run_lsp_worker_loop(
                             }
                         }
                     }
-                    if (
-                        raw_title.view().bytes().is_empty() && raw_body.view().bytes().is_empty()
-                    ) {
-                        if let card = studio_language::extract_hover_card_at_pos(
-                            text.view(),
-                            lang,
-                            line as usize,
-                            col as usize,
-                        ) {
-                            raw_title = move card.title;
-                            raw_body = move card.body;
-                        }
-                    }
-                    let formatted = studio_language::format_hover_card(
+                    let rich = studio_language::build_rich_hover_card(
+                        text.view(),
+                        path.view(),
+                        lang,
+                        line,
+                        col,
                         raw_title.view(),
                         raw_body.view(),
-                        56,
+                        layout_summary.view(),
+                        ownership_notes.as_slice(),
+                        line_diags.as_slice(),
                     );
-                    let has_c = !formatted.header_lines.is_empty() ||
-                        !formatted.body_lines.is_empty();
+                    let has_c = !rich.header_lines.is_empty() || !rich.doc_lines.is_empty() ||
+                        !rich.diag_lines.is_empty() || !rich.layout_line.view().bytes().is_empty();
                     send_resp(
                         &resp_tx,
                         &counters,
@@ -744,17 +834,25 @@ fn run_lsp_worker_loop(
                             doc_id: doc_id,
                             rev: rev,
                             query_gen: query_gen,
-                            header_lines: move formatted.header_lines,
-                            body_lines: move formatted.body_lines,
+                            kind_badge: move rich.kind_badge,
+                            header_lines: move rich.header_lines,
+                            origin_line: move rich.origin_line,
+                            layout_line: move rich.layout_line,
+                            ownership_lines: move rich.ownership_lines,
+                            diag_lines: move rich.diag_lines,
+                            body_lines: move rich.doc_lines,
+                            action_hint: move rich.action_hint,
                             has_content: has_c,
                         },
                     );
                 },
                 .definition { doc_id, rev, query_gen, path, text, line, col } => {
                     let lang = studio_language::detect_alloy_language(path.view());
+                    var emitted = false;
                     if (lang == studio_language::AlloyLangId::agni) {
                         if let loc = agni_lsp.query_definition(path.view(), line, col) {
                             if (!loc.uri.view().bytes().is_empty()) {
+                                emitted = true;
                                 send_resp(
                                     &resp_tx,
                                     &counters,
@@ -764,6 +862,28 @@ fn run_lsp_worker_loop(
                                         query_gen: query_gen,
                                         uri: move loc.uri,
                                         line: loc.line,
+                                    },
+                                );
+                            }
+                        }
+                        if (!emitted) {
+                            let ws_files = collect_agni_ws_files(active_ws.view());
+                            if let resolved = studio_language::resolve_local_or_workspace_definition(
+                                path.view(),
+                                text.view(),
+                                ws_files.as_slice(),
+                                line,
+                                col,
+                            ) {
+                                send_resp(
+                                    &resp_tx,
+                                    &counters,
+                                    LspWorkerResp::def_ready {
+                                        doc_id: doc_id,
+                                        rev: rev,
+                                        query_gen: query_gen,
+                                        uri: move resolved.path,
+                                        line: resolved.line_0b,
                                     },
                                 );
                             }

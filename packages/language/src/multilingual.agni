@@ -4,6 +4,7 @@ import context;
 import ide_lsp_service;
 import syntax;
 import std::collection::array_list::ArrayList;
+import std::json;
 import std::ops::Eq;
 import std::process::find_program;
 import std::string::String;
@@ -167,6 +168,8 @@ pub enum MdBlockKind: Copy, Eq {
     bullet,
     quote,
     rule,
+    table_header,
+    table_row,
 }
 
 pub fn md_block_kind_id(k: MdBlockKind): u8 {
@@ -179,6 +182,8 @@ pub fn md_block_kind_id(k: MdBlockKind): u8 {
         .bullet => 5,
         .quote => 6,
         .rule => 7,
+        .table_header => 8,
+        .table_row => 9,
     };
 }
 
@@ -1714,6 +1719,90 @@ fn ordered_list_content_start(bytes: Slice<u8>, s: usize, e: usize): usize? {
     return null;
 }
 
+/// Strips inline `**`, `__`, and `` ` `` markers cleanly while preserving all UTF-8 scalars.
+fn clean_md_inline(bytes: Slice<u8>, s: usize, e: usize): String {
+    var out = ArrayList<u8>::with_capacity(e - s);
+    var i = s;
+    while (i < e) {
+        if (i + 1 < e && bytes[i] == b'*' && bytes[i + 1] == b'*') {
+            i += 2;
+            continue;
+        }
+        if (i + 1 < e && bytes[i] == b'_' && bytes[i + 1] == b'_') {
+            i += 2;
+            continue;
+        }
+        if (bytes[i] == b'`') {
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+fn is_md_table_line(bytes: Slice<u8>, s: usize, e: usize): bool {
+    var pipe_count: usize = 0;
+    var has_content = false;
+    for (i in s..e) {
+        if (bytes[i] == b'|') {
+            pipe_count += 1;
+        } else if (!is_hws(bytes[i])) {
+            has_content = true;
+        }
+    }
+    return pipe_count >= 1 && has_content && bytes[s] == b'|';
+}
+
+fn is_md_table_separator(bytes: Slice<u8>, s: usize, e: usize): bool {
+    var has_dash = false;
+    var has_pipe = false;
+    for (i in s..e) {
+        let b = bytes[i];
+        if (b == b'|') {
+            has_pipe = true;
+        } else if (b == b'-') {
+            has_dash = true;
+        } else if (b != b':' && !is_hws(b)) {
+            return false;
+        }
+    }
+    return has_pipe && has_dash;
+}
+
+fn format_md_table_row(bytes: Slice<u8>, s: usize, e: usize): String {
+    var a = s;
+    var b = e;
+    if (a < b && bytes[a] == b'|') {
+        a += 1;
+    }
+    if (b > a && bytes[b - 1] == b'|') {
+        b -= 1;
+    }
+    var out = ArrayList<u8>::with_capacity(b - a);
+    var cur = a;
+    var cell_idx: usize = 0;
+    while (cur <= b) {
+        var next_pipe = cur;
+        while (next_pipe < b && bytes[next_pipe] != b'|') {
+            next_pipe += 1;
+        }
+        let (cs, ce) = trim_hws(bytes, cur, next_pipe);
+        if (cell_idx > 0) {
+            out.extend_from_slice(" | ".bytes());
+        }
+        let cleaned = clean_md_inline(bytes, cs, ce);
+        out.extend_from_slice(cleaned.as_bytes());
+        cell_idx += 1;
+        if (next_pipe >= b) {
+            break;
+        }
+        cur = next_pipe + 1;
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
 /// Parses Markdown source into structured `MarkdownPreviewBlock` nodes for live P0 GPU preview.
 pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBlock> {
     var blocks = ArrayList<MarkdownPreviewBlock>::new();
@@ -1727,16 +1816,19 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
     var code_start_line: u32 = 1;
     var code_buf = ArrayList<u8>::new();
 
+    var in_table = false;
+
     var para_start_line: u32 = 1;
     var para_buf = ArrayList<u8>::new();
 
     while (i < n || (i == n && para_buf.len() > 0 && !in_code)) {
         if (i >= n) {
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
@@ -1786,11 +1878,13 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
         }
 
         if (ts == te) {
+            in_table = false;
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
@@ -1804,11 +1898,13 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
         if (
             te - ts >= 3 && bytes[ts] == b'`' && bytes[ts + 1] == b'`' && bytes[ts + 2] == b'`'
         ) {
+            in_table = false;
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
@@ -1823,13 +1919,47 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             continue;
         }
 
-        // Horizontal rule
-        if (is_md_rule(bytes, ts, te)) {
+        // Markdown pipe table header / separator / row
+        if (is_md_table_line(bytes, ts, te)) {
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
+                        meta: String::new(),
+                        line: para_start_line,
+                    }
+                );
+                para_buf.clear();
+            }
+            if (is_md_table_separator(bytes, ts, te)) {
+                in_table = true;
+                continue;
+            }
+            let rtxt = format_md_table_row(bytes, ts, te);
+            let tk: MdBlockKind = if (!in_table) { .table_header } else { .table_row };
+            in_table = true;
+            blocks.push(
+                MarkdownPreviewBlock {
+                    kind: tk,
+                    text: move rtxt,
+                    meta: String::from("table"),
+                    line: cur_line,
+                }
+            );
+            continue;
+        }
+        in_table = false;
+
+        // Horizontal rule
+        if (is_md_rule(bytes, ts, te)) {
+            if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
+                blocks.push(
+                    MarkdownPreviewBlock {
+                        kind: .paragraph,
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
@@ -1855,10 +1985,11 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             }
             if (ts + hc < te && bytes[ts + hc] == b' ') {
                 if (para_buf.len() > 0) {
+                    let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                     blocks.push(
                         MarkdownPreviewBlock {
                             kind: .paragraph,
-                            text: String::from_utf8_lossy(para_buf.as_slice()),
+                            text: move ptxt,
                             meta: String::new(),
                             line: para_start_line,
                         }
@@ -1876,7 +2007,7 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: hk,
-                        text: String::from_utf8_lossy(bytes[hs..he]),
+                        text: clean_md_inline(bytes, hs, he),
                         meta: String::new(),
                         line: cur_line,
                     }
@@ -1888,10 +2019,11 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
         // Blockquote `> `
         if (bytes[ts] == b'>') {
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
@@ -1903,7 +2035,7 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             blocks.push(
                 MarkdownPreviewBlock {
                     kind: .quote,
-                    text: String::from_utf8_lossy(bytes[q2s..q2e]),
+                    text: clean_md_inline(bytes, q2s, q2e),
                     meta: String::new(),
                     line: cur_line,
                 }
@@ -1916,10 +2048,11 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             te - ts >= 2 && (bytes[ts] == b'-' || bytes[ts] == b'*') && bytes[ts + 1] == b' '
         ) {
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
@@ -1930,7 +2063,7 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             blocks.push(
                 MarkdownPreviewBlock {
                     kind: .bullet,
-                    text: String::from_utf8_lossy(bytes[bs..be]),
+                    text: clean_md_inline(bytes, bs, be),
                     meta: String::new(),
                     line: cur_line,
                 }
@@ -1938,25 +2071,27 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             continue;
         }
 
-        // Ordered list `1. `
+        // Ordered list `1. ` (preserves exact label `"1."`, `"2."`, ... in `meta`)
         if let os = ordered_list_content_start(bytes, ts, te) {
             if (para_buf.len() > 0) {
+                let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
                 blocks.push(
                     MarkdownPreviewBlock {
                         kind: .paragraph,
-                        text: String::from_utf8_lossy(para_buf.as_slice()),
+                        text: move ptxt,
                         meta: String::new(),
                         line: para_start_line,
                     }
                 );
                 para_buf.clear();
             }
+            let marker = String::from_utf8_lossy(bytes[ts..(os - 1)]);
             let (bs, be) = trim_hws(bytes, os, te);
             blocks.push(
                 MarkdownPreviewBlock {
                     kind: .bullet,
-                    text: String::from_utf8_lossy(bytes[bs..be]),
-                    meta: String::from("ordered"),
+                    text: clean_md_inline(bytes, bs, be),
+                    meta: move marker,
                     line: cur_line,
                 }
             );
@@ -1982,10 +2117,11 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
             }
         );
     } else if (para_buf.len() > 0) {
+        let ptxt = clean_md_inline(para_buf.as_slice(), 0, para_buf.len());
         blocks.push(
             MarkdownPreviewBlock {
                 kind: .paragraph,
-                text: String::from_utf8_lossy(para_buf.as_slice()),
+                text: move ptxt,
                 meta: String::new(),
                 line: para_start_line,
             }
@@ -1993,4 +2129,1288 @@ pub fn parse_markdown_preview(source: StringView): ArrayList<MarkdownPreviewBloc
     }
 
     return blocks;
+}
+
+// ------------------------------------------------------------------ Wave 19: P0-first native syntax diagnostics
+
+/// Immediate 0ms native syntax diagnostic (1-based `line`/`end_line`, 0-based byte `col`/`end_col`).
+/// `severity`: `0 = error`, `1 = warning`, `2 = info`.
+pub struct LocalDiagnostic {
+    pub line: u32;
+    pub col: u32;
+    pub end_line: u32;
+    pub end_col: u32;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub severity: u8;
+    pub code: String;
+    pub message: String;
+}
+
+struct DelimFrame {
+    ch: u8;
+    line: u32;
+    col: u32;
+    start_byte: usize;
+    end_byte: usize;
+}
+
+fn is_ident_cont(b: u8): bool {
+    return is_alpha(b) || is_digit(b) || b == b'_';
+}
+
+fn slice_starts_with(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s < lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn push_diag(
+    out: &mut ArrayList<LocalDiagnostic>,
+    line: u32,
+    col: u32,
+    end_line: u32,
+    end_col: u32,
+    start_byte: usize,
+    end_byte: usize,
+    severity: u8,
+    code: StringView,
+    message: StringView
+) {
+    out.push(
+        LocalDiagnostic {
+            line: if (line == 0) { 1 } else { line },
+            col: col,
+            end_line: if (end_line == 0) { 1 } else { end_line },
+            end_col: end_col,
+            start_byte: start_byte,
+            end_byte: end_byte,
+            severity: severity,
+            code: String::from(code),
+            message: String::from(message),
+        }
+    );
+}
+
+fn push_diag_owned(
+    out: &mut ArrayList<LocalDiagnostic>,
+    line: u32,
+    col: u32,
+    end_line: u32,
+    end_col: u32,
+    start_byte: usize,
+    end_byte: usize,
+    severity: u8,
+    code: StringView,
+    message: String
+) {
+    out.push(
+        LocalDiagnostic {
+            line: if (line == 0) { 1 } else { line },
+            col: col,
+            end_line: if (end_line == 0) { 1 } else { end_line },
+            end_col: end_col,
+            start_byte: start_byte,
+            end_byte: end_byte,
+            severity: severity,
+            code: String::from(code),
+            message: move message,
+        }
+    );
+}
+
+fn has_diag_near_byte(diags: &ArrayList<LocalDiagnostic>, byte_off: usize): bool {
+    for (i in 0..diags.len()) {
+        if (diags[i].start_byte == byte_off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn validate_agni_p0(source: StringView, out: &mut ArrayList<LocalDiagnostic>) {
+    let tree = syntax::AgniSyntaxEngine::full_parse(source);
+    let src_bytes = source.bytes();
+
+    // 1. Real parser/lexer errors from `AgniSyntaxEngine`.
+    for (ei in 0..tree.errors.len()) {
+        let e = &tree.errors[ei];
+        push_diag_owned(
+            out,
+            e.span.start_utf8.line + 1,
+            e.span.start_utf8.col,
+            e.span.end_utf8.line + 1,
+            e.span.end_utf8.col,
+            e.span.start_byte,
+            e.span.end_byte,
+            0,
+            "AGNI_SYN",
+            e.message.clone()
+        );
+    }
+
+    // 2. Uncovered error tokens + delimiter balance stack.
+    var stack = ArrayList<DelimFrame>::new();
+    for (ti in 0..tree.tokens.len()) {
+        let tok = tree.tokens[ti];
+        let tk = syntax::token_kind_id(tok.kind);
+        if (tk == syntax::token_kind_id(.error_tok)) {
+            if (!has_diag_near_byte(out, tok.start_byte)) {
+                push_diag(
+                    out,
+                    tok.start_utf8.line + 1,
+                    tok.start_utf8.col,
+                    tok.end_utf8.line + 1,
+                    tok.end_utf8.col,
+                    tok.start_byte,
+                    tok.end_byte,
+                    0,
+                    "AGNI_LEX",
+                    "unexpected or unterminated token"
+                );
+            }
+            continue;
+        }
+        // Track literal termination explicitly in case lexer recovered at EOF.
+        if (
+            (tk == syntax::token_kind_id(.string_lit) ||
+                tk == syntax::token_kind_id(.interp_string_lit)) && tok.end_byte > tok.start_byte &&
+                tok.end_byte == src_bytes.len()
+        ) {
+            let last_b = src_bytes[tok.end_byte - 1];
+            var bs_count: usize = 0;
+            var bi = tok.end_byte - 1;
+            while (bi > tok.start_byte && src_bytes[bi - 1] == b'\\') {
+                bs_count += 1;
+                bi -= 1;
+            }
+            let escaped = (bs_count % 2) == 1;
+            if (
+                (last_b != b'"' || escaped || tok.end_byte - tok.start_byte == 1) &&
+                    !has_diag_near_byte(out, tok.start_byte)
+            ) {
+                push_diag(
+                    out,
+                    tok.start_utf8.line + 1,
+                    tok.start_utf8.col,
+                    tok.end_utf8.line + 1,
+                    tok.end_utf8.col,
+                    tok.start_byte,
+                    tok.end_byte,
+                    0,
+                    "AGNI_STR",
+                    "unterminated string literal"
+                );
+            }
+        } else if (
+            tk == syntax::token_kind_id(.block_comment) && tok.end_byte == src_bytes.len()
+        ) {
+            let closed = tok.end_byte - tok.start_byte >= 4 &&
+                src_bytes[tok.end_byte - 2] == b'*' && src_bytes[tok.end_byte - 1] == b'/';
+            if (!closed && !has_diag_near_byte(out, tok.start_byte)) {
+                push_diag(
+                    out,
+                    tok.start_utf8.line + 1,
+                    tok.start_utf8.col,
+                    tok.end_utf8.line + 1,
+                    tok.end_utf8.col,
+                    tok.start_byte,
+                    tok.end_byte,
+                    0,
+                    "AGNI_CMT",
+                    "unterminated block comment"
+                );
+            }
+        }
+
+        if (tk == syntax::token_kind_id(.lbrace)) {
+            stack.push(
+                DelimFrame {
+                    ch: b'{',
+                    line: tok.start_utf8.line + 1,
+                    col: tok.start_utf8.col,
+                    start_byte: tok.start_byte,
+                    end_byte: tok.end_byte,
+                }
+            );
+        } else if (tk == syntax::token_kind_id(.lparen)) {
+            stack.push(
+                DelimFrame {
+                    ch: b'(',
+                    line: tok.start_utf8.line + 1,
+                    col: tok.start_utf8.col,
+                    start_byte: tok.start_byte,
+                    end_byte: tok.end_byte,
+                }
+            );
+        } else if (tk == syntax::token_kind_id(.lbracket)) {
+            stack.push(
+                DelimFrame {
+                    ch: b'[',
+                    line: tok.start_utf8.line + 1,
+                    col: tok.start_utf8.col,
+                    start_byte: tok.start_byte,
+                    end_byte: tok.end_byte,
+                }
+            );
+        } else if (
+            tk == syntax::token_kind_id(.rbrace) || tk == syntax::token_kind_id(.rparen) ||
+                tk == syntax::token_kind_id(.rbracket)
+        ) {
+            let expected: u8 = if (tk == syntax::token_kind_id(.rbrace)) {
+                b'{'
+            } else if (tk == syntax::token_kind_id(.rparen)) {
+                b'('
+            } else {
+                b'['
+            };
+            if (stack.len() == 0) {
+                if (!has_diag_near_byte(out, tok.start_byte)) {
+                    let msg = if (expected == b'{') {
+                        "unmatched closing brace '}'"
+                    } else if (expected == b'(') {
+                        "unmatched closing parenthesis ')'"
+                    } else {
+                        "unmatched closing bracket ']'"
+                    };
+                    push_diag(
+                        out,
+                        tok.start_utf8.line + 1,
+                        tok.start_utf8.col,
+                        tok.end_utf8.line + 1,
+                        tok.end_utf8.col,
+                        tok.start_byte,
+                        tok.end_byte,
+                        0,
+                        "AGNI_DELIM",
+                        msg
+                    );
+                }
+            } else {
+                let top = stack[stack.len() - 1];
+                if (top.ch == expected) {
+                    discard stack.pop();
+                } else if (!has_diag_near_byte(out, tok.start_byte)) {
+                    let msg = if (expected == b'{') {
+                        "mismatched closing brace '}'"
+                    } else if (expected == b'(') {
+                        "mismatched closing parenthesis ')'"
+                    } else {
+                        "mismatched closing bracket ']'"
+                    };
+                    push_diag(
+                        out,
+                        tok.start_utf8.line + 1,
+                        tok.start_utf8.col,
+                        tok.end_utf8.line + 1,
+                        tok.end_utf8.col,
+                        tok.start_byte,
+                        tok.end_byte,
+                        0,
+                        "AGNI_DELIM",
+                        msg
+                    );
+                }
+            }
+        }
+    }
+
+    while (stack.len() > 0) {
+        if let f = stack.pop() {
+            if (!has_diag_near_byte(out, f.start_byte)) {
+                let msg = if (f.ch == b'{') {
+                    "unclosed brace '{'"
+                } else if (f.ch == b'(') {
+                    "unclosed parenthesis '('"
+                } else {
+                    "unclosed bracket '['"
+                };
+                push_diag(
+                    out,
+                    f.line,
+                    f.col,
+                    f.line,
+                    f.col + 1,
+                    f.start_byte,
+                    f.end_byte,
+                    0,
+                    "AGNI_DELIM",
+                    msg
+                );
+            }
+        }
+    }
+}
+
+struct UixTagFrame {
+    tag: String;
+    line: u32;
+    col: u32;
+    start_byte: usize;
+    end_byte: usize;
+}
+
+fn is_uix_void_tag(tag: StringView): bool {
+    return context::str_eq(tag, "input") || context::str_eq(tag, "img") ||
+        context::str_eq(tag, "br") || context::str_eq(tag, "hr") ||
+        context::str_eq(tag, "meta") || context::str_eq(tag, "link");
+}
+
+fn line_has_neg_class(bytes: Slice<u8>, s: usize, e: usize): usize? {
+    var i = s;
+    while (i + 7 < e) {
+        if (slice_starts_with(bytes, i, e, "class:")) {
+            var p = i + 6;
+            while (
+                p < e &&
+                    (is_ident_cont(bytes[p]) || bytes[p] == b'-' || bytes[p] == b':')
+            ) {
+                p += 1;
+            }
+            if (p + 2 < e && bytes[p] == b'=' && bytes[p + 1] == b'"') {
+                var vs = p + 2;
+                while (vs < e && is_hws(bytes[vs])) {
+                    vs += 1;
+                }
+                if (vs < e && bytes[vs] == b'!') {
+                    return i;
+                }
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn validate_uix_p0(source: StringView, out: &mut ArrayList<LocalDiagnostic>) {
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    var in_style = false;
+    var style_line: u32 = 1;
+    var style_byte: usize = 0;
+    var tag_stack = ArrayList<UixTagFrame>::new();
+    var has_pending_tag = false;
+    var pending_tag = String::new();
+    var pending_line: u32 = 1;
+    var pending_col: u32 = 0;
+    var pending_byte: usize = 0;
+    var pending_in_q = false;
+
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < n && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (ts == te) {
+            continue;
+        }
+        if (in_style) {
+            var sp = ts;
+            while (sp + 7 <= te) {
+                if (slice_starts_with(bytes, sp, te, "</style")) {
+                    in_style = false;
+                    break;
+                }
+                sp += 1;
+            }
+            continue;
+        }
+        if (slice_starts_with(bytes, ts, te, "//")) {
+            continue;
+        }
+        if let neg_off = line_has_neg_class(bytes, ts, te) {
+            push_diag(
+                out,
+                line_no,
+                (neg_off - ls) as u32,
+                line_no,
+                (te - ls) as u32,
+                neg_off,
+                te,
+                1,
+                "UIX_NEG_CLASS",
+                "negated class:x=\"!y\" binding; use a positive boolean @state"
+            );
+        }
+        if (slice_starts_with(bytes, ts, te, "@state")) {
+            var p = ts + 6;
+            while (p < te && is_hws(bytes[p])) {
+                p += 1;
+            }
+            let t1s = p;
+            while (p < te && !is_hws(bytes[p]) && bytes[p] != b'=') {
+                p += 1;
+            }
+            let t1e = p;
+            while (p < te && is_hws(bytes[p])) {
+                p += 1;
+            }
+            let n1s = p;
+            while (p < te && !is_hws(bytes[p]) && bytes[p] != b'=') {
+                p += 1;
+            }
+            if (t1e == t1s || p == n1s) {
+                push_diag(
+                    out,
+                    line_no,
+                    (ts - ls) as u32,
+                    line_no,
+                    (te - ls) as u32,
+                    ts,
+                    te,
+                    0,
+                    "UIX_STATE",
+                    "invalid @state declaration; expected `@state <type> <name>`"
+                );
+            }
+            continue;
+        }
+        if (slice_starts_with(bytes, ts, te, "@event")) {
+            var p = ts + 6;
+            while (p < te && is_hws(bytes[p])) {
+                p += 1;
+            }
+            let ns = p;
+            while (p < te && !is_hws(bytes[p]) && bytes[p] != b'(') {
+                p += 1;
+            }
+            var has_lp = false;
+            var has_rp = false;
+            var q = p;
+            while (q < te) {
+                if (bytes[q] == b'(') {
+                    has_lp = true;
+                } else if (bytes[q] == b')') {
+                    has_rp = true;
+                }
+                q += 1;
+            }
+            if (p == ns || !has_lp || !has_rp) {
+                push_diag(
+                    out,
+                    line_no,
+                    (ts - ls) as u32,
+                    line_no,
+                    (te - ls) as u32,
+                    ts,
+                    te,
+                    0,
+                    "UIX_EVENT",
+                    "invalid @event declaration; expected `@event <name>(...)`"
+                );
+            }
+            continue;
+        }
+        // Scan tags on this line (continuing any pending multi-line opening tag).
+        var pos = ts;
+        if (has_pending_tag) {
+            var found_gt = false;
+            while (pos < te) {
+                if (bytes[pos] == b'"') {
+                    pending_in_q = !pending_in_q;
+                } else if (bytes[pos] == b'>' && !pending_in_q) {
+                    found_gt = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if (!found_gt) {
+                continue;
+            }
+            let self_close = pos > ts && bytes[pos - 1] == b'/';
+            if (!self_close && !is_uix_void_tag(pending_tag.view())) {
+                tag_stack.push(
+                    UixTagFrame {
+                        tag: move pending_tag,
+                        line: pending_line,
+                        col: pending_col,
+                        start_byte: pending_byte,
+                        end_byte: pos + 1,
+                    }
+                );
+                pending_tag = String::new();
+            } else {
+                pending_tag = String::new();
+            }
+            has_pending_tag = false;
+            pos += 1;
+        }
+        while (pos < te) {
+            if (bytes[pos] == b'<') {
+                if (pos + 1 < te && bytes[pos + 1] == b'/') {
+                    let ns = pos + 2;
+                    var ne = ns;
+                    while (
+                        ne < te &&
+                            (is_ident_cont(bytes[ne]) || bytes[ne] == b'-' || bytes[ne] == b'_')
+                    ) {
+                        ne += 1;
+                    }
+                    let cname = String::from_utf8_lossy(bytes[ns..ne]);
+                    if (tag_stack.len() == 0) {
+                        var msg = String::from("unexpected closing tag </");
+                        msg.push_str(cname.view());
+                        msg.push_str(">");
+                        push_diag_owned(
+                            out,
+                            line_no,
+                            (pos - ls) as u32,
+                            line_no,
+                            (ne - ls) as u32,
+                            pos,
+                            ne,
+                            0,
+                            "UIX_TAG",
+                            move msg
+                        );
+                    } else {
+                        let top_i = tag_stack.len() - 1;
+                        if (context::str_eq(
+                            tag_stack[top_i].tag.view(),
+                            cname.view()
+                        )) {
+                            discard tag_stack.pop();
+                        } else {
+                            var msg = String::from("mismatched closing tag </");
+                            msg.push_str(cname.view());
+                            msg.push_str(">, expected </");
+                            msg.push_str(tag_stack[top_i].tag.view());
+                            msg.push_str(">");
+                            push_diag_owned(
+                                out,
+                                line_no,
+                                (pos - ls) as u32,
+                                line_no,
+                                (ne - ls) as u32,
+                                pos,
+                                ne,
+                                0,
+                                "UIX_TAG",
+                                move msg
+                            );
+                        }
+                    }
+                    pos = ne + 1;
+                    continue;
+                }
+                if (pos + 1 < te && is_alpha(bytes[pos + 1])) {
+                    let ns = pos + 1;
+                    var ne = ns;
+                    while (
+                        ne < te &&
+                            (is_ident_cont(bytes[ne]) || bytes[ne] == b'-' || bytes[ne] == b'_')
+                    ) {
+                        ne += 1;
+                    }
+                    let tname = String::from_utf8_lossy(bytes[ns..ne]);
+                    if (context::str_eq(tname.view(), "style")) {
+                        var closed_inline = false;
+                        var sp = ne;
+                        while (sp + 7 <= te) {
+                            if (slice_starts_with(bytes, sp, te, "</style")) {
+                                closed_inline = true;
+                                break;
+                            }
+                            sp += 1;
+                        }
+                        if (!closed_inline) {
+                            in_style = true;
+                            style_line = line_no;
+                            style_byte = pos;
+                        }
+                        break;
+                    }
+                    var close_gt = ne;
+                    var in_q = false;
+                    var found_gt = false;
+                    while (close_gt < te) {
+                        if (bytes[close_gt] == b'"') {
+                            in_q = !in_q;
+                        } else if (bytes[close_gt] == b'>' && !in_q) {
+                            found_gt = true;
+                            break;
+                        }
+                        close_gt += 1;
+                    }
+                    if (!found_gt) {
+                        has_pending_tag = true;
+                        pending_tag = move tname;
+                        pending_line = line_no;
+                        pending_col = (pos - ls) as u32;
+                        pending_byte = pos;
+                        pending_in_q = in_q;
+                        break;
+                    }
+                    let self_close = close_gt > pos && bytes[close_gt - 1] == b'/';
+                    if (!self_close && !is_uix_void_tag(tname.view())) {
+                        tag_stack.push(
+                            UixTagFrame {
+                                tag: move tname,
+                                line: line_no,
+                                col: (pos - ls) as u32,
+                                start_byte: pos,
+                                end_byte: close_gt + 1,
+                            }
+                        );
+                    }
+                    pos = close_gt + 1;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+    }
+
+    if (in_style) {
+        push_diag(
+            out,
+            style_line,
+            0,
+            style_line,
+            7,
+            style_byte,
+            style_byte + 7,
+            0,
+            "UIX_STYLE",
+            "unclosed <style> block"
+        );
+    }
+    while (tag_stack.len() > 0) {
+        if let f = tag_stack.pop() {
+            var msg = String::from("unclosed tag <");
+            msg.push_str(f.tag.view());
+            msg.push_str(">");
+            push_diag_owned(
+                out,
+                f.line,
+                f.col,
+                f.line,
+                f.col + 1,
+                f.start_byte,
+                f.end_byte,
+                0,
+                "UIX_TAG",
+                move msg
+            );
+        }
+    }
+}
+
+fn validate_json_p0(source: StringView, out: &mut ArrayList<LocalDiagnostic>) {
+    match json::parse(source) {
+        ok(_doc) => {},
+        err(e) => {
+            let line = if (e.line == 0) { 1 } else { e.line as u32 };
+            let col = if (e.column > 0) { (e.column - 1) as u32 } else { 0 };
+            let sb = e.offset;
+            let eb = if (sb + 1 <= source.byte_len()) { sb + 1 } else { sb };
+            push_diag(
+                out,
+                line,
+                col,
+                line,
+                col + 1,
+                sb,
+                eb,
+                0,
+                "JSON_SYN",
+                e.description()
+            );
+        },
+    };
+}
+
+fn validate_toml_p0(source: StringView, out: &mut ArrayList<LocalDiagnostic>) {
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    var seen_tables = ArrayList<String>::new();
+    var array_depth: i32 = 0;
+    var in_multi_dq = false;
+    var in_multi_sq = false;
+
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < n && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (ts == te) {
+            continue;
+        }
+        if (in_multi_dq) {
+            var p = ts;
+            while (p + 2 < te) {
+                if (bytes[p] == b'"' && bytes[p + 1] == b'"' && bytes[p + 2] == b'"') {
+                    in_multi_dq = false;
+                    break;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        if (in_multi_sq) {
+            var p = ts;
+            while (p + 2 < te) {
+                if (bytes[p] == b'\'' && bytes[p + 1] == b'\'' && bytes[p + 2] == b'\'') {
+                    in_multi_sq = false;
+                    break;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        if (bytes[ts] == b'#') {
+            continue;
+        }
+        if (array_depth == 0 && bytes[ts] == b'[') {
+            let is_arr_tbl = ts + 1 < te && bytes[ts + 1] == b'[';
+            let close_need: usize = if (is_arr_tbl) { 2 } else { 1 };
+            var p = ts + close_need;
+            while (p < te && bytes[p] != b']' && bytes[p] != b'#') {
+                p += 1;
+            }
+            let ok_close = if (is_arr_tbl) {
+                p + 1 < te && bytes[p] == b']' && bytes[p + 1] == b']'
+            } else {
+                p < te && bytes[p] == b']'
+            };
+            if (!ok_close) {
+                push_diag(
+                    out,
+                    line_no,
+                    (ts - ls) as u32,
+                    line_no,
+                    (te - ls) as u32,
+                    ts,
+                    te,
+                    0,
+                    "TOML_HDR",
+                    "unclosed TOML table header"
+                );
+            } else if (!is_arr_tbl) {
+                let (ns, ne) = trim_hws(bytes, ts + 1, p);
+                if (ns == ne) {
+                    push_diag(
+                        out,
+                        line_no,
+                        (ts - ls) as u32,
+                        line_no,
+                        (p + 1 - ls) as u32,
+                        ts,
+                        p + 1,
+                        0,
+                        "TOML_HDR",
+                        "empty TOML table header"
+                    );
+                } else {
+                    let tname = String::from_utf8_lossy(bytes[ns..ne]);
+                    var dup = false;
+                    for (si in 0..seen_tables.len()) {
+                        if (context::str_eq(seen_tables[si].view(), tname.view())) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        var msg = String::from("duplicate TOML table header [");
+                        msg.push_str(tname.view());
+                        msg.push_str("]");
+                        push_diag_owned(
+                            out,
+                            line_no,
+                            (ts - ls) as u32,
+                            line_no,
+                            (p + 1 - ls) as u32,
+                            ts,
+                            p + 1,
+                            0,
+                            "TOML_DUP_TABLE",
+                            move msg
+                        );
+                    } else {
+                        seen_tables.push(move tname);
+                    }
+                }
+            }
+            continue;
+        }
+        // Check `=` presence when line starts at array_depth == 0.
+        let start_array_depth = array_depth;
+        var has_eq = false;
+        var in_dq = false;
+        var in_sq = false;
+        var p = ts;
+        while (p < te) {
+            let b = bytes[p];
+            if (in_multi_dq) {
+                if (
+                    p + 2 < te && b == b'"' && bytes[p + 1] == b'"' && bytes[p + 2] == b'"'
+                ) {
+                    in_multi_dq = false;
+                    p += 3;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_multi_sq) {
+                if (
+                    p + 2 < te && b == b'\'' && bytes[p + 1] == b'\'' && bytes[p + 2] == b'\''
+                ) {
+                    in_multi_sq = false;
+                    p += 3;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (!in_dq && !in_sq && b == b'#') {
+                break;
+            }
+            if (
+                !in_dq && !in_sq && p + 2 < te && b == b'"' && bytes[p + 1] == b'"' &&
+                    bytes[p + 2] == b'"'
+            ) {
+                in_multi_dq = true;
+                p += 3;
+                continue;
+            }
+            if (
+                !in_dq && !in_sq && p + 2 < te && b == b'\'' && bytes[p + 1] == b'\'' &&
+                    bytes[p + 2] == b'\''
+            ) {
+                in_multi_sq = true;
+                p += 3;
+                continue;
+            }
+            if (in_dq) {
+                if (b == b'\\' && p + 1 < te) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_dq = false;
+                }
+            } else if (in_sq) {
+                if (b == b'\'') {
+                    in_sq = false;
+                }
+            } else {
+                if (b == b'"') {
+                    in_dq = true;
+                } else if (b == b'\'') {
+                    in_sq = true;
+                } else if (b == b'=') {
+                    has_eq = true;
+                } else if (b == b'[') {
+                    array_depth += 1;
+                } else if (b == b']' && array_depth > 0) {
+                    array_depth -= 1;
+                }
+            }
+            p += 1;
+        }
+        if (in_dq || in_sq) {
+            push_diag(
+                out,
+                line_no,
+                (ts - ls) as u32,
+                line_no,
+                (te - ls) as u32,
+                ts,
+                te,
+                0,
+                "TOML_STR",
+                "unclosed string literal in TOML"
+            );
+        } else if (start_array_depth == 0 && !has_eq && !in_multi_dq && !in_multi_sq) {
+            push_diag(
+                out,
+                line_no,
+                (ts - ls) as u32,
+                line_no,
+                (te - ls) as u32,
+                ts,
+                te,
+                0,
+                "TOML_NO_EQ",
+                "expected '=' in TOML key-value pair"
+            );
+        }
+    }
+    if (array_depth > 0) {
+        push_diag(
+            out,
+            line_no,
+            0,
+            line_no,
+            1,
+            n,
+            n,
+            0,
+            "TOML_BRACKET",
+            "unclosed '[' array bracket in TOML"
+        );
+    }
+    if (in_multi_dq || in_multi_sq) {
+        push_diag(
+            out,
+            line_no,
+            0,
+            line_no,
+            1,
+            n,
+            n,
+            0,
+            "TOML_STR",
+            "unclosed multiline string in TOML"
+        );
+    }
+}
+
+fn is_yaml_block_scalar_end(bytes: Slice<u8>, s: usize, e: usize): bool {
+    // Trim optional trailing `# comment` (only preceded by whitespace or at start).
+    var end = e;
+    var in_dq = false;
+    var in_sq = false;
+    var p = s;
+    while (p < e) {
+        let b = bytes[p];
+        if (!in_dq && !in_sq && b == b'#' && (p == s || is_hws(bytes[p - 1]))) {
+            end = p;
+            break;
+        }
+        if (in_dq && b == b'"') {
+            in_dq = false;
+        } else if (in_sq && b == b'\'') {
+            in_sq = false;
+        } else if (!in_dq && !in_sq && b == b'"') {
+            in_dq = true;
+        } else if (!in_dq && !in_sq && b == b'\'') {
+            in_sq = true;
+        }
+        p += 1;
+    }
+    let (ts, te) = trim_hws(bytes, s, end);
+    if (te == ts) {
+        return false;
+    }
+    var cur = te;
+    if (cur > ts && is_digit(bytes[cur - 1])) {
+        cur -= 1;
+    }
+    if (cur > ts && (bytes[cur - 1] == b'-' || bytes[cur - 1] == b'+')) {
+        cur -= 1;
+    }
+    if (cur > ts && (bytes[cur - 1] == b'|' || bytes[cur - 1] == b'>')) {
+        return true;
+    }
+    return false;
+}
+
+fn validate_yaml_p0(source: StringView, out: &mut ArrayList<LocalDiagnostic>) {
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    var block_indent: i32 = -1;
+    var bracket_d: i32 = 0;
+    var brace_d: i32 = 0;
+
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < n && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        var indent: i32 = 0;
+        var p = ls;
+        var saw_tab = false;
+        while (p < le && (bytes[p] == b' ' || bytes[p] == b'\t')) {
+            if (bytes[p] == b'\t') {
+                saw_tab = true;
+            }
+            indent += 1;
+            p += 1;
+        }
+        let (ts, te) = trim_hws(bytes, p, le);
+        if (ts == te || bytes[ts] == b'#') {
+            continue;
+        }
+        if (block_indent >= 0) {
+            if (indent > block_indent) {
+                continue;
+            }
+            block_indent = -1;
+        }
+        if (saw_tab) {
+            push_diag(
+                out,
+                line_no,
+                0,
+                line_no,
+                indent as u32,
+                ls,
+                ls + (indent as usize),
+                0,
+                "YAML_TAB",
+                "tabs are not allowed for YAML indentation"
+            );
+        }
+        if (
+            slice_starts_with(bytes, ts, te, "---") ||
+                slice_starts_with(bytes, ts, te, "...") || bytes[ts] == b'%'
+        ) {
+            continue;
+        }
+        let start_flow = bracket_d > 0 || brace_d > 0;
+        var in_dq = false;
+        var in_sq = false;
+        var has_colon = false;
+        var q = ts;
+        while (q < te) {
+            let b = bytes[q];
+            if (!in_dq && !in_sq && b == b'#') {
+                break;
+            }
+            if (in_dq) {
+                if (b == b'\\' && q + 1 < te) {
+                    q += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_dq = false;
+                }
+            } else if (in_sq) {
+                if (b == b'\'') {
+                    in_sq = false;
+                }
+            } else {
+                if (b == b'"') {
+                    in_dq = true;
+                } else if (b == b'\'') {
+                    in_sq = true;
+                } else if (b == b'[') {
+                    bracket_d += 1;
+                } else if (b == b']') {
+                    bracket_d -= 1;
+                } else if (b == b'{') {
+                    brace_d += 1;
+                } else if (b == b'}') {
+                    brace_d -= 1;
+                } else if (b == b':' && (q + 1 == te || is_hws(bytes[q + 1]))) {
+                    has_colon = true;
+                }
+            }
+            q += 1;
+        }
+        if (in_dq || in_sq) {
+            push_diag(
+                out,
+                line_no,
+                (ts - ls) as u32,
+                line_no,
+                (te - ls) as u32,
+                ts,
+                te,
+                0,
+                "YAML_STR",
+                "unclosed quote in YAML line"
+            );
+        } else if (bracket_d < 0 || brace_d < 0) {
+            push_diag(
+                out,
+                line_no,
+                (ts - ls) as u32,
+                line_no,
+                (te - ls) as u32,
+                ts,
+                te,
+                0,
+                "YAML_BRACKET",
+                "unbalanced inline bracket/brace in YAML"
+            );
+            bracket_d = if (bracket_d < 0) { 0 } else { bracket_d };
+            brace_d = if (brace_d < 0) { 0 } else { brace_d };
+        } else if (!start_flow) {
+            let is_seq = bytes[ts] == b'-' && (ts + 1 == te || is_hws(bytes[ts + 1]));
+            if (!is_seq && !has_colon && bracket_d == 0 && brace_d == 0) {
+                push_diag(
+                    out,
+                    line_no,
+                    (ts - ls) as u32,
+                    line_no,
+                    (te - ls) as u32,
+                    ts,
+                    te,
+                    0,
+                    "YAML_MAP",
+                    "malformed YAML mapping (expected 'key: value')"
+                );
+            }
+            if (has_colon && is_yaml_block_scalar_end(bytes, ts, te)) {
+                block_indent = indent;
+            }
+        }
+    }
+    if (bracket_d != 0 || brace_d != 0) {
+        push_diag(
+            out,
+            line_no,
+            0,
+            line_no,
+            1,
+            n,
+            n,
+            0,
+            "YAML_BRACKET",
+            "unclosed inline bracket/brace in YAML"
+        );
+    }
+}
+
+fn validate_markdown_p0(source: StringView, out: &mut ArrayList<LocalDiagnostic>) {
+    let bytes = source.bytes();
+    let n = bytes.len();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    var in_fence = false;
+    var fence_line: u32 = 1;
+    var fence_col: u32 = 0;
+    var fence_byte: usize = 0;
+
+    while (i < n) {
+        let ls = i;
+        while (i < n && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < n && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < n && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (
+            te - ts >= 3 && bytes[ts] == b'`' && bytes[ts + 1] == b'`' && bytes[ts + 2] == b'`'
+        ) {
+            if (!in_fence) {
+                in_fence = true;
+                fence_line = line_no;
+                fence_col = (ts - ls) as u32;
+                fence_byte = ts;
+            } else {
+                in_fence = false;
+            }
+            continue;
+        }
+        if (in_fence) {
+            continue;
+        }
+        // Detect unclosed inline Markdown links `[label](url`
+        var p = ts;
+        while (p + 2 < te) {
+            if (bytes[p] == b']' && bytes[p + 1] == b'(') {
+                var q = p + 2;
+                var closed = false;
+                while (q < te) {
+                    if (bytes[q] == b')') {
+                        closed = true;
+                        break;
+                    }
+                    q += 1;
+                }
+                if (!closed) {
+                    push_diag(
+                        out,
+                        line_no,
+                        (p - ls) as u32,
+                        line_no,
+                        (te - ls) as u32,
+                        p,
+                        te,
+                        1,
+                        "MD_UNCLOSED_LINK",
+                        "unclosed Markdown link missing ')'"
+                    );
+                    break;
+                }
+                p = q + 1;
+                continue;
+            }
+            p += 1;
+        }
+    }
+    if (in_fence) {
+        push_diag(
+            out,
+            fence_line,
+            fence_col,
+            fence_line,
+            fence_col + 3,
+            fence_byte,
+            fence_byte + 3,
+            1,
+            "MD_UNCLOSED_FENCE",
+            "unclosed fenced code block '```'"
+        );
+    }
+}
+
+/// Validates any P0 Alloy document (`Agni`, `Veyl UIX`, `JSON`, `TOML`, `YAML`, `Markdown`)
+/// at 0ms with zero external subprocesses, returning exact syntax diagnostics.
+pub fn validate_p0_document(
+    path: StringView,
+    lang: AlloyLangId,
+    source: StringView
+): ArrayList<LocalDiagnostic> {
+    discard path;
+    var out = ArrayList<LocalDiagnostic>::new();
+    match lang {
+        .agni => validate_agni_p0(source, &mut out),
+        .veyl_uix => validate_uix_p0(source, &mut out),
+        .json => validate_json_p0(source, &mut out),
+        .toml => validate_toml_p0(source, &mut out),
+        .yaml => validate_yaml_p0(source, &mut out),
+        .markdown => validate_markdown_p0(source, &mut out),
+        _ => {},
+    };
+    return out;
 }

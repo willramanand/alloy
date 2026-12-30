@@ -1,7 +1,9 @@
 module workspace_query;
 
 import context;
+import ide_lsp_service;
 import multilingual;
+import syntax;
 import std::collection::array_list::ArrayList;
 import std::string::String;
 import std::string::StringView;
@@ -1575,4 +1577,949 @@ fn read_token_ws(bytes: Slice<u8>, pos: usize, end: usize): (usize, usize) {
         e += 1;
     }
     return (s, e);
+}
+
+fn ide_trim_hws(bytes: Slice<u8>): Slice<u8> {
+    var s: usize = 0;
+    var e = bytes.len();
+    while (s < e && (bytes[s] == b' ' || bytes[s] == b'\t')) {
+        s += 1;
+    }
+    while (e > s && (bytes[e - 1] == b' ' || bytes[e - 1] == b'\t')) {
+        e -= 1;
+    }
+    return bytes[s..e];
+}
+// ------------------------------------------------------------------ Wave 19: Visual Studio-grade rich hover card
+
+/// Structured multi-section hover card for VS/JetBrains-grade IDE tooltips.
+pub struct RichHoverCard {
+    pub kind_badge: String;
+    pub header_lines: ArrayList<String>;
+    pub origin_line: String;
+    pub layout_line: String;
+    pub ownership_lines: ArrayList<String>;
+    pub diag_lines: ArrayList<String>;
+    pub doc_lines: ArrayList<String>;
+    pub action_hint: String;
+}
+
+fn contains_sub_bytes(hay: Slice<u8>, needle: StringView): bool {
+    let nb = needle.bytes();
+    if (nb.len() == 0 || nb.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + nb.len() <= hay.len()) {
+        var ok_m = true;
+        for (j in 0..nb.len()) {
+            if (hay[i + j] != nb[j]) {
+                ok_m = false;
+                break;
+            }
+        }
+        if (ok_m) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn extract_module_name(source: StringView): String {
+    let bytes = source.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let trimmed = ide_trim_hws(bytes[ls..le]);
+        if (
+            trimmed.len() >= 7 && contains_sub_bytes(trimmed[0..6], "module") &&
+                (trimmed[6] == b' ' || trimmed[6] == b'\t')
+        ) {
+            var p: usize = 6;
+            while (p < trimmed.len() && (trimmed[p] == b' ' || trimmed[p] == b'\t')) {
+                p += 1;
+            }
+            let ns = p;
+            while (
+                p < trimmed.len() && trimmed[p] != b';' && trimmed[p] != b' ' &&
+                    trimmed[p] != b'\t'
+            ) {
+                p += 1;
+            }
+            if (p > ns) {
+                return String::from_utf8_lossy(trimmed[ns..p]);
+            }
+        }
+    }
+    return String::new();
+}
+
+fn line_slice_0b(bytes: Slice<u8>, line_0b: u32): Slice<u8> {
+    var cur: u32 = 0;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (cur == line_0b) {
+            return bytes[ls..le];
+        }
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        cur += 1;
+    }
+    return bytes[0..0];
+}
+
+fn classify_hover_kind_badge(sig: StringView, lang: multilingual::AlloyLangId): StringView {
+    if (lang == .veyl_uix) {
+        if (sig.starts_with("@state")) {
+            return "ui";
+        }
+        if (sig.starts_with("@event")) {
+            return "ev";
+        }
+        return "ui";
+    }
+    if (lang == .json || lang == .toml || lang == .yaml) {
+        return "kv";
+    }
+    let b = sig.bytes();
+    if (contains_sub_bytes(b, "pub fn ") || contains_sub_bytes(b, "fn ")) {
+        return "fn";
+    }
+    if (contains_sub_bytes(b, "struct ")) {
+        return "st";
+    }
+    if (contains_sub_bytes(b, "enum ")) {
+        return "en";
+    }
+    if (contains_sub_bytes(b, "const ") || contains_sub_bytes(b, "static ")) {
+        return "cn";
+    }
+    if (contains_sub_bytes(b, "module ")) {
+        return "md";
+    }
+    if (contains_sub_bytes(b, "type ") || contains_sub_bytes(b, "primitive ")) {
+        return "ty";
+    }
+    if (contains_sub_bytes(b, "field ")) {
+        return "fl";
+    }
+    if (contains_sub_bytes(b, "keyword ")) {
+        return "kw";
+    }
+    if (contains_sub_bytes(b, "let ") || contains_sub_bytes(b, "var ")) {
+        return "vr";
+    }
+    return "sym";
+}
+
+fn fmt_u32_local(v: u32): String {
+    if (v == 0) {
+        return String::from("0");
+    }
+    var n = v;
+    var rev = ArrayList<u8>::new();
+    while (n > 0) {
+        rev.push(b'0' + ((n % 10) as u8));
+        n /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+fn extract_key_val_hover(line: Slice<u8>): String {
+    let trimmed = ide_trim_hws(line);
+    if (trimmed.len() == 0) {
+        return String::new();
+    }
+    if (contains_sub_bytes(trimmed, "=") || contains_sub_bytes(trimmed, ":")) {
+        return String::from_utf8_lossy(trimmed);
+    }
+    return String::new();
+}
+
+/// Builds a rich multi-section hover card combining LSP signature/docs, local AST/source fallback,
+/// module/file origin, layout summary, ownership notes, active line diagnostics, and action hints.
+pub fn build_rich_hover_card(
+    source: StringView,
+    path: StringView,
+    lang: multilingual::AlloyLangId,
+    line_0b: u32,
+    col_0b: u32,
+    lsp_sig: StringView,
+    lsp_docs: StringView,
+    layout_summary: StringView,
+    ownership_notes: Slice<String>,
+    line_diags: Slice<String>
+): RichHoverCard {
+    var eff_sig = String::from(lsp_sig);
+    var eff_docs = String::from(lsp_docs);
+
+    if (eff_sig.is_empty() || eff_docs.is_empty()) {
+        if let local = extract_hover_card_at_pos(
+            source,
+            lang,
+            line_0b as usize,
+            col_0b as usize
+        ) {
+            if (eff_sig.is_empty()) {
+                eff_sig = move local.title;
+            }
+            if (eff_docs.is_empty()) {
+                eff_docs = move local.body;
+            }
+        }
+    }
+    if (eff_sig.is_empty() && (lang == .json || lang == .toml || lang == .yaml)) {
+        let kv = extract_key_val_hover(line_slice_0b(source.bytes(), line_0b));
+        if (!kv.is_empty()) {
+            eff_sig = move kv;
+        }
+    }
+
+    let badge = String::from(classify_hover_kind_badge(eff_sig.view(), lang));
+    let fmt = ide_lsp_service::format_hover_card(eff_sig.view(), eff_docs.view(), 68);
+
+    // Origin line: `module <name> · <path>:<line>`
+    let mod_name = if (lang == .agni) { extract_module_name(source) } else { String::new() };
+    var origin = String::new();
+    if (!mod_name.is_empty()) {
+        origin.push_str("module ");
+        origin.push_str(mod_name.view());
+        if (!path.is_empty()) {
+            origin.push_str(" · ");
+        }
+    }
+    if (!path.is_empty()) {
+        origin.push_str(path);
+        origin.push_str(":");
+        let lstr = fmt_u32_local(line_0b + 1);
+        origin.push_str(lstr.view());
+    }
+
+    // Ownership notes derived from signature + caller-provided analysis notes
+    var own_lines = ArrayList<String>::new();
+    let sb = eff_sig.as_bytes();
+    if (contains_sub_bytes(sb, "&mut ")) {
+        own_lines.push(String::from("Exclusive mutable borrow (&mut)"));
+    } else if (contains_sub_bytes(sb, "&")) {
+        own_lines.push(String::from("Shared immutable borrow (&)"));
+    }
+    if (contains_sub_bytes(sb, "move ")) {
+        own_lines.push(String::from("Transfers ownership (move)"));
+    }
+    if (contains_sub_bytes(sb, "Copy")) {
+        own_lines.push(String::from("Trivially copyable (Copy)"));
+    }
+    if (contains_sub_bytes(sb, "var ")) {
+        own_lines.push(String::from("Mutable binding (var)"));
+    } else if (contains_sub_bytes(sb, "let ")) {
+        own_lines.push(String::from("Immutable binding (let)"));
+    }
+    for (i in 0..ownership_notes.len()) {
+        if (!ownership_notes[i].is_empty()) {
+            own_lines.push(ownership_notes[i].clone());
+        }
+    }
+
+    var diag_out = ArrayList<String>::new();
+    for (i in 0..line_diags.len()) {
+        if (!line_diags[i].is_empty()) {
+            diag_out.push(line_diags[i].clone());
+        }
+    }
+
+    let hint = if (lang == .agni) {
+        String::from("Ctrl+Click: Go to Definition · F2: Rename · Alt+Enter: Quick Fix")
+    } else {
+        String::from("Ctrl+Click: Go to Definition · Hover: Inspect")
+    };
+
+    return RichHoverCard {
+        kind_badge: move badge,
+        header_lines: move fmt.header_lines,
+        origin_line: move origin,
+        layout_line: String::from(layout_summary),
+        ownership_lines: move own_lines,
+        diag_lines: move diag_out,
+        doc_lines: move fmt.body_lines,
+        action_hint: move hint,
+    };
+}
+
+// ------------------------------------------------------------------ Wave 19: reliable local + workspace definition resolver
+
+/// Resolved jump-to-definition target (0-based line & byte column).
+pub struct ResolvedDefinition {
+    pub path: String;
+    pub line_0b: u32;
+    pub col_0b: u32;
+    pub symbol_name: String;
+}
+
+struct QualifiedCursor {
+    symbol: String;
+    qualifier: String;
+    sep_is_dot: bool;
+    start_col: u32;
+}
+
+fn extract_qualified_cursor(source: StringView, line_0b: u32, col_0b: u32): QualifiedCursor {
+    let bytes = source.bytes();
+    let line = line_slice_0b(bytes, line_0b);
+    if (line.len() == 0 || (col_0b as usize) >= line.len()) {
+        return QualifiedCursor {
+            symbol: String::new(),
+            qualifier: String::new(),
+            sep_is_dot: false,
+            start_col: 0,
+        };
+    }
+    var pos = col_0b as usize;
+    if (!is_ident_cont(line[pos]) && pos > 0 && is_ident_cont(line[pos - 1])) {
+        pos -= 1;
+    }
+    if (!is_ident_cont(line[pos])) {
+        return QualifiedCursor {
+            symbol: String::new(),
+            qualifier: String::new(),
+            sep_is_dot: false,
+            start_col: 0,
+        };
+    }
+    var s = pos;
+    while (s > 0 && is_ident_cont(line[s - 1])) {
+        s -= 1;
+    }
+    if (!is_ident_start(line[s])) {
+        return QualifiedCursor {
+            symbol: String::new(),
+            qualifier: String::new(),
+            sep_is_dot: false,
+            start_col: 0,
+        };
+    }
+    var e = pos + 1;
+    while (e < line.len() && is_ident_cont(line[e])) {
+        e += 1;
+    }
+    let sym = String::from_utf8_lossy(line[s..e]);
+    var qual = String::new();
+    var is_dot = false;
+    if (s >= 2 && line[s - 1] == b':' && line[s - 2] == b':') {
+        let qe = s - 2;
+        var qs = qe;
+        while (qs > 0 && is_ident_cont(line[qs - 1])) {
+            qs -= 1;
+        }
+        if (qe > qs) {
+            qual = String::from_utf8_lossy(line[qs..qe]);
+        }
+    } else if (s >= 1 && line[s - 1] == b'.') {
+        is_dot = true;
+        let qe = s - 1;
+        var qs = qe;
+        while (qs > 0 && is_ident_cont(line[qs - 1])) {
+            qs -= 1;
+        }
+        if (qe > qs) {
+            qual = String::from_utf8_lossy(line[qs..qe]);
+        }
+    }
+    return QualifiedCursor {
+        symbol: move sym,
+        qualifier: move qual,
+        sep_is_dot: is_dot,
+        start_col: s as u32,
+    };
+}
+
+fn find_ident_decl_in_line(line: Slice<u8>, kw: StringView, sym: StringView): usize? {
+    let kb = kw.bytes();
+    let sb = sym.bytes();
+    var i: usize = 0;
+    while (i + kb.len() + 1 + sb.len() <= line.len()) {
+        if (contains_sub_bytes(line[i..(i + kb.len())], kw)) {
+            let left_ok = i == 0 || !is_ident_cont(line[i - 1]);
+            var p = i + kb.len();
+            if (left_ok && p < line.len() && (line[p] == b' ' || line[p] == b'\t')) {
+                while (p < line.len() && (line[p] == b' ' || line[p] == b'\t')) {
+                    p += 1;
+                }
+                if (
+                    p + sb.len() <= line.len() &&
+                        contains_sub_bytes(line[p..(p + sb.len())], sym)
+                ) {
+                    let right_ok = p + sb.len() == line.len() ||
+                        !is_ident_cont(line[p + sb.len()]);
+                    if (right_ok) {
+                        return p;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn find_fn_close_line(source: StringView, fn_start_line: u32): u32 {
+    let bytes = source.bytes();
+    var i: usize = 0;
+    var ln: u32 = 0;
+    var depth: i32 = 0;
+    var saw_brace = false;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        if (ln >= fn_start_line) {
+            var p = ls;
+            var in_str = false;
+            while (p < le) {
+                let b = bytes[p];
+                if (!in_str && b == b'/' && p + 1 < le && bytes[p + 1] == b'/') {
+                    break;
+                }
+                if (in_str) {
+                    if (b == b'\\' && p + 1 < le) {
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'"') {
+                        in_str = false;
+                    }
+                } else {
+                    if (b == b'"') {
+                        in_str = true;
+                    } else if (b == b'{') {
+                        depth += 1;
+                        saw_brace = true;
+                    } else if (b == b'}' && saw_brace) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            return ln;
+                        }
+                    }
+                }
+                p += 1;
+            }
+        }
+        ln += 1;
+    }
+    return ln;
+}
+
+fn find_enclosing_fn_line_bounds(source: StringView, target_line_0b: u32): (u32, u32)? {
+    let tree = syntax::AgniSyntaxEngine::full_parse(source);
+    var best_start: u32 = 0;
+    var best_end: u32 = 0;
+    var found = false;
+    for (i in 0..tree.symbols.len()) {
+        let sym = &tree.symbols[i];
+        if (syntax::symbol_kind_id(sym.kind) == syntax::symbol_kind_id(.function_decl)) {
+            let s = sym.full_span.start_utf8.line;
+            let raw_e = sym.full_span.end_utf8.line;
+            let e = if (raw_e > s) { raw_e } else { find_fn_close_line(source, s) };
+            if (s <= target_line_0b && target_line_0b <= e) {
+                if (!found || (e - s) <= (best_end - best_start)) {
+                    best_start = s;
+                    best_end = e;
+                    found = true;
+                }
+            }
+        }
+    }
+    if (!found) {
+        return null;
+    }
+    return (best_start, best_end);
+}
+
+fn find_param_or_local_decl(
+    source: StringView,
+    fn_start: u32,
+    fn_end: u32,
+    sym: StringView,
+    cursor_line: u32,
+    cursor_start_col: u32
+): (u32, u32)? {
+    let bytes = source.bytes();
+    if (fn_end < fn_start) {
+        return null;
+    }
+    var ln = fn_start;
+    var in_header = true;
+    while (ln <= fn_end) {
+        let line = line_slice_0b(bytes, ln);
+        if (ln == fn_start || in_header) {
+            // Scan parameter list pattern `<sym>:` on function header lines.
+            let sb = sym.bytes();
+            var i: usize = 0;
+            while (i + sb.len() + 1 <= line.len()) {
+                if (line[i] == b'{') {
+                    in_header = false;
+                    break;
+                }
+                if (
+                    (i == 0 || !is_ident_cont(line[i - 1])) &&
+                        contains_sub_bytes(line[i..(i + sb.len())], sym) &&
+                        !is_ident_cont(line[i + sb.len()])
+                ) {
+                    var p = i + sb.len();
+                    while (p < line.len() && (line[p] == b' ' || line[p] == b'\t')) {
+                        p += 1;
+                    }
+                    if (
+                        p < line.len() && line[p] == b':' &&
+                            (p + 1 == line.len() || line[p + 1] != b':')
+                    ) {
+                        if (!(ln == cursor_line && (i as u32) == cursor_start_col)) {
+                            return (ln, i as u32);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if (contains_sub_bytes(line, "{")) {
+                in_header = false;
+            }
+        }
+        if (ln <= cursor_line) {
+            if let col = find_ident_decl_in_line(line, "let", sym) {
+                if (!(ln == cursor_line && (col as u32) == cursor_start_col)) {
+                    return (ln, col as u32);
+                }
+            }
+            if let col = find_ident_decl_in_line(line, "var", sym) {
+                if (!(ln == cursor_line && (col as u32) == cursor_start_col)) {
+                    return (ln, col as u32);
+                }
+            }
+        }
+        ln += 1;
+    }
+    return null;
+}
+
+fn find_field_or_method_in_source(
+    source: StringView,
+    sym: StringView,
+    cursor_line: u32,
+    cursor_start_col: u32
+): (u32, u32)? {
+    let bytes = source.bytes();
+    let sb = sym.bytes();
+    var i: usize = 0;
+    var ln: u32 = 0;
+    var in_struct_def = false;
+    var struct_brace_depth: i32 = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let line = bytes[ls..le];
+        let trimmed = ide_trim_hws(line);
+        let is_comment = trimmed.len() >= 2 && trimmed[0] == b'/' && trimmed[1] == b'/';
+        if (!is_comment) {
+            // Method pattern: `fn Type.sym(`
+            var p: usize = 0;
+            while (p + sb.len() + 1 < line.len()) {
+                if (
+                    line[p] == b'.' &&
+                        contains_sub_bytes(line[(p + 1)..(p + 1 + sb.len())], sym) &&
+                        line[p + 1 + sb.len()] == b'(' &&
+                        contains_sub_bytes(line[0..p], "fn ")
+                ) {
+                    let col = (p + 1) as u32;
+                    if (!(ln == cursor_line && col == cursor_start_col)) {
+                        return (ln, col);
+                    }
+                }
+                p += 1;
+            }
+            // Struct field pattern strictly inside a `struct <Name> { ... }` declaration block.
+            if (in_struct_def && struct_brace_depth == 1) {
+                let lead = (line.len() - trimmed.len()) as u32;
+                var fs: usize = 0;
+                if (trimmed.len() > 4 && contains_sub_bytes(trimmed[0..4], "pub ")) {
+                    fs = 4;
+                }
+                if (
+                    trimmed.len() > fs + sb.len() &&
+                        contains_sub_bytes(trimmed[fs..(fs + sb.len())], sym) &&
+                        !is_ident_cont(trimmed[fs + sb.len()])
+                ) {
+                    var q = fs + sb.len();
+                    while (
+                        q < trimmed.len() && (trimmed[q] == b' ' || trimmed[q] == b'\t')
+                    ) {
+                        q += 1;
+                    }
+                    if (
+                        q < trimmed.len() && trimmed[q] == b':' &&
+                            (q + 1 == trimmed.len() || trimmed[q + 1] != b':')
+                    ) {
+                        let col = lead + (fs as u32);
+                        if (!(ln == cursor_line && col == cursor_start_col)) {
+                            return (ln, col);
+                        }
+                    }
+                }
+            }
+            // Track struct declaration brace scope.
+            var start_struct_line = false;
+            if (!in_struct_def) {
+                var st_off: usize = 0;
+                if (trimmed.len() > 4 && contains_sub_bytes(trimmed[0..4], "pub ")) {
+                    st_off = 4;
+                }
+                if (
+                    trimmed.len() >= st_off + 7 &&
+                        contains_sub_bytes(trimmed[st_off..(st_off + 7)], "struct ")
+                ) {
+                    start_struct_line = true;
+                }
+            }
+            var bi: usize = 0;
+            while (bi < trimmed.len()) {
+                let b = trimmed[bi];
+                if (b == b'/' && bi + 1 < trimmed.len() && trimmed[bi + 1] == b'/') {
+                    break;
+                }
+                if (b == b'{') {
+                    if (start_struct_line && !in_struct_def) {
+                        in_struct_def = true;
+                        struct_brace_depth = 1;
+                    } else if (in_struct_def) {
+                        struct_brace_depth += 1;
+                    }
+                } else if (b == b'}' && in_struct_def) {
+                    struct_brace_depth -= 1;
+                    if (struct_brace_depth <= 0) {
+                        in_struct_def = false;
+                        struct_brace_depth = 0;
+                    }
+                }
+                bi += 1;
+            }
+        }
+        ln += 1;
+    }
+    return null;
+}
+
+fn find_outline_decl_in_source(
+    source: StringView,
+    sym: StringView,
+    exclude_cursor: bool,
+    cursor_line: u32,
+    cursor_start_col: u32
+): (u32, u32)? {
+    let tree = syntax::AgniSyntaxEngine::full_parse(source);
+    for (i in 0..tree.symbols.len()) {
+        let o = &tree.symbols[i];
+        let sk = syntax::symbol_kind_id(o.kind);
+        if (sk == syntax::symbol_kind_id(.module_decl)) {
+            continue;
+        }
+        if (context::str_eq(o.name.view(), sym)) {
+            let dl = o.name_span.start_utf8.line;
+            let dc = o.name_span.start_utf8.col;
+            if (exclude_cursor && dl == cursor_line && dc == cursor_start_col) {
+                continue;
+            }
+            return (dl, dc);
+        }
+    }
+    return null;
+}
+
+fn file_matches_module_name(
+    file_path: StringView,
+    file_source: StringView,
+    mod_name: StringView
+): bool {
+    if (mod_name.is_empty()) {
+        return false;
+    }
+    if (contains_sub_bytes(file_path.bytes(), mod_name)) {
+        return true;
+    }
+    let fmod = extract_module_name(file_source);
+    if (!fmod.is_empty()) {
+        if (context::str_eq(fmod.view(), mod_name)) {
+            return true;
+        }
+        if (contains_sub_bytes(fmod.as_bytes(), mod_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn file_matches_import_hint(
+    active_source: StringView,
+    file_path: StringView,
+    file_source: StringView,
+    qual: StringView,
+    sym: StringView
+): bool {
+    if (!qual.is_empty()) {
+        return file_matches_module_name(file_path, file_source, qual);
+    }
+    // For unqualified calls, match any `import <...>::<sym>;` or `import <mod>;` against target file.
+    let bytes = active_source.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        let trimmed = ide_trim_hws(bytes[ls..le]);
+        if (trimmed.len() <= 7 || !contains_sub_bytes(trimmed[0..7], "import ")) {
+            continue;
+        }
+        // Extract module path segments from `import pkg::mod::sym;`
+        var p: usize = 7;
+        while (p < trimmed.len() && (trimmed[p] == b' ' || trimmed[p] == b'\t')) {
+            p += 1;
+        }
+        var end_p = p;
+        while (
+            end_p < trimmed.len() && trimmed[end_p] != b';' && trimmed[end_p] != b' ' &&
+                trimmed[end_p] != b'\t'
+        ) {
+            end_p += 1;
+        }
+        let imp_path = trimmed[p..end_p];
+        if (imp_path.len() == 0) {
+            continue;
+        }
+        // Split on `::` and take the last segment (sym or mod) and preceding segment (mod).
+        var last_sep: usize? = null;
+        var prev_sep: usize? = null;
+        var k: usize = 0;
+        while (k + 1 < imp_path.len()) {
+            if (imp_path[k] == b':' && imp_path[k + 1] == b':') {
+                prev_sep = last_sep;
+                last_sep = k;
+                k += 2;
+                continue;
+            }
+            k += 1;
+        }
+        if let ls_idx = last_sep {
+            let last_seg = String::from_utf8_lossy(
+                imp_path[(ls_idx + 2)..imp_path.len()]
+            );
+            if (context::str_eq(last_seg.view(), sym)) {
+                let mod_start = if let ps_idx = prev_sep { ps_idx + 2 } else { 0 };
+                let mod_seg = String::from_utf8_lossy(imp_path[mod_start..ls_idx]);
+                if (file_matches_module_name(file_path, file_source, mod_seg.view())) {
+                    return true;
+                }
+            }
+        } else {
+            let mod_seg = String::from_utf8_lossy(imp_path);
+            if (file_matches_module_name(file_path, file_source, mod_seg.view())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Reliably resolves Go-to-Definition for Agni symbols across local params/locals,
+/// struct fields / `Type.method` declarations, file-level outline decls, and workspace files
+/// (prioritizing qualified `mod::sym` / imported modules). Never jumps to the cursor's own site
+/// when another declaration exists.
+pub fn resolve_local_or_workspace_definition(
+    active_path: StringView,
+    active_source: StringView,
+    workspace_files: Slice<WorkspaceFileText>,
+    line_0b: u32,
+    col_0b: u32
+): ResolvedDefinition? {
+    let qc = extract_qualified_cursor(active_source, line_0b, col_0b);
+    if (qc.symbol.is_empty()) {
+        return null;
+    }
+    let sym = qc.symbol.view();
+
+    // (a) Qualified `self.field` / `obj.method` search in active file first.
+    if (qc.sep_is_dot) {
+        if let hit = find_field_or_method_in_source(
+            active_source,
+            sym,
+            line_0b,
+            qc.start_col
+        ) {
+            return ResolvedDefinition {
+                path: String::from(active_path),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+    }
+
+    // (b) Enclosing function parameters & local `let`/`var` bindings.
+    if (qc.qualifier.is_empty()) {
+        if let bounds = find_enclosing_fn_line_bounds(active_source, line_0b) {
+            if let hit = find_param_or_local_decl(
+                active_source,
+                bounds.0,
+                bounds.1,
+                sym,
+                line_0b,
+                qc.start_col
+            ) {
+                return ResolvedDefinition {
+                    path: String::from(active_path),
+                    line_0b: hit.0,
+                    col_0b: hit.1,
+                    symbol_name: move qc.symbol,
+                };
+            }
+        }
+    }
+
+    // (c) File-level outline declarations in active source.
+    if (qc.qualifier.is_empty()) {
+        if let hit = find_outline_decl_in_source(
+            active_source,
+            sym,
+            true,
+            line_0b,
+            qc.start_col
+        ) {
+            return ResolvedDefinition {
+                path: String::from(active_path),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+        // (d) Struct fields / `Type.method` declarations in active source.
+        if let hit = find_field_or_method_in_source(
+            active_source,
+            sym,
+            line_0b,
+            qc.start_col
+        ) {
+            return ResolvedDefinition {
+                path: String::from(active_path),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+    }
+
+    // (e) Workspace files — pass 1: files matching qualifier/import hint.
+    for (fi in 0..workspace_files.len()) {
+        let wf = &workspace_files[fi];
+        if (context::str_eq(wf.rel_path.view(), active_path)) {
+            continue;
+        }
+        if (!file_matches_import_hint(
+            active_source,
+            wf.rel_path.view(),
+            wf.text.view(),
+            qc.qualifier.view(),
+            sym
+        )) {
+            continue;
+        }
+        if let hit = find_outline_decl_in_source(wf.text.view(), sym, false, 0, 0) {
+            return ResolvedDefinition {
+                path: wf.rel_path.clone(),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+        if let hit = find_field_or_method_in_source(wf.text.view(), sym, 999999, 999999) {
+            return ResolvedDefinition {
+                path: wf.rel_path.clone(),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+    }
+
+    // (f) Workspace files — pass 2: remaining files.
+    for (fi in 0..workspace_files.len()) {
+        let wf = &workspace_files[fi];
+        if (context::str_eq(wf.rel_path.view(), active_path)) {
+            continue;
+        }
+        if let hit = find_outline_decl_in_source(wf.text.view(), sym, false, 0, 0) {
+            return ResolvedDefinition {
+                path: wf.rel_path.clone(),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+        if let hit = find_field_or_method_in_source(wf.text.view(), sym, 999999, 999999) {
+            return ResolvedDefinition {
+                path: wf.rel_path.clone(),
+                line_0b: hit.0,
+                col_0b: hit.1,
+                symbol_name: move qc.symbol,
+            };
+        }
+    }
+
+    return null;
 }

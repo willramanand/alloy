@@ -1,0 +1,185 @@
+/// Tests for Wave-19 dynamic workspace runnable target discovery (pure FS/TOML, zero subprocesses).
+module runnable_targets_test;
+
+import std::fs;
+import std::path::PathView;
+import std::string::StringView;
+import studio_build_test::discovery;
+import studio_build_test::discovery::RunnableTargetKind;
+
+fn write_text(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing temp fixture file");
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(root.view());
+
+    // Root binary package with a test suite and an example
+    discard fs::create_dir_all(&rpv.join("src"));
+    discard fs::create_dir_all(&rpv.join("tests"));
+    discard fs::create_dir_all(&rpv.join("examples"));
+    write_text(
+        &rpv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/main.agni\"\n[workspace]\nmembers = [\n  \"members/extra_bin\",\n]\n"
+    );
+    write_text(
+        &rpv.join("src").as_path_view().join("main.agni").as_path_view(),
+        "module main;\nfn main() {}\n"
+    );
+    write_text(
+        &rpv.join("tests").as_path_view().join("app_test.agni").as_path_view(),
+        "module app_test;\nfn main() {}\n"
+    );
+    write_text(
+        &rpv.join("examples").as_path_view().join("hello.agni").as_path_view(),
+        "module hello;\nfn main() {}\n"
+    );
+
+    // Library member under packages/core
+    let core_dir = rpv.join("packages").as_path_view().join("core");
+    let core_pv = core_dir.as_path_view();
+    discard fs::create_dir_all(&core_pv.join("src"));
+    discard fs::create_dir_all(&core_pv.join("tests"));
+    write_text(
+        &core_pv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"demo_core\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_text(
+        &core_pv.join("src").as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\npub fn answer(): i32 { return 42; }\n"
+    );
+    write_text(
+        &core_pv.join("tests").as_path_view().join("core_test.agni").as_path_view(),
+        "module core_test;\nfn main() {}\n"
+    );
+
+    // Listed workspace member outside packages/: members/extra_bin (no explicit entry -> src/main.agni)
+    let ex_dir = rpv.join("members").as_path_view().join("extra_bin");
+    let ex_pv = ex_dir.as_path_view();
+    discard fs::create_dir_all(&ex_pv.join("src"));
+    write_text(
+        &ex_pv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"extra_bin\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    );
+    write_text(
+        &ex_pv.join("src").as_path_view().join("main.agni").as_path_view(),
+        "module main;\nfn main() {}\n"
+    );
+
+    let targets = discovery::discover_runnable_targets(root.view());
+    var count_bin: usize = 0;
+    var count_lib: usize = 0;
+    var count_test: usize = 0;
+    var count_example: usize = 0;
+    var count_ws: usize = 0;
+    var saw_demo_app = false;
+    var saw_demo_core = false;
+    var saw_extra_bin = false;
+    var saw_app_test = false;
+    var saw_core_test = false;
+    var saw_hello_example = false;
+
+    let ts = targets.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        let t = &ts[i];
+        match t.kind {
+            .binary => {
+                count_bin += 1;
+                if (
+                    t.package_name.view() == "demo_app" && t.entry_path.view() == "src/main.agni"
+                ) {
+                    saw_demo_app = true;
+                }
+                if (
+                    t.package_name.view() == "extra_bin" && t.entry_path.view() == "src/main.agni"
+                ) {
+                    saw_extra_bin = true;
+                }
+            },
+            .library => {
+                count_lib += 1;
+                if (
+                    t.package_name.view() == "demo_core" && t.entry_path.view() == "src/lib.agni"
+                ) {
+                    saw_demo_core = true;
+                }
+            },
+            .test_suite => {
+                count_test += 1;
+                if (
+                    t.package_name.view() == "demo_app" &&
+                        t.entry_path.view() == "tests/app_test.agni"
+                ) {
+                    saw_app_test = true;
+                }
+                if (
+                    t.package_name.view() == "demo_core" &&
+                        t.entry_path.view() == "tests/core_test.agni"
+                ) {
+                    saw_core_test = true;
+                }
+            },
+            .example => {
+                count_example += 1;
+                if (
+                    t.package_name.view() == "demo_app" &&
+                        t.entry_path.view() == "examples/hello.agni"
+                ) {
+                    saw_hello_example = true;
+                }
+            },
+            .workspace_check => {
+                count_ws += 1;
+            },
+        }
+        i += 1;
+    }
+
+    assert(count_bin == 2, "must discover demo_app and extra_bin binaries");
+    assert(count_lib == 1, "must discover demo_core library");
+    assert(count_test == 2, "must discover app_test and core_test suites");
+    assert(count_example == 1, "must discover hello example");
+    assert(count_ws == 1, "multi-member workspace must emit workspace_check target");
+    assert(saw_demo_app && saw_demo_core && saw_extra_bin, "expected pkg targets missing");
+    assert(
+        saw_app_test && saw_core_test && saw_hello_example,
+        "expected test/example targets missing"
+    );
+    assert(RunnableTargetKind::binary.as_u8() == 0, "binary discriminant must be 0");
+    assert(RunnableTargetKind::library.as_u8() == 1, "library discriminant must be 1");
+    assert(
+        RunnableTargetKind::test_suite.as_u8() == 2,
+        "test_suite discriminant must be 2"
+    );
+    assert(RunnableTargetKind::example.as_u8() == 3, "example discriminant must be 3");
+    assert(
+        RunnableTargetKind::workspace_check.as_u8() == 4,
+        "workspace_check discriminant must be 4"
+    );
+
+    // Also verify running on the real agni-studio repo finds real targets cleanly
+    let repo_root: StringView = if (
+        match fs::exists("../../packages") {
+            ok(b) => b,
+            err(_) => false,
+        }
+    ) { "../.." } else { "c:/repos/agni-studio" };
+    let studio_targets = discovery::discover_runnable_targets(repo_root);
+    assert(
+        studio_targets.len() >= 10,
+        "real agni-studio workspace must expose >=10 runnable targets"
+    );
+}

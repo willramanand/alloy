@@ -1,0 +1,345 @@
+module wave19_toolchain_dir_test;
+
+import studio_platform::{
+    DiscoveredToolchain,
+    ProcessRunner,
+    ProcessSpec,
+    ToolchainConfig,
+    bytes_eq,
+    canonical_file_key,
+    create_workspace_dir_atomic,
+    create_workspace_file_atomic,
+    discover_all_agni_toolchains,
+    load_toolchain_config_at,
+    probe_agni_toolchain,
+    probe_file_identity,
+    resolve_agni_executable,
+    save_toolchain_config_at,
+    toolchain_config_path,
+};
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::process::find_program;
+import std::string::String;
+import std::string::StringView;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn ends_with_ci(hay: Slice<u8>, suffix: Slice<u8>): bool {
+    if (suffix.len() > hay.len()) {
+        return false;
+    }
+    let off = hay.len() - suffix.len();
+    for (i in 0..suffix.len()) {
+        var a = hay[off + i];
+        var b = suffix[i];
+        if (a >= 65 && a <= 90) {
+            a += 32;
+        }
+        if (b >= 65 && b <= 90) {
+            b += 32;
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parse_ver(s: StringView): (u32, u32, u32, bool) {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] >= 48 && b[i] <= 57) {
+            var maj: u32 = 0;
+            var p = i;
+            while (p < b.len() && b[p] >= 48 && b[p] <= 57) {
+                maj = maj * 10 + ((b[p] - 48) as u32);
+                p += 1;
+            }
+            if (p < b.len() && b[p] == 46) {
+                p += 1;
+                var min: u32 = 0;
+                let ms = p;
+                while (p < b.len() && b[p] >= 48 && b[p] <= 57) {
+                    min = min * 10 + ((b[p] - 48) as u32);
+                    p += 1;
+                }
+                if (p > ms) {
+                    var pat: u32 = 0;
+                    if (p < b.len() && b[p] == 46) {
+                        p += 1;
+                        while (p < b.len() && b[p] >= 48 && b[p] <= 57) {
+                            pat = pat * 10 + ((b[p] - 48) as u32);
+                            p += 1;
+                        }
+                    }
+                    return (maj, min, pat, true);
+                }
+            }
+            i = p;
+            continue;
+        }
+        i += 1;
+    }
+    return (0, 0, 0, false);
+}
+
+fn semver_ge(a: (u32, u32, u32, bool), b: (u32, u32, u32, bool)): bool {
+    if (a.3 != b.3) {
+        return a.3;
+    }
+    if (!a.3) {
+        return true;
+    }
+    if (a.0 != b.0) {
+        return a.0 > b.0;
+    }
+    if (a.1 != b.1) {
+        return a.1 > b.1;
+    }
+    return a.2 >= b.2;
+}
+
+fn test_toolchain_config_round_trip() {
+    let cfg_p = toolchain_config_path();
+    assert(
+        ends_with_ci(cfg_p.as_bytes(), "toolchain.json".bytes()),
+        "toolchain_config_path ends with toolchain.json"
+    );
+
+    let td = must_td();
+    let test_cfg_path = td.path().join(PathView::new("sub/toolchain.json"));
+
+    let missing = load_toolchain_config_at(test_cfg_path.view());
+    assert(missing.active_path.is_empty(), "missing config has empty active_path");
+    assert(missing.custom_paths.len() == 0, "missing config has empty custom_paths");
+
+    var cfg = ToolchainConfig::empty();
+    cfg.active_path = String::from("C:\\tools\\café — a😀b\\agni.exe");
+    cfg.custom_paths.push(String::from("C:\\alt1\\agni.exe"));
+    cfg.custom_paths.push(String::from("C:\\alt2\\agni.exe"));
+    assert(
+        save_toolchain_config_at(test_cfg_path.view(), &cfg),
+        "save toolchain config"
+    );
+
+    let loaded = load_toolchain_config_at(test_cfg_path.view());
+    assert(
+        bytes_eq(loaded.active_path.as_bytes(), cfg.active_path.as_bytes()),
+        "active_path UTF-8 round-trip"
+    );
+    assert(loaded.custom_paths.len() == 2, "2 custom_paths preserved");
+    assert(
+        bytes_eq(loaded.custom_paths[0].as_bytes(), "C:\\alt1\\agni.exe".bytes()),
+        "custom_path 0 exact"
+    );
+    assert(
+        bytes_eq(loaded.custom_paths[1].as_bytes(), "C:\\alt2\\agni.exe".bytes()),
+        "custom_path 1 exact"
+    );
+
+    let bad_path = td.path().join(PathView::new("corrupt.json"));
+    match fs::write_file(bad_path.view(), "{bad json".bytes()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "seed corrupt toolchain.json");
+        },
+    }
+    let bad = load_toolchain_config_at(bad_path.view());
+    assert(
+        bad.active_path.is_empty() && bad.custom_paths.len() == 0,
+        "corrupt config safe"
+    );
+}
+
+fn test_probe_and_discover_all_toolchains() {
+    let resolved = resolve_agni_executable("");
+    let tc: DiscoveredToolchain = probe_agni_toolchain(&resolved, "resolved");
+    assert(tc.is_valid, "resolved agni toolchain is valid");
+    assert(!tc.version.is_empty(), "resolved agni reported version");
+    assert(tc.has_lsp && tc.has_fmt && tc.has_lint, "agni supports lsp/fmt/lint");
+
+    let td = must_td();
+    let missing_exe = td.path().join(PathView::new("nope_agni.exe"));
+    let missing_s = String::from_utf8_lossy(missing_exe.as_bytes());
+    let invalid_tc = probe_agni_toolchain(&missing_s, "missing");
+    assert(!invalid_tc.is_valid, "missing executable invalid");
+
+    // Non-Agni binary printing X.Y version (e.g. git) must be rejected as invalid.
+    match find_program("git") {
+        ok(found_opt) => {
+            if let gp = move found_opt {
+                let gs = String::from_utf8_lossy(gp.as_bytes());
+                let non_agni = probe_agni_toolchain(&gs, "non-agni");
+                assert(!non_agni.is_valid, "non-Agni binary rejected even with X.Y version");
+            }
+        },
+        err(_e) => {
+            // Optional check skipped if git is not installed.
+        },
+    }
+
+    // 13-digit version string must never overflow/panic parse_u32_at (P0003).
+    @target::os("windows") {
+        let huge_cmd = td.path().join(PathView::new("huge_agni.cmd"));
+        match fs::write_file(
+            huge_cmd.view(),
+            "@echo agni 9999999999999.1.0\r\n".bytes()
+        ) {
+            ok() => {
+                let hs = String::from_utf8_lossy(huge_cmd.as_bytes());
+                let _htc = probe_agni_toolchain(&hs, "huge-ver");
+            },
+            err(_e) => {
+                // Skip if temp script creation failed.
+            },
+        }
+    }
+
+    // Active resolved toolchain matches highest valid semver in discover_all_agni_toolchains.
+    let resolved_ver = parse_ver(&tc.version);
+    assert(
+        resolved_ver.3 && (resolved_ver.0 > 0 || resolved_ver.1 >= 18),
+        "resolved modern agni >= 0.18"
+    );
+
+    let all = discover_all_agni_toolchains("");
+    assert(all.len() >= 1, "discovered at least 1 real agni toolchain");
+    assert(
+        bytes_eq(
+            canonical_file_key(&all[0].path).as_bytes(),
+            canonical_file_key(&resolved).as_bytes()
+        ),
+        "highest valid semver matches resolve_agni_executable"
+    );
+
+    // Deduplicated by canonical_file_key, at most 1 active, sorted valid + highest semver first.
+    var seen = ArrayList<String>::new();
+    var active_count: usize = 0;
+    var valid_count: usize = 0;
+    for (i in 0..all.len()) {
+        let key = canonical_file_key(&all[i].path);
+        for (k in 0..seen.len()) {
+            assert(seen[k].view() != key.view(), "discovered toolchains deduplicated");
+        }
+        seen.push(move key);
+        if (all[i].is_active) {
+            active_count += 1;
+        }
+        if (all[i].is_valid) {
+            valid_count += 1;
+        }
+        if (i > 0) {
+            if (all[i - 1].is_valid == all[i].is_valid && all[i].is_valid) {
+                assert(
+                    semver_ge(
+                        parse_ver(&all[i - 1].version),
+                        parse_ver(&all[i].version)
+                    ),
+                    "valid toolchains sorted highest semver first"
+                );
+            } else if (!all[i - 1].is_valid) {
+                assert(!all[i].is_valid, "valid toolchains precede invalid ones");
+            }
+        }
+    }
+    assert(valid_count >= 1, "at least 1 valid toolchain discovered");
+    assert(active_count == 1, "exactly 1 active toolchain marked");
+}
+
+fn test_create_workspace_dir_atomic() {
+    let td = must_td();
+    let root_s = String::from_utf8_lossy(td.path().as_bytes());
+
+    assert(
+        create_workspace_dir_atomic(&root_s, "src/nested/deep"),
+        "creates nested directory"
+    );
+    let deep = td.path().join(PathView::new("src/nested/deep"));
+    match probe_file_identity(deep.view()) {
+        ok(id) => {
+            assert(id.is_dir, "created path is a real directory");
+        },
+        err(_e) => {
+            assert(false, "probe created dir failed");
+        },
+    }
+    // Idempotent on existing dir.
+    assert(
+        create_workspace_dir_atomic(&root_s, "src/nested/deep"),
+        "idempotent on existing dir"
+    );
+
+    // Rejects unsafe paths.
+    assert(!create_workspace_dir_atomic("", "src/x"), "empty root rejected");
+    assert(!create_workspace_dir_atomic(&root_s, ""), "empty rel rejected");
+    assert(!create_workspace_dir_atomic(&root_s, "."), "dot rejected");
+    assert(!create_workspace_dir_atomic(&root_s, "../escape"), "traversal rejected");
+    assert(
+        !create_workspace_dir_atomic(&root_s, "src/../../escape"),
+        "mid traversal rejected"
+    );
+    assert(
+        !create_workspace_dir_atomic(&root_s, "C:\\Windows\\Temp\\bad"),
+        "abs drive rejected"
+    );
+    assert(!create_workspace_dir_atomic(&root_s, "/etc/bad"), "posix abs rejected");
+    assert(!create_workspace_dir_atomic(&root_s, "src/bad\0dir"), "NUL rejected");
+
+    // Refuses overwriting an existing regular file.
+    assert(
+        create_workspace_file_atomic(&root_s, "src/plain.agni", "fn main() {}\n"),
+        "seed regular file"
+    );
+    assert(
+        !create_workspace_dir_atomic(&root_s, "src/plain.agni"),
+        "refuses creating dir over existing file"
+    );
+
+    // Windows NTFS junction escape blocked.
+    @target::os("windows") {
+        let outside = must_td();
+        let junc = td.path().join(PathView::new("esc_junc"));
+        let runner = ProcessRunner::new();
+        var spec = ProcessSpec::new("C:\\Windows\\System32\\cmd.exe");
+        spec.arg("/c");
+        spec.arg("mklink");
+        spec.arg("/J");
+        let j_s = String::from_utf8_lossy(junc.as_bytes());
+        let o_s = String::from_utf8_lossy(outside.path().as_bytes());
+        spec.arg(&j_s);
+        spec.arg(&o_s);
+        let res = runner.run_internal(&spec, null);
+        if (res.succeeded) {
+            assert(
+                !create_workspace_dir_atomic(&root_s, "esc_junc/sub_inside_outside"),
+                "junction escape dir creation blocked"
+            );
+            match fs::remove_dir(junc.view()) {
+                ok() => {},
+                err(_e) => {
+                    // Best-effort cleanup of test junction inside TempDir.
+                },
+            }
+        }
+    }
+}
+
+fn main() {
+    test_toolchain_config_round_trip();
+    test_probe_and_discover_all_toolchains();
+    test_create_workspace_dir_atomic();
+}

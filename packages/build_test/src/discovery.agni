@@ -11,6 +11,7 @@ import std::encoding::hex;
 import std::env;
 import std::fs;
 import std::json;
+import std::ops::Eq;
 import std::path::Path;
 import std::path::PathView;
 import std::process::Command;
@@ -1671,4 +1672,399 @@ pub fn resolve_test_at_cursor(
         }
     }
     return null;
+}
+
+/// Classification of a runnable or checkable workspace target discovered from TOML/filesystem.
+pub enum RunnableTargetKind: Eq, Copy {
+    binary,
+    library,
+    test_suite,
+    example,
+    workspace_check,
+}
+
+/// Stable numeric discriminant matching the UI contract (`0=binary..4=workspace_check`).
+pub fn RunnableTargetKind.as_u8(): u8 {
+    return match *self {
+        .binary => 0,
+        .library => 1,
+        .test_suite => 2,
+        .example => 3,
+        .workspace_check => 4,
+    };
+}
+
+/// Short human-readable label for `RunnableTargetKind`.
+pub fn RunnableTargetKind.as_str(): StringView {
+    return match *self {
+        .binary => "binary",
+        .library => "library",
+        .test_suite => "test_suite",
+        .example => "example",
+        .workspace_check => "workspace_check",
+    };
+}
+
+/// Equality check for `RunnableTargetKind`.
+pub fn RunnableTargetKind.eq(other: &Self): bool {
+    return self.as_u8() == other.as_u8();
+}
+
+/// One runnable/checkable target discovered purely via filesystem and TOML parsing.
+pub struct RunnableTarget {
+    pub id: String;
+    pub label: String;
+    pub package_name: String;
+    pub package_dir: String;
+    pub entry_path: String;
+    pub kind: RunnableTargetKind;
+}
+
+fn parse_manifest_entry(text: StringView): String {
+    let bytes = text.bytes();
+    var in_pkg = false;
+    var pos: usize = 0;
+    while (pos <= bytes.len()) {
+        var end = pos;
+        while (end < bytes.len() && bytes[end] != b'\n') {
+            end += 1;
+        }
+        let line_s = slice_to_string_lossy(bytes[pos..end]);
+        let trimmed = line_s.view().trim();
+        if (trimmed.bytes().len() > 0 && !trimmed.starts_with("#")) {
+            if (trimmed.starts_with("[")) {
+                in_pkg = trimmed.starts_with("[package]");
+            } else if (in_pkg && trimmed.starts_with("entry")) {
+                var eq_idx: usize = 0;
+                var found_eq = false;
+                let tb = trimmed.bytes();
+                while (eq_idx < tb.len()) {
+                    if (tb[eq_idx] == b'=') {
+                        found_eq = true;
+                        break;
+                    }
+                    eq_idx += 1;
+                }
+                if (found_eq) {
+                    let key_s = slice_to_string_lossy(tb[0..eq_idx]);
+                    if (key_s.view().trim() == "entry") {
+                        var p = eq_idx + 1;
+                        while (p < tb.len() && (tb[p] == b' ' || tb[p] == b'\t')) {
+                            p += 1;
+                        }
+                        if (p < tb.len() && tb[p] == b'"') {
+                            let (_, val, ok_q) = skip_string_literal(tb, p);
+                            if (ok_q && val.len() > 0) {
+                                return normalize_rel_path(val.view());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (end >= bytes.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    return String::new();
+}
+
+fn list_direct_agni_files(pkg_dir: StringView, sub_dir_name: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let dir = PathView::new(pkg_dir).join(sub_dir_name);
+    let exists_ok = match fs::exists(&dir) {
+        ok(b) => b,
+        err(_) => false,
+    };
+    if (!exists_ok) {
+        return out;
+    }
+    match fs::read_dir(&dir) {
+        ok(entries) => {
+            let es = entries.as_slice();
+            var i: usize = 0;
+            while (i < es.len()) {
+                let is_file = match es[i].kind {
+                    .file => true,
+                    _ => false,
+                };
+                if (is_file) {
+                    let fname = es[i].name.to_string_lossy();
+                    if (ends_with_agni(fname.view())) {
+                        out.push(move fname);
+                    }
+                }
+                i += 1;
+            }
+        },
+        err(_) => {},
+    }
+    sort_strings(&mut out);
+    return out;
+}
+
+/// Discovers runnable workspace targets (`binary`, `library`, `test_suite`, `example`,
+/// `workspace_check`) via pure filesystem/TOML parsing with zero compiler subprocess spawns.
+pub fn discover_runnable_targets(root_dir: StringView): ArrayList<RunnableTarget> {
+    var targets = ArrayList<RunnableTarget>::new();
+    var queue = ArrayList<String>::new();
+    var visited = Map<String, bool>::new();
+
+    let root_canon = canonical_dir_key(root_dir);
+    discard visited.insert(root_canon.clone(), true);
+    queue.push(root_canon.clone());
+
+    // Also include direct `<root_dir>/packages/*/agni.toml` workspace member directories.
+    let ws_pkgs_dir = PathView::new(root_canon.view()).join("packages");
+    let has_ws_pkgs = match fs::exists(&ws_pkgs_dir) {
+        ok(b) => b,
+        err(_) => false,
+    };
+    if (has_ws_pkgs) {
+        var child_dirs = ArrayList<String>::new();
+        match fs::read_dir(&ws_pkgs_dir) {
+            ok(entries) => {
+                let es = entries.as_slice();
+                var i: usize = 0;
+                while (i < es.len()) {
+                    let is_dir = match es[i].kind {
+                        .directory => true,
+                        _ => false,
+                    };
+                    if (is_dir) {
+                        let dname = es[i].name.to_string_lossy();
+                        let cand = ws_pkgs_dir.as_path_view().join(dname.view());
+                        let mpath = cand.as_path_view().join("agni.toml");
+                        let has_m = match fs::exists(&mpath) {
+                            ok(b) => b,
+                            err(_) => false,
+                        };
+                        if (has_m) {
+                            child_dirs.push(
+                                canonical_dir_key(
+                                    cand.as_path_view().to_string_lossy().view()
+                                )
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+            },
+            err(_) => {},
+        }
+        sort_strings(&mut child_dirs);
+        var ci: usize = 0;
+        while (ci < child_dirs.len()) {
+            let ck = child_dirs.as_slice()[ci].view();
+            if (!visited.contains_str(ck)) {
+                discard visited.insert(String::from(ck), true);
+                queue.push(String::from(ck));
+            }
+            ci += 1;
+        }
+    }
+
+    var root_pkg_name = String::from("workspace");
+    var valid_pkg_count: usize = 0;
+    var qi: usize = 0;
+    while (qi < queue.len()) {
+        let cur_root = queue.as_slice()[qi].clone();
+        qi += 1;
+        let cur_manifest = PathView::new(cur_root.view()).join("agni.toml");
+        var mtext = String::new();
+        var read_ok = false;
+        match fs::read_file(&cur_manifest) {
+            ok(bytes) => {
+                mtext = slice_to_string_lossy(bytes.as_slice());
+                read_ok = true;
+            },
+            err(_) => {},
+        }
+        if (!read_ok) {
+            continue;
+        }
+
+        // Follow declared [workspace] members and [dependencies] local path deps.
+        let pdeps = parse_manifest_path_deps(mtext.view());
+        let ps = pdeps.as_slice();
+        var pi: usize = 0;
+        while (pi < ps.len()) {
+            let dep_path = PathView::new(cur_root.view()).join(ps[pi].view());
+            let dep_key = canonical_dir_key(
+                dep_path.as_path_view().to_string_lossy().view()
+            );
+            if (!visited.contains_str(dep_key.view())) {
+                discard visited.insert(dep_key.clone(), true);
+                queue.push(move dep_key);
+            }
+            pi += 1;
+        }
+
+        let pkg_name = parse_manifest_package_name(mtext.view());
+        if (valid_pkg_count == 0) {
+            root_pkg_name = pkg_name.clone();
+        }
+        valid_pkg_count += 1;
+
+        let entry_rel = parse_manifest_entry(mtext.view());
+        let has_main = match fs::exists(
+            &PathView::new(cur_root.view()).join("src/main.agni")
+        ) {
+            ok(b) => b,
+            err(_) => false,
+        };
+        let has_lib = match fs::exists(
+            &PathView::new(cur_root.view()).join("src/lib.agni")
+        ) {
+            ok(b) => b,
+            err(_) => false,
+        };
+
+        var added_bin = false;
+        var added_lib = false;
+        if (entry_rel.len() > 0) {
+            let ev = entry_rel.view();
+            if (ev.ends_with("lib.agni")) {
+                var tid = String::from("lib:");
+                tid.push_str(pkg_name.view());
+                var lbl = pkg_name.clone();
+                lbl.push_str(" (lib)");
+                targets.push(
+                    RunnableTarget {
+                        id: move tid,
+                        label: move lbl,
+                        package_name: pkg_name.clone(),
+                        package_dir: cur_root.clone(),
+                        entry_path: entry_rel.clone(),
+                        kind: RunnableTargetKind::library,
+                    }
+                );
+                added_lib = true;
+            } else {
+                var tid = String::from("bin:");
+                tid.push_str(pkg_name.view());
+                var lbl = pkg_name.clone();
+                lbl.push_str(" (bin)");
+                targets.push(
+                    RunnableTarget {
+                        id: move tid,
+                        label: move lbl,
+                        package_name: pkg_name.clone(),
+                        package_dir: cur_root.clone(),
+                        entry_path: entry_rel.clone(),
+                        kind: RunnableTargetKind::binary,
+                    }
+                );
+                added_bin = true;
+            }
+        }
+        if (!added_bin && has_main) {
+            var tid = String::from("bin:");
+            tid.push_str(pkg_name.view());
+            var lbl = pkg_name.clone();
+            lbl.push_str(" (bin)");
+            targets.push(
+                RunnableTarget {
+                    id: move tid,
+                    label: move lbl,
+                    package_name: pkg_name.clone(),
+                    package_dir: cur_root.clone(),
+                    entry_path: String::from("src/main.agni"),
+                    kind: RunnableTargetKind::binary,
+                }
+            );
+        }
+        if (!added_lib && has_lib) {
+            var tid = String::from("lib:");
+            tid.push_str(pkg_name.view());
+            var lbl = pkg_name.clone();
+            lbl.push_str(" (lib)");
+            targets.push(
+                RunnableTarget {
+                    id: move tid,
+                    label: move lbl,
+                    package_name: pkg_name.clone(),
+                    package_dir: cur_root.clone(),
+                    entry_path: String::from("src/lib.agni"),
+                    kind: RunnableTargetKind::library,
+                }
+            );
+        }
+
+        // Direct test suites under tests/*.agni
+        let test_files = list_direct_agni_files(cur_root.view(), "tests");
+        let tfs = test_files.as_slice();
+        var ti: usize = 0;
+        while (ti < tfs.len()) {
+            let tf = tfs[ti].view();
+            let stem = strip_agni_ext(tf);
+            var tid = String::from("test:");
+            tid.push_str(pkg_name.view());
+            tid.push_byte(b':');
+            tid.push_str(stem);
+            var lbl = pkg_name.clone();
+            lbl.push_str("::");
+            lbl.push_str(stem);
+            lbl.push_str(" (test)");
+            var ep = String::from("tests/");
+            ep.push_str(tf);
+            targets.push(
+                RunnableTarget {
+                    id: move tid,
+                    label: move lbl,
+                    package_name: pkg_name.clone(),
+                    package_dir: cur_root.clone(),
+                    entry_path: move ep,
+                    kind: RunnableTargetKind::test_suite,
+                }
+            );
+            ti += 1;
+        }
+
+        // Direct examples under examples/*.agni
+        let ex_files = list_direct_agni_files(cur_root.view(), "examples");
+        let efs = ex_files.as_slice();
+        var ei: usize = 0;
+        while (ei < efs.len()) {
+            let ef = efs[ei].view();
+            let stem = strip_agni_ext(ef);
+            var tid = String::from("example:");
+            tid.push_str(pkg_name.view());
+            tid.push_byte(b':');
+            tid.push_str(stem);
+            var lbl = pkg_name.clone();
+            lbl.push_str("::");
+            lbl.push_str(stem);
+            lbl.push_str(" (example)");
+            var ep = String::from("examples/");
+            ep.push_str(ef);
+            targets.push(
+                RunnableTarget {
+                    id: move tid,
+                    label: move lbl,
+                    package_name: pkg_name.clone(),
+                    package_dir: cur_root.clone(),
+                    entry_path: move ep,
+                    kind: RunnableTargetKind::example,
+                }
+            );
+            ei += 1;
+        }
+    }
+
+    if (valid_pkg_count > 1) {
+        targets.push(
+            RunnableTarget {
+                id: String::from("ws:check"),
+                label: String::from("Workspace Check (all packages)"),
+                package_name: move root_pkg_name,
+                package_dir: move root_canon,
+                entry_path: String::from("agni.toml"),
+                kind: RunnableTargetKind::workspace_check,
+            }
+        );
+    }
+
+    return targets;
 }
