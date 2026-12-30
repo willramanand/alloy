@@ -1056,6 +1056,13 @@ pub struct EditorViewport {
     pub is_dragging_scrollbar: bool;
     /// Live in-editor Find Bar state (`Ctrl+F`).
     pub find_bar: FindBarState;
+    /// Interactive Go-To-Line overlay (`Ctrl+G`).
+    pub goto_line_open: bool;
+    pub goto_line_query: String;
+    /// Interactive Rename Symbol overlay (`F2`).
+    pub rename_open: bool;
+    pub rename_old_sym: String;
+    pub rename_new_sym: String;
     /// Live floating hover tooltip card (`>= 350ms` dwell).
     pub hover_tooltip_state: HoverTooltipState;
     /// Live right-click context menu (6 actions).
@@ -1120,6 +1127,11 @@ pub fn EditorViewport::new(
         is_dragging_selection: false,
         is_dragging_scrollbar: false,
         find_bar: FindBarState::empty(),
+        goto_line_open: false,
+        goto_line_query: String::new(),
+        rename_open: false,
+        rename_old_sym: String::new(),
+        rename_new_sym: String::new(),
         hover_tooltip_state: HoverTooltipState::empty(),
         context_menu: ContextMenuState::empty(),
         hover_line: 0,
@@ -1680,19 +1692,27 @@ mut fn EditorViewport.refresh_preferred_visual_col(doc: &EditorDocument) {
     );
 }
 
-/// Sets collapsed caret position clamped to `[0, doc.byte_len()]` and updates preferred visual column.
-pub mut fn EditorViewport.set_caret(doc: &EditorDocument, byte_off: usize) {
+fn snap_utf8_boundary_bwd(doc: &EditorDocument, byte_off: usize): usize {
     let lim = doc.byte_len();
-    self.caret_byte = if (byte_off > lim) { lim } else { byte_off };
+    var c = if (byte_off > lim) { lim } else { byte_off };
+    while (c > 0 && c < lim && (doc.buffer.doc.byte_at(c) & 0xC0) == 0x80) {
+        c -= 1;
+    }
+    return c;
+}
+
+/// Sets collapsed caret position clamped to `[0, doc.byte_len()]` on a UTF-8 scalar boundary
+/// and updates preferred visual column.
+pub mut fn EditorViewport.set_caret(doc: &EditorDocument, byte_off: usize) {
+    self.caret_byte = snap_utf8_boundary_bwd(doc, byte_off);
     self.sel_anchor_byte = self.caret_byte;
     self.refresh_preferred_visual_col(doc);
 }
 
-/// Sets an active selection range `(anchor, active)`.
+/// Sets an active selection range `(anchor, active)` snapped to UTF-8 scalar boundaries.
 pub mut fn EditorViewport.set_selection(doc: &EditorDocument, anchor: usize, active: usize) {
-    let lim = doc.byte_len();
-    self.sel_anchor_byte = if (anchor > lim) { lim } else { anchor };
-    self.caret_byte = if (active > lim) { lim } else { active };
+    self.sel_anchor_byte = snap_utf8_boundary_bwd(doc, anchor);
+    self.caret_byte = snap_utf8_boundary_bwd(doc, active);
 }
 
 /// Returns normalized half-open selection range `[start, end]`.
@@ -1703,7 +1723,7 @@ pub fn EditorViewport.selected_range(): usize[2] {
     return [self.caret_byte, self.sel_anchor_byte];
 }
 
-/// Ensures the caret's logical line falls inside the visible viewport.
+/// Ensures the caret's logical line and horizontal column fall inside the visible viewport.
 pub mut fn EditorViewport.ensure_caret_visible(doc: &EditorDocument) {
     let lc = doc.byte_to_line_col(self.caret_byte);
     let caret_line = lc[0];
@@ -1716,6 +1736,220 @@ pub mut fn EditorViewport.ensure_caret_visible(doc: &EditorDocument) {
         self.scroll_line = if (caret_line > shift) { caret_line - shift } else { 0 };
         self.scroll_sub_y = 0.0;
     }
+    if (!self.wrap_enabled) {
+        let adv = if (self.cached_mono_advance > 0.5) {
+            self.cached_mono_advance
+        } else {
+            self.font_size * 0.6
+        };
+        let content_w = if (self.viewport_w > self.gutter_width + 40.0) {
+            self.viewport_w - self.gutter_width - 20.0
+        } else {
+            200.0
+        };
+        let caret_px = (lc[1] as f32) * adv;
+        if (caret_px < self.scroll_x + 12.0) {
+            self.scroll_x = if (caret_px > 12.0) { caret_px - 12.0 } else { 0.0 };
+        } else if (caret_px > self.scroll_x + content_w - 24.0) {
+            self.scroll_x = caret_px - content_w + 24.0;
+        }
+    }
+}
+
+/// Updates editor font size clamped to `[10.0, 28.0]`, scaling line height and clearing caches.
+pub mut fn EditorViewport.set_font_size(next_fs: f32) {
+    let clamped = if (next_fs < 10.0) { 10.0 } else if (next_fs > 28.0) { 28.0 } else { next_fs };
+    self.font_size = clamped;
+    self.line_height = clamped * 1.64;
+    self.cached_mono_advance = 0.0;
+    self.line_cache.clear();
+}
+
+/// Jumps caret to 1-based line `line_1based` (clamped to `[1, doc.line_count()]`).
+pub mut fn EditorViewport.jump_to_line_1based(doc: &EditorDocument, line_1based: u32) {
+    let lc = doc.line_count();
+    if (lc == 0) {
+        return;
+    }
+    var target: usize = if (line_1based > 0) { (line_1based - 1) as usize } else { 0 };
+    if (target >= lc) {
+        target = lc - 1;
+    }
+    let byte_off = doc.line_start_byte(target);
+    self.set_caret(doc, byte_off);
+    self.ensure_caret_visible(doc);
+}
+
+/// Extracts the identifier token under the caret (empty when selection is active or not on a word byte).
+pub fn EditorViewport.identifier_at_caret(doc: &EditorDocument): String {
+    let sel = self.selected_range();
+    if (sel[0] < sel[1]) {
+        return String::new();
+    }
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    if (le <= ls) {
+        return String::new();
+    }
+    let ltxt = doc.slice_utf8(ls, le);
+    let b = ltxt.view().bytes();
+    var rel = if (self.caret_byte > ls) { self.caret_byte - ls } else { 0 };
+    if (rel >= b.len()) {
+        rel = b.len() - 1;
+    }
+    if (!is_word_byte(b[rel]) && rel > 0 && is_word_byte(b[rel - 1])) {
+        rel -= 1;
+    }
+    if (!is_word_byte(b[rel])) {
+        return String::new();
+    }
+    var s = rel;
+    var e = rel + 1;
+    while (s > 0 && is_word_byte(b[s - 1])) {
+        s -= 1;
+    }
+    while (e < b.len() && is_word_byte(b[e])) {
+        e += 1;
+    }
+    return String::from(ltxt.view().slice(s, e));
+}
+
+/// Replaces all whole-word occurrences of `rename_old_sym` with `rename_new_sym` back-to-front
+/// as undoable `EditOrigin::command` changes, returning the count replaced.
+pub mut fn EditorViewport.apply_rename_symbol(doc: &mut EditorDocument): usize {
+    let old_b = self.rename_old_sym.view().bytes();
+    let new_s = self.rename_new_sym.view();
+    if (old_b.is_empty() || self.rename_old_sym.view() == new_s) {
+        return 0;
+    }
+    var hits = ArrayList<usize>::new();
+    let total_lines = doc.line_count();
+    for (var line: usize = 0; line < total_lines; line += 1) {
+        let ls = doc.line_start_byte(line);
+        let le = doc.line_end_byte_no_eol(line);
+        if (le <= ls || le - ls < old_b.len()) {
+            continue;
+        }
+        let ltxt = doc.slice_utf8(ls, le);
+        let tb = ltxt.view().bytes();
+        var j: usize = 0;
+        while (j + old_b.len() <= tb.len()) {
+            var matched = true;
+            for (k in 0..old_b.len()) {
+                if (tb[j + k] != old_b[k]) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                let left_ok = j == 0 || !is_word_byte(tb[j - 1]);
+                let right_ok = j + old_b.len() == tb.len() ||
+                    !is_word_byte(tb[j + old_b.len()]);
+                if (left_ok && right_ok) {
+                    hits.push(ls + j);
+                    j += old_b.len();
+                    continue;
+                }
+            }
+            j += 1;
+        }
+    }
+    if (hits.is_empty()) {
+        return 0;
+    }
+    let old_len = old_b.len();
+    let new_len = new_s.bytes().len();
+    var i = hits.len();
+    var last_caret: usize = 0;
+    while (i > 0) {
+        i -= 1;
+        let at = hits[i];
+        last_caret = at + new_len;
+        discard doc.apply_single_change(
+            at,
+            at + old_len,
+            new_s,
+            EditOrigin::command,
+            last_caret
+        );
+    }
+    let lim = doc.byte_len();
+    self.set_caret(doc, if (last_caret > lim) { lim } else { last_caret });
+    self.ensure_caret_visible(doc);
+    return hits.len();
+}
+
+/// Scans up to 8192 bytes from a bracket byte at `pos` to find its matching partner `()[]{}`.
+pub fn find_matching_bracket_byte(doc: &EditorDocument, pos: usize): usize? {
+    let lim = doc.byte_len();
+    if (pos >= lim) {
+        return null;
+    }
+    let ch = doc.buffer.doc.byte_at(pos);
+    var target: u8 = 0;
+    var forward = true;
+    if (ch == b'(') {
+        target = b')';
+    } else if (ch == b'[') {
+        target = b']';
+    } else if (ch == b'{') {
+        target = b'}';
+    } else if (ch == b')') {
+        target = b'(';
+        forward = false;
+    } else if (ch == b']') {
+        target = b'[';
+        forward = false;
+    } else if (ch == b'}') {
+        target = b'{';
+        forward = false;
+    } else {
+        return null;
+    }
+    if (forward) {
+        var win_end = if (pos + 8192 < lim) { pos + 8192 } else { lim };
+        while (
+            win_end > pos + 1 && win_end < lim &&
+                (doc.buffer.doc.byte_at(win_end) & 0xC0) == 0x80
+        ) {
+            win_end -= 1;
+        }
+        let chunk = doc.slice_utf8(pos, win_end);
+        let b = chunk.view().bytes();
+        var depth: i32 = 0;
+        for (i in 0..b.len()) {
+            if (b[i] == ch) {
+                depth += 1;
+            } else if (b[i] == target) {
+                depth -= 1;
+                if (depth == 0) {
+                    return pos + i;
+                }
+            }
+        }
+    } else {
+        var win_start = if (pos > 8192) { pos - 8192 } else { 0 };
+        while (win_start < pos && (doc.buffer.doc.byte_at(win_start) & 0xC0) == 0x80) {
+            win_start += 1;
+        }
+        let chunk = doc.slice_utf8(win_start, pos + 1);
+        let b = chunk.view().bytes();
+        var depth: i32 = 0;
+        var i = b.len();
+        while (i > 0) {
+            i -= 1;
+            if (b[i] == ch) {
+                depth += 1;
+            } else if (b[i] == target) {
+                depth -= 1;
+                if (depth == 0) {
+                    return win_start + i;
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// Moves caret vertically by `dir` (`-1` up, `+1` down) preserving `preferred_visual_col`.
@@ -2904,6 +3138,30 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     let mono_fam = self.mono_font_family.view();
     let text_origin_x = self.gutter_width + 10.0 - self.scroll_x;
     let indent_guide_col: u32 = pal.indent_guide;
+    let active_id = if (!has_sel) { self.identifier_at_caret(doc) } else { String::new() };
+    let ab = active_id.view().bytes();
+    let doc_lim = doc.byte_len();
+    var br_pos: usize? = null;
+    if (
+        self.caret_byte < doc_lim &&
+            is_bracket_byte(doc.buffer.doc.byte_at(self.caret_byte))
+    ) {
+        br_pos = self.caret_byte;
+    } else if (
+        self.caret_byte > 0 && self.caret_byte <= doc_lim &&
+            is_bracket_byte(doc.buffer.doc.byte_at(self.caret_byte - 1))
+    ) {
+        br_pos = self.caret_byte - 1;
+    }
+    var br_partner: usize? = null;
+    if let bp = br_pos {
+        br_partner = find_matching_bracket_byte(doc, bp);
+    }
+    let code_clip_w = if (self.viewport_w > self.gutter_width + 15.0) {
+        self.viewport_w - self.gutter_width - 15.0
+    } else {
+        0.0
+    };
 
     var scratch_para = ShapedParagraph::new();
     var line_num_buf = String::with_capacity(16);
@@ -3111,6 +3369,47 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.counters.draw_calls += 1;
 
         let wbytes = win.text.view().bytes();
+        // Same-identifier subtle whole-word occurrence highlight (when no selection), clipped past gutter.
+        if (
+            !has_sel && ab.len() >= 2 && wbytes.len() >= ab.len() && code_clip_w > 0.0
+        ) {
+            let occ_st = CanvasShapeStyle {
+                fill_rgba: 0x3B82_F626,
+                stroke_rgba: 0x3B82_F644,
+                stroke_w: 1.0
+            };
+            dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
+            var oi: usize = 0;
+            while (oi + ab.len() <= wbytes.len()) {
+                var m = true;
+                for (ok in 0..ab.len()) {
+                    if (wbytes[oi + ok] != ab[ok]) {
+                        m = false;
+                        break;
+                    }
+                }
+                if (m) {
+                    let lo = oi == 0 || !is_word_byte(wbytes[oi - 1]);
+                    let ro = oi + ab.len() == wbytes.len() ||
+                        !is_word_byte(wbytes[oi + ab.len()]);
+                    let doc_s = win.window_start_byte + oi;
+                    let doc_e = doc_s + ab.len();
+                    if (
+                        lo && ro && !(self.caret_byte >= doc_s && self.caret_byte <= doc_e)
+                    ) {
+                        let oc0 = count_utf8_chars(wbytes, 0, oi);
+                        let ox = text_origin_x + (oc0 as f32) * mono_adv;
+                        let ow = (ab.len() as f32) * mono_adv;
+                        dl.rect([ox, cur_y + 2.0, ow, lh - 4.0], occ_st);
+                        self.counters.draw_calls += 1;
+                    }
+                    oi += ab.len();
+                    continue;
+                }
+                oi += 1;
+            }
+            dl.pop_clip();
+        }
         // Subtle vertical indent guides every 4 leading spaces.
         let lead_cols = count_leading_indent_cols(wbytes, self.tab_width);
         var guide_col: usize = 4;
@@ -3185,11 +3484,6 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
 
         // Pixel-accurate monospace syntax highlighting emitting EVERY gap and token in exact char-column order.
         if (!win.text.is_empty()) {
-            let code_clip_w = if (self.viewport_w > self.gutter_width + 15.0) {
-                self.viewport_w - self.gutter_width - 15.0
-            } else {
-                0.0
-            };
             dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
             let tlen = wbytes.len();
             if (self.wrap_enabled && cached.lines.len() > 1) {
@@ -3339,24 +3633,58 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             }
         }
 
-        // Matching bracket highlight box when caret sits adjacent to a bracket.
-        if (
-            line == caret_line && self.caret_byte >= win.window_start_byte &&
-                self.caret_byte < win.window_end_byte
-        ) {
-            let rel_b = self.caret_byte - win.window_start_byte;
-            if (rel_b < wbytes.len() && is_bracket_byte(wbytes[rel_b])) {
-                let bc = count_utf8_chars(wbytes, 0, rel_b);
-                let bx = text_origin_x + (bc as f32) * mono_adv;
-                dl.rect(
-                    [bx, cur_y + 1.0, mono_adv, lh - 2.0],
-                    CanvasShapeStyle {
-                        fill_rgba: pal.bracket_match_bg,
-                        stroke_rgba: pal.bracket_match_border,
-                        stroke_w: 1.0
-                    }
-                );
-                self.counters.draw_calls += 1;
+        // Matching bracket highlight box around caret bracket AND its nested partner (hoisted, clipped past gutter).
+        if (code_clip_w > 0.0) {
+            let bst = CanvasShapeStyle {
+                fill_rgba: pal.bracket_match_bg,
+                stroke_rgba: pal.border,
+                stroke_w: 1.0
+            };
+            var draw_bp = false;
+            var draw_pt = false;
+            var rb1: usize = 0;
+            var rb2: usize = 0;
+            if let bp = br_pos {
+                if (bp >= win.window_start_byte && bp < win.window_end_byte) {
+                    draw_bp = true;
+                    rb1 = bp - win.window_start_byte;
+                }
+            }
+            if let partner = br_partner {
+                if (partner >= win.window_start_byte && partner < win.window_end_byte) {
+                    draw_pt = true;
+                    rb2 = partner - win.window_start_byte;
+                }
+            }
+            if (draw_bp || draw_pt) {
+                dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
+                if (draw_bp) {
+                    let bc = count_utf8_chars(wbytes, 0, rb1);
+                    dl.rect(
+                        [
+                            text_origin_x + (bc as f32) * mono_adv,
+                            cur_y + 1.0,
+                            mono_adv,
+                            lh - 2.0
+                        ],
+                        bst
+                    );
+                    self.counters.draw_calls += 1;
+                }
+                if (draw_pt) {
+                    let bc2 = count_utf8_chars(wbytes, 0, rb2);
+                    dl.rect(
+                        [
+                            text_origin_x + (bc2 as f32) * mono_adv,
+                            cur_y + 1.0,
+                            mono_adv,
+                            lh - 2.0
+                        ],
+                        bst
+                    );
+                    self.counters.draw_calls += 1;
+                }
+                dl.pop_clip();
             }
         }
 
@@ -3793,6 +4121,50 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             );
         }
         self.counters.draw_calls += 8;
+    }
+
+    // Go-To-Line floating overlay (`Ctrl+G`)
+    if (self.goto_line_open) {
+        let gw: f32 = 240.0;
+        let gx = if (self.viewport_w > gw + 18.0) { self.viewport_w - gw - 16.0 } else { 8.0 };
+        var gl_lbl = String::from("Go to Line: ");
+        gl_lbl.push_str(self.goto_line_query.view());
+        dl.rounded_rect(
+            [gx, 10.0, gw, 30.0],
+            6.0,
+            CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
+        );
+        dl.text_ex(
+            [gx + 10.0, 18.0],
+            gl_lbl.view(),
+            12.0,
+            pal.text_primary,
+            CanvasTextOptions { family: FONT_CODE, max_width: gw - 20.0, ellipsis: true, .. }
+        );
+        self.counters.draw_calls += 2;
+    }
+
+    // Rename Symbol floating overlay (`F2`)
+    if (self.rename_open) {
+        let rw: f32 = 280.0;
+        let rx = if (self.viewport_w > rw + 18.0) { self.viewport_w - rw - 16.0 } else { 8.0 };
+        var rn_lbl = String::from("Rename '");
+        rn_lbl.push_str(self.rename_old_sym.view());
+        rn_lbl.push_str("' -> ");
+        rn_lbl.push_str(self.rename_new_sym.view());
+        dl.rounded_rect(
+            [rx, 10.0, rw, 30.0],
+            6.0,
+            CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
+        );
+        dl.text_ex(
+            [rx + 10.0, 18.0],
+            rn_lbl.view(),
+            11.5,
+            pal.text_primary,
+            CanvasTextOptions { family: FONT_CODE, max_width: rw - 20.0, ellipsis: true, .. }
+        );
+        self.counters.draw_calls += 2;
     }
 
     self.counters.frames_painted += 1;

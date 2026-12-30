@@ -10,6 +10,7 @@ import seam;
 import std::collection::ArrayList;
 import std::fs;
 import std::path::PathView;
+import std::process::Command;
 import std::string::String;
 import std::string::StringView;
 import std::sync::mpsc;
@@ -25,8 +26,32 @@ import studio_workbench;
 import studio_workflows;
 import veyl;
 
-/// Default path to the Agni 0.18.0 compiler executable on Windows.
+/// Default path to the Agni compiler executable on Windows.
 pub const DEFAULT_AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+/// Probes the installed `agni` toolchain dynamically (`agni --version` -> e.g. `"Agni 0.19.0"`).
+fn detect_live_agni_version_label(agni_bin: StringView): String {
+    match Command::new(agni_bin).arg("--version").stdout(.piped).stderr(.piped).output() {
+        ok(o) => {
+            if (o.status.success()) {
+                let raw = String::from_utf8_lossy(o.stdout.as_slice());
+                let t = raw.view().trim();
+                if (t.starts_with("agni ")) {
+                    var out = String::from("Agni ");
+                    out.push_str(t.slice(5, t.bytes().len()).trim());
+                    return out;
+                }
+                if (!t.bytes().is_empty()) {
+                    return String::from(t);
+                }
+            }
+        },
+        err(_) => {
+            // Toolchain binary probe fallback when agni is unavailable on host.
+        },
+    };
+    return String::from("Agni");
+}
 
 /// Extracts the final folder/file name segment from a Windows or POSIX path.
 fn folder_basename(p: StringView): String {
@@ -151,10 +176,10 @@ pub fn load_project_workspace_state(
     wb.shell.workspace_label = folder_basename(root_dir);
     wb.shell.workspace_context = inspectors::clone_str(root_dir);
     wb.shell.status.trust = studio_workbench::TrustBadge::trusted;
-    wb.shell.status.compiler_version = String::from("Agni 0.18.0");
-    if (!pm.configs.is_empty()) {
-        wb.shell.run_config_label = inspectors::clone_str(pm.configs[0].name.view());
-    }
+    let tc_label = detect_live_agni_version_label(DEFAULT_AGNI_BIN);
+    wb.shell.status.compiler_version = inspectors::clone_str(tc_label.view());
+    wb.wizard.toolchain_label = move tc_label;
+    wb.shell.run_config_label = String::from("Debug");
 
     wb.left_tool.packages.clear();
     var di: usize = 0;
@@ -296,7 +321,9 @@ pub fn populate_hero_layout(
     wb.shell.git_branch = String::from("main");
     wb.shell.run_config_label = String::from("Debug");
     wb.shell.lsp_status = String::from("Agni LSP ready");
-    wb.shell.status.compiler_version = String::from("Agni 0.18.0");
+    let hero_tc = detect_live_agni_version_label(DEFAULT_AGNI_BIN);
+    wb.shell.status.compiler_version = inspectors::clone_str(hero_tc.view());
+    wb.wizard.toolchain_label = move hero_tc;
     wb.shell.status.caret_line = 6;
     wb.shell.status.caret_col = 18;
     wb.shell.left_dock_open = true;
@@ -1622,6 +1649,49 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
             );
         }
 
+        // 6b. Live Git Stage / Unstage (`[+]`/`[-]`) & Commit Message (`Enter`)
+        if (!wb.pending_git_toggle_stage_path.view().bytes().is_empty()) {
+            let spath = inspectors::clone_str(wb.pending_git_toggle_stage_path.view());
+            wb.pending_git_toggle_stage_path.clear();
+            var is_staged = false;
+            var gi: usize = 0;
+            while (gi < wb.left_tool.git_items.len()) {
+                if (wb.left_tool.git_items[gi].path.view() == spath.view()) {
+                    is_staged = wb.left_tool.git_items[gi].staged;
+                    break;
+                }
+                gi += 1;
+            }
+            let _ok_stg = if (is_staged) {
+                studio_workflows::git_unstage_path(active_project.view(), spath.view())
+            } else {
+                studio_workflows::git_stage_path(active_project.view(), spath.view())
+            };
+            inspectors::refresh_git_panel(&mut wb, active_project.view());
+        }
+        if (!wb.pending_git_commit_msg.view().bytes().is_empty()) {
+            let cmsg = inspectors::clone_str(wb.pending_git_commit_msg.view());
+            wb.pending_git_commit_msg.clear();
+            let (
+                cok,
+                csum
+            ) = studio_workflows::git_commit_staged(active_project.view(), cmsg.view(),);
+            wb.shell.bottom_panel_open = true;
+            wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::build;
+            wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::build;
+            wb.bottom_tool.build_lines.clear();
+            wb.bottom_tool.build_lines.push(String::from("$ git commit"));
+            if (!csum.view().bytes().is_empty()) {
+                wb.bottom_tool.build_lines.push(move csum);
+            }
+            wb.shell.status.analysis_progress = if (cok) {
+                String::from("committed")
+            } else {
+                String::from("commit failed")
+            };
+            inspectors::refresh_git_panel(&mut wb, active_project.view());
+        }
+
         // 7. Live Tab switch -> refresh all inspectors for active doc
         if (wb.pending_tab_switched || wb.primary_view.doc_id != last_doc_id) {
             wb.pending_tab_switched = false;
@@ -1834,6 +1904,111 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
             }
         }
 
+        // 11b. Live Save All Dirty Documents (`Ctrl+Shift+S`)
+        if (wb.pending_save_all_docs) {
+            wb.pending_save_all_docs = false;
+            var saved_cnt: usize = 0;
+            var fail_cnt: usize = 0;
+            var sdi: usize = 0;
+            while (sdi < wb.docs.len()) {
+                if (wb.docs[sdi].dirty) {
+                    let fp_all = inspectors::clone_str(wb.docs[sdi].path.view());
+                    var src_all = wb.docs[sdi].slice_utf8(0, wb.docs[sdi].byte_len());
+                    if (studio_language::detect_alloy_language(
+                        fp_all.view()
+                    ) == studio_language::AlloyLangId::agni) {
+                        let fr = studio_build_test::format_agni_source_via_stdin(
+                            DEFAULT_AGNI_BIN,
+                            fp_all.view(),
+                            src_all.view(),
+                        );
+                        if (fr.ok && fr.changed) {
+                            let olen = wb.docs[sdi].byte_len();
+                            let nc = snap_caret_utf8_crlf(
+                                fr.formatted.view().bytes(),
+                                wb.primary_view.caret_byte,
+                            );
+                            wb.docs[sdi].apply_single_change(
+                                0,
+                                olen,
+                                fr.formatted.view(),
+                                studio_editor_model::EditOrigin::format,
+                                nc,
+                            );
+                            if (wb.docs[sdi].doc_id == wb.primary_view.doc_id) {
+                                wb.primary_view.set_caret(&wb.docs[sdi], nc);
+                            }
+                            src_all = move fr.formatted;
+                        }
+                    }
+                    match fs::write_atomic_durable(
+                        PathView::new(fp_all.view()),
+                        src_all.view().bytes(),
+                    ) {
+                        ok() => {
+                            wb.docs[sdi].dirty = false;
+                            var sti: usize = 0;
+                            while (sti < wb.shell.tabs.len()) {
+                                if (wb.shell.tabs[sti].doc_id == wb.docs[sdi].doc_id) {
+                                    wb.shell.tabs[sti].dirty = false;
+                                }
+                                sti += 1;
+                            }
+                            let slang = studio_language::detect_alloy_language(fp_all.view());
+                            if (slang == studio_language::AlloyLangId::agni) {
+                                if let sess = &mut lsp_opt {
+                                    let ed = sess.edit_file(
+                                        fp_all.view(),
+                                        src_all.view()
+                                    );
+                                    if (
+                                        wb.docs[sdi].doc_id == wb.primary_view.doc_id &&
+                                            !ed.tokens.is_empty()
+                                    ) {
+                                        inspectors::apply_highlight_tokens(
+                                            &mut wb,
+                                            &ed.tokens
+                                        );
+                                    }
+                                }
+                            } else if let ex = &mut ext_lsp_opt {
+                                if (ex.lang == slang && ex.is_live()) {
+                                    ex.did_change(
+                                        fp_all.view(),
+                                        wb.docs[sdi].revision as i64, // monotonic doc revision fits positive i64
+                                        src_all.view()
+                                    );
+                                }
+                            }
+                            saved_cnt += 1;
+                        },
+                        err(_) => {
+                            fail_cnt += 1;
+                            wb.bottom_tool.problems.push(
+                                studio_workbench::ProblemRow {
+                                    is_error: true,
+                                    code: String::from("IO_SAVE"),
+                                    message: String::from(
+                                        "Failed to save document atomically to disk"
+                                    ),
+                                    location: inspectors::clone_str(fp_all.view()),
+                                }
+                            );
+                        },
+                    };
+                }
+                sdi += 1;
+            }
+            if (saved_cnt > 0) {
+                inspectors::refresh_git_panel(&mut wb, active_project.view());
+            }
+            if (fail_cnt > 0) {
+                wb.shell.status.analysis_progress = String::from("save all partial fail");
+            } else if (saved_cnt > 0) {
+                wb.shell.status.analysis_progress = String::from("saved all");
+            }
+        }
+
         // 12. Live incremental re-highlight & dynamic inspector update on edit or caret line change
         if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
             let cur_rev = wb.docs[didx].revision;
@@ -1891,10 +2066,17 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                     act == "studio.build.build" || act == "studio.test.runAtCursor" ||
                     act == "studio.test.runAll"
             ) {
-                let is_test = act == "studio.test.runAtCursor" || act == "studio.test.runAll";
+                let is_test = act == "studio.test.runAtCursor" || act == "studio.test.runAll" ||
+                    (act == "studio.build.run" && wb.shell.run_config_label.view() == "Test");
                 let cfg_id: StringView = if (is_test) {
                     "cfg-test"
-                } else if (act == "studio.build.check" || act == "studio.build.build") {
+                } else if (act == "studio.build.check") {
+                    "cfg-check"
+                } else if (wb.shell.run_config_label.view() == "Release") {
+                    "cfg-build-rel"
+                } else if (wb.shell.run_config_label.view() == "Check") {
+                    "cfg-check"
+                } else if (act == "studio.build.build") {
                     "cfg-build-dev"
                 } else {
                     "cfg-run"

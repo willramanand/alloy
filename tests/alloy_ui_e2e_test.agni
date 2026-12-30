@@ -15,6 +15,7 @@ import std::env;
 import std::fs;
 import std::io;
 import std::path::PathView;
+import std::process::Command;
 import std::string::String;
 import std::string::StringView;
 import std::sync::mpsc;
@@ -25,6 +26,8 @@ import studio_build_test;
 import studio_language;
 import studio_platform;
 import studio_workbench;
+import studio_workflows;
+import veyl;
 
 const AGNI_EXE: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
 const MOD_SHIFT: u8 = 1;
@@ -567,10 +570,199 @@ fn test_e2e_wave14_replace_hover_menu_crud_console_wizard_splitters() {
     };
 }
 
+fn test_e2e_wave15_brackets_gotoline_rename_split_zoom_git_and_external_cpp() {
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Wave15 E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app wave15 failed");
+            return;
+        },
+    };
+
+    let code_src: StringView = "module demo;\nfn compute(alpha: i32): i32 {\n    let sum = alpha + 1;\n    return sum;\n}\n";
+    let doc1 = wb.open_persistent_document("src/demo.agni", "demo.agni", code_src);
+    let _doc2 = wb.open_persistent_document(
+        "src/second.agni",
+        "second.agni",
+        "module second;\n"
+    );
+    wb.primary_view.doc_id = doc1;
+    if (!wb.shell.tabs.is_empty()) {
+        wb.shell.active_tab_id = wb.shell.tabs[0].tab_id;
+    }
+    match wb.paint_and_step(16) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "wave15 initial paint failed");
+        },
+    };
+
+    // 1. Nested bracket matching (`{` on line 2 -> `}` on line 5)
+    let open_brace_off = wb.docs[0].line_end_byte_no_eol(1) - 1;
+    if let match_off = studio_workbench::find_matching_bracket_byte(
+        &wb.docs[0],
+        open_brace_off
+    ) {
+        assert(match_off > open_brace_off, "Found closing '}' matching opening '{'");
+    } else {
+        assert(false, "Expected matching closing brace");
+    }
+
+    // 2. Interactive Go-To-Line (`Ctrl+G` -> type "3" -> Enter jumps to line 3)
+    send_key(&mut wb, 0x47, MOD_CTRL, 32); // Ctrl+G
+    assert(wb.primary_view.goto_line_open, "Ctrl+G opened Go-To-Line bar");
+    send_key(&mut wb, 0x33, 0, 48); // '3'
+    send_key(&mut wb, 0x0D, 0, 64); // Enter
+    assert(!wb.primary_view.goto_line_open, "Enter closed Go-To-Line bar");
+    let lc_after = wb.docs[0].byte_to_line_col(wb.primary_view.caret_byte);
+    assert(lc_after[0] == 2, "Go-To-Line 3 landed on 0-based line 2");
+
+    // 3. Interactive Editor Rename Symbol (`F2` on `alpha` -> rename to `beta` -> `Ctrl+Z` undo)
+    let alpha_off = wb.docs[0].line_start_byte(1) + 11; // inside `alpha`
+    wb.primary_view.set_caret(&wb.docs[0], alpha_off);
+    send_key(&mut wb, 0x71, 0, 80); // F2
+    assert(
+        wb.primary_view.rename_open && wb.primary_view.rename_old_sym.view() == "alpha",
+        "F2 opened Rename Symbol prefilled with 'alpha'"
+    );
+    // Clear 5 chars (`alpha`) and type `beta`
+    var bi: usize = 0;
+    while (bi < 5) {
+        send_key(&mut wb, 0x08, 0, 96 + (bi as u64) * 16);
+        bi += 1;
+    }
+    send_key(&mut wb, 0x42, 0, 192); // b
+    send_key(&mut wb, 0x45, 0, 208); // e
+    send_key(&mut wb, 0x54, 0, 224); // t
+    send_key(&mut wb, 0x41, 0, 240); // a
+    send_key(&mut wb, 0x0D, 0, 256); // Enter
+    let after_ren = wb.docs[0].slice_utf8(0, wb.docs[0].byte_len());
+    assert(
+        !after_ren.view().contains("alpha") && after_ren.view().contains("let sum = beta + 1;"),
+        "F2 renamed all whole-word occurrences of alpha -> beta"
+    );
+
+    // 4. Font Zoom (`Ctrl+=` / `Ctrl+0`) + `Ctrl+Shift+S` Save All + `Ctrl+PageDown` tab switch
+    send_key(&mut wb, 0xBB, MOD_CTRL, 272); // Ctrl+=
+    assert(wb.primary_view.font_size > 14.0, "Ctrl+= zoomed editor font in");
+    send_key(&mut wb, 0x30, MOD_CTRL, 288); // Ctrl+0
+    assert(wb.primary_view.font_size == 14.0, "Ctrl+0 reset editor font size to 14.0");
+    send_key(&mut wb, 0x53, MOD_CTRL | MOD_SHIFT, 304); // Ctrl+Shift+S
+    assert(wb.pending_save_all_docs, "Ctrl+Shift+S triggered pending_save_all_docs");
+    send_key(&mut wb, 0x22, MOD_CTRL, 320); // Ctrl+PageDown
+    assert(wb.pending_tab_switched, "Ctrl+PageDown cycled to next tab");
+
+    // 5. Real temporary git repo stage / unstage / commit via `studio_workflows`
+    let tmp_raw = match env::temp_dir() {
+        ok(t) => String::from_utf8_lossy(t.as_bytes()),
+        err(_) => String::from("."),
+    };
+    let tmp_v = tmp_raw.view();
+    let tmp_clean = if (tmp_v.starts_with("\\\\?\\")) {
+        tmp_v.slice(4, tmp_v.bytes().len())
+    } else {
+        tmp_v
+    };
+    var git_dir_s = String::from(tmp_clean);
+    git_dir_s.push_str("\\alloy_wave15_git_e2e_");
+    git_dir_s.push_str(studio_platform::format_u64(veyl::monotonic_ms()).view());
+    let git_dir = PathView::new(git_dir_s.view());
+    // Best-effort temp git sandbox setup; git commands verify success below.
+    discard fs::create_dir_all(git_dir);
+    let has_git_pf = match fs::exists(PathView::new("C:\\Program Files\\Git\\cmd\\git.exe")) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    let git_bin: StringView = if (has_git_pf) {
+        "C:\\Program Files\\Git\\cmd\\git.exe"
+    } else {
+        "git.exe"
+    };
+    let init_ok = match Command::new(
+        git_bin
+    ).arg("init").cwd(git_dir_s.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    };
+    assert(init_ok, "temp git init succeeded");
+    let cfg_name_ok = match Command::new(
+        git_bin
+    ).arg(
+        "config"
+    ).arg(
+        "user.name"
+    ).arg("Alloy E2E").cwd(git_dir_s.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    };
+    let cfg_mail_ok = match Command::new(
+        git_bin
+    ).arg(
+        "config"
+    ).arg(
+        "user.email"
+    ).arg("e2e@alloy.local").cwd(git_dir_s.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    };
+    assert(cfg_name_ok && cfg_mail_ok, "temp git local user config succeeded");
+    let sample_f = git_dir.join(PathView::new("hello.agni"));
+    discard fs::write_atomic_durable(sample_f.view(), "module hello;\n".bytes());
+    assert(
+        studio_workflows::git_stage_path(git_dir_s.view(), "hello.agni"),
+        "git_stage_path staged file cleanly"
+    );
+    assert(
+        studio_workflows::git_unstage_path(git_dir_s.view(), "hello.agni"),
+        "git_unstage_path unstaged file cleanly"
+    );
+    assert(
+        studio_workflows::git_stage_path(git_dir_s.view(), "hello.agni"),
+        "re-stage before commit succeeded"
+    );
+    let (
+        commit_ok,
+        _commit_msg
+    ) = studio_workflows::git_commit_staged(git_dir_s.view(), "Alloy Wave 15 E2E commit",);
+    assert(commit_ok, "git_commit_staged committed cleanly");
+
+    // 6. Real external C++ repo (READ-ONLY) multilingual detection + syntax tokenization
+    let ext_cpp_path: StringView = "C:\\repos\\cairn\\src\\LintPolicy.cpp";
+    match fs::read_to_string(PathView::new(ext_cpp_path)) {
+        ok(cpp_src) => {
+            let lang = studio_language::detect_alloy_language(ext_cpp_path);
+            assert(
+                lang == studio_language::AlloyLangId::cpp,
+                "External C++ file detected as P1 C++"
+            );
+            let toks = studio_language::highlight_any_file(ext_cpp_path, cpp_src.view());
+            assert(toks.len() > 50, "Real C++ file tokenized cleanly across P1 highlighter");
+        },
+        err(_) => {
+            // Optional sibling repo check when present on host; never modifies external files.
+        },
+    };
+
+    assert(wb.uix_recompiles == 0, "Zero UIX recompiles across all Wave 15 E2E journeys");
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed Wave 15 assertions.
+        },
+    };
+}
+
 fn main(): i32 {
     test_e2e_real_typing_ghost_box_blink_and_shortcuts();
     test_e2e_uix_inspector_session_fmt_and_nonblocking_build();
     test_e2e_wave14_replace_hover_menu_crud_console_wizard_splitters();
+    test_e2e_wave15_brackets_gotoline_rename_split_zoom_git_and_external_cpp();
     // Console test status marker; write failure does not affect assertions above.
     discard io::println("ALLOY_UI_E2E_TEST: OK (ALL LIVE INTERACTIVE JOURNEYS PASSED)");
     return 0;
