@@ -835,6 +835,121 @@ pub fn run_capture_screenshot(
     return ok(cap_ok);
 }
 
+/// Returns starter source content when creating a new file in Explorer.
+fn starter_content_for_new_file(rel_path: StringView): String {
+    let lang = studio_language::detect_alloy_language(rel_path);
+    if (lang == studio_language::AlloyLangId::agni) {
+        return String::from("module untitled;\n\npub fn hello(): i32 {\n    return 0;\n}\n");
+    }
+    if (lang == studio_language::AlloyLangId::veyl_uix) {
+        return String::from(
+            "@ui app.NewView\n\n@component NewView {\n    @state title: String;\n}\n"
+        );
+    }
+    if (lang == studio_language::AlloyLangId::markdown) {
+        return String::from("# New Document\n\n");
+    }
+    return String::new();
+}
+
+/// Closes any open document/tab matching `rel_path` (relative to `active_project`) so
+/// `Ctrl+S` cannot resurrect renamed or deleted workspace files.
+fn close_open_doc_for_rel_path(
+    wb: &mut studio_workbench::StudioWorkbench,
+    active_project: StringView,
+    rel_path: StringView,
+) {
+    let joined = PathView::new(active_project).join(PathView::new(rel_path));
+    let full_s = String::from_utf8_lossy(joined.as_bytes());
+    var removed_doc_ids = ArrayList<u64>::new();
+    var di: usize = 0;
+    while (di < wb.docs.len()) {
+        let dp = wb.docs[di].path.view();
+        if (dp == full_s.view() || dp == rel_path || dp.ends_with(rel_path)) {
+            removed_doc_ids.push(wb.docs[di].doc_id);
+            let _rm = wb.docs.remove(di);
+        } else {
+            di += 1;
+        }
+    }
+    var ti: usize = 0;
+    while (ti < wb.shell.tabs.len()) {
+        let tp = wb.shell.tabs[ti].path.view();
+        var match_id = false;
+        var ri: usize = 0;
+        while (ri < removed_doc_ids.len()) {
+            if (wb.shell.tabs[ti].doc_id == removed_doc_ids[ri]) {
+                match_id = true;
+                break;
+            }
+            ri += 1;
+        }
+        if (match_id || tp == full_s.view() || tp == rel_path || tp.ends_with(rel_path)) {
+            let _rmt = wb.shell.tabs.remove(ti);
+        } else {
+            ti += 1;
+        }
+    }
+    if (wb.find_doc_index(wb.primary_view.doc_id) == null) {
+        if (!wb.shell.tabs.is_empty()) {
+            wb.shell.active_tab_id = wb.shell.tabs[0].tab_id;
+            wb.primary_view.doc_id = wb.shell.tabs[0].doc_id;
+            wb.pending_tab_switched = true;
+        } else {
+            wb.shell.active_tab_id = 0;
+            wb.primary_view.doc_id = 0;
+        }
+    }
+}
+
+/// Ensures an external P1-P3 LSP session is lazily started when opening a non-Agni file,
+/// shutting down any previous language server when switching languages.
+fn sync_external_lsp_for_doc(
+    wb: &mut studio_workbench::StudioWorkbench,
+    ext_lsp_in: studio_language::ExternalLspSession?,
+    active_project: StringView,
+    abs_path: StringView,
+    text: StringView,
+): studio_language::ExternalLspSession? {
+    var cur_opt = move ext_lsp_in;
+    let lang = studio_language::detect_alloy_language(abs_path);
+    if (lang == studio_language::AlloyLangId::agni) {
+        return cur_opt;
+    }
+    let spec = studio_language::alloy_language_spec(lang);
+    if (spec.lsp_executable.view().bytes().is_empty()) {
+        return cur_opt;
+    }
+    var already_matches = false;
+    if let ex = &mut cur_opt {
+        if (ex.lang == lang) {
+            already_matches = true;
+            if (ex.is_live()) {
+                ex.did_open(abs_path, text);
+            }
+        }
+    }
+    if (already_matches) {
+        return cur_opt;
+    }
+    if let old_ex = &mut cur_opt {
+        old_ex.shutdown();
+    }
+    var fresh = studio_language::ExternalLspSession::try_start(lang, active_project);
+    if (fresh.is_live()) {
+        fresh.did_open(abs_path, text);
+        var st = inspectors::clone_str(fresh.server_name.view());
+        st.push_str(" ready");
+        wb.shell.lsp_status = move st;
+    } else {
+        var st = String::from("Syntax-only (");
+        st.push_str(spec.lsp_executable.view());
+        st.push_str(")");
+        wb.shell.lsp_status = move st;
+    }
+    return fresh;
+}
+
 /// Runs the real interactive frameless native Alloy desktop IDE loop (`agni_studio.exe [project_dir]`).
 /// Every build/test/debug task runs on non-blocking background threads so the UI never freezes.
 pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
@@ -854,6 +969,7 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
         &mut layout_field_lines,
     );
     restore_workspace_session(&mut wb, project_dir);
+    var ext_lsp_opt: studio_language::ExternalLspSession? = null;
     var dbg_opt: studio_debug_inspect::IdeDebugController? = null;
     var pty_opt: studio_platform::PtySession? = null;
     var term_emu = studio_workflows::TerminalEmu::new(110, 14, 500);
@@ -867,6 +983,7 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
     var last_doc_id: u64 = wb.primary_view.doc_id;
     var last_doc_rev: u64 = 0;
     var last_caret_line: usize = 0;
+    var last_disk_poll_ms: u64 = veyl::monotonic_ms();
     var last_action_handled = String::new();
 
     while (!wb.app.close_requested()) {
@@ -1015,6 +1132,10 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                     if let sess = &mut lsp_opt {
                         sess.shutdown();
                     }
+                    if let ex = &mut ext_lsp_opt {
+                        ex.shutdown();
+                    }
+                    ext_lsp_opt = null;
                     wb.docs.clear();
                     wb.shell.tabs.clear();
                     wb.shell.active_tab_id = 0;
@@ -1186,6 +1307,198 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
             );
         }
 
+        // 3f. Live Editor Hover Tooltip (`>= 350ms` pointer dwell -> live LSP + instant 0ms symbol card)
+        if (wb.pending_hover_query) {
+            wb.pending_hover_query = false;
+            let hline = wb.pending_hover_line;
+            let hcol = wb.pending_hover_col;
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let fpath = inspectors::clone_str(wb.docs[didx].path.view());
+                let full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
+                let lang = studio_language::detect_alloy_language(fpath.view());
+                var got_hover = false;
+
+                if (lang == studio_language::AlloyLangId::agni) {
+                    if let sess = &mut lsp_opt {
+                        if let hinfo = sess.query_hover(fpath.view(), hline, hcol) {
+                            if (!hinfo.signature.view().bytes().is_empty()) {
+                                wb.primary_view.hover_tooltip_state.title = move hinfo.signature;
+                                wb.primary_view.hover_tooltip_state.body = move hinfo.docs;
+                                wb.primary_view.hover_tooltip_state.visible = true;
+                                got_hover = true;
+                            }
+                        }
+                    }
+                } else if let ex = &mut ext_lsp_opt {
+                    if (ex.lang == lang && ex.is_live()) {
+                        if let htxt = ex.hover(fpath.view(), hline, hcol, 350) {
+                            if (!htxt.view().bytes().is_empty()) {
+                                wb.primary_view.hover_tooltip_state.title = inspectors::clone_str(
+                                    ex.server_name.view()
+                                );
+                                wb.primary_view.hover_tooltip_state.body = move htxt;
+                                wb.primary_view.hover_tooltip_state.visible = true;
+                                got_hover = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!got_hover) {
+                    if let card = studio_language::extract_hover_card_at_pos(
+                        full_src.view(),
+                        lang,
+                        hline as usize,
+                        hcol as usize,
+                    ) {
+                        wb.primary_view.hover_tooltip_state.title = move card.title;
+                        wb.primary_view.hover_tooltip_state.body = move card.body;
+                        wb.primary_view.hover_tooltip_state.visible = true;
+                    } else {
+                        wb.primary_view.hover_tooltip_state.visible = false;
+                    }
+                }
+            }
+        }
+
+        // 3g. Live Interactive Debug Console Evaluation & `watch <expr>`
+        if (!wb.pending_debug_eval.view().bytes().is_empty()) {
+            let expr_raw = inspectors::clone_str(wb.pending_debug_eval.view());
+            wb.pending_debug_eval.clear();
+            let expr = expr_raw.view().trim();
+            if (!expr.bytes().is_empty()) {
+                if let dbg = &mut dbg_opt {
+                    if (expr.starts_with("watch ") && expr.bytes().len() > 6) {
+                        let wexpr = expr.slice(6, expr.bytes().len()).trim();
+                        if (!wexpr.bytes().is_empty()) {
+                            let _wid = dbg.watches.add(wexpr);
+                            // Re-evaluate all watches in the active frame so the new WatchEntry is populated.
+                            discard dbg.select_frame(dbg.active_frame_idx, 3000);
+                            let ev = dbg.eval_console(wexpr, 3000);
+                            var out_ln = String::from("> watch ");
+                            out_ln.push_str(wexpr);
+                            out_ln.push_str(" => ");
+                            out_ln.push_str(ev.output_text.view());
+                            debug_term::sync_debug_ui_from_controller(
+                                &mut wb,
+                                dbg,
+                                "PAUSED (watch added)",
+                                out_ln.view(),
+                            );
+                        }
+                    } else {
+                        let ev = dbg.eval_console(expr, 3000);
+                        var out_ln = String::from("> ");
+                        out_ln.push_str(expr);
+                        out_ln.push_str(" => ");
+                        out_ln.push_str(ev.output_text.view());
+                        wb.bottom_tool.eval_console_line = move out_ln;
+                    }
+                } else {
+                    wb.bottom_tool.eval_console_line = String::from(
+                        "> Start Debug (F5) first to evaluate expressions"
+                    );
+                }
+            }
+        }
+
+        // 3h. Live Workspace Search Input (`Ctrl+Shift+F`)
+        if (!wb.pending_workspace_search.view().bytes().is_empty()) {
+            let sq = inspectors::clone_str(wb.pending_workspace_search.view());
+            wb.pending_workspace_search.clear();
+            inspectors::populate_workspace_search(
+                &mut wb,
+                active_project.view(),
+                sq.view()
+            );
+        }
+
+        // 3i. Live Explorer File CRUD (`[new-file]`, `F2` Rename, `Delete`)
+        if (!wb.pending_create_file_path.view().bytes().is_empty()) {
+            let new_rel = inspectors::clone_str(wb.pending_create_file_path.view());
+            wb.pending_create_file_path.clear();
+            let starter = starter_content_for_new_file(new_rel.view());
+            if (studio_platform::create_workspace_file_atomic(
+                active_project.view(),
+                new_rel.view(),
+                starter.view(),
+            )) {
+                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
+                wb.pending_open_explorer_path = move new_rel;
+            }
+        }
+        if (
+            !wb.pending_rename_from_path.view().bytes().is_empty() &&
+                !wb.pending_rename_to_path.view().bytes().is_empty()
+        ) {
+            let old_rel = inspectors::clone_str(wb.pending_rename_from_path.view());
+            let new_rel = inspectors::clone_str(wb.pending_rename_to_path.view());
+            wb.pending_rename_from_path.clear();
+            wb.pending_rename_to_path.clear();
+            if (studio_platform::rename_workspace_entry(
+                active_project.view(),
+                old_rel.view(),
+                new_rel.view(),
+            )) {
+                close_open_doc_for_rel_path(
+                    &mut wb,
+                    active_project.view(),
+                    old_rel.view()
+                );
+                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
+                wb.pending_open_explorer_path = move new_rel;
+            }
+        }
+        if (!wb.pending_delete_explorer_path.view().bytes().is_empty()) {
+            let del_rel = inspectors::clone_str(wb.pending_delete_explorer_path.view());
+            wb.pending_delete_explorer_path.clear();
+            if (studio_platform::delete_workspace_file_safe(
+                active_project.view(),
+                del_rel.view(),
+            )) {
+                close_open_doc_for_rel_path(
+                    &mut wb,
+                    active_project.view(),
+                    del_rel.view()
+                );
+                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
+            }
+        }
+
+        // 3j. Lightweight External Disk Change Watcher (polls clean open docs every 1200ms)
+        if (now_ms >= last_disk_poll_ms + 1200) {
+            last_disk_poll_ms = now_ms;
+            var di: usize = 0;
+            while (di < wb.docs.len()) {
+                if (!wb.docs[di].dirty) {
+                    let fp = inspectors::clone_str(wb.docs[di].path.view());
+                    let cur_txt = wb.docs[di].slice_utf8(0, wb.docs[di].byte_len());
+                    if let disk_txt = studio_platform::read_if_disk_differs(
+                        fp.view(),
+                        cur_txt.view()
+                    ) {
+                        let old_len = wb.docs[di].byte_len();
+                        let new_c = snap_caret_utf8_crlf(
+                            disk_txt.view().bytes(),
+                            wb.primary_view.caret_byte,
+                        );
+                        wb.docs[di].apply_single_change(
+                            0,
+                            old_len,
+                            disk_txt.view(),
+                            studio_editor_model::EditOrigin::external_reload,
+                            new_c,
+                        );
+                        wb.docs[di].dirty = false;
+                        if (wb.docs[di].doc_id == wb.primary_view.doc_id) {
+                            wb.primary_view.set_caret(&wb.docs[di], new_c);
+                        }
+                    }
+                }
+                di += 1;
+            }
+        }
+
         // 4. Live ConPTY terminal output pump + live keyboard stdin forwarding!
         if (
             wb.shell.bottom_panel_open &&
@@ -1268,7 +1581,7 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                     );
                     if let sess = &mut lsp_opt {
                         if (studio_language::detect_alloy_language(
-                            rel_open.view()
+                            tab_label.view()
                         ) == studio_language::AlloyLangId::agni) {
                             let o = sess.open_file(abs_s.view(), content.view());
                             if (!o.tokens.is_empty()) {
@@ -1279,6 +1592,14 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                             }
                         }
                     }
+                    let prev_ext = move ext_lsp_opt;
+                    ext_lsp_opt = sync_external_lsp_for_doc(
+                        &mut wb,
+                        move prev_ext,
+                        active_project.view(),
+                        abs_s.view(),
+                        content.view(),
+                    );
                     last_doc_id = wb.primary_view.doc_id;
                     if let didx = wb.find_doc_index(last_doc_id) {
                         last_doc_rev = wb.docs[didx].revision;
@@ -1317,6 +1638,14 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                     (lc[0] + 1) as u32,
                     (lc[1] + 1) as u32,
                     &mut layout_field_lines,
+                );
+                let prev_ext_tab = move ext_lsp_opt;
+                ext_lsp_opt = sync_external_lsp_for_doc(
+                    &mut wb,
+                    move prev_ext_tab,
+                    active_project.view(),
+                    p_view.view(),
+                    full_src.view(),
                 );
                 last_doc_rev = wb.docs[didx].revision;
                 last_caret_line = lc[0];
@@ -1526,10 +1855,9 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                     &mut layout_field_lines,
                 );
                 if (was_edit) {
-                    if let sess = &mut lsp_opt {
-                        if (studio_language::detect_alloy_language(
-                            fpath.view()
-                        ) == studio_language::AlloyLangId::agni) {
+                    let edit_lang = studio_language::detect_alloy_language(fpath.view());
+                    if (edit_lang == studio_language::AlloyLangId::agni) {
+                        if let sess = &mut lsp_opt {
                             let ed = sess.edit_file(fpath.view(), full_src.view());
                             if (!ed.tokens.is_empty()) {
                                 inspectors::apply_highlight_tokens(&mut wb, &ed.tokens);
@@ -1537,6 +1865,14 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                             if (!ed.outline.is_empty()) {
                                 inspectors::load_outline_from_items(&mut wb, &ed.outline);
                             }
+                        }
+                    } else if let ex = &mut ext_lsp_opt {
+                        if (ex.lang == edit_lang && ex.is_live()) {
+                            ex.did_change(
+                                fpath.view(),
+                                cur_rev as i64, // monotonic doc revision fits positive i64
+                                full_src.view()
+                            );
                         }
                     }
                 }
@@ -1642,16 +1978,38 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
                     );
                     if (created.ok) {
                         wb.shell.wizard_open = false;
-                        active_project = inspectors::clone_str(created.root_dir.view());
+                        persist_workspace_session(&wb, active_project.view());
+                        if let p = &mut pty_opt {
+                            p.close();
+                        }
+                        pty_opt = null;
+                        if let d = &mut dbg_opt {
+                            d.stop_session(1500);
+                        }
+                        dbg_opt = null;
+                        dbg_rx_opt = null;
+                        build_rx_opt = null;
+                        if let ex = &mut ext_lsp_opt {
+                            ex.shutdown();
+                        }
+                        ext_lsp_opt = null;
                         if let sess = &mut lsp_opt {
                             sess.shutdown();
                         }
+                        wb.docs.clear();
+                        wb.shell.tabs.clear();
+                        wb.shell.active_tab_id = 0;
+                        wb.shell.diff_open = false;
+                        active_project = inspectors::clone_str(created.root_dir.view());
                         lsp_opt = load_project_workspace_state(
                             &mut wb,
                             active_project.view(),
                             "",
                             &mut layout_field_lines,
                         );
+                        last_doc_id = wb.primary_view.doc_id;
+                        last_doc_rev = 0;
+                        last_caret_line = 0;
                     }
                 }
             }
@@ -1671,6 +2029,9 @@ pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
     }
     if let d = &mut dbg_opt {
         d.stop_session(1500);
+    }
+    if let ex = &mut ext_lsp_opt {
+        ex.shutdown();
     }
     if let sess = &mut lsp_opt {
         sess.shutdown();

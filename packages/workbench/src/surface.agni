@@ -190,10 +190,13 @@ pub struct CompletionOverlay {
     pub items: ArrayList<PopupItem>;
 }
 
-/// Live in-editor Find Bar state (`Ctrl+F`).
+/// Live in-editor Find & Replace Bar state (`Ctrl+F` / `Ctrl+H`).
 pub struct FindBarState {
     pub visible: bool;
     pub query: String;
+    pub replace_mode: bool;
+    pub replace_query: String;
+    pub focus_replace: bool;
     pub match_offsets: ArrayList<usize>;
     pub active_match_idx: usize;
     pub match_doc_id: u64;
@@ -205,11 +208,68 @@ pub fn FindBarState::empty(): FindBarState {
     return FindBarState {
         visible: false,
         query: String::new(),
+        replace_mode: false,
+        replace_query: String::new(),
+        focus_replace: false,
         match_offsets: ArrayList<usize>::new(),
         active_match_idx: 0,
         match_doc_id: 0,
         match_revision: 0,
     };
+}
+
+/// Floating hover tooltip card state populated asynchronously or from 0ms symbol lookup.
+pub struct HoverTooltipState {
+    pub visible: bool;
+    pub x: f32;
+    pub y: f32;
+    pub title: String;
+    pub body: String;
+}
+
+/// Creates a hidden empty `HoverTooltipState`.
+pub fn HoverTooltipState::empty(): HoverTooltipState {
+    return HoverTooltipState {
+        visible: false,
+        x: 0.0,
+        y: 0.0,
+        title: String::new(),
+        body: String::new(),
+    };
+}
+
+/// Right-click context menu state inside the editor canvas (6 standard IDE actions).
+pub struct ContextMenuState {
+    pub visible: bool;
+    pub x: f32;
+    pub y: f32;
+    pub hovered_idx: usize?;
+}
+
+/// Creates a hidden `ContextMenuState`.
+pub fn ContextMenuState::empty(): ContextMenuState {
+    return ContextMenuState { visible: false, x: 0.0, y: 0.0, hovered_idx: null };
+}
+
+/// Hit-tests local coordinates against the 6-item right-click context menu.
+/// Returns `0=Go to Def, 1=Toggle BP, 2=Cut, 3=Copy, 4=Paste, 5=Find & Replace`.
+pub fn ContextMenuState.hit_test(local_x: f32, local_y: f32): usize? {
+    if (!self.visible) {
+        return null;
+    }
+    let mw: f32 = 172.0;
+    let mh: f32 = 6.0 * 24.0 + 8.0;
+    if (
+        local_x < self.x || local_x > self.x + mw || local_y < self.y || local_y > self.y + mh
+    ) {
+        return null;
+    }
+    let ry = local_y - self.y - 4.0;
+    if (ry < 0.0) {
+        return null;
+    }
+    let idx = (ry / 24.0) as usize;
+    return if (idx < 6) { idx } else { null };
 }
 
 /// Creates a hidden empty `CompletionOverlay`.
@@ -996,6 +1056,20 @@ pub struct EditorViewport {
     pub is_dragging_scrollbar: bool;
     /// Live in-editor Find Bar state (`Ctrl+F`).
     pub find_bar: FindBarState;
+    /// Live floating hover tooltip card (`>= 350ms` dwell).
+    pub hover_tooltip_state: HoverTooltipState;
+    /// Live right-click context menu (6 actions).
+    pub context_menu: ContextMenuState;
+    /// Dwell tracking for editor hover tooltip queries.
+    pub hover_line: usize;
+    pub hover_col: usize;
+    pub hover_since_ms: u64;
+    pub hover_requested: bool;
+    /// Multi-click tracking for double-click word / triple-click line selection.
+    pub last_click_ms: u64;
+    pub last_click_x: f32;
+    pub last_click_y: f32;
+    pub click_streak: u8;
     /// Controls caret visibility during blink cycle.
     pub caret_visible: bool;
     /// Instrumentation counters.
@@ -1046,6 +1120,16 @@ pub fn EditorViewport::new(
         is_dragging_selection: false,
         is_dragging_scrollbar: false,
         find_bar: FindBarState::empty(),
+        hover_tooltip_state: HoverTooltipState::empty(),
+        context_menu: ContextMenuState::empty(),
+        hover_line: 0,
+        hover_col: 0,
+        hover_since_ms: 0,
+        hover_requested: true,
+        last_click_ms: 0,
+        last_click_x: 0.0,
+        last_click_y: 0.0,
+        click_streak: 0,
         caret_visible: true,
         counters: SurfaceCounters::zero(),
     };
@@ -1204,6 +1288,84 @@ pub fn vk_to_typed_text(vk: u32, mods: u8, caps_lock: bool): String {
     return out;
 }
 
+/// Handles pointer down on the editor canvas with explicit timestamp `now_ms`
+/// for double-click word select and triple-click line select.
+pub mut fn EditorViewport.handle_pointer_down_at<B: TextBackend>(
+    doc: &EditorDocument,
+    ev: &CanvasEvent,
+    now_ms: u64,
+    backend: &mut B,
+): CanvasClickAction {
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    let lc = doc.line_count();
+    let vis_cap = self.visible_line_capacity();
+    // Right-edge scrollbar track click/drag
+    if (ev.local_x >= self.viewport_w - 14.0 && lc > vis_cap && self.viewport_h > 20.0) {
+        var ratio = ev.local_y / self.viewport_h;
+        if (ratio < 0.0) {
+            ratio = 0.0;
+        }
+        if (ratio > 1.0) {
+            ratio = 1.0;
+        }
+        let max_scroll = lc - vis_cap;
+        self.scroll_line = ((max_scroll as f32) * ratio) as usize;
+        self.scroll_sub_y = 0.0;
+        self.is_dragging_scrollbar = true;
+        return CanvasClickAction::scrolled { delta_lines: 0 };
+    }
+    var line = self.scroll_line + (((if (ev.local_y > 0.0) { ev.local_y } else { 0.0 }) + self.scroll_sub_y) / lh) as usize;
+    if (lc > 0 && line >= lc) {
+        line = lc - 1;
+    }
+    if (ev.local_x < self.gutter_width) {
+        discard self.toggle_breakpoint_on_line(line);
+        self.counters.gutter_clicks += 1;
+        return CanvasClickAction::toggle_breakpoint { line: line };
+    }
+    let hit_b = self.hit_test_point<B>(doc, ev.local_x, ev.local_y, backend);
+    let dx = if (ev.local_x > self.last_click_x) {
+        ev.local_x - self.last_click_x
+    } else {
+        self.last_click_x - ev.local_x
+    };
+    let dy = if (ev.local_y > self.last_click_y) {
+        ev.local_y - self.last_click_y
+    } else {
+        self.last_click_y - ev.local_y
+    };
+    let is_multi = now_ms > 0 && now_ms >= self.last_click_ms &&
+        (now_ms - self.last_click_ms) <= 420 && dx <= 6.0 && dy <= 6.0;
+    if (is_multi) {
+        self.click_streak = if (self.click_streak >= 3) { 3 } else { self.click_streak + 1 };
+    } else {
+        self.click_streak = 1;
+    }
+    self.last_click_ms = now_ms;
+    self.last_click_x = ev.local_x;
+    self.last_click_y = ev.local_y;
+
+    let extend = (ev.mods & 1) != 0;
+    if (self.click_streak == 2) {
+        self.set_caret(doc, hit_b);
+        self.select_word_at_caret(doc);
+        self.is_dragging_selection = false;
+        return CanvasClickAction::move_caret { byte_off: self.caret_byte };
+    } else if (self.click_streak >= 3) {
+        self.set_caret(doc, hit_b);
+        self.select_line_at_caret(doc);
+        self.is_dragging_selection = false;
+        return CanvasClickAction::move_caret { byte_off: self.caret_byte };
+    }
+    if (extend) {
+        self.set_selection(doc, self.sel_anchor_byte, hit_b);
+    } else {
+        self.set_caret(doc, hit_b);
+    }
+    self.is_dragging_selection = true;
+    return CanvasClickAction::move_caret { byte_off: hit_b };
+}
+
 /// Handles a real `veyl::CanvasEvent` on the editor canvas:
 /// gutter click toggles breakpoint, text click/drag moves caret & selection, wheel scrolls.
 pub mut fn EditorViewport.handle_canvas_event<B: TextBackend>(
@@ -1213,44 +1375,7 @@ pub mut fn EditorViewport.handle_canvas_event<B: TextBackend>(
 ): CanvasClickAction {
     match ev.kind {
         .pointer_down => {
-            let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
-            let lc = doc.line_count();
-            let vis_cap = self.visible_line_capacity();
-            // Right-edge scrollbar track click/drag
-            if (
-                ev.local_x >= self.viewport_w - 14.0 && lc > vis_cap && self.viewport_h > 20.0
-            ) {
-                var ratio = ev.local_y / self.viewport_h;
-                if (ratio < 0.0) {
-                    ratio = 0.0;
-                }
-                if (ratio > 1.0) {
-                    ratio = 1.0;
-                }
-                let max_scroll = lc - vis_cap;
-                self.scroll_line = ((max_scroll as f32) * ratio) as usize;
-                self.scroll_sub_y = 0.0;
-                self.is_dragging_scrollbar = true;
-                return CanvasClickAction::scrolled { delta_lines: 0 };
-            }
-            var line = self.scroll_line + (((if (ev.local_y > 0.0) { ev.local_y } else { 0.0 }) + self.scroll_sub_y) / lh) as usize;
-            if (lc > 0 && line >= lc) {
-                line = lc - 1;
-            }
-            if (ev.local_x < self.gutter_width) {
-                discard self.toggle_breakpoint_on_line(line);
-                self.counters.gutter_clicks += 1;
-                return CanvasClickAction::toggle_breakpoint { line: line };
-            }
-            let hit_b = self.hit_test_point<B>(doc, ev.local_x, ev.local_y, backend);
-            let extend = (ev.mods & 1) != 0;
-            if (extend) {
-                self.set_selection(doc, self.sel_anchor_byte, hit_b);
-            } else {
-                self.set_caret(doc, hit_b);
-            }
-            self.is_dragging_selection = true;
-            return CanvasClickAction::move_caret { byte_off: hit_b };
+            return self.handle_pointer_down_at<B>(doc, ev, 0, backend);
         },
         .pointer_move => {
             if (self.is_dragging_scrollbar) {
@@ -1833,6 +1958,14 @@ pub mut fn EditorViewport.select_word_at_caret(doc: &EditorDocument) {
         e += 1;
     }
     self.set_selection(doc, ls + s, ls + e);
+}
+
+/// Selects the full current logical line excluding its line terminator (triple-click).
+pub mut fn EditorViewport.select_line_at_caret(doc: &EditorDocument) {
+    let lc = doc.byte_to_line_col(self.caret_byte);
+    let ls = doc.line_start_byte(lc[0]);
+    let le = doc.line_end_byte_no_eol(lc[0]);
+    self.set_selection(doc, ls, le);
 }
 
 /// Moves caret to the end of the current logical line (before EOL).
@@ -2535,6 +2668,109 @@ pub mut fn EditorViewport.find_prev_match(doc: &EditorDocument): bool {
     self.set_selection(doc, off, off + qlen);
     self.ensure_caret_visible(doc);
     return true;
+}
+
+/// Hit-tests the floating Find / Replace overlay.
+/// Returns `0=none, 1=find_input, 2=replace_input, 3=replace_one_btn, 4=replace_all_btn`.
+pub fn EditorViewport.hit_test_find_bar(local_x: f32, local_y: f32): u8 {
+    if (!self.find_bar.visible) {
+        return 0;
+    }
+    let fw: f32 = 280.0;
+    let fh: f32 = if (self.find_bar.replace_mode) { 68.0 } else { 32.0 };
+    let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
+    let fy: f32 = 10.0;
+    if (local_x < fx || local_x > fx + fw || local_y < fy || local_y > fy + fh) {
+        return 0;
+    }
+    if (local_y < fy + 34.0) {
+        return 1;
+    }
+    if (local_x >= fx + fw - 84.0 && local_x < fx + fw - 44.0) {
+        return 3;
+    }
+    if (local_x >= fx + fw - 42.0) {
+        return 4;
+    }
+    return 2;
+}
+
+/// Replaces the currently active find match with `find_bar.replace_query` as a single undoable command.
+pub mut fn EditorViewport.replace_current_match(doc: &mut EditorDocument): EditDelta? {
+    if (self.find_bar.query.is_empty()) {
+        return null;
+    }
+    if (
+        self.find_bar.match_doc_id != doc.doc_id || self.find_bar.match_revision != doc.revision
+    ) {
+        self.recompute_find_matches(doc);
+    }
+    if (self.find_bar.match_offsets.is_empty()) {
+        return null;
+    }
+    let idx = if (self.find_bar.active_match_idx < self.find_bar.match_offsets.len()) {
+        self.find_bar.active_match_idx
+    } else {
+        0
+    };
+    let at = self.find_bar.match_offsets[idx];
+    let old_len = self.find_bar.query.view().bytes().len();
+    let rep = self.find_bar.replace_query.view();
+    let new_len = rep.bytes().len();
+    let lc = doc.byte_to_line_col(at);
+    if (!doc.apply_single_change(at, at + old_len, rep, EditOrigin::command, at + new_len)) {
+        return null;
+    }
+    self.set_caret(doc, at + new_len);
+    self.recompute_find_matches(doc);
+    if (!self.find_bar.match_offsets.is_empty()) {
+        let next_i = if (idx < self.find_bar.match_offsets.len()) { idx } else { 0 };
+        self.find_bar.active_match_idx = next_i;
+        let next_off = self.find_bar.match_offsets[next_i];
+        self.set_selection(doc, next_off, next_off + old_len);
+        self.ensure_caret_visible(doc);
+    }
+    return EditDelta {
+        doc_id: doc.doc_id,
+        edit_byte: at,
+        old_len: old_len,
+        new_len: new_len,
+        edit_line: lc[0],
+        line_delta: 0,
+    };
+}
+
+/// Replaces ALL occurrences of `find_bar.query` back-to-front cleanly, returning count replaced.
+pub mut fn EditorViewport.replace_all_matches(doc: &mut EditorDocument): usize {
+    if (self.find_bar.query.is_empty()) {
+        return 0;
+    }
+    self.recompute_find_matches(doc);
+    let total = self.find_bar.match_offsets.len();
+    if (total == 0) {
+        return 0;
+    }
+    let old_len = self.find_bar.query.view().bytes().len();
+    let rep = self.find_bar.replace_query.view();
+    let new_len = rep.bytes().len();
+    var i = total;
+    var last_caret: usize = 0;
+    while (i > 0) {
+        i -= 1;
+        let at = self.find_bar.match_offsets[i];
+        last_caret = at + new_len;
+        discard doc.apply_single_change(
+            at,
+            at + old_len,
+            rep,
+            EditOrigin::command,
+            last_caret
+        );
+    }
+    self.recompute_find_matches(doc);
+    let lim = doc.byte_len();
+    self.set_caret(doc, if (last_caret > lim) { lim } else { last_caret });
+    return total;
 }
 
 /// Commits the selected autocomplete popup item, replacing any identifier prefix before caret.
@@ -3350,10 +3586,10 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.counters.draw_calls += 4;
     }
 
-    // Live in-editor Find Bar Pill (top-right, 280x32, #1B1E24, #FF914D border)
+    // Live in-editor Find / Replace Bar Pill (top-right, 280x32 or 280x68, #1B1E24, #FF914D border)
     if (self.find_bar.visible) {
         let fw: f32 = 280.0;
-        let fh: f32 = 32.0;
+        let fh: f32 = if (self.find_bar.replace_mode) { 68.0 } else { 32.0 };
         let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
         let fy: f32 = 10.0;
         dl.rounded_rect(
@@ -3394,6 +3630,169 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             CanvasTextOptions { family: FONT_CODE, max_width: 62.0, .. }
         );
         self.counters.draw_calls += 3;
+        if (self.find_bar.replace_mode) {
+            dl.line(
+                [fx + 6.0, fy + 34.0],
+                [fx + fw - 6.0, fy + 34.0],
+                CanvasStroke { width: 1.0, color_rgba: pal.border }
+            );
+            let r_disp = if (self.find_bar.replace_query.is_empty()) {
+                "Replace..."
+            } else {
+                self.find_bar.replace_query.view()
+            };
+            let r_col = if (self.find_bar.replace_query.is_empty()) {
+                pal.text_muted
+            } else {
+                pal.text_primary
+            };
+            let r_bdr = if (self.find_bar.focus_replace) {
+                0xFF91_4DFF
+            } else {
+                pal.border_subtle
+            };
+            dl.rounded_rect(
+                [fx + 6.0, fy + 39.0, fw - 96.0, 23.0],
+                4.0,
+                CanvasShapeStyle {
+                    fill_rgba: pal.bg_input,
+                    stroke_rgba: r_bdr,
+                    stroke_w: 1.0
+                }
+            );
+            dl.text_ex(
+                [fx + 12.0, fy + 44.0],
+                r_disp,
+                11.5,
+                r_col,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: fw - 108.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            dl.rounded_rect(
+                [fx + fw - 84.0, fy + 39.0, 38.0, 23.0],
+                4.0,
+                CanvasShapeStyle {
+                    fill_rgba: pal.elevated,
+                    stroke_rgba: pal.border_subtle,
+                    stroke_w: 1.0
+                }
+            );
+            dl.text_ex(
+                [fx + fw - 77.0, fy + 44.5],
+                "Rep",
+                10.5,
+                pal.text_primary,
+                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
+            dl.rounded_rect(
+                [fx + fw - 42.0, fy + 39.0, 36.0, 23.0],
+                4.0,
+                CanvasShapeStyle {
+                    fill_rgba: pal.accent_soft,
+                    stroke_rgba: pal.accent,
+                    stroke_w: 1.0
+                }
+            );
+            dl.text_ex(
+                [fx + fw - 33.0, fy + 44.5],
+                "All",
+                10.5,
+                pal.accent,
+                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
+            self.counters.draw_calls += 7;
+        }
+    }
+
+    // Live floating hover tooltip card (dwell >= 350ms)
+    if (
+        self.hover_tooltip_state.visible && !self.hover_tooltip_state.title.is_empty()
+    ) {
+        let hw: f32 = 340.0;
+        let hh: f32 = 58.0;
+        var hx = self.hover_tooltip_state.x;
+        if (hx + hw > self.viewport_w - 8.0) {
+            hx = if (self.viewport_w > hw + 16.0) { self.viewport_w - hw - 16.0 } else { 8.0 };
+        }
+        var hy = self.hover_tooltip_state.y - hh - 8.0;
+        if (hy < 6.0) {
+            hy = self.hover_tooltip_state.y + 22.0;
+        }
+        dl.rounded_rect(
+            [hx, hy, hw, hh],
+            6.0,
+            CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0x3034_3CFF, stroke_w: 1.0 }
+        );
+        dl.text_ex(
+            [hx + 10.0, hy + 7.0],
+            self.hover_tooltip_state.title.view(),
+            11.5,
+            0xFF91_4DFF,
+            CanvasTextOptions {
+                family: FONT_CODE,
+                weight: 600,
+                max_width: hw - 20.0,
+                ellipsis: true,
+                ..
+            }
+        );
+        dl.text_ex(
+            [hx + 10.0, hy + 29.0],
+            self.hover_tooltip_state.body.view(),
+            11.0,
+            pal.text_secondary,
+            CanvasTextOptions { family: FONT_UI, max_width: hw - 20.0, ellipsis: true, .. }
+        );
+        self.counters.draw_calls += 3;
+    }
+
+    // Right-click 6-item Context Menu
+    if (self.context_menu.visible) {
+        let mw: f32 = 172.0;
+        let mh: f32 = 6.0 * 24.0 + 8.0;
+        let mx = self.context_menu.x;
+        let my = self.context_menu.y;
+        dl.rounded_rect(
+            [mx, my, mw, mh],
+            6.0,
+            CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0x3034_3CFF, stroke_w: 1.0 }
+        );
+        let labels: StringView[6] = [
+            "Go to Definition",
+            "Toggle Breakpoint",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Find & Replace",
+        ];
+        for (ci in 0..6) {
+            let cy = my + 4.0 + (ci as f32) * 24.0;
+            if let hov = self.context_menu.hovered_idx {
+                if (hov == ci) {
+                    dl.rounded_rect(
+                        [mx + 4.0, cy, mw - 8.0, 22.0],
+                        4.0,
+                        CanvasShapeStyle {
+                            fill_rgba: pal.accent_soft,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                }
+            }
+            dl.text_ex(
+                [mx + 12.0, cy + 4.0],
+                labels[ci],
+                11.5,
+                pal.text_primary,
+                CanvasTextOptions { family: FONT_UI, .. }
+            );
+        }
+        self.counters.draw_calls += 8;
     }
 
     self.counters.frames_painted += 1;

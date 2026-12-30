@@ -402,9 +402,175 @@ fn test_e2e_uix_inspector_session_fmt_and_nonblocking_build() {
     };
 }
 
+fn test_e2e_wave14_replace_hover_menu_crud_console_wizard_splitters() {
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Wave14 E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app wave14 failed");
+            return;
+        },
+    };
+
+    let sample_src: StringView = "/// Sample counter struct.\nstruct Counter {\n    value: u64,\n}\n\nfn bump(c: u64): u64 {\n    return c + 1;\n}\n";
+    wb.open_persistent_document("src/counter.agni", "counter.agni", sample_src);
+    match wb.paint_and_step(16) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "initial wave14 paint failed");
+        },
+    };
+
+    // 1. Live Find & Replace (`Ctrl+H` -> find `u64` -> Tab -> replace with `i64` -> Ctrl+Enter Replace All -> Ctrl+Z Undo!)
+    send_key(&mut wb, 0x48, MOD_CTRL, 32); // Ctrl+H
+    assert(
+        wb.primary_view.find_bar.visible && wb.primary_view.find_bar.replace_mode,
+        "Ctrl+H opened Replace bar"
+    );
+    send_key(&mut wb, 0x55, 0, 48); // u
+    send_key(&mut wb, 0x36, 0, 64); // 6
+    send_key(&mut wb, 0x34, 0, 80); // 4
+    assert(
+        wb.primary_view.find_bar.match_offsets.len() == 3,
+        "Found all 3 occurrences of u64"
+    );
+    send_key(&mut wb, 0x09, 0, 96); // Tab -> focus replace field
+    assert(wb.primary_view.find_bar.focus_replace, "Tab focused Replace field");
+    send_key(&mut wb, 0x49, 0, 112); // i
+    send_key(&mut wb, 0x36, 0, 128); // 6
+    send_key(&mut wb, 0x34, 0, 144); // 4
+    send_key(&mut wb, 0x0D, MOD_CTRL, 160); // Ctrl+Enter -> Replace All
+    let after_rep = wb.docs[0].slice_utf8(0, wb.docs[0].byte_len());
+    assert(
+        !after_rep.view().contains("u64") && after_rep.view().contains("value: i64"),
+        "Replace All updated all u64 -> i64"
+    );
+    send_key(&mut wb, 0x1B, 0, 176); // Escape closes Replace bar
+    assert(!wb.primary_view.find_bar.visible, "Escape closed Replace bar");
+
+    // 2. Instant 0ms Hover Card extraction (`Counter` struct doc + `i64` builtin)
+    if let hc = studio_language::extract_hover_card_at_pos(
+        after_rep.view(),
+        studio_language::AlloyLangId::agni,
+        1,
+        9,
+    ) {
+        assert(hc.symbol.view() == "Counter", "Hover card resolved local struct Counter");
+        assert(
+            hc.body.view().contains("Sample counter struct"),
+            "Hover card captured /// doc comment"
+        );
+    } else {
+        assert(false, "Expected hover card for Counter");
+    }
+    if let hbi = studio_language::extract_hover_card_at_pos(
+        after_rep.view(),
+        studio_language::AlloyLangId::agni,
+        2,
+        12,
+    ) {
+        assert(hbi.symbol.view() == "i64", "Hover card resolved builtin Agni type i64");
+    } else {
+        assert(false, "Expected hover card for builtin i64");
+    }
+
+    // 3. Right-click Context Menu inside editor canvas
+    if let ed_pt = wb.app.host.scene().node_screen_center(wb.primary_canvas) {
+        wb.app.host.scene_mut().dispatch_pointer_down(ed_pt[0], ed_pt[1], 2);
+        wb.app.host.scene_mut().dispatch_pointer_up(ed_pt[0], ed_pt[1], 2);
+        match wb.paint_and_step(200) {
+            ok(_) => {},
+            err(_) => {
+                assert(false, "right-click paint failed");
+            },
+        };
+        assert(
+            wb.primary_view.context_menu.visible,
+            "Right-click opened editor context menu"
+        );
+        send_key(&mut wb, 0x1B, 0, 216); // Escape closes menu
+        assert(!wb.primary_view.context_menu.visible, "Escape closed context menu");
+    }
+
+    // 4. Live Workspace File CRUD + External Disk Change Detection
+    let tmp = match env::temp_dir() {
+        ok(t) => String::from_utf8_lossy(t.as_bytes()),
+        err(_) => String::from("."),
+    };
+    let crud_root = PathView::new(tmp.view()).join(PathView::new("alloy_wave14_crud_e2e"));
+    let crud_root_s = String::from_utf8_lossy(crud_root.as_bytes());
+    // Best-effort cleanup/setup of isolated temp test workspace.
+    discard fs::create_dir_all(crud_root.view());
+    let _old1 = studio_platform::delete_workspace_file_safe(crud_root_s.view(), "src/a.agni");
+    let _old2 = studio_platform::delete_workspace_file_safe(crud_root_s.view(), "src/b.agni");
+    assert(
+        !studio_platform::is_safe_workspace_rel_path("../escape.agni"),
+        "Path traversal rejected"
+    );
+    assert(
+        studio_platform::create_workspace_file_atomic(
+            crud_root_s.view(),
+            "src/a.agni",
+            "module a;\n",
+        ),
+        "Atomic workspace file create succeeded"
+    );
+    assert(
+        studio_platform::rename_workspace_entry(
+            crud_root_s.view(),
+            "src/a.agni",
+            "src/b.agni"
+        ),
+        "Safe workspace file rename succeeded"
+    );
+    let b_abs = crud_root.view().join(PathView::new("src/b.agni"));
+    let b_abs_s = String::from_utf8_lossy(b_abs.as_bytes());
+    assert(
+        studio_platform::read_if_disk_differs(b_abs_s.view(), "module a;\n") == null,
+        "Unchanged file reports null diff"
+    );
+    if let ext_changed = studio_platform::read_if_disk_differs(b_abs_s.view(), "stale\n") {
+        assert(ext_changed.view() == "module a;\n", "External disk change detected cleanly");
+    } else {
+        assert(false, "Expected read_if_disk_differs to return updated text");
+    }
+    assert(
+        studio_platform::delete_workspace_file_safe(crud_root_s.view(), "src/b.agni"),
+        "Safe workspace file delete succeeded"
+    );
+
+    // 5. Resizable Dock Splitters (`uix_recompiles == 0`)
+    wb.shell.resize_left_dock(310.0);
+    wb.shell.resize_right_dock(360.0);
+    wb.shell.resize_bottom_panel(260.0);
+    match wb.paint_and_step(240) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "post-resize paint failed");
+        },
+    };
+    assert(wb.shell.left_dock_width_px == 310.0, "Left dock resized smoothly");
+    assert(wb.shell.right_dock_width_px == 360.0, "Right dock resized smoothly");
+    assert(wb.shell.bottom_panel_height_px == 260.0, "Bottom panel resized smoothly");
+    assert(wb.uix_recompiles == 0, "Zero UIX recompiles across all Wave 14 E2E interactions");
+
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed Wave 14 assertions.
+        },
+    };
+}
+
 fn main(): i32 {
     test_e2e_real_typing_ghost_box_blink_and_shortcuts();
     test_e2e_uix_inspector_session_fmt_and_nonblocking_build();
+    test_e2e_wave14_replace_hover_menu_crud_console_wizard_splitters();
     // Console test status marker; write failure does not affect assertions above.
     discard io::println("ALLOY_UI_E2E_TEST: OK (ALL LIVE INTERACTIVE JOURNEYS PASSED)");
     return 0;

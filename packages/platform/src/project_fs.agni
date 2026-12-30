@@ -744,6 +744,173 @@ pub mut fn RecentProjectsStore.remove_recent(
     return ok(removed);
 }
 
+/// Validates that `rel_path` is a safe relative path inside a workspace root.
+/// Rejects empty strings, leading `/` or `\`, UNC paths, drive prefixes (`C:`), NUL bytes,
+/// `.` segments targeting root, and any `..` traversal segment.
+pub fn is_safe_workspace_rel_path(rel_path: StringView): bool {
+    return validate_rel_path(rel_path);
+}
+
+fn ensure_scoped_parent_dirs(root: PathView, target: PathView): bool {
+    var parent_opt: Path? = null;
+    if let p = target.parent() {
+        parent_opt = p.to_path();
+    }
+    if let parent = move parent_opt {
+        let pe = match fs::exists(parent.view()) {
+            ok(b) => b,
+            err(_e) => false,
+        };
+        if (!pe) {
+            var anc = parent.view().to_path();
+            var steps: usize = 0;
+            while (steps < 64) {
+                steps += 1;
+                let ae = match fs::exists(anc.view()) {
+                    ok(b) => b,
+                    err(_e) => false,
+                };
+                if (ae) {
+                    break;
+                }
+                var next_p: Path? = null;
+                {
+                    let av = anc.view();
+                    if let par = av.parent() {
+                        let pp = par.to_path();
+                        if (!file_io::bytes_eq(pp.as_bytes(), av.as_bytes())) {
+                            next_p = move pp;
+                        }
+                    }
+                }
+                if let np = move next_p {
+                    anc = move np;
+                } else {
+                    break;
+                }
+            }
+            let anc_scope = file_io::verify_destination_scope(root, anc.view(), false);
+            if (!anc_scope.allowed) {
+                return false;
+            }
+            match fs::create_dir_all(parent.view()) {
+                ok() => {},
+                err(_e) => {
+                    return false;
+                },
+            }
+        }
+    }
+    return true;
+}
+
+/// Safely creates a new file inside `root_dir` atomically via `fs::write_atomic_durable`.
+/// Refuses traversal, absolute paths, symlink/junction escapes, and overwriting existing files.
+pub fn create_workspace_file_atomic(
+    root_dir: StringView,
+    rel_path: StringView,
+    initial_content: StringView
+): bool {
+    if (root_dir.is_empty() || !is_safe_workspace_rel_path(rel_path)) {
+        return false;
+    }
+    let root = PathView::new(root_dir);
+    let target = root.join(PathView::new(rel_path));
+    if (!ensure_scoped_parent_dirs(root, target.view())) {
+        return false;
+    }
+    let scope = file_io::verify_destination_scope(root, target.view(), false);
+    if (!scope.allowed) {
+        return false;
+    }
+    let already_exists = match fs::exists(target.view()) {
+        ok(b) => b,
+        err(_e) => false,
+    };
+    if (already_exists) {
+        return false;
+    }
+    return match fs::write_atomic_durable(target.view(), initial_content.bytes()) {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+/// Safely renames a file or directory inside `root_dir`, creating destination parent dirs
+/// as needed while refusing traversal, escapes, and overwriting existing destinations.
+pub fn rename_workspace_entry(
+    root_dir: StringView,
+    old_rel: StringView,
+    new_rel: StringView
+): bool {
+    if (
+        root_dir.is_empty() || !is_safe_workspace_rel_path(old_rel) ||
+            !is_safe_workspace_rel_path(new_rel)
+    ) {
+        return false;
+    }
+    let root = PathView::new(root_dir);
+    let src = root.join(PathView::new(old_rel));
+    let dst = root.join(PathView::new(new_rel));
+    let src_scope = file_io::verify_destination_scope(root, src.view(), false);
+    if (!src_scope.allowed) {
+        return false;
+    }
+    if (!ensure_scoped_parent_dirs(root, dst.view())) {
+        return false;
+    }
+    let dst_scope = file_io::verify_destination_scope(root, dst.view(), false);
+    if (!dst_scope.allowed) {
+        return false;
+    }
+    let dst_exists = match fs::exists(dst.view()) {
+        ok(b) => b,
+        err(_e) => false,
+    };
+    if (dst_exists) {
+        return false;
+    }
+    return match fs::rename(src.view(), dst.view()) {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+/// Safely deletes a regular file inside `root_dir` (refuses traversal, links, and dirs).
+pub fn delete_workspace_file_safe(root_dir: StringView, rel_path: StringView): bool {
+    if (root_dir.is_empty() || !is_safe_workspace_rel_path(rel_path)) {
+        return false;
+    }
+    return match delete_project_file(PathView::new(root_dir), rel_path) {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+/// Reads `abs_path` and returns its UTF-8 content ONLY if readable and byte-different
+/// from `current_text` (otherwise `null`). Used for lightweight external change reload.
+pub fn read_if_disk_differs(abs_path: StringView, current_text: StringView): String? {
+    let pb = abs_path.bytes();
+    if (pb.len() == 0) {
+        return null;
+    }
+    for (i in 0..pb.len()) {
+        if (pb[i] == 0) {
+            return null;
+        }
+    }
+    let disk = match fs::read_to_string(PathView::new(abs_path)) {
+        ok(s) => move s,
+        err(_e) => {
+            return null;
+        },
+    };
+    if (file_io::bytes_eq(disk.as_bytes(), current_text.bytes())) {
+        return null;
+    }
+    return move disk;
+}
+
 /// Read-only view of all recent projects (most recent first).
 pub fn RecentProjectsStore.list_recent(): &ArrayList<RecentProjectEntry> {
     return &self.entries;

@@ -13,12 +13,17 @@ import studio_platform::{
     capture_window_by_title_png,
     create_project_dir,
     create_project_file,
+    create_workspace_file_atomic,
     delete_project_file,
+    delete_workspace_file_safe,
     encode_rgba_bmp,
     encode_rgba_png,
     format_u64,
+    is_safe_workspace_rel_path,
     lang_badge_for_name,
+    read_if_disk_differs,
     rename_project_entry,
+    rename_workspace_entry,
     scan_project_tree,
     write_rgba_bmp,
     write_rgba_png,
@@ -814,8 +819,103 @@ fn test_recent_projects_store() {
     );
 }
 
+fn test_wave14_workspace_crud_and_disk_diff() {
+    // 1. Relative path safety validator.
+    assert(is_safe_workspace_rel_path("src/main.agni"), "valid nested rel path");
+    assert(is_safe_workspace_rel_path("README.md"), "valid leaf rel path");
+    assert(!is_safe_workspace_rel_path(""), "empty rejected");
+    assert(!is_safe_workspace_rel_path("."), "dot rejected");
+    assert(!is_safe_workspace_rel_path("../escape.agni"), "leading traversal rejected");
+    assert(!is_safe_workspace_rel_path("src/../../escape.agni"), "mid traversal rejected");
+    assert(!is_safe_workspace_rel_path("C:\\Windows\\foo"), "drive absolute rejected");
+    assert(!is_safe_workspace_rel_path("/etc/passwd"), "posix absolute rejected");
+    assert(!is_safe_workspace_rel_path("\\\\server\\share\\x"), "UNC path rejected");
+    assert(!is_safe_workspace_rel_path("src/bad\0name.agni"), "NUL rejected");
+
+    // 2. Atomic create, refuse overwrite, rename across new subdir, safe delete.
+    let td = must_td();
+    let root_s = String::from_utf8_lossy(td.path().as_bytes());
+    assert(
+        create_workspace_file_atomic(&root_s, "src/deep/new_mod.agni", "pub fn hi() {}\n"),
+        "create_workspace_file_atomic creates nested dirs & file"
+    );
+    assert(
+        !create_workspace_file_atomic(&root_s, "src/deep/new_mod.agni", "overwrite\n"),
+        "create_workspace_file_atomic refuses overwrite"
+    );
+    assert(
+        !create_workspace_file_atomic(&root_s, "../escape.agni", "bad\n"),
+        "create_workspace_file_atomic rejects traversal"
+    );
+    assert(
+        !create_workspace_file_atomic(&root_s, "C:\\Windows\\foo.agni", "bad\n"),
+        "create_workspace_file_atomic rejects absolute path"
+    );
+
+    assert(
+        rename_workspace_entry(&root_s, "src/deep/new_mod.agni", "pkg/sub/moved.agni"),
+        "rename_workspace_entry creates dest parent dirs & moves"
+    );
+    assert(
+        !rename_workspace_entry(&root_s, "pkg/sub/moved.agni", "../escape.agni"),
+        "rename_workspace_entry rejects traversal dest"
+    );
+    assert(
+        create_workspace_file_atomic(&root_s, "pkg/sub/clash.agni", "keep me\n"),
+        "seed clash target"
+    );
+    assert(
+        !rename_workspace_entry(&root_s, "pkg/sub/moved.agni", "pkg/sub/clash.agni"),
+        "rename_workspace_entry refuses overwriting existing dest"
+    );
+
+    // 3. External disk change detection (`read_if_disk_differs`).
+    let moved_abs = td.path().join(PathView::new("pkg/sub/moved.agni"));
+    let moved_s = String::from_utf8_lossy(moved_abs.as_bytes());
+    assert(
+        read_if_disk_differs(&moved_s, "pub fn hi() {}\n") == null,
+        "identical disk text returns null"
+    );
+    discard fs::write_file(moved_abs.view(), "pub fn hi_ext() {}\n".bytes());
+    if let updated = read_if_disk_differs(&moved_s, "pub fn hi() {}\n") {
+        assert(
+            bytes_eq(updated.as_bytes(), "pub fn hi_ext() {}\n".bytes()),
+            "read_if_disk_differs returned updated external content"
+        );
+    } else {
+        assert(false, "expected updated text from read_if_disk_differs");
+    }
+    let miss_abs = td.path().join(PathView::new("missing.agni"));
+    let miss_s = String::from_utf8_lossy(miss_abs.as_bytes());
+    assert(read_if_disk_differs(&miss_s, "") == null, "missing file returns null");
+
+    // 4. Safe delete refuses directory, traversal, and removes regular file cleanly.
+    assert(
+        !delete_workspace_file_safe(&root_s, "pkg/sub"),
+        "delete_workspace_file_safe refuses directory"
+    );
+    assert(
+        !delete_workspace_file_safe(&root_s, "../escape.agni"),
+        "delete_workspace_file_safe refuses traversal"
+    );
+    assert(
+        delete_workspace_file_safe(&root_s, "pkg/sub/moved.agni"),
+        "delete_workspace_file_safe deletes regular file"
+    );
+    assert(
+        !(
+            match fs::exists(moved_abs.view()) {
+                ok(b) => b,
+                err(_e) => false,
+            }
+        ),
+        "deleted file no longer exists"
+    );
+}
+
 fn main() {
     test_png_and_bmp_encoding_and_capture();
     test_project_tree_and_scoped_file_ops();
     test_recent_projects_store();
+    test_wave14_workspace_crud_and_disk_diff();
 }

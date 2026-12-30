@@ -134,11 +134,13 @@ pub import surface::DEFAULT_LINE_CACHE_CAPACITY;
 pub import surface::DEFAULT_OVERSCAN_LINES;
 pub import surface::DiagUnderline;
 pub import surface::EditDelta;
+pub import surface::ContextMenuState;
 pub import surface::EditorDocument;
 pub import surface::EditorViewport;
 pub import surface::FindBarState;
 pub import surface::GitBarKind;
 pub import surface::HoverOverlay;
+pub import surface::HoverTooltipState;
 pub import surface::InlinePill;
 pub import surface::LineEndingMode;
 pub import surface::LineGutterMeta;
@@ -223,6 +225,7 @@ import std::collection::ArrayList;
 import std::string::String;
 import std::string::StringView;
 import veyl::CanvasEvent;
+import veyl::CanvasEventKind;
 import veyl::HotReloadReport;
 import veyl::MockTextBackend;
 import veyl::NodeId;
@@ -464,6 +467,26 @@ pub struct StudioWorkbench {
     pub pending_goto_def: bool;
     /// True when user pressed `Alt+Enter` for Quick Fix / Context Action.
     pub pending_quick_fix: bool;
+    /// Hover dwell query emitted after mouse stays still `>= 350ms` in editor text area.
+    pub pending_hover_query: bool;
+    pub pending_hover_line: u32;
+    pub pending_hover_col: u32;
+    /// Command submitted from interactive Debug Console input (`Enter`).
+    pub pending_debug_eval: String;
+    /// Relative path submitted from Explorer inline New File input.
+    pub pending_create_file_path: String;
+    /// Source & destination relative paths submitted from Explorer inline Rename (`F2`).
+    pub pending_rename_from_path: String;
+    pub pending_rename_to_path: String;
+    /// Relative path requested for deletion from focused Explorer (`Delete`).
+    pub pending_delete_explorer_path: String;
+    /// Workspace search query typed inside Left Dock Search view.
+    pub pending_workspace_search: String;
+    /// Active pane splitter drag (`0=none, 1=left, 2=right, 3=bottom`).
+    pub dragging_splitter: u8;
+    /// Tracks whether `primary_canvas` held focus before the latest `SceneHost` key dispatch
+    /// so `Tab` intercepted by `SceneHost.dispatch_key_down` can be re-routed cleanly to the editor.
+    pub last_editor_focused: bool;
     /// Responsive hover state across all canvases.
     pub hover: UiHoverState;
 }
@@ -508,6 +531,9 @@ pub fn build_studio_app(
     commands.register_into_seam(&mut owned_app.commands);
 
     let sc = owned_app.host.scene_mut();
+    // Disable Veyl DOM inspector F12 hijack and enable key logging so editor reclaims Tab from focus traversal.
+    sc.set_inspector_hotkey_enabled(false);
+    sc.max_recent_keys = 16;
     let mounted_root = sc.root;
     let chrome_cid = sc.canvas_by_id("studio-chrome-canvas");
     let rail_cid = sc.canvas_by_id("activity-rail-canvas");
@@ -639,6 +665,17 @@ pub fn build_studio_app(
         pending_open_problem_location: String::new(),
         pending_goto_def: false,
         pending_quick_fix: false,
+        pending_hover_query: false,
+        pending_hover_line: 0,
+        pending_hover_col: 0,
+        pending_debug_eval: String::new(),
+        pending_create_file_path: String::new(),
+        pending_rename_from_path: String::new(),
+        pending_rename_to_path: String::new(),
+        pending_delete_explorer_path: String::new(),
+        pending_workspace_search: String::new(),
+        dragging_splitter: 0,
+        last_editor_focused: primary_cid.is_valid(),
         hover: UiHoverState::none(),
     };
     wb.shell.sync_to_host(&mut wb.app.host);
@@ -1157,8 +1194,51 @@ fn canvas_extent(
     return (fallback_w, fallback_h);
 }
 
+mut fn StudioWorkbench.apply_dock_node_size(canvas_id: NodeId, is_width: bool, px: f32) {
+    if (!canvas_id.is_valid()) {
+        return;
+    }
+    let sc = self.app.host.scene_mut();
+    // For left/right docks, mutate the canvas node itself (their parent is <row class="studio-workspace">).
+    // For the bottom panel, mutate the parent (#studio-bottom-panel) so header + body resize together.
+    var target = canvas_id;
+    if (!is_width) {
+        match sc.store.parent(canvas_id) {
+            ok(pid) => {
+                if (pid.is_valid()) {
+                    target = pid;
+                }
+            },
+            err(_) => {}, // Safe to ignore if canvas is detached from scene tree.
+        };
+    }
+    match sc.store.style_mut(target) {
+        ok(st) => {
+            if (is_width) {
+                st.set_width_px(px);
+            } else {
+                st.set_height_px(px);
+            }
+        },
+        err(_) => {}, // Safe to ignore if node was removed concurrently.
+    };
+    match sc.store.mark_dirty(target, 21) {
+        ok() => {},
+        err(_) => {}, // Safe to ignore if node was removed concurrently.
+    };
+}
+
 mut fn StudioWorkbench.clear_hover_except(active_tag: u8) {
-    // 1=chrome, 2=rail, 3=tabbar, 4=left, 5=right, 6=bottom_header, 7=bottom_tool, 8=wizard
+    // 0=editor, 1=chrome, 2=rail, 3=tabbar, 4=left, 5=right, 6=bottom_header, 7=bottom_tool, 8=wizard
+    if (active_tag != 0) {
+        self.primary_view.hover_requested = true;
+        if (self.primary_view.hover_tooltip_state.visible) {
+            self.primary_view.hover_tooltip_state.visible = false;
+            if (self.primary_canvas.is_valid()) {
+                self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+            }
+        }
+    }
     if (active_tag != 1 && self.hover.chrome_hover != ChromeHit::none) {
         self.hover.chrome_hover = ChromeHit::none;
         if (self.chrome_canvas.is_valid()) {
@@ -1231,8 +1311,40 @@ mut fn StudioWorkbench.clear_hover_except(active_tag: u8) {
     }
 }
 
+mut fn StudioWorkbench.reclaim_editor_tab_keys() {
+    // Reclaim Tab (0x09 / 0xFF09) intercepted by SceneHost.dispatch_key_down focus traversal
+    // whenever primary_canvas was focused prior to key dispatch.
+    if (self.primary_canvas.is_valid()) {
+        let sc = self.app.host.scene_mut();
+        var tab_hits: usize = 0;
+        for (ki in 0..sc.recent_keys.len()) {
+            let rk = sc.recent_keys[ki];
+            if (rk == 0x09 || rk == 0xFF09) {
+                tab_hits += 1;
+            }
+        }
+        sc.recent_keys.clear();
+        if (self.last_editor_focused && tab_hits > 0) {
+            let hmods = sc.held_mods;
+            discard sc.focus.focus(&sc.store, self.primary_canvas, true);
+            for (ti in 0..tab_hits) {
+                discard sc.canvases.push_event(
+                    self.primary_canvas,
+                    CanvasEvent {
+                        kind: CanvasEventKind::key_down,
+                        key: 0x09,
+                        mods: hmods,
+                        ..
+                    }
+                );
+            }
+        }
+    }
+}
+
 /// Drains retained `<canvas>` pointer/wheel events into chrome, rail, tabs, editor, tool windows, and wizard.
 pub mut fn StudioWorkbench.drain_canvas_interactions() {
+    self.reclaim_editor_tab_keys();
     var ev_buf = ArrayList<CanvasEvent>::new();
     let win_m = self.app.metrics();
     let win_w = if (win_m.logical_width > 200) { win_m.logical_width as f32 } else { 1440.0 };
@@ -1551,6 +1663,16 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
             match ev_buf[i].kind {
                 .pointer_move => {
                     self.clear_hover_except(5);
+                    if (self.dragging_splitter == 2) {
+                        self.shell.resize_right_dock(rext.0 - ev_buf[i].local_x);
+                        self.apply_dock_node_size(
+                            self.right_tool_canvas,
+                            true,
+                            self.shell.right_dock_width_px
+                        );
+                        self.app.host.scene_mut().mark_canvas_dirty(self.right_tool_canvas);
+                        continue;
+                    }
                     var next_ht: i32 = -1;
                     var next_hf: i32 = -1;
                     var next_show = false;
@@ -1593,7 +1715,16 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         self.app.host.scene_mut().mark_canvas_dirty(self.right_tool_canvas);
                     }
                 },
+                .pointer_up => {
+                    if (self.dragging_splitter == 2) {
+                        self.dragging_splitter = 0;
+                    }
+                },
                 .pointer_down => {
+                    if (ev_buf[i].local_x <= 6.0) {
+                        self.dragging_splitter = 2;
+                        continue;
+                    }
                     if let mode = hit_test_right_tab(
                         ev_buf[i].local_x,
                         ev_buf[i].local_y,
@@ -1645,19 +1776,190 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                     match ev.kind {
                         .pointer_move => {
                             self.clear_hover_except(0);
+                            if (self.primary_view.context_menu.visible) {
+                                let next_hov = self.primary_view.context_menu.hit_test(
+                                    ev.local_x,
+                                    ev.local_y
+                                );
+                                self.primary_view.context_menu.hovered_idx = next_hov;
+                                changed = true;
+                                continue;
+                            }
+                            if (
+                                ev.local_x > self.primary_view.gutter_width &&
+                                    ev.local_x < self.primary_view.viewport_w - 14.0 &&
+                                    !self.primary_view.is_dragging_selection &&
+                                    !self.primary_view.is_dragging_scrollbar
+                            ) {
+                                let hit_b = self.primary_view.hit_test_point<StudioTextBackend>(
+                                    &self.docs[pidx],
+                                    ev.local_x,
+                                    ev.local_y,
+                                    &mut self.text_backend
+                                );
+                                let hlc = self.docs[pidx].byte_to_line_col(hit_b);
+                                if (
+                                    hlc[0] != self.primary_view.hover_line ||
+                                        hlc[1] != self.primary_view.hover_col
+                                ) {
+                                    self.primary_view.hover_line = hlc[0];
+                                    self.primary_view.hover_col = hlc[1];
+                                    self.primary_view.hover_since_ms = self.last_paint_ms;
+                                    self.primary_view.hover_requested = false;
+                                    self.primary_view.hover_tooltip_state.visible = false;
+                                    self.primary_view.hover_tooltip_state.x = ev.local_x;
+                                    self.primary_view.hover_tooltip_state.y = ev.local_y;
+                                    changed = true;
+                                }
+                            } else {
+                                self.primary_view.hover_requested = true;
+                                if (self.primary_view.hover_tooltip_state.visible) {
+                                    self.primary_view.hover_tooltip_state.visible = false;
+                                    changed = true;
+                                }
+                            }
                         },
                         .pointer_down => {
                             let sc = self.app.host.scene_mut();
                             discard sc.focus.focus(&sc.store, self.primary_canvas, true);
                             self.docs[pidx].break_undo_group();
+                            self.primary_view.hover_tooltip_state.visible = false;
+                            // Right-click opens 6-item context menu
+                            if (ev.button == 2) {
+                                self.primary_view.context_menu.visible = true;
+                                self.primary_view.context_menu.x = ev.local_x;
+                                self.primary_view.context_menu.y = ev.local_y;
+                                self.primary_view.context_menu.hovered_idx = null;
+                                changed = true;
+                                continue;
+                            }
+                            // Clicking inside open context menu dispatches item & closes
+                            if (self.primary_view.context_menu.visible) {
+                                let cm_hit = self.primary_view.context_menu.hit_test(
+                                    ev.local_x,
+                                    ev.local_y
+                                );
+                                self.primary_view.context_menu.visible = false;
+                                changed = true;
+                                if let item_idx = cm_hit {
+                                    if (item_idx == 0) {
+                                        self.pending_goto_def = true;
+                                    } else if (item_idx == 1) {
+                                        let line = self.docs[pidx].byte_to_line_col(
+                                            self.primary_view.caret_byte
+                                        )[0];
+                                        let active = self.primary_view.toggle_breakpoint_on_line(
+                                            line
+                                        );
+                                        self.pending_toggle_bp_line = (line + 1) as u32;
+                                        self.pending_toggle_bp_active = active;
+                                    } else if (item_idx == 2) {
+                                        self.pending_clipboard_copy = self.primary_view.selected_text(
+                                            &self.docs[pidx]
+                                        );
+                                        if let d = self.primary_view.delete_selection(
+                                            &mut self.docs[pidx]
+                                        ) {
+                                            self.propagate_edit_to_siblings(
+                                                d,
+                                                self.primary_view.pane_id
+                                            );
+                                            edited = true;
+                                        }
+                                    } else if (item_idx == 3) {
+                                        self.pending_clipboard_copy = self.primary_view.selected_text(
+                                            &self.docs[pidx]
+                                        );
+                                    } else if (item_idx == 4) {
+                                        self.pending_clipboard_paste = true;
+                                    } else if (item_idx == 5) {
+                                        self.primary_view.find_bar.visible = true;
+                                        self.primary_view.find_bar.replace_mode = true;
+                                        self.primary_view.find_bar.focus_replace = false;
+                                        self.primary_view.recompute_find_matches(
+                                            &self.docs[pidx]
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            // Clicking inside floating Find / Replace overlay
+                            let fb_hit = self.primary_view.hit_test_find_bar(
+                                ev.local_x,
+                                ev.local_y
+                            );
+                            if (fb_hit > 0) {
+                                if (fb_hit == 1) {
+                                    self.primary_view.find_bar.focus_replace = false;
+                                } else if (fb_hit == 2) {
+                                    self.primary_view.find_bar.focus_replace = true;
+                                } else if (fb_hit == 3) {
+                                    if let d = self.primary_view.replace_current_match(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        edited = true;
+                                    }
+                                } else if (fb_hit == 4) {
+                                    if (self.primary_view.replace_all_matches(
+                                        &mut self.docs[pidx]
+                                    ) > 0) {
+                                        if (self.secondary_view.doc_id == self.primary_view.doc_id) {
+                                            // Snap secondary_view to primary_view's verified UTF-8 scalar boundary caret.
+                                            self.secondary_view.set_caret(
+                                                &self.docs[pidx],
+                                                self.primary_view.caret_byte
+                                            );
+                                            self.app.host.scene_mut().mark_canvas_dirty(
+                                                self.secondary_canvas
+                                            );
+                                        }
+                                        edited = true;
+                                    }
+                                }
+                                changed = true;
+                                continue;
+                            }
                             if ((ev.mods & 2) != 0) {
                                 self.pending_goto_def = true;
                             }
+                            let act_pd = self.primary_view.handle_pointer_down_at<StudioTextBackend>(
+                                &self.docs[pidx],
+                                &ev,
+                                self.last_paint_ms,
+                                &mut self.text_backend,
+                            );
+                            match act_pd {
+                                .toggle_breakpoint { line } => {
+                                    self.pending_toggle_bp_line = (line + 1) as u32;
+                                    self.pending_toggle_bp_active = self.primary_view.has_breakpoint_on_line(
+                                        line
+                                    );
+                                    changed = true;
+                                },
+                                .move_caret { byte_off: _ } => {
+                                    changed = true;
+                                },
+                                .scrolled { delta_lines: _ } => {
+                                    changed = true;
+                                },
+                                .none => {},
+                            };
+                            continue;
                         },
                         .key_down => {
                             let shift = (ev.mods & 1) != 0;
                             let ctrl = (ev.mods & 2) != 0;
                             let alt = (ev.mods & 4) != 0;
+                            self.primary_view.hover_tooltip_state.visible = false;
+                            if (self.primary_view.context_menu.visible && ev.key == 0x1B) {
+                                self.primary_view.context_menu.visible = false;
+                                changed = true;
+                                continue;
+                            }
                             // Priority 1: Command Palette / Quick Open live typing
                             if (self.shell.palette_open) {
                                 if (ev.key == 0x1B) {
@@ -1698,10 +2000,51 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                 }
                                 continue;
                             }
-                            // Priority 2: Live in-editor Find Bar
+                            // Priority 2: Live in-editor Find / Replace Bar
                             if (self.primary_view.find_bar.visible) {
                                 if (ev.key == 0x1B) {
                                     self.primary_view.find_bar.visible = false;
+                                    changed = true;
+                                    continue;
+                                } else if (
+                                    ev.key == 0x09 && self.primary_view.find_bar.replace_mode
+                                ) {
+                                    self.primary_view.find_bar.focus_replace = !self.primary_view.find_bar.focus_replace;
+                                    changed = true;
+                                    continue;
+                                } else if (
+                                    ev.key == 0x0D && ctrl &&
+                                        self.primary_view.find_bar.replace_mode
+                                ) {
+                                    if (self.primary_view.replace_all_matches(
+                                        &mut self.docs[pidx]
+                                    ) > 0) {
+                                        if (self.secondary_view.doc_id == self.primary_view.doc_id) {
+                                            // Snap secondary_view to primary_view's verified UTF-8 scalar boundary caret.
+                                            self.secondary_view.set_caret(
+                                                &self.docs[pidx],
+                                                self.primary_view.caret_byte
+                                            );
+                                            self.app.host.scene_mut().mark_canvas_dirty(
+                                                self.secondary_canvas
+                                            );
+                                        }
+                                        edited = true;
+                                    }
+                                    changed = true;
+                                    continue;
+                                } else if (
+                                    ev.key == 0x0D && self.primary_view.find_bar.focus_replace
+                                ) {
+                                    if let d = self.primary_view.replace_current_match(
+                                        &mut self.docs[pidx]
+                                    ) {
+                                        self.propagate_edit_to_siblings(
+                                            d,
+                                            self.primary_view.pane_id
+                                        );
+                                        edited = true;
+                                    }
                                     changed = true;
                                     continue;
                                 } else if (ev.key == 0x0D || ev.key == 0x72) {
@@ -1717,20 +2060,41 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                     changed = true;
                                     continue;
                                 } else if (ev.key == 0x08 && !ctrl) {
-                                    let qlen = self.primary_view.find_bar.query.view().bytes().len();
-                                    if (qlen > 0) {
-                                        var trim = qlen - 1;
-                                        let qb = self.primary_view.find_bar.query.view().bytes();
-                                        while (trim > 0 && (qb[trim] & 0xC0) == 0x80) {
-                                            trim -= 1;
+                                    if (self.primary_view.find_bar.focus_replace) {
+                                        let rlen = self.primary_view.find_bar.replace_query.view().bytes().len();
+                                        if (rlen > 0) {
+                                            var trim = rlen - 1;
+                                            let rb = self.primary_view.find_bar.replace_query.view().bytes();
+                                            while (trim > 0 && (rb[trim] & 0xC0) == 0x80) {
+                                                trim -= 1;
+                                            }
+                                            let next_r = String::from(
+                                                self.primary_view.find_bar.replace_query.view().slice(
+                                                    0,
+                                                    trim
+                                                )
+                                            );
+                                            self.primary_view.find_bar.replace_query = move next_r;
                                         }
-                                        let next_q = String::from(
-                                            self.primary_view.find_bar.query.view().slice(0, trim)
-                                        );
-                                        self.primary_view.find_bar.query = move next_q;
-                                        self.primary_view.recompute_find_matches(
-                                            &self.docs[pidx]
-                                        );
+                                    } else {
+                                        let qlen = self.primary_view.find_bar.query.view().bytes().len();
+                                        if (qlen > 0) {
+                                            var trim = qlen - 1;
+                                            let qb = self.primary_view.find_bar.query.view().bytes();
+                                            while (trim > 0 && (qb[trim] & 0xC0) == 0x80) {
+                                                trim -= 1;
+                                            }
+                                            let next_q = String::from(
+                                                self.primary_view.find_bar.query.view().slice(
+                                                    0,
+                                                    trim
+                                                )
+                                            );
+                                            self.primary_view.find_bar.query = move next_q;
+                                            self.primary_view.recompute_find_matches(
+                                                &self.docs[pidx]
+                                            );
+                                        }
                                     }
                                     changed = true;
                                     continue;
@@ -1741,24 +2105,30 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                         self.caps_lock_active
                                     );
                                     if (!typed.is_empty()) {
-                                        self.primary_view.find_bar.query.push_str(
-                                            typed.view()
-                                        );
-                                        self.primary_view.recompute_find_matches(
-                                            &self.docs[pidx]
-                                        );
-                                        if (!self.primary_view.find_bar.match_offsets.is_empty()) {
-                                            let off = self.primary_view.find_bar.match_offsets[0];
-                                            let fl = self.primary_view.find_bar.query.view().bytes().len();
-                                            self.primary_view.find_bar.active_match_idx = 0;
-                                            self.primary_view.set_selection(
-                                                &self.docs[pidx],
-                                                off,
-                                                off + fl
+                                        if (self.primary_view.find_bar.focus_replace) {
+                                            self.primary_view.find_bar.replace_query.push_str(
+                                                typed.view()
                                             );
-                                            self.primary_view.ensure_caret_visible(
+                                        } else {
+                                            self.primary_view.find_bar.query.push_str(
+                                                typed.view()
+                                            );
+                                            self.primary_view.recompute_find_matches(
                                                 &self.docs[pidx]
                                             );
+                                            if (!self.primary_view.find_bar.match_offsets.is_empty()) {
+                                                let off = self.primary_view.find_bar.match_offsets[0];
+                                                let fl = self.primary_view.find_bar.query.view().bytes().len();
+                                                self.primary_view.find_bar.active_match_idx = 0;
+                                                self.primary_view.set_selection(
+                                                    &self.docs[pidx],
+                                                    off,
+                                                    off + fl
+                                                );
+                                                self.primary_view.ensure_caret_visible(
+                                                    &self.docs[pidx]
+                                                );
+                                            }
                                         }
                                         changed = true;
                                         continue;
@@ -1992,6 +2362,23 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                     self.shell.left_dock_tab = LeftDockTab::search;
                                     self.left_tool.mode = LeftToolViewMode::search;
                                     self.shell.sync_to_host(&mut self.app.host);
+                                } else if (ev.key == 0x48) {
+                                    let sel_t = self.primary_view.selected_text(
+                                        &self.docs[pidx]
+                                    );
+                                    if (
+                                        !sel_t.is_empty() && !sel_t.view().contains("\n") &&
+                                            !sel_t.view().contains("\r")
+                                    ) {
+                                        self.primary_view.find_bar.query = move sel_t;
+                                    }
+                                    self.primary_view.find_bar.visible = true;
+                                    self.primary_view.find_bar.replace_mode = true;
+                                    self.primary_view.find_bar.focus_replace = !self.primary_view.find_bar.query.is_empty();
+                                    self.primary_view.recompute_find_matches(
+                                        &self.docs[pidx]
+                                    );
+                                    changed = true;
                                 } else if (ev.key == 0x46) {
                                     let sel_t = self.primary_view.selected_text(
                                         &self.docs[pidx]
@@ -2003,6 +2390,8 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                         self.primary_view.find_bar.query = move sel_t;
                                     }
                                     self.primary_view.find_bar.visible = true;
+                                    self.primary_view.find_bar.replace_mode = false;
+                                    self.primary_view.find_bar.focus_replace = false;
                                     self.primary_view.recompute_find_matches(
                                         &self.docs[pidx]
                                     );
@@ -2287,6 +2676,8 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             changed = true;
                         },
                         .scrolled { delta_lines: _ } => {
+                            self.primary_view.hover_tooltip_state.visible = false;
+                            self.primary_view.hover_requested = true;
                             changed = true;
                         },
                         .none => {},
@@ -2360,6 +2751,16 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
             match ev_buf[i].kind {
                 .pointer_move => {
                     self.clear_hover_except(4);
+                    if (self.dragging_splitter == 1) {
+                        self.shell.resize_left_dock(ev_buf[i].local_x);
+                        self.apply_dock_node_size(
+                            self.left_tool_canvas,
+                            true,
+                            self.shell.left_dock_width_px
+                        );
+                        self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
+                        continue;
+                    }
                     let next_acc = self.left_tool.hit_test_left_accordion(
                         ev_buf[i].local_y,
                         lext.1
@@ -2379,7 +2780,125 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
                     }
                 },
+                .pointer_up => {
+                    if (self.dragging_splitter == 1) {
+                        self.dragging_splitter = 0;
+                    }
+                },
+                .key_down => {
+                    let ke = ev_buf[i];
+                    if (self.left_tool.inline_input_active) {
+                        if (ke.key == 0x1B) {
+                            self.left_tool.inline_input_active = false;
+                            self.left_tool.inline_input_text = String::new();
+                        } else if (ke.key == 0x0D) {
+                            let val = String::from(
+                                self.left_tool.inline_input_text.view()
+                            );
+                            if (!val.is_empty()) {
+                                if (self.left_tool.inline_input_is_rename) {
+                                    self.pending_rename_from_path = String::from(
+                                        self.left_tool.inline_target_path.view()
+                                    );
+                                    self.pending_rename_to_path = move val;
+                                } else {
+                                    self.pending_create_file_path = move val;
+                                }
+                            }
+                            self.left_tool.inline_input_active = false;
+                            self.left_tool.inline_input_text = String::new();
+                        } else if (ke.key == 0x08) {
+                            let il = self.left_tool.inline_input_text.view().bytes().len();
+                            if (il > 0) {
+                                var trim = il - 1;
+                                let ib = self.left_tool.inline_input_text.view().bytes();
+                                while (trim > 0 && (ib[trim] & 0xC0) == 0x80) {
+                                    trim -= 1;
+                                }
+                                self.left_tool.inline_input_text = String::from(
+                                    self.left_tool.inline_input_text.view().slice(0, trim)
+                                );
+                            }
+                        } else {
+                            let ts = vk_to_typed_text(
+                                ke.key,
+                                ke.mods,
+                                self.caps_lock_active
+                            );
+                            if (!ts.is_empty()) {
+                                self.left_tool.inline_input_text.push_str(ts.view());
+                            }
+                        }
+                        self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
+                    } else if (self.left_tool.mode == LeftToolViewMode::search) {
+                        if (ke.key == 0x08) {
+                            let sl = self.left_tool.search_query.view().bytes().len();
+                            if (sl > 0) {
+                                var trim = sl - 1;
+                                let sb = self.left_tool.search_query.view().bytes();
+                                while (trim > 0 && (sb[trim] & 0xC0) == 0x80) {
+                                    trim -= 1;
+                                }
+                                self.left_tool.search_query = String::from(
+                                    self.left_tool.search_query.view().slice(0, trim)
+                                );
+                                self.pending_workspace_search = String::from(
+                                    self.left_tool.search_query.view()
+                                );
+                            }
+                        } else {
+                            let ts = vk_to_typed_text(
+                                ke.key,
+                                ke.mods,
+                                self.caps_lock_active
+                            );
+                            if (!ts.is_empty()) {
+                                self.left_tool.search_query.push_str(ts.view());
+                                self.pending_workspace_search = String::from(
+                                    self.left_tool.search_query.view()
+                                );
+                            }
+                        }
+                        self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
+                    } else if (
+                        self.left_tool.mode == LeftToolViewMode::project &&
+                            self.left_tool.selected_idx < self.left_tool.explorer.len()
+                    ) {
+                        if (ke.key == 0x71) {
+                            self.left_tool.inline_input_active = true;
+                            self.left_tool.inline_input_is_rename = true;
+                            self.left_tool.inline_target_path = String::from(
+                                self.left_tool.explorer[self.left_tool.selected_idx].rel_path.view()
+                            );
+                            self.left_tool.inline_input_text = String::from(
+                                self.left_tool.explorer[self.left_tool.selected_idx].name.view()
+                            );
+                            self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
+                        } else if (ke.key == 0x2E) {
+                            self.pending_delete_explorer_path = String::from(
+                                self.left_tool.explorer[self.left_tool.selected_idx].rel_path.view()
+                            );
+                        }
+                    }
+                },
                 .pointer_down => {
+                    let sc = self.app.host.scene_mut();
+                    discard sc.focus.focus(&sc.store, self.left_tool_canvas, true);
+                    if (ev_buf[i].local_x >= lext.0 - 6.0) {
+                        self.dragging_splitter = 1;
+                        continue;
+                    }
+                    if (self.left_tool.hit_test_new_file_btn(
+                        ev_buf[i].local_x,
+                        ev_buf[i].local_y,
+                        lext.0
+                    )) {
+                        self.left_tool.inline_input_active = true;
+                        self.left_tool.inline_input_is_rename = false;
+                        self.left_tool.inline_input_text = String::new();
+                        self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
+                        continue;
+                    }
                     let acc = self.left_tool.hit_test_left_accordion(
                         ev_buf[i].local_y,
                         lext.1
@@ -2499,6 +3018,17 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
             match ev_buf[i].kind {
                 .pointer_move => {
                     self.clear_hover_except(7);
+                    if (self.dragging_splitter == 3) {
+                        let next_h = self.shell.bottom_panel_height_px - ev_buf[i].local_y;
+                        self.shell.resize_bottom_panel(next_h);
+                        self.apply_dock_node_size(
+                            self.bottom_tool_canvas,
+                            false,
+                            self.shell.bottom_panel_height_px
+                        );
+                        self.app.host.scene_mut().mark_canvas_dirty(self.bottom_tool_canvas);
+                        continue;
+                    }
                     let next_db = self.bottom_tool.hit_test_debug_btn_idx(
                         ev_buf[i].local_x,
                         ev_buf[i].local_y
@@ -2524,7 +3054,72 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         self.app.host.scene_mut().mark_canvas_dirty(self.bottom_tool_canvas);
                     }
                 },
+                .pointer_up => {
+                    if (self.dragging_splitter == 3) {
+                        self.dragging_splitter = 0;
+                    }
+                },
+                .key_down => {
+                    if (self.bottom_tool.console_focused) {
+                        let ke = ev_buf[i];
+                        if (ke.key == 0x1B) {
+                            self.bottom_tool.console_focused = false;
+                        } else if (ke.key == 0x0D) {
+                            if (!self.bottom_tool.debug_console_input.is_empty()) {
+                                self.pending_debug_eval = String::from(
+                                    self.bottom_tool.debug_console_input.view()
+                                );
+                                self.bottom_tool.debug_console_input = String::new();
+                            }
+                        } else if (ke.key == 0x08) {
+                            let cl = self.bottom_tool.debug_console_input.view().bytes().len();
+                            if (cl > 0) {
+                                var trim = cl - 1;
+                                let cb = self.bottom_tool.debug_console_input.view().bytes();
+                                while (trim > 0 && (cb[trim] & 0xC0) == 0x80) {
+                                    trim -= 1;
+                                }
+                                self.bottom_tool.debug_console_input = String::from(
+                                    self.bottom_tool.debug_console_input.view().slice(0, trim)
+                                );
+                            }
+                        } else {
+                            let ts = vk_to_typed_text(
+                                ke.key,
+                                ke.mods,
+                                self.caps_lock_active
+                            );
+                            if (!ts.is_empty()) {
+                                self.bottom_tool.debug_console_input.push_str(ts.view());
+                            }
+                        }
+                        self.app.host.scene_mut().mark_canvas_dirty(self.bottom_tool_canvas);
+                    }
+                },
                 .pointer_down => {
+                    if (ev_buf[i].local_y <= 6.0) {
+                        self.dragging_splitter = 3;
+                        continue;
+                    }
+                    let bh = canvas_extent(
+                        self.app.host.scene(),
+                        self.bottom_tool_canvas,
+                        bw,
+                        138.0
+                    ).1;
+                    if (self.bottom_tool.hit_test_console_box(
+                        ev_buf[i].local_x,
+                        ev_buf[i].local_y,
+                        bw,
+                        bh
+                    )) {
+                        let sc = self.app.host.scene_mut();
+                        discard sc.focus.focus(&sc.store, self.bottom_tool_canvas, true);
+                        self.bottom_tool.console_focused = true;
+                        self.app.host.scene_mut().mark_canvas_dirty(self.bottom_tool_canvas);
+                        continue;
+                    }
+                    self.bottom_tool.console_focused = false;
                     let dbg_cmd = self.bottom_tool.hit_test_debug_cmd_btn(
                         ev_buf[i].local_x,
                         ev_buf[i].local_y
@@ -2574,8 +3169,76 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                     }
                 },
                 .pointer_down => {
-                    if let idx = self.wizard.hit_test_template_row(ev_buf[i].local_y) {
+                    let sc = self.app.host.scene_mut();
+                    discard sc.focus.focus(&sc.store, self.wizard_canvas, true);
+                    let wext = canvas_extent(
+                        self.app.host.scene(),
+                        self.wizard_canvas,
+                        680.0,
+                        320.0
+                    );
+                    let fld = self.wizard.hit_test_field(
+                        ev_buf[i].local_x,
+                        ev_buf[i].local_y,
+                        wext.0
+                    );
+                    if (fld > 0) {
+                        self.wizard.active_field = fld;
+                        self.app.host.scene_mut().mark_canvas_dirty(self.wizard_canvas);
+                    } else if let idx = self.wizard.hit_test_template_row(ev_buf[i].local_y) {
                         self.wizard.selected_idx = idx;
+                        self.app.host.scene_mut().mark_canvas_dirty(self.wizard_canvas);
+                    }
+                },
+                .key_down => {
+                    let ke = ev_buf[i];
+                    if (ke.key == 0x0D) {
+                        self.last_action_id = String::from("studio.wizard.create");
+                        self.shell.wizard_open = false;
+                        self.shell.pop_modal_focus();
+                        self.shell.sync_to_host(&mut self.app.host);
+                    } else if (ke.key == 0x1B) {
+                        self.shell.wizard_open = false;
+                        self.shell.pop_modal_focus();
+                        self.shell.sync_to_host(&mut self.app.host);
+                    } else if (
+                        self.wizard.active_field == 1 || self.wizard.active_field == 2
+                    ) {
+                        let is_name = self.wizard.active_field == 1;
+                        if (ke.key == 0x08) {
+                            let cur = if (is_name) {
+                                self.wizard.project_name.view()
+                            } else {
+                                self.wizard.project_path.view()
+                            };
+                            let cl = cur.bytes().len();
+                            if (cl > 0) {
+                                var trim = cl - 1;
+                                let cb = cur.bytes();
+                                while (trim > 0 && (cb[trim] & 0xC0) == 0x80) {
+                                    trim -= 1;
+                                }
+                                let next_s = String::from(cur.slice(0, trim));
+                                if (is_name) {
+                                    self.wizard.project_name = move next_s;
+                                } else {
+                                    self.wizard.project_path = move next_s;
+                                }
+                            }
+                        } else {
+                            let ts = vk_to_typed_text(
+                                ke.key,
+                                ke.mods,
+                                self.caps_lock_active
+                            );
+                            if (!ts.is_empty()) {
+                                if (is_name) {
+                                    self.wizard.project_name.push_str(ts.view());
+                                } else {
+                                    self.wizard.project_path.push_str(ts.view());
+                                }
+                            }
+                        }
                         self.app.host.scene_mut().mark_canvas_dirty(self.wizard_canvas);
                     }
                 },
@@ -2583,6 +3246,8 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
             };
         }
     }
+    self.last_editor_focused = self.primary_canvas.is_valid() &&
+        self.app.host.scene().focus.focused == self.primary_canvas;
 }
 
 /// Drains custom UIX events and Seam command actions into live workbench state.
@@ -2664,6 +3329,15 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
     self.primary_view.caret_visible = next_blink;
     if (next_blink != prev_blink && self.primary_canvas.is_valid()) {
         self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+    }
+    if (
+        !self.primary_view.hover_requested && now_ms >= self.primary_view.hover_since_ms &&
+            (now_ms - self.primary_view.hover_since_ms) >= 350
+    ) {
+        self.primary_view.hover_requested = true;
+        self.pending_hover_query = true;
+        self.pending_hover_line = self.primary_view.hover_line as u32;
+        self.pending_hover_col = self.primary_view.hover_col as u32;
     }
     var err_cnt: u32 = 0;
     var warn_cnt: u32 = 0;
@@ -2822,7 +3496,7 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
         let ext = canvas_extent(
             sc,
             self.left_tool_canvas,
-            self.shell.left_dock_width as f32,
+            self.shell.left_dock_width_px,
             fallback_eh
         );
         if let dl = sc.canvas_draw_list_mut(self.left_tool_canvas) {
@@ -2835,7 +3509,7 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
         let ext = canvas_extent(
             sc,
             self.right_tool_canvas,
-            348.0,
+            self.shell.right_dock_width_px,
             fallback_eh + TAB_BAR_HEIGHT + BREADCRUMBS_HEIGHT
         );
         if let dl = sc.canvas_draw_list_mut(self.right_tool_canvas) {
@@ -2878,7 +3552,12 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
             }
         } else if (self.bottom_tool_canvas.is_valid()) {
             let sc = self.app.host.scene_mut();
-            let ext = canvas_extent(sc, self.bottom_tool_canvas, fallback_ew, 130.0);
+            let ext = canvas_extent(
+                sc,
+                self.bottom_tool_canvas,
+                fallback_ew,
+                self.shell.bottom_panel_height_px
+            );
             if let dl = sc.canvas_draw_list_mut(self.bottom_tool_canvas) {
                 self.bottom_tool.paint_bottom_tool(dl, ext.0, ext.1, &self.palette);
             }
@@ -2893,6 +3572,8 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
         }
         sc.mark_canvas_dirty(self.wizard_canvas);
     }
+    // Reclaim Tab BEFORE step_frame() calls process_host_inputs() -> take_key_presses() (which clears recent_keys).
+    self.reclaim_editor_tab_keys();
     let drew = try self.app.step_frame(now_ms);
     self.drain_shell_events();
     self.observe_scene_root();
