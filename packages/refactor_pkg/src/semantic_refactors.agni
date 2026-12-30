@@ -1,0 +1,1813 @@
+/// Compiler-safe semantic refactorings for Agni 0.19.x (Wave 23, Pillar 4):
+/// - `plan_extract_function`: free-variable + mutation + single-return analysis.
+/// - `plan_inline_variable`: mutation-checked, scope- & precedence-safe `let` inlining.
+/// - `plan_change_signature`: cross-file parameter reordering & extra param insertion.
+/// - `plan_generate_unit_test`: ready-to-compile `test "test_<name>" { ... }` generator.
+/// - `plan_generate_match_arms`: exhaustive enum `match` arm generator.
+/// - `plan_safe_struct_reorder`: alignment-sorted padding-minimizing struct field reorder.
+module semantic_refactors;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+/// Single concrete text replacement in a semantic refactoring plan.
+pub struct SemanticTextEdit {
+    pub rel_path: String;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub replacement: String;
+    pub preview_before: String;
+    pub preview_after: String;
+    pub line_1b: u32;
+}
+
+/// Complete planned semantic refactoring returned to preview UI or applied atomically.
+pub struct SemanticRefactorPlan {
+    pub title: String;
+    pub ok: bool;
+    pub error_msg: String;
+    pub edits: ArrayList<SemanticTextEdit>;
+}
+
+struct SpanRange {
+    start: usize;
+    end: usize;
+}
+
+struct BindingInfo {
+    name: String;
+    ty: String;
+    decl_byte: usize;
+    is_mut: bool;
+}
+
+struct FnHeader {
+    decl_start: usize;
+    name: String;
+    params_raw: String;
+    params: ArrayList<BindingInfo>;
+    ret_type: String;
+    body_open: usize;
+    body_close: usize;
+}
+
+struct StructFieldInfo {
+    full_text: String;
+    name: String;
+    ty: String;
+    align: usize;
+    size: usize;
+    orig_index: usize;
+}
+
+fn ok_plan(title: StringView, edits: ArrayList<SemanticTextEdit>): SemanticRefactorPlan {
+    return SemanticRefactorPlan {
+        title: String::from(title),
+        ok: true,
+        error_msg: String::new(),
+        edits: move edits,
+    };
+}
+
+fn fail_plan(title: StringView, msg: StringView): SemanticRefactorPlan {
+    return SemanticRefactorPlan {
+        title: String::from(title),
+        ok: false,
+        error_msg: String::from(msg),
+        edits: ArrayList<SemanticTextEdit>::new(),
+    };
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn bytes_to_string_lossy(b: Slice<u8>): String {
+    return String::from_utf8_lossy(b);
+}
+
+fn is_ident_start(b: u8): bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn is_ident_char(b: u8): bool {
+    return is_ident_start(b) || (b >= 48 && b <= 57);
+}
+
+fn is_ws(b: u8): bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn is_valid_ident_name(s: StringView): bool {
+    let b = s.bytes();
+    if (b.len() == 0 || !is_ident_start(b[0])) {
+        return false;
+    }
+    var i: usize = 1;
+    while (i < b.len()) {
+        if (!is_ident_char(b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return !is_keyword_token(s);
+}
+
+fn is_keyword_token(s: StringView): bool {
+    let kws: StringView[26] = [
+        "fn",
+        "let",
+        "var",
+        "const",
+        "struct",
+        "enum",
+        "module",
+        "import",
+        "pub",
+        "mut",
+        "move",
+        "if",
+        "else",
+        "while",
+        "for",
+        "in",
+        "match",
+        "return",
+        "break",
+        "continue",
+        "true",
+        "false",
+        "null",
+        "as",
+        "discard",
+        "defer",
+    ];
+    var i: usize = 0;
+    while (i < 26) {
+        if (bytes_eq(s.bytes(), kws[i].bytes())) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn byte_to_line_1b(src: StringView, offset: usize): u32 {
+    let b = src.bytes();
+    let lim = if (offset < b.len()) { offset } else { b.len() };
+    var line: u32 = 1;
+    var i: usize = 0;
+    while (i < lim) {
+        if (b[i] == 10) {
+            line += 1;
+        }
+        i += 1;
+    }
+    return line;
+}
+
+fn line_byte_bounds(src: StringView, line_1b: u32): (usize, usize)? {
+    if (line_1b == 0) {
+        return null;
+    }
+    let b = src.bytes();
+    var cur_line: u32 = 1;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= b.len()) {
+        if (i == b.len() || b[i] == 10) {
+            if (cur_line == line_1b) {
+                let end = if (i < b.len()) { i + 1 } else { i };
+                return (start, end);
+            }
+            cur_line += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn trim_slice(b: Slice<u8>): Slice<u8> {
+    var s: usize = 0;
+    var e = b.len();
+    while (s < e && is_ws(b[s])) {
+        s += 1;
+    }
+    while (e > s && is_ws(b[e - 1])) {
+        e -= 1;
+    }
+    return b[s..e];
+}
+
+fn skip_string_lit(b: Slice<u8>, quote_pos: usize): usize {
+    let q = b[quote_pos];
+    var i = quote_pos + 1;
+    while (i < b.len()) {
+        if (b[i] == 92 && i + 1 < b.len()) {
+            i += 2;
+            continue;
+        }
+        if (b[i] == q) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    return b.len();
+}
+
+fn skip_line_comment(b: Slice<u8>, pos: usize): usize {
+    var i = pos + 2;
+    while (i < b.len() && b[i] != 10) {
+        i += 1;
+    }
+    return i;
+}
+
+fn skip_block_comment(b: Slice<u8>, pos: usize): usize {
+    var i = pos + 2;
+    var depth: usize = 1;
+    while (i < b.len() && depth > 0) {
+        if (b[i] == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            depth += 1;
+            i += 2;
+        } else if (b[i] == 42 && i + 1 < b.len() && b[i + 1] == 47) {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    return i;
+}
+
+fn skip_ws_and_comments(b: Slice<u8>, pos_in: usize): usize {
+    var i = pos_in;
+    while (i < b.len()) {
+        if (is_ws(b[i])) {
+            i += 1;
+        } else if (b[i] == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+        } else if (b[i] == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+fn find_matching_delim(
+    b: Slice<u8>,
+    open_pos: usize,
+    open_ch: u8,
+    close_ch: u8
+): usize? {
+    if (open_pos >= b.len() || b[open_pos] != open_ch) {
+        return null;
+    }
+    var depth: usize = 1;
+    var i = open_pos + 1;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (ch == open_ch) {
+            depth += 1;
+        } else if (ch == close_ch) {
+            depth -= 1;
+            if (depth == 0) {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn split_top_level_commas(b: Slice<u8>): ArrayList<SpanRange> {
+    var out = ArrayList<SpanRange>::new();
+    var p_depth: usize = 0;
+    var b_depth: usize = 0;
+    var c_depth: usize = 0;
+    var a_depth: usize = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (ch == 40) {
+            p_depth += 1;
+        } else if (ch == 41 && p_depth > 0) {
+            p_depth -= 1;
+        } else if (ch == 91) {
+            b_depth += 1;
+        } else if (ch == 93 && b_depth > 0) {
+            b_depth -= 1;
+        } else if (ch == 123) {
+            c_depth += 1;
+        } else if (ch == 125 && c_depth > 0) {
+            c_depth -= 1;
+        } else if (ch == 60) {
+            a_depth += 1;
+        } else if (ch == 62 && a_depth > 0) {
+            a_depth -= 1;
+        } else if (ch == 44 && p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth == 0) {
+            let trimmed = trim_slice(b[start..i]);
+            if (trimmed.len() > 0) {
+                var ts = start;
+                while (ts < i && is_ws(b[ts])) {
+                    ts += 1;
+                }
+                var te = i;
+                while (te > ts && is_ws(b[te - 1])) {
+                    te -= 1;
+                }
+                out.push(SpanRange { start: ts, end: te });
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (start < b.len()) {
+        var ts = start;
+        while (ts < b.len() && is_ws(b[ts])) {
+            ts += 1;
+        }
+        var te = b.len();
+        while (te > ts && is_ws(b[te - 1])) {
+            te -= 1;
+        }
+        if (te > ts) {
+            out.push(SpanRange { start: ts, end: te });
+        }
+    }
+    return out;
+}
+
+fn find_line_start(b: Slice<u8>, pos: usize): usize {
+    var i = pos;
+    while (i > 0 && b[i - 1] != 10) {
+        i -= 1;
+    }
+    return i;
+}
+
+fn push_str_bytes(buf: &mut ArrayList<u8>, s: StringView) {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        buf.push(b[i]);
+        i += 1;
+    }
+}
+
+fn push_slice_bytes(buf: &mut ArrayList<u8>, b: Slice<u8>) {
+    var i: usize = 0;
+    while (i < b.len()) {
+        buf.push(b[i]);
+        i += 1;
+    }
+}
+
+fn sort_edit_indices_desc(edits: Slice<SemanticTextEdit>): ArrayList<usize> {
+    var order = ArrayList<usize>::with_capacity(edits.len());
+    var i: usize = 0;
+    while (i < edits.len()) {
+        order.push(i);
+        i += 1;
+    }
+    // Insertion sort descending by (start_byte, end_byte).
+    i = 1;
+    while (i < order.len()) {
+        let key_idx = order[i];
+        let key_s = edits[key_idx].start_byte;
+        let key_e = edits[key_idx].end_byte;
+        var j = i;
+        while (
+            j > 0 &&
+                (edits[order[j - 1]].start_byte < key_s ||
+                    (edits[order[j - 1]].start_byte == key_s &&
+                        edits[order[j - 1]].end_byte < key_e))
+        ) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key_idx;
+        i += 1;
+    }
+    return order;
+}
+
+/// Applies non-overlapping `SemanticTextEdit`s in descending byte-offset order.
+/// Fails safe by returning the original `src` unchanged if any edit is out-of-bounds or overlaps.
+pub fn apply_edits_to_text(src: StringView, edits: Slice<SemanticTextEdit>): String {
+    if (edits.len() == 0) {
+        return String::from(src);
+    }
+    let src_len = src.byte_len();
+    let order = sort_edit_indices_desc(edits);
+    // Validate bounds and strict non-overlap before mutating buffer.
+    var prev_start = src_len;
+    var vi: usize = 0;
+    while (vi < order.len()) {
+        let ed = &edits[order[vi]];
+        if (ed.start_byte > ed.end_byte || ed.end_byte > src_len) {
+            return String::from(src);
+        }
+        if (vi > 0 && ed.end_byte > prev_start) {
+            return String::from(src);
+        }
+        prev_start = ed.start_byte;
+        vi += 1;
+    }
+
+    var cur = ArrayList<u8>::with_capacity(src_len);
+    push_slice_bytes(&mut cur, src.bytes());
+
+    var oi: usize = 0;
+    while (oi < order.len()) {
+        let ed = &edits[order[oi]];
+        var next = ArrayList<u8>::with_capacity(
+            cur.len() - (ed.end_byte - ed.start_byte) + ed.replacement.len()
+        );
+        push_slice_bytes(&mut next, cur.as_slice()[0..ed.start_byte]);
+        push_str_bytes(&mut next, ed.replacement.view());
+        push_slice_bytes(&mut next, cur.as_slice()[ed.end_byte..cur.len()]);
+        cur = move next;
+        oi += 1;
+    }
+    return String::from_utf8_lossy(cur.as_slice());
+}
+
+fn make_edit(
+    rel_path: StringView,
+    src: StringView,
+    start_byte: usize,
+    end_byte: usize,
+    replacement: StringView
+): SemanticTextEdit {
+    let b = src.bytes();
+    let s = if (start_byte <= b.len()) { start_byte } else { b.len() };
+    let e = if (end_byte <= b.len() && end_byte >= s) { end_byte } else { s };
+    return SemanticTextEdit {
+        rel_path: String::from(rel_path),
+        start_byte: s,
+        end_byte: e,
+        replacement: String::from(replacement),
+        preview_before: bytes_to_string_lossy(b[s..e]),
+        preview_after: String::from(replacement),
+        line_1b: byte_to_line_1b(src, s),
+    };
+}
+
+fn parse_param_list(raw: Slice<u8>): ArrayList<BindingInfo> {
+    var out = ArrayList<BindingInfo>::new();
+    let spans = split_top_level_commas(raw);
+    var i: usize = 0;
+    while (i < spans.len()) {
+        var part = trim_slice(raw[spans[i].start..spans[i].end]);
+        var is_mut = false;
+        if (part.len() >= 4 && bytes_eq(part[0..4], "var ".bytes())) {
+            is_mut = true;
+            part = trim_slice(part[4..part.len()]);
+        } else if (part.len() >= 4 && bytes_eq(part[0..4], "ref ".bytes())) {
+            part = trim_slice(part[4..part.len()]);
+        } else if (part.len() >= 5 && bytes_eq(part[0..5], "move ".bytes())) {
+            part = trim_slice(part[5..part.len()]);
+        }
+        var colon: usize = part.len();
+        var k: usize = 0;
+        while (k < part.len()) {
+            if (part[k] == 58) {
+                if (k + 1 < part.len() && part[k + 1] == 58) {
+                    k += 2;
+                    continue;
+                }
+                colon = k;
+                break;
+            }
+            k += 1;
+        }
+        if (colon < part.len()) {
+            let name_b = trim_slice(part[0..colon]);
+            let ty_b = trim_slice(part[(colon + 1)..part.len()]);
+            if (name_b.len() > 0 && is_ident_start(name_b[0])) {
+                out.push(
+                    BindingInfo {
+                        name: bytes_to_string_lossy(name_b),
+                        ty: bytes_to_string_lossy(ty_b),
+                        decl_byte: 0,
+                        is_mut: is_mut,
+                    }
+                );
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn find_all_fn_headers(src: StringView): ArrayList<FnHeader> {
+    var out = ArrayList<FnHeader>::new();
+    let b = src.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (ch == 102 && i + 2 < b.len() && b[i + 1] == 110 && is_ws(b[i + 2])) {
+            let prev_ok = (i == 0) || !is_ident_char(b[i - 1]);
+            if (prev_ok) {
+                let decl_start = find_line_start(b, i);
+                var p = skip_ws_and_comments(b, i + 2);
+                let name_start = p;
+                while (p < b.len() && is_ident_char(b[p])) {
+                    p += 1;
+                }
+                let name_end = p;
+                // Skip optional generic `<...>`
+                p = skip_ws_and_comments(b, p);
+                if (p < b.len() && b[p] == 60) {
+                    if let gt = find_matching_delim(b, p, 60, 62) {
+                        p = skip_ws_and_comments(b, gt + 1);
+                    }
+                }
+                if (name_end > name_start && p < b.len() && b[p] == 40) {
+                    if let close_p = find_matching_delim(b, p, 40, 41) {
+                        let params_slice = b[(p + 1)..close_p];
+                        var r = skip_ws_and_comments(b, close_p + 1);
+                        var ret_s = String::new();
+                        if (r < b.len() && b[r] == 58) {
+                            let rs = skip_ws_and_comments(b, r + 1);
+                            var re = rs;
+                            while (re < b.len() && b[re] != 123 && b[re] != 59) {
+                                // Stop before `fails` clause if present.
+                                if (
+                                    re + 6 <= b.len() &&
+                                        bytes_eq(b[re..(re + 6)], "fails ".bytes()) &&
+                                        (re == rs || is_ws(b[re - 1]))
+                                ) {
+                                    break;
+                                }
+                                re += 1;
+                            }
+                            ret_s = bytes_to_string_lossy(trim_slice(b[rs..re]));
+                            while (r < b.len() && b[r] != 123 && b[r] != 59) {
+                                r += 1;
+                            }
+                        }
+                        if (r < b.len() && b[r] == 123) {
+                            if let close_b = find_matching_delim(b, r, 123, 125) {
+                                out.push(
+                                    FnHeader {
+                                        decl_start: decl_start,
+                                        name: bytes_to_string_lossy(b[name_start..name_end]),
+                                        params_raw: bytes_to_string_lossy(params_slice),
+                                        params: parse_param_list(params_slice),
+                                        ret_type: move ret_s,
+                                        body_open: r,
+                                        body_close: close_b,
+                                    }
+                                );
+                            }
+                        }
+                        i = close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn infer_literal_type(expr: Slice<u8>): String {
+    let e = trim_slice(expr);
+    if (e.len() == 0) {
+        return String::from("i64");
+    }
+    if (bytes_eq(e, "true".bytes()) || bytes_eq(e, "false".bytes())) {
+        return String::from("bool");
+    }
+    if (e[0] == 34) {
+        return String::from("StringView");
+    }
+    if (e[0] == 39) {
+        return String::from("char");
+    }
+    if (
+        (e[0] >= 48 && e[0] <= 57) ||
+            (e[0] == 45 && e.len() > 1 && e[1] >= 48 && e[1] <= 57)
+    ) {
+        var has_dot = false;
+        var i: usize = 0;
+        while (i < e.len()) {
+            if (e[i] == 46) {
+                has_dot = true;
+                break;
+            }
+            i += 1;
+        }
+        return if (has_dot) { String::from("f64") } else { String::from("i64") };
+    }
+    return String::from("i64");
+}
+
+fn collect_locals_in_range(
+    b: Slice<u8>,
+    start: usize,
+    end: usize
+): ArrayList<BindingInfo> {
+    var out = ArrayList<BindingInfo>::new();
+    var i = start;
+    while (i < end) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        var is_let = false;
+        var is_var = false;
+        if (
+            i + 4 <= end && bytes_eq(b[i..(i + 4)], "let ".bytes()) &&
+                (i == start || !is_ident_char(b[i - 1]))
+        ) {
+            is_let = true;
+        } else if (
+            i + 4 <= end && bytes_eq(b[i..(i + 4)], "var ".bytes()) &&
+                (i == start || !is_ident_char(b[i - 1]))
+        ) {
+            is_var = true;
+        }
+        if (is_let || is_var) {
+            var p = skip_ws_and_comments(b, i + 4);
+            let ns = p;
+            while (p < end && is_ident_char(b[p])) {
+                p += 1;
+            }
+            let ne = p;
+            if (ne > ns) {
+                p = skip_ws_and_comments(b, p);
+                var ty_s = String::new();
+                if (p < end && b[p] == 58) {
+                    let ts = skip_ws_and_comments(b, p + 1);
+                    var te = ts;
+                    while (te < end && b[te] != 61 && b[te] != 59) {
+                        te += 1;
+                    }
+                    ty_s = bytes_to_string_lossy(trim_slice(b[ts..te]));
+                    p = te;
+                }
+                if (ty_s.is_empty() && p < end && b[p] == 61) {
+                    let es = skip_ws_and_comments(b, p + 1);
+                    var ee = es;
+                    while (ee < end && b[ee] != 59) {
+                        ee += 1;
+                    }
+                    ty_s = infer_literal_type(b[es..ee]);
+                }
+                out.push(
+                    BindingInfo {
+                        name: bytes_to_string_lossy(b[ns..ne]),
+                        ty: move ty_s,
+                        decl_byte: i,
+                        is_mut: is_var,
+                    }
+                );
+            }
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn contains_ident_usage(b: Slice<u8>, start: usize, end: usize, name: StringView): bool {
+    let nb = name.bytes();
+    if (nb.len() == 0) {
+        return false;
+    }
+    var i = start;
+    while (i < end) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (is_ident_start(ch)) {
+            let s = i;
+            while (i < end && is_ident_char(b[i])) {
+                i += 1;
+            }
+            let prev_is_dot = s > start && b[s - 1] == 46;
+            let prev_is_scope = s >= start + 2 && b[s - 1] == 58 && b[s - 2] == 58;
+            if (!prev_is_dot && !prev_is_scope && bytes_eq(b[s..i], nb)) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_ident_mutated(b: Slice<u8>, start: usize, end: usize, name: StringView): bool {
+    let nb = name.bytes();
+    if (nb.len() == 0) {
+        return false;
+    }
+    var i = start;
+    while (i < end) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (is_ident_start(ch)) {
+            let s = i;
+            while (i < end && is_ident_char(b[i])) {
+                i += 1;
+            }
+            let prev_is_dot = s > start && b[s - 1] == 46;
+            if (!prev_is_dot && bytes_eq(b[s..i], nb)) {
+                // Check `&mut name`
+                var bp = s;
+                while (bp > start && is_ws(b[bp - 1])) {
+                    bp -= 1;
+                }
+                if (bp >= start + 4 && bytes_eq(b[(bp - 4)..bp], "&mut".bytes())) {
+                    return true;
+                }
+                // Check assignment `name = ...` (not `==`), `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`.
+                let ap = skip_ws_and_comments(b, i);
+                if (ap < end) {
+                    let a0 = b[ap];
+                    if (a0 == 61 && (ap + 1 >= end || b[ap + 1] != 61)) {
+                        return true;
+                    }
+                    if (
+                        (a0 == 43 || a0 == 45 || a0 == 42 || a0 == 47 || a0 == 37 || a0 == 124 ||
+                            a0 == 38 || a0 == 94) && ap + 1 < end && b[ap + 1] == 61
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn has_name(list: Slice<BindingInfo>, name: StringView): bool {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (bytes_eq(list[i].name.as_bytes(), name.bytes())) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Real Extract Function semantic refactoring with free-variable, mutation, and return analysis.
+pub fn plan_extract_function(
+    rel_path: StringView,
+    src: StringView,
+    start_byte: usize,
+    end_byte: usize,
+    new_fn_name: StringView
+): SemanticRefactorPlan {
+    let title = "Extract Function";
+    if (!is_valid_ident_name(new_fn_name)) {
+        return fail_plan(title, "invalid function name");
+    }
+    let b = src.bytes();
+    if (start_byte >= end_byte || end_byte > b.len()) {
+        return fail_plan(title, "selection range out of bounds");
+    }
+    let sel_trimmed = trim_slice(b[start_byte..end_byte]);
+    if (sel_trimmed.len() == 0) {
+        return fail_plan(title, "selection is empty");
+    }
+
+    let fns = find_all_fn_headers(src);
+    var enc_idx: usize = fns.len();
+    var fi: usize = 0;
+    while (fi < fns.len()) {
+        let h = &fns[fi];
+        if (start_byte > h.body_open && end_byte <= h.body_close) {
+            enc_idx = fi;
+            break;
+        }
+        fi += 1;
+    }
+    if (enc_idx == fns.len()) {
+        return fail_plan(title, "selection must lie inside a function body");
+    }
+    let enc = &fns[enc_idx];
+
+    // Collect candidate bindings declared before selection (params + locals).
+    var candidates = ArrayList<BindingInfo>::new();
+    var i: usize = 0;
+    while (i < enc.params.len()) {
+        candidates.push(
+            BindingInfo {
+                name: enc.params[i].name.clone(),
+                ty: enc.params[i].ty.clone(),
+                decl_byte: 0,
+                is_mut: enc.params[i].is_mut,
+            }
+        );
+        i += 1;
+    }
+    let prior_locals = collect_locals_in_range(b, enc.body_open + 1, start_byte);
+    i = 0;
+    while (i < prior_locals.len()) {
+        if (!has_name(candidates.as_slice(), prior_locals[i].name.view())) {
+            candidates.push(
+                BindingInfo {
+                    name: prior_locals[i].name.clone(),
+                    ty: prior_locals[i].ty.clone(),
+                    decl_byte: prior_locals[i].decl_byte,
+                    is_mut: prior_locals[i].is_mut,
+                }
+            );
+        }
+        i += 1;
+    }
+
+    // Determine free variables referenced in selection + whether mutated.
+    var param_decls = String::new();
+    var call_args = String::new();
+    i = 0;
+    while (i < candidates.len()) {
+        let c = &candidates[i];
+        if (contains_ident_usage(b, start_byte, end_byte, c.name.view())) {
+            if (!param_decls.is_empty()) {
+                param_decls.push_str(", ");
+                call_args.push_str(", ");
+            }
+            let mutated = is_ident_mutated(b, start_byte, end_byte, c.name.view());
+            let ty_str = if (c.ty.is_empty()) { "i64" } else { c.ty.view() };
+            if (mutated) {
+                param_decls.push_str(c.name.view());
+                param_decls.push_str(": &mut ");
+                param_decls.push_str(ty_str);
+                call_args.push_str("&mut ");
+                call_args.push_str(c.name.view());
+            } else {
+                param_decls.push_str(c.name.view());
+                param_decls.push_str(": ");
+                param_decls.push_str(ty_str);
+                call_args.push_str(c.name.view());
+            }
+        }
+        i += 1;
+    }
+
+    // Check if selection defines a single local used after `end_byte`.
+    let sel_locals = collect_locals_in_range(b, start_byte, end_byte);
+    var ret_name = String::new();
+    var ret_ty = String::new();
+    var ret_is_mut = false;
+    var used_after_count: usize = 0;
+    i = 0;
+    while (i < sel_locals.len()) {
+        let sl = &sel_locals[i];
+        if (contains_ident_usage(b, end_byte, enc.body_close, sl.name.view())) {
+            used_after_count += 1;
+            ret_name = sl.name.clone();
+            ret_ty = if (sl.ty.is_empty()) { String::from("i64") } else { sl.ty.clone() };
+            ret_is_mut = sl.is_mut ||
+                is_ident_mutated(b, end_byte, enc.body_close, sl.name.view());
+        }
+        i += 1;
+    }
+    if (used_after_count > 1) {
+        return fail_plan(title, "selection exports multiple live locals");
+    }
+
+    // Emit extracted function right before enclosing `fn` declaration.
+    var new_fn = String::from("fn ");
+    new_fn.push_str(new_fn_name);
+    new_fn.push('(');
+    new_fn.push_str(param_decls.view());
+    new_fn.push(')');
+    if (!ret_name.is_empty()) {
+        new_fn.push_str(": ");
+        new_fn.push_str(ret_ty.view());
+    }
+    new_fn.push_str(" {\n    ");
+    let body_text = bytes_to_string_lossy(sel_trimmed);
+    new_fn.push_str(body_text.view());
+    if (!ret_name.is_empty()) {
+        new_fn.push_str("\n    return ");
+        new_fn.push_str(ret_name.view());
+        new_fn.push(';');
+    }
+    new_fn.push_str("\n}\n\n");
+
+    var call_stmt = String::new();
+    if (!ret_name.is_empty()) {
+        call_stmt.push_str(if (ret_is_mut) { "var " } else { "let " });
+        call_stmt.push_str(ret_name.view());
+        call_stmt.push_str(" = ");
+    }
+    call_stmt.push_str(new_fn_name);
+    call_stmt.push('(');
+    call_stmt.push_str(call_args.view());
+    call_stmt.push_str(");");
+
+    var edits = ArrayList<SemanticTextEdit>::new();
+    edits.push(
+        make_edit(rel_path, src, enc.decl_start, enc.decl_start, new_fn.view())
+    );
+    edits.push(make_edit(rel_path, src, start_byte, end_byte, call_stmt.view()));
+    return ok_plan(title, move edits);
+}
+
+fn is_atomic_expr(expr: Slice<u8>): bool {
+    let e = trim_slice(expr);
+    if (e.len() == 0) {
+        return true;
+    }
+    if (e[0] == 34 || e[0] == 39) {
+        return skip_string_lit(e, 0) == e.len();
+    }
+    var i: usize = 0;
+    while (i < e.len()) {
+        let ch = e[i];
+        if (!is_ident_char(ch) && ch != 46) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Real Inline Variable refactoring (`let name[: Type] = expr;`) with mutation safety & precedence parens.
+pub fn plan_inline_variable(
+    rel_path: StringView,
+    src: StringView,
+    cursor_line_1b: u32
+): SemanticRefactorPlan {
+    let title = "Inline Variable";
+    let bounds_opt = line_byte_bounds(src, cursor_line_1b);
+    var ls: usize = 0;
+    var le: usize = 0;
+    if let bounds = bounds_opt {
+        ls = bounds.0;
+        le = bounds.1;
+    } else {
+        return fail_plan(title, "cursor line out of range");
+    }
+
+    let b = src.bytes();
+    let fns = find_all_fn_headers(src);
+    var enc_close = b.len();
+    var found_fn = false;
+    var fi: usize = 0;
+    while (fi < fns.len()) {
+        if (ls > fns[fi].body_open && ls < fns[fi].body_close) {
+            enc_close = fns[fi].body_close;
+            found_fn = true;
+            break;
+        }
+        fi += 1;
+    }
+    if (!found_fn) {
+        return fail_plan(title, "let declaration must be inside a function body");
+    }
+
+    var p = skip_ws_and_comments(b, ls);
+    if (p + 4 > le || !bytes_eq(b[p..(p + 4)], "let ".bytes())) {
+        return fail_plan(title, "no immutable `let` declaration on cursor line");
+    }
+    p = skip_ws_and_comments(b, p + 4);
+    let ns = p;
+    while (p < le && is_ident_char(b[p])) {
+        p += 1;
+    }
+    let ne = p;
+    if (ne == ns) {
+        return fail_plan(title, "could not parse variable name");
+    }
+    let var_name = bytes_to_string_lossy(b[ns..ne]);
+
+    p = skip_ws_and_comments(b, p);
+    if (p < le && b[p] == 58) {
+        p += 1;
+        while (p < le && b[p] != 61) {
+            p += 1;
+        }
+    }
+    if (p >= le || b[p] != 61) {
+        return fail_plan(title, "missing `=` initializer in `let` declaration");
+    }
+    let es = skip_ws_and_comments(b, p + 1);
+    var ee = es;
+    while (ee < le && b[ee] != 59) {
+        ee += 1;
+    }
+    if (ee >= le) {
+        return fail_plan(title, "missing `;` terminator on `let` declaration");
+    }
+    let init_expr = trim_slice(b[es..ee]);
+    if (init_expr.len() == 0) {
+        return fail_plan(title, "empty initializer expression");
+    }
+
+    // Refuse if variable is mutated in the rest of the enclosing function.
+    if (is_ident_mutated(b, le, enc_close, var_name.view())) {
+        return fail_plan(title, "variable is mutated and cannot be safely inlined");
+    }
+
+    var repl = String::new();
+    if (is_atomic_expr(init_expr)) {
+        repl = bytes_to_string_lossy(init_expr);
+    } else {
+        repl.push('(');
+        let expr_s = bytes_to_string_lossy(init_expr);
+        repl.push_str(expr_s.view());
+        repl.push(')');
+    }
+
+    var edits = ArrayList<SemanticTextEdit>::new();
+    // Remove declaration line.
+    edits.push(make_edit(rel_path, src, ls, le, ""));
+
+    // Replace every whole-word usage in remainder of enclosing function body.
+    var i = le;
+    let nb = var_name.as_bytes();
+    while (i < enc_close) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (is_ident_start(ch)) {
+            let s = i;
+            while (i < enc_close && is_ident_char(b[i])) {
+                i += 1;
+            }
+            let prev_is_dot = s > le && b[s - 1] == 46;
+            let prev_is_scope = s >= le + 2 && b[s - 1] == 58 && b[s - 2] == 58;
+            if (!prev_is_dot && !prev_is_scope && bytes_eq(b[s..i], nb)) {
+                edits.push(make_edit(rel_path, src, s, i, repl.view()));
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    return ok_plan(title, move edits);
+}
+
+fn reorder_csv_items(raw: Slice<u8>, order: Slice<usize>, extra: StringView): String? {
+    let spans = split_top_level_commas(raw);
+    if (order.len() != spans.len()) {
+        return null;
+    }
+    // Validate permutation (each 0..n appears once).
+    var seen = ArrayList<bool>::with_capacity(spans.len());
+    var i: usize = 0;
+    while (i < spans.len()) {
+        seen.push(false);
+        i += 1;
+    }
+    i = 0;
+    while (i < order.len()) {
+        let idx = order[i];
+        if (idx >= spans.len() || seen[idx]) {
+            return null;
+        }
+        seen[idx] = true;
+        i += 1;
+    }
+    var out = String::new();
+    i = 0;
+    while (i < order.len()) {
+        if (i > 0) {
+            out.push_str(", ");
+        }
+        let sp = spans[order[i]];
+        let item_s = bytes_to_string_lossy(trim_slice(raw[sp.start..sp.end]));
+        out.push_str(item_s.view());
+        i += 1;
+    }
+    let extra_t = extra.trim();
+    if (!extra_t.is_empty()) {
+        if (!out.is_empty()) {
+            out.push_str(", ");
+        }
+        out.push_str(extra_t);
+    }
+    return out;
+}
+
+/// Real cross-file Change Signature refactoring reordering params & updating all call sites.
+pub fn plan_change_signature(
+    files: Slice<(String, String)>,
+    fn_name: StringView,
+    new_param_order: Slice<usize>,
+    extra_param_decl: StringView,
+    extra_arg_default: StringView
+): SemanticRefactorPlan {
+    let title = "Change Signature";
+    if (!is_valid_ident_name(fn_name)) {
+        return fail_plan(title, "invalid function name");
+    }
+    var edits = ArrayList<SemanticTextEdit>::new();
+    var found_decl = false;
+    let fnb = fn_name.bytes();
+
+    var fi: usize = 0;
+    while (fi < files.len()) {
+        let path_v = files[fi].0.view();
+        let src_v = files[fi].1.view();
+        let b = src_v.bytes();
+
+        // 1. Update matching declaration `fn <fn_name>(...)`.
+        var i: usize = 0;
+        while (i < b.len()) {
+            let ch = b[i];
+            if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+                i = skip_line_comment(b, i);
+                continue;
+            }
+            if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+                i = skip_block_comment(b, i);
+                continue;
+            }
+            if (ch == 34 || ch == 39) {
+                i = skip_string_lit(b, i);
+                continue;
+            }
+            if (is_ident_start(ch)) {
+                let s = i;
+                while (i < b.len() && is_ident_char(b[i])) {
+                    i += 1;
+                }
+                if (bytes_eq(b[s..i], fnb)) {
+                    let after = skip_ws_and_comments(b, i);
+                    if (after < b.len() && b[after] == 40) {
+                        // Skip method calls `obj.fn_name(`.
+                        if (s > 0 && b[s - 1] == 46) {
+                            continue;
+                        }
+                        // Check if this is `fn <fn_name>(`.
+                        var bp = s;
+                        while (bp > 0 && is_ws(b[bp - 1])) {
+                            bp -= 1;
+                        }
+                        let is_decl = bp >= 2 &&
+                            bytes_eq(b[(bp - 2)..bp], "fn".bytes()) &&
+                            (bp == 2 || !is_ident_char(b[bp - 3]));
+                        if let close_p = find_matching_delim(b, after, 40, 41) {
+                            let inner = b[(after + 1)..close_p];
+                            let extra = if (is_decl) { extra_param_decl } else { extra_arg_default };
+                            if let reordered = reorder_csv_items(inner, new_param_order, extra) {
+                                edits.push(
+                                    make_edit(
+                                        path_v,
+                                        src_v,
+                                        after + 1,
+                                        close_p,
+                                        reordered.view()
+                                    )
+                                );
+                                if (is_decl) {
+                                    found_decl = true;
+                                }
+                            } else {
+                                return fail_plan(
+                                    title,
+                                    "parameter order mismatch with declaration or call site"
+                                );
+                            }
+                            i = close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        fi += 1;
+    }
+
+    if (!found_decl) {
+        return fail_plan(title, "function declaration not found");
+    }
+    return ok_plan(title, move edits);
+}
+
+fn default_value_for_type(ty_raw: StringView): String {
+    let ty = ty_raw.trim();
+    if (
+        bytes_eq(ty.bytes(), "i8".bytes()) || bytes_eq(ty.bytes(), "i16".bytes()) ||
+            bytes_eq(ty.bytes(), "i32".bytes()) || bytes_eq(ty.bytes(), "i64".bytes()) ||
+            bytes_eq(ty.bytes(), "isize".bytes()) || bytes_eq(ty.bytes(), "u8".bytes()) ||
+            bytes_eq(ty.bytes(), "u16".bytes()) || bytes_eq(ty.bytes(), "u32".bytes()) ||
+            bytes_eq(ty.bytes(), "u64".bytes()) || bytes_eq(ty.bytes(), "usize".bytes())
+    ) {
+        return String::from("0");
+    }
+    if (
+        bytes_eq(ty.bytes(), "f32".bytes()) || bytes_eq(ty.bytes(), "f64".bytes())
+    ) {
+        return String::from("0.0");
+    }
+    if (bytes_eq(ty.bytes(), "bool".bytes())) {
+        return String::from("false");
+    }
+    if (bytes_eq(ty.bytes(), "char".bytes())) {
+        return String::from("'a'");
+    }
+    if (bytes_eq(ty.bytes(), "StringView".bytes())) {
+        return String::from("\"\"");
+    }
+    if (bytes_eq(ty.bytes(), "String".bytes())) {
+        return String::from("String::new()");
+    }
+    return String::from("0");
+}
+
+/// Real Generate Unit Test refactoring emitting valid Agni 0.19.x `test "test_<name>" { ... }`.
+pub fn plan_generate_unit_test(
+    rel_path: StringView,
+    src: StringView,
+    cursor_line_1b: u32
+): SemanticRefactorPlan {
+    let title = "Generate Unit Test";
+    let bounds_opt = line_byte_bounds(src, cursor_line_1b);
+    var cursor_b: usize = 0;
+    if let bounds = bounds_opt {
+        cursor_b = bounds.0;
+    } else {
+        return fail_plan(title, "cursor line out of range");
+    }
+    let fns = find_all_fn_headers(src);
+    var match_idx: usize = fns.len();
+    var fi: usize = 0;
+    while (fi < fns.len()) {
+        if (cursor_b >= fns[fi].decl_start && cursor_b <= fns[fi].body_close) {
+            match_idx = fi;
+            break;
+        }
+        fi += 1;
+    }
+    if (match_idx == fns.len()) {
+        return fail_plan(title, "no enclosing function at cursor line");
+    }
+    let h = &fns[match_idx];
+
+    var args = String::new();
+    var i: usize = 0;
+    while (i < h.params.len()) {
+        if (i > 0) {
+            args.push_str(", ");
+        }
+        let dv = default_value_for_type(h.params[i].ty.view());
+        args.push_str(dv.view());
+        i += 1;
+    }
+
+    var test_code = String::from("\ntest \"test_");
+    test_code.push_str(h.name.view());
+    test_code.push_str("\" {\n");
+    if (!h.ret_type.is_empty()) {
+        test_code.push_str("    let result = ");
+        test_code.push_str(h.name.view());
+        test_code.push('(');
+        test_code.push_str(args.view());
+        test_code.push_str(");\n    discard result;\n");
+    } else {
+        test_code.push_str("    ");
+        test_code.push_str(h.name.view());
+        test_code.push('(');
+        test_code.push_str(args.view());
+        test_code.push_str(");\n");
+    }
+    test_code.push_str("    assert(true, \"");
+    test_code.push_str(h.name.view());
+    test_code.push_str(" smoke\");\n}\n");
+
+    let eof = src.byte_len();
+    var edits = ArrayList<SemanticTextEdit>::new();
+    edits.push(make_edit(rel_path, src, eof, eof, test_code.view()));
+    return ok_plan(title, move edits);
+}
+
+/// Real Generate Match Arms refactoring emitting exhaustive `.variant => {},` arms for an enum.
+pub fn plan_generate_match_arms(
+    rel_path: StringView,
+    src: StringView,
+    enum_name: StringView,
+    insert_byte: usize
+): SemanticRefactorPlan {
+    let title = "Generate Match Arms";
+    let b = src.bytes();
+    let enb = enum_name.bytes();
+    if (enb.len() == 0 || insert_byte > b.len()) {
+        return fail_plan(title, "invalid enum name or insert offset");
+    }
+
+    var body_open: usize = b.len();
+    var body_close: usize = b.len();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = skip_line_comment(b, i);
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if (ch == 34 || ch == 39) {
+            i = skip_string_lit(b, i);
+            continue;
+        }
+        if (
+            i + 5 <= b.len() && bytes_eq(b[i..(i + 5)], "enum ".bytes()) &&
+                (i == 0 || !is_ident_char(b[i - 1]))
+        ) {
+            var p = skip_ws_and_comments(b, i + 5);
+            let ns = p;
+            while (p < b.len() && is_ident_char(b[p])) {
+                p += 1;
+            }
+            if (bytes_eq(b[ns..p], enb)) {
+                while (p < b.len() && b[p] != 123) {
+                    p += 1;
+                }
+                if (p < b.len() && b[p] == 123) {
+                    if let cb = find_matching_delim(b, p, 123, 125) {
+                        body_open = p;
+                        body_close = cb;
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if (body_open == b.len()) {
+        return fail_plan(title, "enum definition not found");
+    }
+
+    let inner = b[(body_open + 1)..body_close];
+    let parts = split_top_level_commas(inner);
+    var variants = ArrayList<String>::new();
+    i = 0;
+    while (i < parts.len()) {
+        let seg = trim_slice(inner[parts[i].start..parts[i].end]);
+        var k: usize = 0;
+        k = skip_ws_and_comments(seg, k);
+        let vs = k;
+        while (k < seg.len() && is_ident_char(seg[k])) {
+            k += 1;
+        }
+        if (k > vs) {
+            variants.push(bytes_to_string_lossy(seg[vs..k]));
+        }
+        i += 1;
+    }
+    if (variants.len() == 0) {
+        return fail_plan(title, "enum has no variants");
+    }
+
+    var code = String::from("match value {\n");
+    i = 0;
+    while (i < variants.len()) {
+        code.push_str("    .");
+        code.push_str(variants[i].view());
+        code.push_str(" => {},\n");
+        i += 1;
+    }
+    code.push_str("};\n");
+
+    var edits = ArrayList<SemanticTextEdit>::new();
+    edits.push(make_edit(rel_path, src, insert_byte, insert_byte, code.view()));
+    return ok_plan(title, move edits);
+}
+
+fn type_size_align(ty_raw: StringView): (usize, usize) {
+    let ty = ty_raw.trim();
+    if (
+        bytes_eq(ty.bytes(), "bool".bytes()) || bytes_eq(ty.bytes(), "u8".bytes()) ||
+            bytes_eq(ty.bytes(), "i8".bytes())
+    ) {
+        return (1, 1);
+    }
+    if (
+        bytes_eq(ty.bytes(), "u16".bytes()) || bytes_eq(ty.bytes(), "i16".bytes())
+    ) {
+        return (2, 2);
+    }
+    if (
+        bytes_eq(ty.bytes(), "u32".bytes()) || bytes_eq(ty.bytes(), "i32".bytes()) ||
+            bytes_eq(ty.bytes(), "f32".bytes()) || bytes_eq(ty.bytes(), "char".bytes())
+    ) {
+        return (4, 4);
+    }
+    if (
+        bytes_eq(ty.bytes(), "u64".bytes()) || bytes_eq(ty.bytes(), "i64".bytes()) ||
+            bytes_eq(ty.bytes(), "f64".bytes()) ||
+            bytes_eq(ty.bytes(), "usize".bytes()) || bytes_eq(ty.bytes(), "isize".bytes())
+    ) {
+        return (8, 8);
+    }
+    if (bytes_eq(ty.bytes(), "StringView".bytes())) {
+        return (16, 8);
+    }
+    if (bytes_eq(ty.bytes(), "String".bytes())) {
+        return (24, 8);
+    }
+    return (8, 8);
+}
+
+fn align_up(v: usize, align: usize): usize {
+    if (align <= 1) {
+        return v;
+    }
+    let rem = v % align;
+    return if (rem == 0) { v } else { v + (align - rem) };
+}
+
+fn compute_struct_size(fields: Slice<StructFieldInfo>): usize {
+    var off: usize = 0;
+    var max_a: usize = 1;
+    var i: usize = 0;
+    while (i < fields.len()) {
+        let a = fields[i].align;
+        if (a > max_a) {
+            max_a = a;
+        }
+        off = align_up(off, a) + fields[i].size;
+        i += 1;
+    }
+    return align_up(off, max_a);
+}
+
+fn fmt_usize_dec(val: usize): String {
+    if (val == 0) {
+        return String::from("0");
+    }
+    var buf: u8[24] = [0; 24];
+    var pos: usize = 0;
+    var v = val;
+    while (v > 0) {
+        buf[pos] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        pos += 1;
+    }
+    var out = String::with_capacity(pos);
+    while (pos > 0) {
+        pos -= 1;
+        out.push_byte(buf[pos]);
+    }
+    return out;
+}
+
+fn has_standalone_c_modifier(line_prefix: Slice<u8>): bool {
+    var i: usize = 0;
+    while (i < line_prefix.len()) {
+        if (line_prefix[i] == 99) { // 'c'
+            let prev_ok = (i == 0) || !is_ident_char(line_prefix[i - 1]);
+            let next_ok = (i + 1 >= line_prefix.len()) || !is_ident_char(line_prefix[i + 1]);
+            if (prev_ok && next_ok) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn line_has_abi_attr(line: Slice<u8>): bool {
+    let tr = trim_slice(line);
+    if (tr.len() == 0 || tr[0] != 64) { // must start with '@'
+        return false;
+    }
+    let s = bytes_to_string_lossy(tr);
+    let v = s.view();
+    return v.starts_with("@packed") || v.starts_with("@repr") || v.starts_with("@align");
+}
+
+fn has_abi_pin(b: Slice<u8>, struct_kw_pos: usize): bool {
+    let hdr_start = find_line_start(b, struct_kw_pos);
+    let decl_prefix = b[hdr_start..struct_kw_pos];
+    if (has_standalone_c_modifier(decl_prefix)) {
+        return true;
+    }
+    let inline_s = bytes_to_string_lossy(decl_prefix);
+    let inline_v = inline_s.view();
+    if (
+        inline_v.contains("@packed") || inline_v.contains("@repr") || inline_v.contains("@align")
+    ) {
+        return true;
+    }
+    // Walk contiguous preceding attribute/comment lines (no byte-window cap).
+    var cur_end = hdr_start;
+    while (cur_end > 0) {
+        let prev_nl = cur_end - 1;
+        let prev_start = find_line_start(b, prev_nl);
+        let prev_line = b[prev_start..prev_nl];
+        let tr = trim_slice(prev_line);
+        if (tr.len() == 0) {
+            break;
+        }
+        if (tr[0] == 64) { // attribute line
+            if (line_has_abi_attr(tr)) {
+                return true;
+            }
+            cur_end = prev_start;
+            continue;
+        }
+        if (tr.len() >= 2 && tr[0] == 47 && tr[1] == 47) { // comment line
+            cur_end = prev_start;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+/// Safe Struct Reorder minimizing padding (refuses `c struct`/`@repr`/`@packed`/`@align`).
+pub fn plan_safe_struct_reorder(
+    files: Slice<(String, String)>,
+    struct_name: StringView
+): SemanticRefactorPlan {
+    let title_base = "Safe Struct Reorder";
+    let snb = struct_name.bytes();
+    if (snb.len() == 0) {
+        return fail_plan(title_base, "empty struct name");
+    }
+
+    var fi: usize = 0;
+    while (fi < files.len()) {
+        let path_v = files[fi].0.view();
+        let src_v = files[fi].1.view();
+        let b = src_v.bytes();
+        var i: usize = 0;
+        while (i < b.len()) {
+            let ch = b[i];
+            if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+                i = skip_line_comment(b, i);
+                continue;
+            }
+            if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+                i = skip_block_comment(b, i);
+                continue;
+            }
+            if (ch == 34 || ch == 39) {
+                i = skip_string_lit(b, i);
+                continue;
+            }
+            if (
+                i + 7 <= b.len() && bytes_eq(b[i..(i + 7)], "struct ".bytes()) &&
+                    (i == 0 || !is_ident_char(b[i - 1]))
+            ) {
+                var p = skip_ws_and_comments(b, i + 7);
+                let ns = p;
+                while (p < b.len() && is_ident_char(b[p])) {
+                    p += 1;
+                }
+                if (bytes_eq(b[ns..p], snb)) {
+                    // Check declaration line for standalone `c` modifier & contiguous preceding ABI attributes.
+                    if (has_abi_pin(b, i)) {
+                        return fail_plan(
+                            title_base,
+                            "refusing to reorder ABI-pinned c/@repr/@packed/@align struct"
+                        );
+                    }
+                    while (p < b.len() && b[p] != 123) {
+                        p += 1;
+                    }
+                    if (p >= b.len() || b[p] != 123) {
+                        return fail_plan(title_base, "missing struct body");
+                    }
+                    var close_b: usize = 0;
+                    if let cb = find_matching_delim(b, p, 123, 125) {
+                        close_b = cb;
+                    } else {
+                        return fail_plan(title_base, "unclosed struct body");
+                    }
+
+                    // Parse fields line-by-line keeping attached doc/comment lines.
+                    let body = b[(p + 1)..close_b];
+                    var fields = ArrayList<StructFieldInfo>::new();
+                    var line_s: usize = 0;
+                    var pending_comments = String::new();
+                    var k: usize = 0;
+                    while (k <= body.len()) {
+                        if (k == body.len() || body[k] == 10) {
+                            let raw_line = body[line_s..k];
+                            let tr = trim_slice(raw_line);
+                            if (tr.len() == 0) {
+                                // blank line ignored
+                            } else if (tr.len() >= 2 && tr[0] == 47 && tr[1] == 47) {
+                                let cs = bytes_to_string_lossy(raw_line);
+                                pending_comments.push_str(cs.view());
+                                pending_comments.push('\n');
+                            } else {
+                                var ft = tr;
+                                if (
+                                    ft.len() >= 4 && bytes_eq(ft[0..4], "pub ".bytes())
+                                ) {
+                                    ft = trim_slice(ft[4..ft.len()]);
+                                }
+                                var col: usize = ft.len();
+                                var ci: usize = 0;
+                                while (ci < ft.len()) {
+                                    if (ft[ci] == 58) {
+                                        col = ci;
+                                        break;
+                                    }
+                                    ci += 1;
+                                }
+                                if (col < ft.len()) {
+                                    let fn_b = trim_slice(ft[0..col]);
+                                    var te = col + 1;
+                                    while (te < ft.len() && ft[te] != 59) {
+                                        te += 1;
+                                    }
+                                    let ty_b = trim_slice(ft[(col + 1)..te]);
+                                    let ty_s = bytes_to_string_lossy(ty_b);
+                                    let (sz, al) = type_size_align(ty_s.view());
+                                    var full = pending_comments.clone();
+                                    pending_comments = String::new();
+                                    let line_str = bytes_to_string_lossy(raw_line);
+                                    full.push_str(line_str.view());
+                                    full.push('\n');
+                                    fields.push(
+                                        StructFieldInfo {
+                                            full_text: move full,
+                                            name: bytes_to_string_lossy(fn_b),
+                                            ty: move ty_s,
+                                            align: al,
+                                            size: sz,
+                                            orig_index: fields.len(),
+                                        }
+                                    );
+                                }
+                            }
+                            line_s = k + 1;
+                        }
+                        k += 1;
+                    }
+                    if (fields.len() < 2) {
+                        return fail_plan(title_base, "struct has fewer than 2 fields");
+                    }
+
+                    let before_sz = compute_struct_size(fields.as_slice());
+                    // Sort descending by (align, size), stable by orig_index.
+                    var order = ArrayList<usize>::with_capacity(fields.len());
+                    var oi: usize = 0;
+                    while (oi < fields.len()) {
+                        order.push(oi);
+                        oi += 1;
+                    }
+                    oi = 1;
+                    while (oi < order.len()) {
+                        let key = order[oi];
+                        var j = oi;
+                        while (
+                            j > 0 &&
+                                (fields[order[j - 1]].align < fields[key].align ||
+                                    (fields[order[j - 1]].align == fields[key].align &&
+                                        fields[order[j - 1]].size < fields[key].size))
+                        ) {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = key;
+                        oi += 1;
+                    }
+
+                    var sorted_fields = ArrayList<StructFieldInfo>::with_capacity(
+                        fields.len()
+                    );
+                    var new_body = String::from("\n");
+                    oi = 0;
+                    while (oi < order.len()) {
+                        let idx = order[oi];
+                        new_body.push_str(fields[idx].full_text.view());
+                        sorted_fields.push(
+                            StructFieldInfo {
+                                full_text: String::new(),
+                                name: fields[idx].name.clone(),
+                                ty: fields[idx].ty.clone(),
+                                align: fields[idx].align,
+                                size: fields[idx].size,
+                                orig_index: fields[idx].orig_index,
+                            }
+                        );
+                        oi += 1;
+                    }
+                    let after_sz = compute_struct_size(sorted_fields.as_slice());
+
+                    var title = String::from("Reorder struct ");
+                    title.push_str(struct_name);
+                    title.push_str(" (");
+                    title.push_str(fmt_usize_dec(before_sz).view());
+                    title.push_str("B -> ");
+                    title.push_str(fmt_usize_dec(after_sz).view());
+                    title.push_str("B)");
+
+                    var edits = ArrayList<SemanticTextEdit>::new();
+                    edits.push(
+                        make_edit(path_v, src_v, p + 1, close_b, new_body.view())
+                    );
+                    return ok_plan(title.view(), move edits);
+                }
+            }
+            i += 1;
+        }
+        fi += 1;
+    }
+    return fail_plan(title_base, "struct definition not found");
+}

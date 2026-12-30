@@ -1,0 +1,567 @@
+/// Wave 26 Pillar 2, 5 & 6 Live E2E Enterprise Test Suite (`tests/alloy_enterprise_solution_profiler_git_e2e_test.agni`):
+/// Exercises REAL multi-package Solution Graph discovery on this repo, real temp package
+/// `agni test --list`, profiled test run & build timings, live Win32 `TelemetryTracker`,
+/// `agni.toml` build properties round-trip, REAL `git` merge conflict -> 3-way visual resolution ->
+/// commit DAG graph -> blame -> stash push/list/pop, all 4 layout presets, and `AlloyUserSettings` persistence.
+module alloy_enterprise_solution_profiler_git_e2e_test;
+
+import seam;
+import std::collection::ArrayList;
+import std::fs;
+import std::io;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_build_test;
+import studio_platform;
+import studio_workbench;
+import studio_workflows;
+
+fn join_win_path(dir: StringView, leaf: StringView): String {
+    var out = String::from(dir);
+    if (
+        !out.is_empty() && !out.view().ends_with("\\") && !out.view().ends_with("/")
+    ) {
+        out.push('\\');
+    }
+    out.push_str(leaf);
+    return out;
+}
+
+fn run_git_checked(repo: StringView, args: Slice<StringView>, label: StringView) {
+    match studio_workflows::run_git(PathView::new(repo), args) {
+        ok(_out) => {},
+        err(_e) => {
+            discard io::println(label);
+            assert(false, label);
+        },
+    };
+}
+
+fn run_git_allow_fail(repo: StringView, args: Slice<StringView>): bool {
+    return match studio_workflows::run_git(PathView::new(repo), args) {
+        ok(_out) => true,
+        // Expected failure when merging diverging branches with conflict markers.
+        err(_) => false,
+    };
+}
+
+fn paint_checked(
+    wb: &mut studio_workbench::StudioWorkbench,
+    now_ms: u64,
+    label: StringView
+) {
+    match wb.paint_and_step(now_ms) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, label);
+        },
+    };
+}
+
+fn test_solution_graph_profiler_telemetry_and_props(
+    wb: &mut studio_workbench::StudioWorkbench,
+    tmp_dir: StringView
+) {
+    // 1. Real multi-package Solution Graph on agni-studio repo root
+    let graph = studio_build_test::discover_solution_graph(".");
+    assert(graph.packages.len() >= 10, "discover_solution_graph found >=10 real packages");
+    var has_path_deps = false;
+    wb.left_tool.solution_pkgs.clear();
+    for (i in 0..graph.packages.len()) {
+        if (!graph.packages[i].path_deps.is_empty()) {
+            has_path_deps = true;
+        }
+        wb.left_tool.solution_pkgs.push(
+            studio_workbench::SolutionPkgRow {
+                name: graph.packages[i].name.clone(),
+                path: graph.packages[i].rel_dir.clone(),
+                deps_summary: String::from("deps"),
+            }
+        );
+    }
+    assert(has_path_deps, "solution graph captured real path dependencies");
+    wb.left_tool.mode = studio_workbench::LeftToolViewMode::solution;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
+    paint_checked(wb, 32, "solution view repaint failed");
+
+    // 2. Real temp Agni package: discover_test_tree, run_test_suite_profiled, profile_package_build
+    let pkg_dir = join_win_path(tmp_dir, "ent_prof_pkg");
+    let src_dir = join_win_path(pkg_dir.view(), "src");
+    let tests_dir = join_win_path(pkg_dir.view(), "tests");
+    match fs::create_dir_all(src_dir.view()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "mkdir src failed");
+        },
+    };
+    match fs::create_dir_all(tests_dir.view()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "mkdir tests failed");
+        },
+    };
+    let manifest = "[package]\nname = \"ent_prof_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/main.agni\"\n";
+    let main_src = "module main;\nfn add(a: i64, b: i64): i64 { return a + b; }\ntest \"add_basic\" {\n    assert(add(2, 3) == 5, \"2+3\");\n}\ntest \"add_zero\" {\n    assert(add(7, 0) == 7, \"7+0\");\n}\nfn main() { assert(add(2, 3) == 5, \"ok\"); }\n";
+    let test_src = "module smoke_test;\nfn mul(a: i64, b: i64): i64 { return a * b; }\nfn main() {\n    assert(mul(5, 6) == 30, \"5*6\");\n}\n";
+    let mpath = join_win_path(pkg_dir.view(), "agni.toml");
+    let main_path = join_win_path(src_dir.view(), "main.agni");
+    let test_path = join_win_path(tests_dir.view(), "smoke_test.agni");
+    match fs::write_file(mpath.view(), manifest.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write agni.toml failed");
+        },
+    };
+    match fs::write_file(main_path.view(), main_src.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write main.agni failed");
+        },
+    };
+    match fs::write_file(test_path.view(), test_src.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write smoke_test.agni failed");
+        },
+    };
+
+    let agni_exe = studio_platform::resolve_agni_executable("");
+    let discovered = studio_build_test::discover_test_tree(
+        agni_exe.view(),
+        pkg_dir.view(),
+        "ent_prof_pkg"
+    );
+    assert(!discovered.is_empty(), "discover_test_tree returned >=1 real test");
+
+    let timings_path = join_win_path(tmp_dir, "ent_test_timings.json");
+    let ran = studio_build_test::run_test_suite_profiled(
+        agni_exe.view(),
+        pkg_dir.view(),
+        "",
+        false,
+        false,
+        timings_path.view()
+    );
+    assert(!ran.is_empty(), "run_test_suite_profiled returned real test items");
+    var passed_cnt: usize = 0;
+    var failed_cnt: usize = 0;
+    for (ti_chk in 0..ran.len()) {
+        if (ran[ti_chk].status == studio_build_test::TestRunStatus::passed) {
+            passed_cnt += 1;
+        } else if (ran[ti_chk].status == studio_build_test::TestRunStatus::failed) {
+            failed_cnt += 1;
+        }
+    }
+    assert(passed_cnt >= 2, "run_test_suite_profiled passed >=2 real tests");
+    assert(failed_cnt == 0, "run_test_suite_profiled reported 0 failed tests");
+    let timings_txt = match fs::read_to_string(PathView::new(timings_path.view())) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    assert(
+        !timings_txt.view().trim().is_empty(),
+        "timings_path JSON file exists and is non-empty"
+    );
+
+    let build_spans = studio_build_test::profile_package_build(
+        agni_exe.view(),
+        pkg_dir.view(),
+        false
+    );
+    assert(!build_spans.is_empty(), "profile_package_build returned real flame spans");
+
+    // Populate bottom_tool Tests & Profiler views and repaint
+    wb.bottom_tool.test_rows.clear();
+    for (ti in 0..ran.len()) {
+        let st = match ran[ti].status {
+            .passed => studio_workbench::TestRowStatus::passed,
+            .failed => studio_workbench::TestRowStatus::failed,
+            .running => studio_workbench::TestRowStatus::running,
+            .skipped => studio_workbench::TestRowStatus::skipped,
+            _ => studio_workbench::TestRowStatus::not_run,
+        };
+        wb.bottom_tool.test_rows.push(
+            studio_workbench::TestResultRow {
+                name: ran[ti].test_name.clone(),
+                status: st,
+                duration_ms: ran[ti].duration_ms as u32,
+            }
+        );
+    }
+    wb.bottom_tool.flame_rows.clear();
+    for (fi in 0..build_spans.len()) {
+        wb.bottom_tool.flame_rows.push(
+            studio_workbench::ProfileFlameRow {
+                name: build_spans[fi].name.clone(),
+                ms: build_spans[fi].duration_ms,
+                pct: build_spans[fi].pct,
+                depth: build_spans[fi].depth,
+            }
+        );
+    }
+    wb.shell.bottom_panel_open = true;
+    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::tests;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+    paint_checked(wb, 64, "tests view repaint failed");
+
+    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::profiler;
+    wb.bottom_tool.profiler_sub_mode = 0; // Flame
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+    paint_checked(wb, 80, "profiler flame repaint failed");
+
+    // 3. Live Win32 TelemetryTracker
+    var tracker = studio_platform::TelemetryTracker::new();
+    var hist = studio_platform::TelemetryHistory::new();
+    let sample = tracker.sample_process(0);
+    assert(sample.valid, "TelemetryTracker.sample_process(0) returned valid sample");
+    assert(sample.working_set_kb > 0, "live process working_set_kb > 0");
+    hist.push(sample);
+    assert(hist.len() == 1, "TelemetryHistory recorded sample");
+    let mem_mb = (sample.working_set_kb as f32) / 1024.0;
+    wb.bottom_tool.diag_mem_samples.push(mem_mb);
+    wb.bottom_tool.diag_cpu_samples.push(sample.cpu_pct);
+    wb.bottom_tool.profiler_sub_mode = 1; // Live Diag
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+    paint_checked(wb, 96, "profiler live diag repaint failed");
+
+    // 4. agni.toml ProjectBuildProperties round-trip preserving [dependencies]
+    let props_path = join_win_path(tmp_dir, "props_manifest.toml");
+    let props_manifest = "[package]\nname = \"ent_props_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/main.agni\"\n\n[dependencies]\nsample_dep = \"1.2.3\"\n";
+    match fs::write_file(props_path.view(), props_manifest.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write props_manifest.toml failed");
+        },
+    };
+    var props = studio_build_test::read_project_build_properties(props_path.view());
+    props.opt_level = 3;
+    props.lto = String::from("full");
+    props.sanitize = String::from("address");
+    match studio_build_test::write_project_build_properties(props_path.view(), &props) {
+        ok() => {},
+        err(e) => {
+            discard io::println(e.view());
+            assert(false, "write_project_build_properties failed");
+        },
+    };
+    let props2 = studio_build_test::read_project_build_properties(props_path.view());
+    assert(props2.opt_level == 3, "opt_level round-tripped");
+    assert(props2.lto.view() == "full", "lto round-tripped");
+    assert(props2.sanitize.view() == "address", "sanitize round-tripped");
+    let mtxt = match fs::read_to_string(PathView::new(props_path.view())) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    assert(
+        mtxt.view().contains("sample_dep = \"1.2.3\""),
+        "write_project_build_properties preserved [dependencies]"
+    );
+}
+
+fn test_git_merge_graph_blame_stash(
+    wb: &mut studio_workbench::StudioWorkbench,
+    tmp_dir: StringView
+) {
+    let repo = join_win_path(tmp_dir, "ent_git_repo");
+    match fs::create_dir_all(repo.view()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "mkdir git repo failed");
+        },
+    };
+    run_git_checked(repo.view(), ["init", "-b", "main"][0..3], "git init");
+    run_git_checked(
+        repo.view(),
+        ["config", "user.name", "Alloy Bot"][0..3],
+        "git user.name"
+    );
+    run_git_checked(
+        repo.view(),
+        ["config", "user.email", "alloy@example.local"][0..3],
+        "git user.email"
+    );
+
+    let fpath = join_win_path(repo.view(), "notes.txt");
+    match fs::write_file(fpath.view(), "line1\nshared\nline3\n".bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write notes.txt base");
+        },
+    };
+    run_git_checked(repo.view(), ["add", "notes.txt"][0..2], "git add base");
+    run_git_checked(
+        repo.view(),
+        ["commit", "-m", "base commit"][0..3],
+        "git commit base"
+    );
+
+    // Branch feature modifies line2
+    run_git_checked(
+        repo.view(),
+        ["checkout", "-b", "feature"][0..3],
+        "git branch feature"
+    );
+    match fs::write_file(fpath.view(), "line1\nfrom_feature\nline3\n".bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write feature notes.txt");
+        },
+    };
+    run_git_checked(repo.view(), ["add", "notes.txt"][0..2], "git add feature");
+    run_git_checked(
+        repo.view(),
+        ["commit", "-m", "feature edit"][0..3],
+        "git commit feature"
+    );
+
+    // Branch main modifies same line2 -> real conflict!
+    run_git_checked(repo.view(), ["checkout", "main"][0..2], "git checkout main");
+    match fs::write_file(fpath.view(), "line1\nfrom_main\nline3\n".bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write main notes.txt");
+        },
+    };
+    run_git_checked(repo.view(), ["add", "notes.txt"][0..2], "git add main");
+    run_git_checked(
+        repo.view(),
+        ["commit", "-m", "main edit"][0..3],
+        "git commit main"
+    );
+
+    let merge_ok = run_git_allow_fail(repo.view(), ["merge", "feature"][0..2]);
+    assert(!merge_ok, "diverging branch merge produced real conflict");
+
+    let conflicted = match fs::read_to_string(PathView::new(fpath.view())) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    var hunks = studio_workflows::parse_merge_conflicts(conflicted.view());
+    assert(hunks.len() == 1, "parse_merge_conflicts detected 1 conflict hunk");
+    assert(
+        studio_workflows::count_unresolved_conflicts(hunks.as_slice()) == 1,
+        "1 unresolved conflict initially"
+    );
+
+    // Populate wb.diff_view 3-way merge rows and exercise accept_both
+    wb.diff_view.merge_mode = true;
+    wb.diff_view.merge_hunks.clear();
+    wb.diff_view.merge_hunks.push(
+        studio_workbench::MergeHunkViewRow {
+            index: 0,
+            header: String::from("Conflict #1"),
+            current_text: hunks[0].current_text.clone(),
+            incoming_text: hunks[0].incoming_text.clone(),
+            merged_text: hunks[0].current_text.clone(),
+            resolution: 0,
+        }
+    );
+    wb.shell.diff_open = true;
+    hunks[0].choice = studio_workflows::ConflictChoice::accept_both;
+    wb.diff_view.merge_hunks[0].resolution = 3;
+    wb.mark_all_canvases_dirty();
+    paint_checked(wb, 128, "3-way merge diff repaint failed");
+
+    let resolved = studio_workflows::apply_merge_resolutions(
+        conflicted.view(),
+        hunks.as_slice()
+    );
+    assert(resolved.view().contains("from_main"), "resolved contains current");
+    assert(resolved.view().contains("from_feature"), "resolved contains incoming");
+    assert(!resolved.view().contains("<<<<<<<"), "resolved cleared conflict markers");
+
+    match fs::write_file(fpath.view(), resolved.view().bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write resolved notes.txt");
+        },
+    };
+    run_git_checked(repo.view(), ["add", "notes.txt"][0..2], "git add resolved");
+    run_git_checked(
+        repo.view(),
+        ["commit", "-m", "merge feature"][0..3],
+        "git commit merge"
+    );
+
+    // Verify commit DAG graph shows 2-parent merge commit
+    let graph = match studio_workflows::git_commit_graph(repo.view(), 20) {
+        ok(g) => move g,
+        err(_) => {
+            assert(false, "git_commit_graph failed");
+            return;
+        },
+    };
+    assert(graph.len() >= 4, "git commit graph includes base, feature, main, merge");
+    var found_merge_parent = false;
+    for (gi in 0..graph.len()) {
+        if (graph[gi].parents.len() == 2) {
+            found_merge_parent = true;
+        }
+    }
+    assert(found_merge_parent, "git_commit_graph captured 2-parent merge commit");
+
+    wb.left_tool.git_graph_rows.clear();
+    for (gi in 0..graph.len()) {
+        wb.left_tool.git_graph_rows.push(
+            studio_workbench::GitGraphRow {
+                short_hash: graph[gi].short_hash.clone(),
+                refs_label: graph[gi].refs.clone(),
+                subject: graph[gi].subject.clone(),
+                lane: graph[gi].lane as u8,
+            }
+        );
+    }
+
+    // Verify git blame
+    let blame = match studio_workflows::git_blame_file(repo.view(), "notes.txt") {
+        ok(b) => move b,
+        err(_) => {
+            assert(false, "git_blame_file failed");
+            return;
+        },
+    };
+    assert(!blame.is_empty(), "git_blame_file returned per-line entries");
+    assert(blame[0].author.view() == "Alloy Bot", "blame author matched");
+
+    // Verify git stash push -> list -> pop
+    match fs::write_file(fpath.view(), "line1\nstash_change\nline3\n".bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write stash edit");
+        },
+    };
+    match studio_workflows::git_stash_push(repo.view(), "wip enterprise test") {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "git_stash_push failed");
+        },
+    };
+    let stashes = match studio_workflows::git_stash_list(repo.view()) {
+        ok(s) => move s,
+        err(_) => {
+            assert(false, "git_stash_list failed");
+            return;
+        },
+    };
+    assert(stashes.len() == 1, "git_stash_list shows 1 stash");
+    match studio_workflows::git_stash_apply(
+        repo.view(),
+        stashes[0].ref_name.view(),
+        true
+    ) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "git_stash_apply(pop) failed");
+        },
+    };
+    let stashes_after = match studio_workflows::git_stash_list(repo.view()) {
+        ok(s) => move s,
+        err(_) => {
+            assert(false, "git_stash_list after pop failed");
+            return;
+        },
+    };
+    assert(stashes_after.is_empty(), "stash list empty after pop");
+    let restored_notes = match fs::read_to_string(PathView::new(fpath.view())) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    assert(
+        restored_notes.view().contains("stash_change"),
+        "notes.txt contains stash_change after stash pop"
+    );
+}
+
+fn test_layout_presets_and_settings_roundtrip(
+    wb: &mut studio_workbench::StudioWorkbench,
+    tmp_dir: StringView
+) {
+    let profiles = studio_platform::default_layout_profiles();
+    assert(
+        profiles.len() == 4,
+        "4 saved layout profiles (Coding/Debugging/Profiling/Review)"
+    );
+    assert(profiles[0].name.view() == "Coding", "preset 0 is Coding");
+    assert(profiles[1].name.view() == "Debugging", "preset 1 is Debugging");
+    assert(profiles[2].name.view() == "Profiling", "preset 2 is Profiling");
+    assert(profiles[3].name.view() == "Review", "preset 3 is Review");
+
+    for (pi in 0..profiles.len()) {
+        let p = &profiles[pi];
+        wb.shell.left_dock_open = p.left_open;
+        wb.shell.right_dock_open = p.right_open;
+        wb.shell.bottom_panel_open = p.bottom_open;
+        wb.shell.resize_left_dock(p.left_w);
+        wb.shell.resize_right_dock(p.right_w);
+        wb.shell.resize_bottom_panel(p.bottom_h);
+        wb.shell.split_open = p.split_open;
+        wb.shell.split_ratio = p.split_ratio;
+        wb.shell.sync_to_host(&mut wb.app.host);
+        wb.mark_all_canvases_dirty();
+        paint_checked(wb, 200 + ((pi as u64) * 16), "layout preset repaint failed");
+    }
+
+    // Round-trip AlloyUserSettings via save_user_settings_at / load_user_settings_at
+    let settings_path = join_win_path(tmp_dir, "alloy_settings.json");
+    var cfg = studio_platform::load_user_settings_at(PathView::new(settings_path.view()));
+    cfg.active_layout_preset = 2;
+    cfg.auto_switch_debug_layout = false;
+    cfg.live_unit_testing = true;
+    cfg.show_codelens = false;
+    cfg.show_inline_blame = true;
+    assert(
+        studio_platform::save_user_settings_at(
+            PathView::new(settings_path.view()),
+            &cfg
+        ),
+        "save_user_settings_at succeeded"
+    );
+    let loaded = studio_platform::load_user_settings_at(
+        PathView::new(settings_path.view())
+    );
+    assert(loaded.active_layout_preset == 2, "active_layout_preset persisted");
+    assert(!loaded.auto_switch_debug_layout, "auto_switch_debug_layout persisted");
+    assert(loaded.live_unit_testing, "live_unit_testing persisted");
+    assert(!loaded.show_codelens, "show_codelens persisted");
+    assert(loaded.show_inline_blame, "show_inline_blame persisted");
+}
+
+fn main() {
+    let td = match fs::TempDir::new() {
+        ok(d) => move d,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let tmp_dir = td.path().to_string_lossy();
+
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Enterprise Sol/Prof/Git E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app headless failed");
+            return;
+        },
+    };
+    paint_checked(&mut wb, 16, "initial headless paint failed");
+
+    test_solution_graph_profiler_telemetry_and_props(&mut wb, tmp_dir.view());
+    test_git_merge_graph_blame_stash(&mut wb, tmp_dir.view());
+    test_layout_presets_and_settings_roundtrip(&mut wb, tmp_dir.view());
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed assertions.
+        },
+    };
+    discard io::println(
+        "ENTERPRISE_SOLUTION_PROFILER_GIT_E2E: OK (solution>=10 git_merge_dag_blame_stash presets=4)"
+    );
+}

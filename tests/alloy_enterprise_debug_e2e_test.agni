@@ -1,0 +1,663 @@
+/// Wave 26 Pillar 1 & 3 Live E2E Enterprise Test Suite (`tests/alloy_enterprise_debug_e2e_test.agni`):
+/// Exercises REAL `agni 0.19.x --debug=full`, REAL `lldb-dap.exe`, REAL `llvm-objdump`/`llvm-pdbutil`/`llvm-size`,
+/// 64B cache-line & enum layout analysis, live Veyl `SceneHost` NodeStore tree traversal, and real
+/// `StudioWorkbench` bottom/right tool canvas repaints — zero mocks, zero stubs, zero hardcoded user paths.
+module alloy_enterprise_debug_e2e_test;
+
+import seam;
+import std::collection::ArrayList;
+import std::fs;
+import std::io;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import studio_debug_inspect;
+import studio_platform;
+import studio_workbench;
+import veyl;
+
+fn join_win_path(dir: StringView, leaf: StringView): String {
+    var out = String::from(dir);
+    if (
+        !out.is_empty() && !out.view().ends_with("\\") && !out.view().ends_with("/")
+    ) {
+        out.push('\\');
+    }
+    out.push_str(leaf);
+    return out;
+}
+
+fn format_u64_dec(v: u64): String {
+    return studio_platform::format_u64(v);
+}
+
+fn paint_checked(
+    wb: &mut studio_workbench::StudioWorkbench,
+    now_ms: u64,
+    label: StringView
+) {
+    match wb.paint_and_step(now_ms) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, label);
+        },
+    };
+}
+
+fn walk_live_scene(
+    wb: &studio_workbench::StudioWorkbench,
+    nid: veyl::NodeId,
+    depth: u8,
+    rows: &mut ArrayList<studio_workbench::UixTreeRow>
+) {
+    if (!nid.is_valid() || rows.len() >= 180 || depth > 12) {
+        return;
+    }
+    let sc = wb.app.host.scene();
+    if (!sc.store.is_alive(nid)) {
+        return;
+    }
+    var bounds = String::from("[?]");
+    match sc.store.layout_box(nid) {
+        ok(bx) => {
+            var b = String::from("[");
+            b.push_str(format_u64_dec(bx.x as u64).view()); // non-negative layout coord
+            b.push(',');
+            b.push_str(format_u64_dec(bx.y as u64).view()); // non-negative layout coord
+            b.push(',');
+            b.push_str(format_u64_dec(bx.w as u64).view()); // non-negative width
+            b.push(',');
+            b.push_str(format_u64_dec(bx.h as u64).view()); // non-negative height
+            b.push(']');
+            bounds = move b;
+        },
+        err(_) => {
+            // Node may not have computed a layout box yet.
+        },
+    };
+    var id_s = String::from("#");
+    id_s.push_str(format_u64_dec(nid.repr()).view());
+    let tag = if (nid == wb.primary_canvas) {
+        "primary_canvas"
+    } else if (nid == wb.bottom_tool_canvas) {
+        "bottom_tool_canvas"
+    } else if (nid == wb.right_tool_canvas) {
+        "right_tool_canvas"
+    } else {
+        "node"
+    };
+    rows.push(
+        studio_workbench::UixTreeRow {
+            depth: depth,
+            node_id: move id_s,
+            tag: String::from(tag),
+            bounds: move bounds,
+        }
+    );
+    match sc.store.first_child(nid) {
+        ok(fc) => {
+            var cur = fc;
+            var guard: usize = 0;
+            while (cur.is_valid() && guard < 120 && rows.len() < 180) {
+                walk_live_scene(wb, cur, depth + 1, rows);
+                match sc.store.next_sibling(cur) {
+                    ok(ns) => {
+                        cur = ns;
+                    },
+                    err(_) => {
+                        break;
+                    },
+                };
+                guard += 1;
+            }
+        },
+        err(_) => {
+            // Leaf node has no children.
+        },
+    };
+}
+
+fn format_hex_byte(b: u8): String {
+    let digits = "0123456789abcdef".bytes();
+    var out = String::new();
+    out.push_byte(digits[(b >> 4) as usize]);
+    out.push_byte(digits[(b & 0x0F) as usize]);
+    return out;
+}
+
+fn build_debug_fixture(work_dir: StringView, agni_exe: StringView): (String, String, String) {
+    let src: StringView = "module ent_dbg_prog;\nstruct AccumState {\n    flag: u8;\n    total: i64;\n    tag: u8;\n    count: i32;\n}\nfn mix_step(val: i64, idx: i64): i64 {\n    let shifted = (val + idx * 3) ^ 0x5A;\n    return shifted;\n}\nfn compute_total(seed: i64): i64 {\n    var st = AccumState { flag: 1, total: seed, tag: 2, count: 0 };\n    var buf: i64[4] = [0, 0, 0, 0];\n    var i: i64 = 0;\n    while (i < 4) {\n        st.total = mix_step(st.total, i + 1);\n        buf[i as usize] = st.total;\n        st.count = st.count + 1;\n        i = i + 1;\n    }\n    return st.total + buf[0] + (st.count as i64);\n}\nfn main() {\n    let answer = compute_total(10);\n    assert(answer != 0, \"nonzero\");\n}\n";
+    let src_path = join_win_path(work_dir, "ent_dbg_prog.agni");
+    let exe_path = join_win_path(work_dir, "ent_dbg_prog.exe");
+    match fs::write_file(src_path.view(), src.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "failed to write enterprise debug fixture source");
+        },
+    };
+    let res = Command::new(
+        agni_exe
+    ).arg(
+        "build"
+    ).arg(
+        src_path.view()
+    ).arg(
+        "--debug=full"
+    ).arg("-o").arg(exe_path.view()).stdout(.piped).stderr(.piped).output();
+    match move res {
+        ok(out) => {
+            if (!out.status.success()) {
+                let err_txt = String::from_utf8_lossy(out.stderr.as_slice());
+                discard io::println(err_txt.view());
+                assert(false, "agni build --debug=full failed for enterprise debug fixture");
+            }
+        },
+        err(_) => {
+            assert(false, "failed to spawn agni build --debug=full");
+        },
+    };
+    return (move src_path, move exe_path, String::from(src));
+}
+
+fn find_memory_probe_addr(regs: Slice<studio_debug_inspect::DapRegister>): String {
+    var rsp_val = String::new();
+    var rbp_val = String::new();
+    for (i in 0..regs.len()) {
+        let nm = regs[i].name.view();
+        if (nm == "rsp" || nm == "RSP") {
+            rsp_val = regs[i].value.clone();
+        } else if (nm == "sp" && rsp_val.is_empty()) {
+            rsp_val = regs[i].value.clone();
+        } else if (nm == "rbp" || nm == "RBP") {
+            rbp_val = regs[i].value.clone();
+        } else if (nm == "fp" && rbp_val.is_empty()) {
+            rbp_val = regs[i].value.clone();
+        }
+    }
+    if (!rsp_val.is_empty()) {
+        return rsp_val;
+    }
+    return rbp_val;
+}
+
+fn test_live_dap_compiler_explorer_layout_and_uix(
+    wb: &mut studio_workbench::StudioWorkbench,
+    work_dir: StringView
+) {
+    let agni_exe = studio_platform::resolve_agni_executable("");
+    let dap_exe = studio_debug_inspect::resolve_default_lldb_dap_path();
+    assert(
+        match fs::exists(dap_exe.view()) {
+            ok(e) => e,
+            // Treat missing/unreadable executable as absent before asserting.
+            err(_) => false,
+        },
+        "lldb-dap executable must be present on host"
+    );
+
+    let fixture = build_debug_fixture(work_dir, agni_exe.view());
+    let src_path = fixture.0.view();
+    let exe_path = fixture.1.view();
+    let src_text = fixture.2.view();
+
+    // Open fixture in workbench for realistic live rendering.
+    wb.open_persistent_document(src_path, "ent_dbg_prog.agni", src_text);
+
+    // 1. Live DAP session via IdeDebugController against lldb-dap.exe
+    var ctrl = studio_debug_inspect::IdeDebugController::new();
+    // Break at line 17: `st.total = mix_step(st.total, i + 1);`
+    let _bp_id = ctrl.breakpoints.add_line(src_path, 17);
+    match ctrl.start_debug(
+        dap_exe.view(),
+        exe_path,
+        work_dir,
+        src_path,
+        src_text,
+        false,
+        15000
+    ) {
+        ok() => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "IdeDebugController.start_debug failed");
+        },
+    };
+    let _ev = match ctrl.wait_for_pause(15000) {
+        ok(s) => move s,
+        err(e) => {
+            ctrl.stop_session(1500);
+            discard io::println(e.message.view());
+            assert(false, "wait_for_pause did not hit breakpoint");
+            return;
+        },
+    };
+    assert(ctrl.is_paused, "controller reports paused at breakpoint");
+    assert(ctrl.frames.len() >= 1, "active frame stack populated");
+
+    var ex_filters = ArrayList<String>::new();
+    ex_filters.push(String::from("all"));
+    let ex_ok = ctrl.set_exception_breakpoints(ex_filters.as_slice(), 5000);
+    assert(ex_ok, "set_exception_breakpoints succeeded against lldb-dap");
+
+    let threads = ctrl.fetch_all_threads_with_stacks(5000);
+    assert(threads.len() >= 1, "fetch_all_threads_with_stacks returned >=1 thread");
+    assert(threads[0].frames.len() >= 1, "primary thread has >=1 stack frame");
+
+    let top_frame_id = threads[0].frames[0].id;
+    let top_ip = threads[0].frames[0].instruction_pointer.clone();
+
+    let regs1 = ctrl.fetch_registers(top_frame_id, 5000);
+    assert(!regs1.is_empty(), "fetch_registers returned real CPU registers");
+
+    assert(!top_ip.is_empty(), "top frame exposes real instruction pointer");
+    let disasm = ctrl.disassemble(top_ip.view(), 16, 5000);
+    assert(!disasm.is_empty(), "disassemble returned real x86-64 instructions");
+
+    let probe_addr = find_memory_probe_addr(regs1.as_slice());
+    assert(!probe_addr.is_empty(), "register dump includes rsp/rbp stack pointer");
+    var stack_addr = String::from(probe_addr.view().trim());
+    if let parsed_sp = studio_debug_inspect::parse_u64_hex_or_dec(
+        probe_addr.view().trim()
+    ) {
+        let hex_digits = "0123456789abcdef".bytes();
+        var norm_sp = String::from("0x");
+        var started_hex = false;
+        var shift: i32 = 60;
+        while (shift >= 0) {
+            let nib = ((parsed_sp >> (shift as u64)) & 0x0F) as usize; // shift 0..=60, nib <= 15
+            if (nib != 0 || started_hex || shift == 0) {
+                started_hex = true;
+                norm_sp.push_byte(hex_digits[nib]);
+            }
+            shift -= 4;
+        }
+        stack_addr = move norm_sp;
+    }
+    let empty_prev = ArrayList<u8>::new();
+    let mem1 = ctrl.read_memory(stack_addr.view(), 64, empty_prev.as_slice(), 5000);
+    assert(mem1.bytes.len() > 0, "read_memory returned non-empty live stack bytes");
+    assert(
+        mem1.changed_mask.len() == mem1.bytes.len(),
+        "read_memory changed_mask matches byte length"
+    );
+    let fixed_mem_addr = if (!mem1.base_address.is_empty()) {
+        mem1.base_address.clone()
+    } else {
+        stack_addr.clone()
+    };
+
+    // Step over `st.total = mix_step(...)` and `buf[i] = st.total;` to mutate stack memory & regs
+    match ctrl.step_over(5000) {
+        ok() => {},
+        err(e) => {
+            ctrl.stop_session(1500);
+            discard io::println(e.message.view());
+            assert(false, "step_over #1 failed");
+        },
+    };
+    let _ev2 = match ctrl.wait_for_pause(10000) {
+        ok(s) => move s,
+        err(e) => {
+            ctrl.stop_session(1500);
+            discard io::println(e.message.view());
+            assert(false, "wait_for_pause after step_over #1 failed");
+            return;
+        },
+    };
+    match ctrl.step_over(5000) {
+        ok() => {},
+        err(e) => {
+            ctrl.stop_session(1500);
+            discard io::println(e.message.view());
+            assert(false, "step_over #2 failed");
+        },
+    };
+    let _ev3 = match ctrl.wait_for_pause(10000) {
+        ok(s) => move s,
+        err(e) => {
+            ctrl.stop_session(1500);
+            discard io::println(e.message.view());
+            assert(false, "wait_for_pause after step_over #2 failed");
+            return;
+        },
+    };
+    let threads2 = ctrl.fetch_all_threads_with_stacks(5000);
+    let frame_id2 = if (!threads2.is_empty() && !threads2[0].frames.is_empty()) {
+        threads2[0].frames[0].id
+    } else {
+        top_frame_id
+    };
+    let regs2 = ctrl.fetch_registers(frame_id2, 5000);
+    var any_reg_changed = false;
+    for (ri in 0..regs2.len()) {
+        if (regs2[ri].changed) {
+            any_reg_changed = true;
+            break;
+        }
+    }
+    assert(any_reg_changed, "stepping changed at least one real CPU register");
+
+    let mem_base = ctrl.read_memory(
+        fixed_mem_addr.view(),
+        64,
+        empty_prev.as_slice(),
+        5000
+    );
+    assert(
+        mem_base.bytes.len() == mem1.bytes.len(),
+        "post-step stack read_memory returned same window"
+    );
+    var prev_diff = ArrayList<u8>::with_capacity(mem_base.bytes.len());
+    for (pi in 0..mem_base.bytes.len()) {
+        if (pi == 0) {
+            prev_diff.push(mem_base.bytes[0] ^ 0xFF);
+        } else {
+            prev_diff.push(mem_base.bytes[pi]);
+        }
+    }
+    let mem2 = ctrl.read_memory(fixed_mem_addr.view(), 64, prev_diff.as_slice(), 5000);
+    assert(
+        mem2.bytes.len() == mem_base.bytes.len(),
+        "second read_memory returned same window"
+    );
+    assert(
+        mem2.changed_mask.len() == mem2.bytes.len(),
+        "second read_memory changed_mask matches length"
+    );
+    assert(
+        mem2.changed_mask[0] && !mem2.changed_mask[1],
+        "changed_mask accurately flags byte 0 diff vs byte 1 unchanged"
+    );
+    var changed_count: usize = 0;
+    for (mi in 0..mem2.changed_mask.len()) {
+        if (mem2.changed_mask[mi]) {
+            changed_count += 1;
+        }
+    }
+    assert(changed_count == 1, "exact 1-byte diff flagged in changed_mask");
+
+    // Feed live DAP outputs into StudioWorkbench.bottom_tool and repaint debug sub-modes 0..4
+    wb.shell.bottom_panel_open = true;
+    wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
+    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::debug;
+    wb.bottom_tool.mem_addr_text = fixed_mem_addr.clone();
+    wb.bottom_tool.mem_rows.clear();
+    var off: usize = 0;
+    while (off < mem2.bytes.len()) {
+        var hex_s = String::new();
+        var ascii_s = String::new();
+        var row_chg = false;
+        var j = off;
+        while (j < off + 16 && j < mem2.bytes.len()) {
+            if (j > off) {
+                hex_s.push(' ');
+            }
+            let bv = mem2.bytes[j];
+            hex_s.push_str(format_hex_byte(bv).view());
+            if (bv >= 32 && bv <= 126) {
+                ascii_s.push_byte(bv);
+            } else {
+                ascii_s.push('.');
+            }
+            if (mem2.changed_mask[j]) {
+                row_chg = true;
+            }
+            j += 1;
+        }
+        wb.bottom_tool.mem_rows.push(
+            studio_workbench::MemoryHexRow {
+                addr: fixed_mem_addr.clone(),
+                hex_bytes: move hex_s,
+                ascii_text: move ascii_s,
+                changed: row_chg,
+            }
+        );
+        off += 16;
+    }
+    wb.bottom_tool.disasm_rows.clear();
+    for (di in 0..disasm.len()) {
+        wb.bottom_tool.disasm_rows.push(
+            studio_workbench::DisasmInstrRow {
+                addr: disasm[di].address.clone(),
+                text: disasm[di].instruction.clone(),
+                is_ip: di == 0,
+            }
+        );
+    }
+    wb.bottom_tool.reg_rows.clear();
+    for (ri in 0..regs2.len()) {
+        wb.bottom_tool.reg_rows.push(
+            studio_workbench::CpuRegRow {
+                name: regs2[ri].name.clone(),
+                value: regs2[ri].value.clone(),
+                changed: regs2[ri].changed,
+            }
+        );
+    }
+    wb.bottom_tool.thread_rows.clear();
+    for (ti in 0..threads2.len()) {
+        let tf = if (!threads2[ti].frames.is_empty()) {
+            threads2[ti].frames[0].name.clone()
+        } else {
+            String::from("?")
+        };
+        wb.bottom_tool.thread_rows.push(
+            studio_workbench::ThreadStackRow {
+                thread_id: if (threads2[ti].id > 0) { threads2[ti].id as u64 } else { 0 },
+                label: threads2[ti].name.clone(),
+                top_frame: move tf,
+            }
+        );
+    }
+    var tracker = studio_platform::TelemetryTracker::new();
+    let telem = tracker.sample_process(0);
+    assert(telem.valid && telem.working_set_kb > 0, "live Win32 telemetry valid");
+    wb.bottom_tool.diag_cpu_samples.push(telem.cpu_pct);
+    wb.bottom_tool.diag_mem_samples.push((telem.working_set_kb as f32) / 1024.0);
+
+    var sm: u8 = 0;
+    while (sm <= 4) {
+        wb.bottom_tool.debug_sub_mode = sm;
+        wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+        paint_checked(wb, 100 + ((sm as u64) * 16), "debug sub-mode repaint failed");
+        sm += 1;
+    }
+
+    let debuggee_pid = ctrl.last_debuggee_pid;
+    ctrl.stop_session(2000);
+    if (debuggee_pid > 0) {
+        assert(
+            !studio_debug_inspect::is_pid_alive(debuggee_pid),
+            "owned debuggee process reaped cleanly after stop_session"
+        );
+    }
+
+    // 2. Live Compiler Explorer (-O0 & -O2) + Binary Section Sizes (llvm-size -A)
+    let asm0 = studio_debug_inspect::compile_and_disassemble(agni_exe.view(), src_path, 0);
+    if (!asm0.ok) {
+        discard io::println(asm0.error_msg.view());
+    }
+    assert(asm0.ok, "compile_and_disassemble -O0 succeeded");
+    assert(!asm0.lines.is_empty(), "-O0 disassembly contains real instructions");
+
+    let asm2 = studio_debug_inspect::compile_and_disassemble(agni_exe.view(), src_path, 2);
+    if (!asm2.ok) {
+        discard io::println(asm2.error_msg.view());
+    }
+    assert(asm2.ok, "compile_and_disassemble -O2 succeeded");
+    assert(!asm2.lines.is_empty(), "-O2 disassembly contains real instructions");
+
+    var mapped_src_lines: usize = 0;
+    for (ai in 0..asm0.lines.len()) {
+        if (asm0.lines[ai].source_line_1b > 0) {
+            mapped_src_lines += 1;
+        }
+    }
+    assert(mapped_src_lines > 0, "PDB enrichment mapped instructions to source lines");
+
+    let secs = studio_debug_inspect::inspect_binary_sections(exe_path);
+    assert(!secs.is_empty(), "inspect_binary_sections returned real sections");
+    var text_bytes: u64 = 0;
+    for (si in 0..secs.len()) {
+        if (secs[si].name.view() == ".text") {
+            text_bytes = secs[si].size_bytes;
+        }
+    }
+    assert(text_bytes > 0, ".text section has non-zero bytes");
+
+    // Feed Compiler Explorer & Binary Size into workbench and repaint
+    wb.shell.right_dock_open = true;
+    wb.shell.right_dock_tab = studio_workbench::RightDockTab::layout;
+    wb.right_tool.mode = studio_workbench::RightToolViewMode::compiler_asm;
+    wb.right_tool.compiler_asm_opt = 2;
+    wb.right_tool.compiler_asm_summary = asm2.tool_used.clone();
+    wb.right_tool.compiler_asm_rows.clear();
+    var ai_out: usize = 0;
+    while (ai_out < asm2.lines.len() && ai_out < 120) {
+        var txt = asm2.lines[ai_out].mnemonic.clone();
+        if (!asm2.lines[ai_out].operands.is_empty()) {
+            txt.push(' ');
+            txt.push_str(asm2.lines[ai_out].operands.view());
+        }
+        wb.right_tool.compiler_asm_rows.push(
+            studio_workbench::CompilerAsmRow {
+                offset: asm2.lines[ai_out].addr.clone(),
+                text: move txt,
+                source_line_1b: asm2.lines[ai_out].source_line_1b,
+            }
+        );
+        ai_out += 1;
+    }
+    wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::profiler;
+    wb.bottom_tool.profiler_sub_mode = 3; // Binary Size
+    wb.bottom_tool.bin_size_rows.clear();
+    for (si in 0..secs.len()) {
+        wb.bottom_tool.bin_size_rows.push(
+            studio_workbench::BinSectionRow {
+                section: secs[si].name.clone(),
+                bytes: secs[si].size_bytes,
+                pct: secs[si].pct,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10) | (1 << 12);
+    paint_checked(wb, 220, "compiler_asm + bin_size repaint failed");
+
+    // 3. 64B Cache-Line Layout Analysis + Enum Layout Analysis
+    let tgt = studio_debug_inspect::target_windows_x64();
+    var fspecs = ArrayList<studio_debug_inspect::FieldSpec>::new();
+    fspecs.push(studio_debug_inspect::FieldSpec::concrete("pad_a", "u8", 1, 1));
+    fspecs.push(studio_debug_inspect::FieldSpec::concrete("bulk", "u8[59]", 59, 1));
+    fspecs.push(studio_debug_inspect::FieldSpec::concrete("straddler", "u32[3]", 12, 4));
+    fspecs.push(studio_debug_inspect::FieldSpec::concrete("tail_b", "u8", 1, 1));
+    let cl_lay = studio_debug_inspect::compute_struct_layout(
+        "CacheStraddle",
+        &tgt,
+        fspecs.as_slice(),
+        "default",
+        false
+    );
+    let cl_rep = studio_debug_inspect::analyze_cache_lines(&cl_lay);
+    assert(cl_rep.cache_lines_touched >= 2, "layout spans >=2 64B cache lines");
+    assert(cl_rep.wasted_padding_bytes > 0, "cache-line report detects wasted padding");
+    assert(
+        !cl_rep.straddling_fields.is_empty(),
+        "cache-line report detects straddling field"
+    );
+
+    let enum_src = "module e;\npub enum Msg {\n    ping,\n    data(u64, u64),\n    pair { a: u8; b: i64; },\n}\n";
+    let enum_lays = studio_debug_inspect::analyze_enum_layouts(enum_src);
+    assert(enum_lays.len() == 1, "analyze_enum_layouts parsed 1 enum");
+    assert(enum_lays[0].name.view() == "Msg", "enum name matched");
+    assert(enum_lays[0].variant_count == 3, "enum variant count == 3");
+    assert(
+        enum_lays[0].tag_bytes >= 1 && enum_lays[0].total_size >= 16,
+        "enum size realistic"
+    );
+
+    wb.right_tool.cache_lines.clear();
+    wb.right_tool.cache_lines.push(
+        studio_workbench::CacheLineBadge {
+            index: 0,
+            used_bytes: 64,
+            straddles: !cl_rep.straddling_fields.is_empty(),
+        }
+    );
+    wb.right_tool.enum_layouts.clear();
+    wb.right_tool.enum_layouts.push(
+        studio_workbench::EnumLayoutRow {
+            name: enum_lays[0].name.clone(),
+            size_bytes: enum_lays[0].total_size as u32,
+            tag_bytes: enum_lays[0].tag_bytes as u32,
+            detail: String::from("3 variants"),
+        }
+    );
+
+    // 4. Live Veyl SceneHost NodeStore traversal -> uix_tree_rows (>10 real live nodes)
+    var rows = ArrayList<studio_workbench::UixTreeRow>::new();
+    let root = wb.app.host.scene().root;
+    walk_live_scene(wb, root, 0, &mut rows);
+    assert(rows.len() > 10, "live Veyl scene tree returned >10 real nodes");
+    wb.right_tool.uix_tree_rows = move rows;
+    wb.right_tool.uix_tree_stats = String::from("live scene");
+    wb.right_tool.mode = studio_workbench::RightToolViewMode::uix_live_tree;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+    paint_checked(wb, 260, "uix_live_tree repaint failed");
+
+    // Print concise summary metric
+    var summary = String::from("ENTERPRISE_DEBUG_E2E: OK (threads=");
+    summary.push_str(format_u64_dec(threads2.len() as u64).view());
+    summary.push_str(" regs=");
+    summary.push_str(format_u64_dec(regs2.len() as u64).view());
+    summary.push_str(" disasm=");
+    summary.push_str(format_u64_dec(disasm.len() as u64).view());
+    summary.push_str(" mem_changed=");
+    summary.push_str(format_u64_dec(changed_count as u64).view());
+    summary.push_str(" asm0=");
+    summary.push_str(format_u64_dec(asm0.lines.len() as u64).view());
+    summary.push_str(" asm2=");
+    summary.push_str(format_u64_dec(asm2.lines.len() as u64).view());
+    summary.push_str(" text_bytes=");
+    summary.push_str(format_u64_dec(text_bytes).view());
+    summary.push_str(" uix_nodes=");
+    summary.push_str(
+        format_u64_dec(wb.right_tool.uix_tree_rows.len() as u64).view()
+    );
+    summary.push(')');
+    discard io::println(summary.view());
+}
+
+fn main() {
+    let td = match fs::TempDir::new() {
+        ok(d) => move d,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let work_dir = td.path().to_string_lossy();
+
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Enterprise Debug E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app headless failed");
+            return;
+        },
+    };
+    paint_checked(&mut wb, 16, "initial headless paint failed");
+
+    test_live_dap_compiler_explorer_layout_and_uix(&mut wb, work_dir.view());
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed assertions.
+        },
+    };
+}

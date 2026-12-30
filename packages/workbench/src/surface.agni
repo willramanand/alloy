@@ -10,9 +10,12 @@ import std::string::String;
 import std::string::StringView;
 import std::string::utf8;
 import studio_editor_model::Caret;
+import studio_editor_model::DocumentAnnotations;
 import studio_editor_model::DocumentBuffer;
 import studio_editor_model::DocumentKey;
 import studio_editor_model::EditOrigin;
+import studio_editor_model::LineCoverageState;
+import studio_editor_model::OwnershipHintKind;
 import studio_editor_model::StudioDocument;
 import studio_editor_model::TextChange;
 import text_input::SingleLineInput;
@@ -1503,6 +1506,18 @@ pub struct EditorViewport {
     pub click_streak: u8;
     /// Controls caret visibility during blink cycle.
     pub caret_visible: bool;
+    /// Wave 24 enterprise annotations (CodeLens, coverage, profile heat, blame, DataTips, ownership hints).
+    pub annotations: DocumentAnnotations;
+    pub show_codelens: bool;
+    pub show_inline_blame: bool;
+    pub show_ownership_hints: bool;
+    pub debug_paused: bool;
+    pub hover_gutter_line_0b: i32;
+    /// Hit-test geometry recorded during last paint pass for CodeLens pills & pinned DataTip close buttons.
+    drawn_codelens_rects: ArrayList<f32[4]>;
+    drawn_codelens_idx: ArrayList<usize>;
+    drawn_tip_close_rects: ArrayList<f32[4]>;
+    drawn_tip_ids: ArrayList<u32>;
     /// Instrumentation counters.
     pub counters: SurfaceCounters;
 }
@@ -1579,6 +1594,16 @@ pub fn EditorViewport::new(
         last_click_y: 0.0,
         click_streak: 0,
         caret_visible: true,
+        annotations: DocumentAnnotations::new(),
+        show_codelens: true,
+        show_inline_blame: true,
+        show_ownership_hints: false,
+        debug_paused: false,
+        hover_gutter_line_0b: -1,
+        drawn_codelens_rects: ArrayList<f32[4]>::new(),
+        drawn_codelens_idx: ArrayList<usize>::new(),
+        drawn_tip_close_rects: ArrayList<f32[4]>::new(),
+        drawn_tip_ids: ArrayList<u32>::new(),
         counters: SurfaceCounters::zero(),
     };
 }
@@ -3710,6 +3735,95 @@ pub mut fn EditorViewport.insert_newline_auto_indent(doc: &mut EditorDocument): 
     return self.commit_insert_with_delta(doc, ins.view());
 }
 
+/// Hit-tests local `(local_x, local_y)` against rendered inline CodeLens pills.
+/// Returns index into `self.annotations.code_lenses`, or `null`.
+pub fn EditorViewport.hit_test_codelens(
+    doc: &EditorDocument,
+    local_x: f32,
+    local_y: f32,
+): usize? {
+    if (!self.show_codelens || self.annotations.code_lenses.is_empty()) {
+        return null;
+    }
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    if (local_y < top_y) {
+        return null;
+    }
+    for (i in 0..self.drawn_codelens_rects.len()) {
+        let r = self.drawn_codelens_rects[i];
+        if (
+            local_x >= r[0] && local_x <= r[0] + r[2] && local_y >= r[1] && local_y <= r[1] + r[3]
+        ) {
+            return self.drawn_codelens_idx[i];
+        }
+    }
+    // Deterministic fallback when called before first paint pass.
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    let adv = if (self.cached_mono_advance > 0.5) {
+        self.cached_mono_advance
+    } else {
+        self.font_size * 0.6
+    };
+    let row = (((local_y - top_y) + self.scroll_sub_y) / lh) as usize;
+    let line = self.visible_row_to_doc_line(doc, row);
+    let ls = doc.line_start_byte(line);
+    let le = doc.line_end_byte_no_eol(line);
+    let lchars = if (le > ls) { le - ls } else { 0 };
+    var px = self.gutter_width + 10.0 - self.scroll_x + ((lchars as f32) + 2.0) * adv;
+    for (ci in 0..self.annotations.code_lenses.len()) {
+        let cl = &self.annotations.code_lenses[ci];
+        if (cl.line_0b != line) {
+            continue;
+        }
+        let pw = (cl.label.view().bytes().len() as f32) * (adv * 0.85) + 12.0;
+        if (local_x >= px && local_x <= px + pw) {
+            return ci;
+        }
+        px += pw + 5.0;
+    }
+    return null;
+}
+
+/// Hit-tests local `(local_x, local_y)` against pinned DataTip `[×]` close buttons.
+/// Returns `tip.id` or `null`.
+pub fn EditorViewport.hit_test_pinned_tip_close(local_x: f32, local_y: f32): u32? {
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    if (local_y < top_y || self.annotations.data_tips.is_empty()) {
+        return null;
+    }
+    for (i in 0..self.drawn_tip_close_rects.len()) {
+        let r = self.drawn_tip_close_rects[i];
+        if (
+            local_x >= r[0] && local_x <= r[0] + r[2] && local_y >= r[1] && local_y <= r[1] + r[3]
+        ) {
+            return self.drawn_tip_ids[i];
+        }
+    }
+    return null;
+}
+
+/// Returns the 0-based line if `(local_x, local_y)` clicks the Run-to-Click gutter play icon while `debug_paused`.
+pub fn EditorViewport.hit_test_run_to_click(
+    doc: &EditorDocument,
+    local_x: f32,
+    local_y: f32,
+): usize? {
+    let top_y = if (self.top_banner_h > 0.0) { self.top_banner_h } else { 0.0 };
+    if (
+        !self.debug_paused || local_y < top_y || local_x < 18.0 ||
+            local_x >= self.gutter_width - 12.0
+    ) {
+        return null;
+    }
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    let row = (((local_y - top_y) + self.scroll_sub_y) / lh) as usize;
+    let line = self.visible_row_to_doc_line(doc, row);
+    if (self.hover_gutter_line_0b >= 0 && (self.hover_gutter_line_0b as usize) == line) {
+        return line;
+    }
+    return null;
+}
+
 /// Hit-tests a local pointer coordinate `(local_x, local_y)` into a UTF-8 byte offset.
 pub mut fn EditorViewport.hit_test_point<B: TextBackend>(
     doc: &EditorDocument,
@@ -4159,6 +4273,10 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     self.counters.syntax_runs_emitted = 0;
     self.counters.plain_gap_runs_emitted = 0;
     self.counters.emitted_text_bytes = 0;
+    self.drawn_codelens_rects.clear();
+    self.drawn_codelens_idx.clear();
+    self.drawn_tip_close_rects.clear();
+    self.drawn_tip_ids.clear();
 
     let range = self.visible_range_with_overscan(doc);
     self.first_visible_line = range[0];
@@ -4811,6 +4929,192 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 self.counters.draw_calls += 2;
             }
         }
+        // Wave 24: Inline CodeLens pills (`3 refs`, `Run`, `Debug`, `CC N`)
+        if (self.show_codelens && !self.annotations.code_lenses.is_empty()) {
+            for (ci in 0..self.annotations.code_lenses.len()) {
+                let cl = &self.annotations.code_lenses[ci];
+                if (cl.line_0b != line || cl.label.is_empty()) {
+                    continue;
+                }
+                let cchars = count_utf8_chars(
+                    cl.label.view().bytes(),
+                    0,
+                    cl.label.view().bytes().len()
+                );
+                let cw = (cchars as f32) * (mono_adv * 0.85) + 12.0;
+                dl.rounded_rect(
+                    [pill_x, cur_y + 3.0, cw, lh - 6.0],
+                    3.0,
+                    CanvasShapeStyle {
+                        fill_rgba: pal.elevated,
+                        stroke_rgba: pal.border_subtle,
+                        stroke_w: 1.0,
+                    }
+                );
+                dl.text_ex(
+                    [pill_x + 6.0, cur_y + 4.0],
+                    cl.label.view(),
+                    self.font_size - 2.5,
+                    pal.info,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                );
+                self.drawn_codelens_rects.push([pill_x, cur_y + 3.0, cw, lh - 6.0]);
+                self.drawn_codelens_idx.push(ci);
+                pill_x += cw + 5.0;
+                self.counters.draw_calls += 2;
+            }
+        }
+        // Wave 24: Inline Profile Cost heat pill (`14.2ms`)
+        for (pci in 0..self.annotations.profile_costs.len()) {
+            let pc = &self.annotations.profile_costs[pci];
+            if (pc.line_0b == line && pc.total_ms > 0.0) {
+                var ptxt = String::with_capacity(16);
+                let ms_int = pc.total_ms as usize;
+                let ms_dec = ((pc.total_ms - (ms_int as f64)) * 10.0) as usize;
+                append_usize_dec(&mut ptxt, ms_int);
+                ptxt.push('.');
+                append_usize_dec(&mut ptxt, ms_dec % 10);
+                ptxt.push_str("ms");
+                let hpw = (ptxt.view().bytes().len() as f32) * (mono_adv * 0.86) + 12.0;
+                let hbg: u32 = if (pc.pct >= 0.25) {
+                    0x4A1C_1EFF
+                } else if (pc.pct >= 0.08) {
+                    0x3D2E_12FF
+                } else {
+                    0x1A2E_22FF
+                };
+                let hfg: u32 = if (pc.pct >= 0.25) {
+                    0xF871_71FF
+                } else if (pc.pct >= 0.08) {
+                    0xFBBF_24FF
+                } else {
+                    0x4ADE_80FF
+                };
+                dl.rounded_rect(
+                    [pill_x, cur_y + 3.0, hpw, lh - 6.0],
+                    3.0,
+                    CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                dl.text_ex(
+                    [pill_x + 6.0, cur_y + 4.0],
+                    ptxt.view(),
+                    self.font_size - 2.5,
+                    hfg,
+                    CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+                );
+                pill_x += hpw + 5.0;
+                self.counters.draw_calls += 2;
+                break;
+            }
+        }
+        // Wave 24: Inline Ownership Hints (`&mut`/`move`/`drop`)
+        if (self.show_ownership_hints && !self.annotations.ownership_hints.is_empty()) {
+            for (ohi in 0..self.annotations.ownership_hints.len()) {
+                let oh = &self.annotations.ownership_hints[ohi];
+                if (oh.line_0b != line || oh.label.is_empty()) {
+                    continue;
+                }
+                let ow = (oh.label.view().bytes().len() as f32) * (mono_adv * 0.84) + 10.0;
+                let ofg: u32 = match oh.kind {
+                    .shared_borrow => 0x569C_D6FF,
+                    .mut_borrow => 0xFF91_4DFF,
+                    .move_val => 0xF472_B6FF,
+                    .drop_point => 0x8E93_9EFF,
+                    .heap_alloc => 0xE5C0_7BFF,
+                };
+                dl.rounded_rect(
+                    [pill_x, cur_y + 3.0, ow, lh - 6.0],
+                    3.0,
+                    CanvasShapeStyle {
+                        fill_rgba: pal.inlay_pill_bg,
+                        stroke_rgba: 0,
+                        stroke_w: 0.0
+                    }
+                );
+                dl.text_ex(
+                    [pill_x + 5.0, cur_y + 4.0],
+                    oh.label.view(),
+                    self.font_size - 2.5,
+                    ofg,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
+                pill_x += ow + 5.0;
+                self.counters.draw_calls += 2;
+            }
+        }
+        // Wave 24: Inline Git Blame on active cursor line
+        if (self.show_inline_blame && line == caret_line) {
+            for (bi in 0..self.annotations.blame.len()) {
+                let bl = &self.annotations.blame[bi];
+                if (bl.line_0b == line && !bl.author.is_empty()) {
+                    var btxt = String::from(bl.author.view());
+                    if (!bl.date.is_empty()) {
+                        btxt.push_str(", ");
+                        btxt.push_str(bl.date.view());
+                    }
+                    if (!bl.summary.is_empty()) {
+                        btxt.push_str(" • ");
+                        btxt.push_str(bl.summary.view());
+                    }
+                    dl.text_ex(
+                        [pill_x + 12.0, cur_y + 3.5],
+                        btxt.view(),
+                        self.font_size - 2.0,
+                        pal.text_muted,
+                        CanvasTextOptions {
+                            family: FONT_UI,
+                            italic: true,
+                            max_width: 280.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    pill_x += 120.0;
+                    self.counters.draw_calls += 1;
+                    break;
+                }
+            }
+        }
+        // Wave 24: Pinned DataTip cards (`[expr = val ×]`) anchored to `tip.line_0b`
+        for (ti in 0..self.annotations.data_tips.len()) {
+            let tip = &self.annotations.data_tips[ti];
+            if (tip.line_0b != line) {
+                continue;
+            }
+            var ttxt = String::from(tip.expr.view());
+            ttxt.push_str(" = ");
+            ttxt.push_str(tip.value.view());
+            let tw = (ttxt.view().bytes().len() as f32) * (mono_adv * 0.90) + 32.0;
+            let tbd: u32 = if (tip.changed) { 0xFF91_4DFF } else { 0x3BA5_64FF };
+            dl.rounded_rect(
+                [pill_x, cur_y + 2.0, tw, lh - 4.0],
+                4.0,
+                CanvasShapeStyle {
+                    fill_rgba: if (pal.is_dark) { 0x1B1E_24FF } else { 0xFFFF_FFFF },
+                    stroke_rgba: tbd,
+                    stroke_w: 1.0,
+                }
+            );
+            dl.text_ex(
+                [pill_x + 7.0, cur_y + 3.0],
+                ttxt.view(),
+                self.font_size - 2.0,
+                if (tip.changed) { 0xFF91_4DFF } else { pal.debug_pill_fg },
+                CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+            );
+            let close_x = pill_x + tw - 16.0;
+            dl.text_ex(
+                [close_x + 2.0, cur_y + 3.0],
+                "x",
+                self.font_size - 2.0,
+                pal.text_muted,
+                CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+            );
+            self.drawn_tip_close_rects.push([close_x, cur_y + 2.0, 16.0, lh - 4.0]);
+            self.drawn_tip_ids.push(tip.id);
+            pill_x += tw + 6.0;
+            self.counters.draw_calls += 3;
+        }
 
         if (
             line == caret_line && self.caret_byte >= win.window_start_byte &&
@@ -4875,6 +5179,41 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         let gline = gutter_lines[gi];
         let gy = gutter_ys[gi];
         let gh = gutter_hs[gi];
+        // Wave 24: 3px Coverage Gutter Strip (green covered, red uncovered, amber partial)
+        if (gline < self.annotations.coverage.len()) {
+            let cov = self.annotations.coverage[gline];
+            let cov_col: u32 = match cov {
+                .covered => 0x3BA5_64FF,
+                .uncovered => 0xF14C_4CFF,
+                .partial => 0xE5C0_7BFF,
+                .none => 0,
+            };
+            if (cov_col != 0) {
+                dl.rect(
+                    [1.0, gy + 1.0, 3.0, gh - 2.0],
+                    CanvasShapeStyle { fill_rgba: cov_col, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+                self.counters.draw_calls += 1;
+            }
+        }
+        // Wave 24: Run-to-Click green play triangle in gutter on hovered line when debug_paused
+        if (
+            self.debug_paused && self.hover_gutter_line_0b >= 0 &&
+                (self.hover_gutter_line_0b as usize) == gline
+        ) {
+            let py = gy + lh * 0.5;
+            let play_pts: f32[2][3] = [
+                [21.0, py - 4.5],
+                [29.0, py],
+                [21.0, py + 4.5],
+            ];
+            dl.polyline(
+                &play_pts[..],
+                CanvasStroke { width: 1.8, color_rgba: 0x4ADE_80FF },
+                true
+            );
+            self.counters.draw_calls += 1;
+        }
         let gm_opt = find_gutter_meta(self.gutter_meta.as_slice(), gline);
         if let gm = gm_opt {
             if (gm.git_bar != GitBarKind::none) {

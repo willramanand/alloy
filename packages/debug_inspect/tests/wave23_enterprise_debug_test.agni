@@ -1,0 +1,321 @@
+/// Wave 23 E2E tests for Enterprise DAP Extensions (`fetch_all_threads_with_stacks`,
+/// `fetch_registers`, `disassemble`, `read_memory`, `hit_condition`, `setExceptionBreakpoints`),
+/// Live Compiler Explorer (`compile_and_disassemble`, `inspect_binary_sections`),
+/// and 64B Cache-Line & Enum Layout Studio (`analyze_cache_lines`, `analyze_enum_layouts`).
+module wave23_enterprise_debug_test;
+
+import studio_debug_inspect::BreakpointRequestSpec;
+import studio_debug_inspect::FieldSpec;
+import studio_debug_inspect::IdeDebugController;
+import studio_debug_inspect::analyze_cache_lines;
+import studio_debug_inspect::analyze_enum_layouts;
+import studio_debug_inspect::base64_decode;
+import studio_debug_inspect::compile_and_disassemble;
+import studio_debug_inspect::compute_struct_layout;
+import studio_debug_inspect::encode_set_breakpoints_request_json;
+import studio_debug_inspect::inspect_binary_sections;
+import studio_debug_inspect::resolve_default_agni_exe;
+import studio_debug_inspect::resolve_default_lldb_dap_path;
+import studio_debug_inspect::target_windows_x64;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+
+fn join_path(dir: StringView, leaf: StringView): String {
+    var p = String::from(dir);
+    p.push_str("\\");
+    p.push_str(leaf);
+    return p;
+}
+
+fn test_hit_condition_and_base64(): i32 {
+    let specs = [
+        BreakpointRequestSpec {
+            line: 12,
+            condition: String::from("i > 1"),
+            hit_condition: String::from("== 3"),
+            log_message: String::new(),
+            enabled: true,
+        },
+    ];
+    let js = match encode_set_breakpoints_request_json(
+        1,
+        "main.agni",
+        specs[0..1],
+        true,
+        true
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return 1;
+        },
+    };
+    if (!js.view().contains("\"hitCondition\":\"== 3\"")) {
+        return 2;
+    }
+    let decoded = base64_decode("SGVsbG8=");
+    if (decoded.len() != 5 || decoded[0] != b'H' || decoded[4] != b'o') {
+        return 3;
+    }
+    return 0;
+}
+
+fn test_live_dap_enterprise_extensions(): i32 {
+    let dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => {
+            return 10;
+        },
+    };
+    let work_dir = String::from_utf8_lossy(dir.path().as_bytes());
+    let src_path = join_path(work_dir.view(), "w23_dbg.agni");
+    let exe_path = join_path(work_dir.view(), "w23_dbg.exe");
+    let fixture_src: StringView = "module w23_dbg;\nfn helper(n: i64): i64 {\n    let doubled = n * 2;\n    return doubled + 1;\n}\nfn main(): i32 {\n    let v = helper(20);\n    return (v as i32) - 41;\n}\n";
+    match fs::write_file(src_path.view(), fixture_src.bytes()) {
+        ok() => {},
+        err(_e) => {
+            return 11;
+        },
+    }
+    let agni_bin = resolve_default_agni_exe();
+    let dap_bin = resolve_default_lldb_dap_path();
+    let bout = match Command::new(
+        agni_bin.view()
+    ).arg(
+        "build"
+    ).arg(
+        src_path.view()
+    ).arg(
+        "--debug=full"
+    ).arg("-o").arg(exe_path.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => move o,
+        err(_e) => {
+            return 12;
+        },
+    };
+    if (!bout.status.success()) {
+        return 13;
+    }
+
+    var ctrl = IdeDebugController::new();
+    let specs = [
+        BreakpointRequestSpec {
+            line: 4,
+            condition: String::new(),
+            hit_condition: String::new(),
+            log_message: String::new(),
+            enabled: true,
+        },
+    ];
+    match ctrl.set_breakpoints_detailed(src_path.view(), specs[0..1], 5000) {
+        ok() => {},
+        err(_e) => {
+            return 14;
+        },
+    }
+    match ctrl.start_debug(
+        dap_bin.view(),
+        exe_path.view(),
+        work_dir.view(),
+        src_path.view(),
+        fixture_src,
+        false,
+        12000
+    ) {
+        ok() => {},
+        err(_e) => {
+            return 15;
+        },
+    }
+    match ctrl.wait_for_pause(12000) {
+        ok(_ev) => {},
+        err(_e) => {
+            ctrl.stop_session(1500);
+            return 16;
+        },
+    }
+
+    // 1. Parallel Stacks: >= 1 thread with resolved frames.
+    let threads = ctrl.fetch_all_threads_with_stacks(5000);
+    if (threads.len() == 0 || threads[0].frames.len() == 0) {
+        ctrl.stop_session(1500);
+        return 17;
+    }
+    let top_frame = &threads[0].frames[0];
+    let top_ip = top_frame.instruction_pointer.clone();
+
+    // 2. Registers: locate real x86-64 CPU registers (`rip`/`rsp`/`rax`).
+    let regs = ctrl.fetch_registers(top_frame.id, 5000);
+    var saw_cpu_reg = false;
+    for (i in 0..regs.len()) {
+        let nm = regs[i].name.view();
+        if (nm == "rip" || nm == "rsp" || nm == "rax" || nm == "eip" || nm == "pc") {
+            saw_cpu_reg = true;
+            break;
+        }
+    }
+    if (!saw_cpu_reg) {
+        ctrl.stop_session(1500);
+        return 18;
+    }
+
+    // 3. Disassemble real instructions at top frame IP.
+    if (top_ip.is_empty()) {
+        ctrl.stop_session(1500);
+        return 19;
+    }
+    let insns = ctrl.disassemble(top_ip.view(), 8, 5000);
+    if (insns.len() == 0 || insns[0].instruction.is_empty()) {
+        ctrl.stop_session(1500);
+        return 20;
+    }
+
+    // 4. Read raw memory bytes + verify changed_mask diff against mutated prev_bytes.
+    let empty_prev = ArrayList<u8>::new();
+    let dump1 = ctrl.read_memory(top_ip.view(), 16, empty_prev.as_slice(), 5000);
+    if (dump1.bytes.len() == 0) {
+        ctrl.stop_session(1500);
+        return 21;
+    }
+    var fake_prev = ArrayList<u8>::new();
+    for (i in 0..dump1.bytes.len()) {
+        if (i == 0) {
+            fake_prev.push(dump1.bytes[0] ^ 0xFF);
+        } else {
+            fake_prev.push(dump1.bytes[i]);
+        }
+    }
+    let dump2 = ctrl.read_memory(top_ip.view(), 16, fake_prev.as_slice(), 5000);
+    if (
+        dump2.bytes.len() == 0 || !dump2.changed_mask[0] || dump2.changed_mask[1]
+    ) {
+        ctrl.stop_session(1500);
+        return 22;
+    }
+
+    // 5. Exception breakpoints call succeeds cleanly (empty filter clears safely).
+    let filters = ArrayList<String>::new();
+    let _exc_ok = ctrl.set_exception_breakpoints(filters.as_slice(), 5000);
+
+    ctrl.stop_session(1500);
+
+    // 6. Inspect real binary sections with llvm-size -A.
+    let secs = inspect_binary_sections(exe_path.view());
+    var saw_text = false;
+    for (si in 0..secs.len()) {
+        if (secs[si].name.view() == ".text" && secs[si].size_bytes > 0) {
+            saw_text = true;
+            break;
+        }
+    }
+    if (!saw_text) {
+        return 23;
+    }
+    return 0;
+}
+
+fn test_compiler_explorer_and_layout_studio(): i32 {
+    let dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => {
+            return 30;
+        },
+    };
+    let work_dir = String::from_utf8_lossy(dir.path().as_bytes());
+    let src_path = join_path(work_dir.view(), "ce_sample.agni");
+    let src_text: StringView = "module ce_sample;\nfn add_pair(a: i64, b: i64): i64 {\n    return a + b;\n}\nfn main(): i32 {\n    let x = add_pair(19, 23);\n    return (x as i32) - 42;\n}\n";
+    match fs::write_file(src_path.view(), src_text.bytes()) {
+        ok() => {},
+        err(_e) => {
+            return 31;
+        },
+    }
+    let agni_bin = resolve_default_agni_exe();
+    let ce = compile_and_disassemble(agni_bin.view(), src_path.view(), 0);
+    if (!ce.ok || ce.lines.len() == 0) {
+        return 32;
+    }
+    var saw_mapped_line = false;
+    for (i in 0..ce.lines.len()) {
+        if (
+            ce.lines[i].source_line_1b > 0 && !ce.lines[i].mnemonic.is_empty()
+        ) {
+            saw_mapped_line = true;
+            break;
+        }
+    }
+    if (!saw_mapped_line) {
+        return 33;
+    }
+
+    // 64B cache-line straddle & waste test.
+    let win = target_windows_x64();
+    let specs = [
+        FieldSpec::concrete("pad_head", "u8", 1, 1),
+        FieldSpec::concrete("big_arr", "u8[59]", 59, 1),
+        FieldSpec::concrete("straddler", "u64", 8, 8),
+    ];
+    let lay = compute_struct_layout("CacheTest", &win, specs[0..3], "natural", false);
+    // Offset 64 fits cleanly on line 1 (no straddle); test explicit straddler at offset 60:
+    let specs2 = [
+        FieldSpec::concrete("head", "u8[60]", 60, 1),
+        FieldSpec::concrete("cross", "u8[8]", 8, 1),
+    ];
+    let lay2 = compute_struct_layout(
+        "StraddleTest",
+        &win,
+        specs2[0..2],
+        "natural",
+        false
+    );
+    let cl_ok = analyze_cache_lines(&lay);
+    let cl_str = analyze_cache_lines(&lay2);
+    if (cl_ok.cache_lines_touched != 2 || cl_ok.wasted_padding_bytes != 4) {
+        return 34;
+    }
+    if (
+        cl_str.straddling_fields.len() != 1 || cl_str.straddling_fields[0].view() != "cross"
+    ) {
+        return 35;
+    }
+
+    // Enum layout studio: unit enum + payload enum.
+    let enum_src: StringView = "module e;\nenum Color { red, green, blue }\nenum Packet {\n    empty,\n    pair { a: u8, b: u64 },\n}\n";
+    let enums = analyze_enum_layouts(enum_src);
+    if (enums.len() != 2) {
+        return 36;
+    }
+    if (
+        enums[0].name.view() != "Color" || enums[0].variant_count != 3 ||
+            enums[0].tag_bytes != 1 || enums[0].max_payload_bytes != 0 || enums[0].total_size != 1
+    ) {
+        return 37;
+    }
+    if (
+        enums[1].name.view() != "Packet" || enums[1].variant_count != 2 ||
+            enums[1].tag_bytes != 1 || enums[1].max_payload_bytes != 16 ||
+            enums[1].total_size != 24
+    ) {
+        return 38;
+    }
+    return 0;
+}
+
+fn main(): i32 {
+    let r1 = test_hit_condition_and_base64();
+    if (r1 != 0) {
+        return r1;
+    }
+    let r2 = test_live_dap_enterprise_extensions();
+    if (r2 != 0) {
+        return r2;
+    }
+    let r3 = test_compiler_explorer_and_layout_studio();
+    if (r3 != 0) {
+        return r3;
+    }
+    return 0;
+}

@@ -1,0 +1,299 @@
+module test_enterprise_analysis;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import studio_language::context::str_eq;
+import studio_language::enterprise_analysis::CallHierarchyEntry;
+import studio_language::enterprise_analysis::CodeLensItem;
+import studio_language::enterprise_analysis::InlineOwnershipHint;
+import studio_language::enterprise_analysis::UnsafeAuditEntry;
+import studio_language::enterprise_analysis::WorkspaceSourceFile;
+import studio_language::enterprise_analysis::compute_architecture_report;
+import studio_language::enterprise_analysis::compute_call_hierarchy;
+import studio_language::enterprise_analysis::compute_codelens_for_file;
+import studio_language::enterprise_analysis::compute_inline_ownership_hints;
+
+fn has_lens(items: &ArrayList<CodeLensItem>, action: StringView, sym: StringView): bool {
+    for (i in 0..items.len()) {
+        if (
+            str_eq(items[i].action_kind.view(), action) &&
+                str_eq(items[i].symbol.view(), sym)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn find_lens_label(
+    items: &ArrayList<CodeLensItem>,
+    action: StringView,
+    sym: StringView
+): String? {
+    for (i in 0..items.len()) {
+        if (
+            str_eq(items[i].action_kind.view(), action) &&
+                str_eq(items[i].symbol.view(), sym)
+        ) {
+            return items[i].label.clone();
+        }
+    }
+    return null;
+}
+
+fn has_call(
+    entries: &ArrayList<CallHierarchyEntry>,
+    sym: StringView,
+    is_incoming: bool
+): bool {
+    for (i in 0..entries.len()) {
+        if (
+            entries[i].is_incoming == is_incoming &&
+                str_eq(entries[i].symbol.view(), sym)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_unsafe_kind(entries: &ArrayList<UnsafeAuditEntry>, kind: StringView): bool {
+    for (i in 0..entries.len()) {
+        if (str_eq(entries[i].kind.view(), kind)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_hint(hints: &ArrayList<InlineOwnershipHint>, kind: u8): bool {
+    for (i in 0..hints.len()) {
+        if (hints[i].kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_hint_label(
+    hints: &ArrayList<InlineOwnershipHint>,
+    kind: u8,
+    sub: StringView
+): bool {
+    for (i in 0..hints.len()) {
+        if (hints[i].kind == kind && hints[i].label.view().contains(sub)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn main() {
+    // ------------------------------------------------------------------ 1. CodeLens engine
+    let mod_a_src = "module mod_a;\npub struct Point {\n    pub x: f32;\n    pub y: f32;\n}\npub fn leaf_helper(v: i32): i32 {\n    return v + 1;\n}\npub fn compute(p: &Point, n: i32): i32 {\n    if (n > 0 && n < 10) {\n        return leaf_helper(n);\n    }\n    while (n > 20) {\n        return leaf_helper(20);\n    }\n    return 0;\n}\n@test\nfn test_compute(): void {\n    let _ = compute;\n}\n";
+    let mod_b_src = "module mod_b;\nimport mod_a::compute;\n// compute comment ignored\npub fn caller_fn(): i32 {\n    let _s = \"compute string ignored\";\n    return compute(&pt, 5);\n}\n";
+    var ws = ArrayList<WorkspaceSourceFile>::new();
+    ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("src/mod_a.agni"),
+            content: String::from(mod_a_src)
+        }
+    );
+    ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("src/mod_b.agni"),
+            content: String::from(mod_b_src)
+        }
+    );
+
+    let lenses = compute_codelens_for_file("src/mod_a.agni", mod_a_src, ws.as_slice());
+    assert(has_lens(&lenses, "refs", "compute"), "must emit refs lens for compute");
+    // Real refs for `compute`: line in test_compute + import mod_a::compute + compute(&pt, 5) = 3 (skipping comment & string!)
+    let comp_ref = find_lens_label(&lenses, "refs", "compute") ?? String::new();
+    assert(
+        comp_ref.view().contains("3 reference"),
+        "compute must report 3 real refs (skipping comments & strings)"
+    );
+    assert(has_lens(&lenses, "run_test", "test_compute"), "@test must emit Run Test lens");
+    assert(
+        has_lens(&lenses, "debug_test", "test_compute"),
+        "@test must emit Debug Test lens"
+    );
+    assert(
+        has_lens(&lenses, "optimize_layout", "Point"),
+        "struct Point must emit optimize_layout lens"
+    );
+    // Cyclomatic complexity of `compute`: base 1 + if(1) + &&(1) + while(1) = 4
+    let cc_lbl = find_lens_label(&lenses, "complexity", "compute") ?? String::new();
+    assert(str_eq(cc_lbl.view(), "CC 4"), "compute cyclomatic complexity must be CC 4");
+
+    // ------------------------------------------------------------------ 2. Call Hierarchy (Incoming & Outgoing)
+    let hier = compute_call_hierarchy("compute", ws.as_slice());
+    assert(
+        has_call(&hier, "caller_fn", true),
+        "caller_fn must appear as incoming caller of compute"
+    );
+    assert(
+        has_call(&hier, "leaf_helper", false),
+        "leaf_helper must appear as outgoing callee of compute"
+    );
+
+    // ------------------------------------------------------------------ 3. Architecture Graph + Cycle Detection + Unsafe Audit
+    let cyc_a = "module alpha;\nimport beta;\nextern \"C\" fn c_hook(p: *mut u8): void;\npub fn fa(x: i32): i32 {\n    unsafe {\n        return x;\n    }\n}\n";
+    let cyc_b = "module beta;\nimport gamma;\npub fn fb(x: i32): i32 {\n    if (x > 0) {\n        return x;\n    }\n    return 0;\n}\n";
+    let cyc_c = "module gamma;\nimport alpha;\npub fn fc(): i32 { return 1; }\n";
+    var cyc_ws = ArrayList<WorkspaceSourceFile>::new();
+    cyc_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("a.agni"),
+            content: String::from(cyc_a)
+        }
+    );
+    cyc_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("b.agni"),
+            content: String::from(cyc_b)
+        }
+    );
+    cyc_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("c.agni"),
+            content: String::from(cyc_c)
+        }
+    );
+
+    let report = compute_architecture_report(cyc_ws.as_slice());
+    assert(report.nodes.len() == 3, "architecture graph must have 3 nodes");
+    assert(report.edges.len() == 3, "architecture graph must have 3 import edges");
+    assert(report.cycles.len() >= 1, "3-node circular dependency MUST be detected");
+    assert(
+        report.cycles[0].view().contains(
+            "alpha"
+        ) && report.cycles[0].view().contains(
+            "beta"
+        ) && report.cycles[0].view().contains("gamma"),
+        "cycle chain must report alpha -> beta -> gamma -> alpha"
+    );
+    assert(
+        report.nodes[0].in_cycle && report.nodes[1].in_cycle && report.nodes[2].in_cycle,
+        "all 3 nodes in cycle must be marked in_cycle = true"
+    );
+    assert(has_unsafe_kind(&report.unsafe_items, "unsafe"), "must audit unsafe block");
+    assert(has_unsafe_kind(&report.unsafe_items, "extern"), "must audit extern decl");
+    assert(
+        has_unsafe_kind(&report.unsafe_items, "raw_ptr"),
+        "must audit *mut raw pointer"
+    );
+    assert(
+        report.total_loc > 10 && report.avg_complexity >= 1.0,
+        "must compute LOC & avg complexity"
+    );
+
+    // ------------------------------------------------------------------ 4. Inline Ownership / Borrow / Move / Drop / Heap Hints
+    let own_src = "pub fn demo(a: &i32, b: &mut i32): i32 {\n    let buf = String::from(\"hello\");\n    let moved = move buf;\n    let mask = x & y;\n    let _ = (moved, mask);\n    return *a + *b;\n}\n";
+    let hints = compute_inline_ownership_hints(own_src);
+    assert(has_hint(&hints, 0), "must detect shared borrow '&'");
+    assert(has_hint(&hints, 1), "must detect mutable borrow '&mut'");
+    assert(has_hint(&hints, 2), "must detect 'move' keyword");
+    assert(has_hint(&hints, 4), "must detect heap alloc (String::from)");
+    assert(
+        !has_hint_label(&hints, 3, "drop buf"),
+        "must NOT emit drop buf after ownership transferred via `move buf`"
+    );
+    assert(
+        has_hint_label(&hints, 3, "drop moved"),
+        "must emit drop hint for 'moved' at scope closing brace"
+    );
+    // Binary bitwise `x & y` on line 3 must NOT produce a borrow hint
+    var saw_bitwise_borrow = false;
+    var heap_col_nonzero = false;
+    for (hi in 0..hints.len()) {
+        if (hints[hi].line_0b == 3 && hints[hi].kind == 0) {
+            saw_bitwise_borrow = true;
+        }
+        if (hints[hi].kind == 4 && hints[hi].col > 0) {
+            heap_col_nonzero = true;
+        }
+    }
+    assert(!saw_bitwise_borrow, "binary bitwise `x & y` must NOT be flagged as borrow");
+    assert(heap_col_nonzero, "heap alloc hint must report accurate non-zero column");
+
+    // ------------------------------------------------------------------ 5. Wave 23 Review Round 2 regressions
+    // (1) Bodyless `fn` / `extern fn` before branching fn must NOT swallow following fn's CC
+    let ext_src = "module e;\nextern \"C\" fn c_hook(): void;\nfn proto_only(): void;\npub fn branchy(x: i32): i32 {\n    if (x > 0) { return 1; }\n    return 0;\n}\n";
+    var ext_ws = ArrayList<WorkspaceSourceFile>::new();
+    ext_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("e.agni"),
+            content: String::from(ext_src)
+        }
+    );
+    let ext_lenses = compute_codelens_for_file("e.agni", ext_src, ext_ws.as_slice());
+    let proto_cc = find_lens_label(&ext_lenses, "complexity", "proto_only") ?? String::new();
+    assert(
+        str_eq(proto_cc.view(), "CC 1"),
+        "bodyless fn declaration must report CC 1 without swallowing branchy()"
+    );
+    let c_hook_cc = find_lens_label(&ext_lenses, "complexity", "c_hook") ?? String::new();
+    assert(
+        c_hook_cc.is_empty() || str_eq(c_hook_cc.view(), "CC 1"),
+        "bodyless extern fn must never inherit following fn's complexity"
+    );
+    let branchy_cc = find_lens_label(&ext_lenses, "complexity", "branchy") ?? String::new();
+    assert(str_eq(branchy_cc.view(), "CC 2"), "branchy fn must report CC 2");
+    let ext_rep = compute_architecture_report(ext_ws.as_slice());
+    assert(
+        ext_rep.nodes[0].max_complexity == 2,
+        "extern fn must not inflate max_complexity past branchy's CC 2"
+    );
+
+    // (2) Unanchored import (`import a;` vs `alpha`), block-commented import, `* mutable_val` non-raw-ptr
+    var edge_ws = ArrayList<WorkspaceSourceFile>::new();
+    edge_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("alpha.agni"),
+            content: String::from("module alpha;\npub fn f(): i32 { return 1; }\n")
+        }
+    );
+    edge_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("use.agni"),
+            content: String::from(
+                "module use_mod;\nimport a;\n/*\nimport alpha;\n*/\npub fn g(x: i32, mutable_val: i32): i32 {\n    return x * mutable_val;\n}\n"
+            )
+        }
+    );
+    let edge_rep = compute_architecture_report(edge_ws.as_slice());
+    assert(
+        edge_rep.edges.len() == 0,
+        "import a; and block-commented import alpha; must NOT match alpha"
+    );
+    assert(
+        !has_unsafe_kind(&edge_rep.unsafe_items, "raw_ptr"),
+        "x * mutable_val must NOT be flagged as raw_ptr"
+    );
+
+    // (3) Associated fn `fn Type::make(` and single-line `fn wrap() { x.make(); }`
+    let assoc_src = "module t;\npub fn Foo::make(): i32 { return 1; }\npub fn wrap(): i32 { return Foo::make(); }\n";
+    var assoc_ws = ArrayList<WorkspaceSourceFile>::new();
+    assoc_ws.push(
+        WorkspaceSourceFile {
+            rel_path: String::from("t.agni"),
+            content: String::from(assoc_src)
+        }
+    );
+    let assoc_h = compute_call_hierarchy("make", assoc_ws.as_slice());
+    assert(has_call(&assoc_h, "wrap", true), "wrap must be incoming caller of Foo::make");
+    assert(
+        !has_call(&assoc_h, "make", true) && !has_call(&assoc_h, "make", false),
+        "Foo::make decl must not self-reference"
+    );
+
+    // (4) Unrelated `ArrayList` + `Other::new` on same line must NOT emit heap alloc
+    let fake_alloc = "fn f(): void {\n    let x = sizeof(ArrayList) + Other::new();\n}\n";
+    assert(
+        !has_hint(&compute_inline_ownership_hints(fake_alloc), 4),
+        "unrelated ArrayList + Other::new must NOT emit heap alloc"
+    );
+}

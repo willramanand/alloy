@@ -1,0 +1,1409 @@
+/// Wave 23 Pillar 5: Multi-Package Solution Graph, Enterprise Test Explorer,
+/// Live Affected Tests, Real Build/Test Flame Graph Profiler, Benchmark A/B Comparator,
+/// and GUI `agni.toml` Project Build Properties Editor.
+module solution_profiler;
+
+import discovery;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::json;
+import std::ops::Eq;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// 1. Multi-Package Solution Graph
+// ---------------------------------------------------------------------------
+
+/// One package node in a multi-package Agni solution/workspace graph.
+pub struct SolutionPackage {
+    pub name: String;
+    pub version: String;
+    pub rel_dir: String;
+    pub manifest_path: String;
+    pub entry_file: String;
+    pub path_deps: ArrayList<String>;
+    pub registry_deps: ArrayList<String>;
+    pub test_count: usize;
+}
+
+/// Complete workspace/solution dependency graph plus optional compiler capability metadata.
+pub struct SolutionGraph {
+    pub root_dir: String;
+    pub startup_package: String;
+    pub packages: ArrayList<SolutionPackage>;
+    pub target_triples: ArrayList<String>;
+    pub sanitizers: ArrayList<String>;
+}
+
+fn slice_to_string_lossy(bytes: Slice<u8>): String {
+    return String::from_utf8_lossy(bytes);
+}
+
+fn parse_quoted_toml_val(val: StringView): String {
+    let b = val.bytes();
+    if (b.len() < 2) {
+        return String::new();
+    }
+    let q = b[0];
+    if (q != b'"' && q != b'\'') {
+        return String::new();
+    }
+    var i: usize = 1;
+    while (i < b.len() && b[i] != q) {
+        i += 1;
+    }
+    if (i < b.len() && b[i] == q) {
+        return slice_to_string_lossy(b[1..i]);
+    }
+    return String::new();
+}
+
+fn split_kv_line(trimmed: StringView): (String, String, bool) {
+    let b = trimmed.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == b'=') {
+            let k = slice_to_string_lossy(b[0..i]);
+            let v = slice_to_string_lossy(b[i + 1..b.len()]);
+            return (
+                String::from(k.view().trim()),
+                String::from(v.view().trim()),
+                true
+            );
+        }
+        i += 1;
+    }
+    return (String::new(), String::new(), false);
+}
+
+fn val_has_path_dep(val: StringView): bool {
+    let b = val.bytes();
+    var i: usize = 0;
+    while (i + 4 < b.len()) {
+        let boundary = i == 0 ||
+            !((b[i - 1] >= b'a' && b[i - 1] <= b'z') ||
+                (b[i - 1] >= b'A' && b[i - 1] <= b'Z') ||
+                (b[i - 1] >= b'0' && b[i - 1] <= b'9') || b[i - 1] == b'_');
+        if (
+            boundary && b[i] == b'p' && b[i + 1] == b'a' && b[i + 2] == b't' && b[i + 3] == b'h'
+        ) {
+            var p = i + 4;
+            while (p < b.len() && (b[p] == b' ' || b[p] == b'\t')) {
+                p += 1;
+            }
+            if (p < b.len() && b[p] == b'=') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn parse_solution_package(pkg_dir: StringView, rel_dir: StringView): SolutionPackage? {
+    let manifest_pv = PathView::new(pkg_dir).join("agni.toml");
+    var mbytes = ArrayList<u8>::new();
+    match fs::read_file(&manifest_pv) {
+        ok(b) => {
+            mbytes = move b;
+        },
+        err(_) => {
+            return null;
+        },
+    }
+    let mtext = slice_to_string_lossy(mbytes.as_slice());
+    let bs = mtext.view().bytes();
+
+    var pkg_name = String::from("package");
+    var version = String::from("0.1.0");
+    var entry_file = String::new();
+    var path_deps = ArrayList<String>::new();
+    var registry_deps = ArrayList<String>::new();
+    var section: u8 = 0; // 0=other, 1=package, 2=dependencies, 3=dotted_dep
+    var dotted_name = String::new();
+    var dotted_is_path = false;
+
+    var pos: usize = 0;
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..end]);
+        let trimmed = line_s.view().trim();
+        if (trimmed.bytes().len() > 0 && !trimmed.starts_with("#")) {
+            if (trimmed.starts_with("[")) {
+                if (section == 3 && dotted_name.len() > 0) {
+                    if (dotted_is_path) {
+                        path_deps.push(move dotted_name);
+                    } else {
+                        registry_deps.push(move dotted_name);
+                    }
+                    dotted_name = String::new();
+                    dotted_is_path = false;
+                }
+                if (trimmed == "[package]" || trimmed.starts_with("[package] ")) {
+                    section = 1;
+                } else if (
+                    trimmed == "[dependencies]" || trimmed.starts_with("[dependencies] ")
+                ) {
+                    section = 2;
+                } else if (trimmed.starts_with("[dependencies.")) {
+                    section = 3;
+                    let tb = trimmed.bytes();
+                    var c: usize = 14;
+                    while (c < tb.len() && tb[c] != b']') {
+                        c += 1;
+                    }
+                    dotted_name = String::from(
+                        slice_to_string_lossy(tb[14..c]).view().trim()
+                    );
+                    dotted_is_path = false;
+                } else {
+                    section = 0;
+                }
+            } else {
+                let (key, val, ok_kv) = split_kv_line(trimmed);
+                if (ok_kv) {
+                    let kv = key.view();
+                    if (section == 1) {
+                        if (kv == "name") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                pkg_name = move q;
+                            }
+                        } else if (kv == "version") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                version = move q;
+                            }
+                        } else if (kv == "entry") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                entry_file = discovery::normalize_rel_path(q.view());
+                            }
+                        }
+                    } else if (section == 2 && key.len() > 0) {
+                        if (val_has_path_dep(val.view())) {
+                            path_deps.push(move key);
+                        } else {
+                            registry_deps.push(move key);
+                        }
+                    } else if (section == 3 && kv == "path") {
+                        dotted_is_path = true;
+                    }
+                }
+            }
+        }
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    if (section == 3 && dotted_name.len() > 0) {
+        if (dotted_is_path) {
+            path_deps.push(move dotted_name);
+        } else {
+            registry_deps.push(move dotted_name);
+        }
+    }
+
+    if (entry_file.len() == 0) {
+        let has_main = match fs::exists(&PathView::new(pkg_dir).join("src/main.agni")) {
+            ok(b) => b,
+            err(_) => false,
+        };
+        entry_file = if (has_main) {
+            String::from("src/main.agni")
+        } else {
+            String::from("src/lib.agni")
+        };
+    }
+
+    let disc = discovery::discover_package(pkg_dir, "sol");
+    let manifest_str = discovery::normalize_rel_path(
+        manifest_pv.as_path_view().to_string_lossy().view()
+    );
+
+    return SolutionPackage {
+        name: move pkg_name,
+        version: move version,
+        rel_dir: String::from(rel_dir),
+        manifest_path: move manifest_str,
+        entry_file: move entry_file,
+        path_deps: move path_deps,
+        registry_deps: move registry_deps,
+        test_count: disc.tests.len(),
+    };
+}
+
+fn populate_capabilities_from_cli(
+    agni_bin: StringView,
+    out_targets: &mut ArrayList<String>,
+    out_sanitizers: &mut ArrayList<String>
+) {
+    let out_res = Command::new(
+        agni_bin
+    ).arg("capabilities").arg("--format").arg("json").stdout(.piped).stderr(.piped).output();
+    var stdout_bytes = ArrayList<u8>::new();
+    var ok_run = false;
+    match move out_res {
+        ok(o) => {
+            if (o.status.success()) {
+                stdout_bytes = move o.stdout;
+                ok_run = true;
+            }
+        },
+        err(_) => {},
+    }
+    if (!ok_run || stdout_bytes.len() == 0) {
+        return;
+    }
+    let opts = json::Options::default();
+    let doc = match json::parse_bytes(stdout_bytes.as_slice(), &opts) {
+        ok(d) => move d,
+        err(_) => {
+            return;
+        },
+    };
+    let root = doc.root();
+    let tgts = root.get("targets");
+    if (tgts.kind() == .array) {
+        for (item in tgts.items()) {
+            if let nm = item.get("name").as_str() {
+                out_targets.push(String::from(nm));
+            } else if let s = item.as_str() {
+                out_targets.push(String::from(s));
+            }
+        }
+    }
+    let sans = root.get("sanitizers");
+    if (sans.kind() == .array) {
+        for (item in sans.items()) {
+            if let s = item.as_str() {
+                out_sanitizers.push(String::from(s));
+            }
+        }
+    }
+}
+
+fn str_less_bytes(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let n = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    var i: usize = 0;
+    while (i < n) {
+        if (ab[i] != bb[i]) {
+            return ab[i] < bb[i];
+        }
+        i += 1;
+    }
+    return ab.len() < bb.len();
+}
+
+/// Scans root `agni.toml` and `packages/*/agni.toml` (plus `agni capabilities` metadata when
+/// `agni_bin` is available) to build a real multi-package solution graph.
+pub fn discover_solution_graph(workspace_root: StringView): SolutionGraph {
+    let abs_root = match fs::canonical(workspace_root) {
+        ok(p) => discovery::normalize_rel_path(
+            p.as_path_view().to_string_lossy().view()
+        ),
+        err(_) => discovery::normalize_rel_path(workspace_root),
+    };
+    var packages = ArrayList<SolutionPackage>::new();
+    var startup_pkg = String::new();
+
+    if let root_pkg = parse_solution_package(abs_root.view(), ".") {
+        startup_pkg = root_pkg.name.clone();
+        packages.push(move root_pkg);
+    }
+
+    let pkgs_dir = PathView::new(abs_root.view()).join("packages");
+    let has_pkgs_dir = match fs::exists(&pkgs_dir) {
+        ok(b) => b,
+        err(_) => false,
+    };
+    if (has_pkgs_dir) {
+        var child_names = ArrayList<String>::new();
+        match fs::read_dir(&pkgs_dir) {
+            ok(entries) => {
+                let es = entries.as_slice();
+                var i: usize = 0;
+                while (i < es.len()) {
+                    let is_dir = match es[i].kind {
+                        .directory => true,
+                        _ => false,
+                    };
+                    if (is_dir) {
+                        child_names.push(es[i].name.to_string_lossy());
+                    }
+                    i += 1;
+                }
+            },
+            err(_) => {},
+        }
+        // Simple insertion sort for deterministic ordering
+        var a: usize = 1;
+        while (a < child_names.len()) {
+            var b = a;
+            while (b > 0) {
+                if (str_less_bytes(
+                    child_names.as_slice()[b].view(),
+                    child_names.as_slice()[b - 1].view()
+                )) {
+                    let tmp = child_names.as_slice()[b].clone();
+                    child_names[b] = child_names.as_slice()[b - 1].clone();
+                    child_names[b - 1] = move tmp;
+                    b -= 1;
+                } else {
+                    break;
+                }
+            }
+            a += 1;
+        }
+        var ci: usize = 0;
+        while (ci < child_names.len()) {
+            let cname = child_names.as_slice()[ci].view();
+            let sub_dir = pkgs_dir.as_path_view().join(cname);
+            var rel_dir = String::from("packages/");
+            rel_dir.push_str(cname);
+            if let sp = parse_solution_package(
+                sub_dir.as_path_view().to_string_lossy().view(),
+                rel_dir.view()
+            ) {
+                packages.push(move sp);
+            }
+            ci += 1;
+        }
+    }
+
+    var target_triples = ArrayList<String>::new();
+    var sanitizers = ArrayList<String>::new();
+    let agni_bin = discovery::resolve_agni_bin();
+    populate_capabilities_from_cli(agni_bin.view(), &mut target_triples, &mut sanitizers);
+
+    return SolutionGraph {
+        root_dir: move abs_root,
+        startup_package: move startup_pkg,
+        packages: move packages,
+        target_triples: move target_triples,
+        sanitizers: move sanitizers,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Enterprise Test Explorer + Live Affected Tests
+// ---------------------------------------------------------------------------
+
+/// Execution status for a node in the enterprise Test Explorer tree.
+pub enum TestRunStatus: Eq, Copy {
+    unknown,
+    running,
+    passed,
+    failed,
+    skipped,
+}
+
+/// Numeric code matching UI contract (`0=unknown..4=skipped`).
+pub fn TestRunStatus.as_u8(): u8 {
+    return match *self {
+        .unknown => 0,
+        .running => 1,
+        .passed => 2,
+        .failed => 3,
+        .skipped => 4,
+    };
+}
+
+/// Short status label for `TestRunStatus`.
+pub fn TestRunStatus.as_str(): StringView {
+    return match *self {
+        .unknown => "unknown",
+        .running => "running",
+        .passed => "passed",
+        .failed => "failed",
+        .skipped => "skipped",
+    };
+}
+
+/// Equality check for `TestRunStatus`.
+pub fn TestRunStatus.eq(other: &Self): bool {
+    return self.as_u8() == other.as_u8();
+}
+
+/// One row/node inside the enterprise Test Explorer tree.
+pub struct TestTreeItem {
+    pub id: String;
+    pub package_name: String;
+    pub module_name: String;
+    pub test_name: String;
+    pub file_path: String;
+    pub status: TestRunStatus;
+    pub duration_ms: u64;
+    pub last_output: String;
+}
+
+/// Discovers real unit tests and standalone test programs via `agni test --list --format json`.
+pub fn discover_test_tree(
+    agni_bin: StringView,
+    package_dir: StringView,
+    package_name: StringView
+): ArrayList<TestTreeItem> {
+    var items = ArrayList<TestTreeItem>::new();
+    let manifest_pv = PathView::new(package_dir).join("agni.toml");
+    let manifest_s = manifest_pv.as_path_view().to_string_lossy();
+    let empty_ex = ArrayList<String>::new();
+    let cli_list = discovery::run_cli_test_list(
+        agni_bin,
+        manifest_s.view(),
+        "",
+        &empty_ex,
+        ""
+    );
+    let es = cli_list.entries.as_slice();
+    var i: usize = 0;
+    while (i < es.len()) {
+        let e = &es[i];
+        var full_path = String::new();
+        if (e.rel_path.len() > 0) {
+            full_path = discovery::normalize_rel_path(
+                PathView::new(
+                    package_dir
+                ).join(e.rel_path.view()).as_path_view().to_string_lossy().view()
+            );
+        }
+        items.push(
+            TestTreeItem {
+                id: e.id.clone(),
+                package_name: String::from(package_name),
+                module_name: e.module_name.clone(),
+                test_name: e.name.clone(),
+                file_path: move full_path,
+                status: TestRunStatus::unknown,
+                duration_ms: 0,
+                last_output: String::new(),
+            }
+        );
+        i += 1;
+    }
+    return items;
+}
+
+fn status_from_str(s: StringView): TestRunStatus {
+    if (s == "pass" || s == "passed" || s == "ok") {
+        return TestRunStatus::passed;
+    }
+    if (s == "skip" || s == "skipped" || s == "ignored") {
+        return TestRunStatus::skipped;
+    }
+    if (s == "running") {
+        return TestRunStatus::running;
+    }
+    if (s == "fail" || s == "failed" || s == "FAILED" || s == "panic" || s == "crash") {
+        return TestRunStatus::failed;
+    }
+    return TestRunStatus::unknown;
+}
+
+fn split_id_mod_name(id: StringView): (String, String) {
+    var owned = String::from(id);
+    if (owned.view().starts_with("unit::")) {
+        let b = owned.view().bytes();
+        owned = slice_to_string_lossy(b[6..b.len()]);
+    } else if (owned.view().starts_with("program::")) {
+        let b = owned.view().bytes();
+        let rest = slice_to_string_lossy(b[9..b.len()]);
+        return (String::from("programs"), move rest);
+    }
+    let sb = owned.view().bytes();
+    var i: usize = 0;
+    var last_sep: usize? = null;
+    while (i + 1 < sb.len()) {
+        if (sb[i] == b':' && sb[i + 1] == b':') {
+            last_sep = i;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if let sep = last_sep {
+        let m = slice_to_string_lossy(sb[0..sep]);
+        let n = slice_to_string_lossy(sb[sep + 2..sb.len()]);
+        return (move m, move n);
+    }
+    return (String::from("tests"), move owned);
+}
+
+/// Runs real `agni test --profile-tests --timings <path>` (plus optional filter / `--affected` /
+/// `--failed`) and returns per-test structured pass/fail results with real `duration_ms`.
+pub fn run_test_suite_profiled(
+    agni_bin: StringView,
+    package_dir: StringView,
+    filter: StringView,
+    affected_only: bool,
+    failed_only: bool,
+    timings_out_path: StringView
+): ArrayList<TestTreeItem> {
+    // Clear any stale prior timings file so a failed/aborted rerun never reports Run-1 passes.
+    discard fs::remove_file(timings_out_path);
+    var cmd = Command::new(
+        agni_bin
+    ).arg("test").arg("--profile-tests").arg("--timings").arg(timings_out_path);
+    if (affected_only) {
+        let c1 = (move cmd).arg("--affected");
+        cmd = move c1;
+    }
+    if (failed_only) {
+        let c1 = (move cmd).arg("--failed");
+        cmd = move c1;
+    }
+    if (filter.trim().bytes().len() > 0) {
+        let c1 = (move cmd).arg(filter.trim());
+        cmd = move c1;
+    }
+    let pkg_name = match fs::read_file(&PathView::new(package_dir).join("agni.toml")) {
+        ok(b) => discovery::parse_manifest_package_name(
+            slice_to_string_lossy(b.as_slice()).view()
+        ),
+        err(_) => String::from("package"),
+    };
+
+    let t0 = Instant::now();
+    let run_res = (move cmd).cwd(package_dir).stdout(.piped).stderr(.piped).output();
+    let wall_ms = t0.elapsed().as_millis();
+    var stdout_s = String::new();
+    var stderr_s = String::new();
+    var exit_code: i32 = -1;
+    match move run_res {
+        ok(o) => {
+            exit_code = o.status.code() ?? -1;
+            stdout_s = String::from_utf8_lossy(o.stdout.as_slice());
+            stderr_s = String::from_utf8_lossy(o.stderr.as_slice());
+        },
+        err(_) => {
+            stderr_s = String::from("failed to spawn agni test");
+        },
+    }
+
+    var out = ArrayList<TestTreeItem>::new();
+    var timings_json = String::new();
+    match fs::read_file(timings_out_path) {
+        ok(tb) => {
+            timings_json = slice_to_string_lossy(tb.as_slice());
+        },
+        err(_) => {},
+    }
+
+    if (timings_json.len() > 0) {
+        let opts = json::Options::default();
+        match json::parse_with(timings_json.view(), &opts) {
+            ok(doc) => {
+                let root = doc.root();
+                let ucases = root.get("unit_cases");
+                var unit_total_ms: f64 = 0.0;
+                let phases = root.get("phases");
+                if (phases.kind() == .array) {
+                    for (ph in phases.items()) {
+                        let pn = ph.get("name").as_str() ?? "";
+                        if (pn == "unit_tests") {
+                            unit_total_ms = ph.get("ms").as_f64() ?? 0.0;
+                        }
+                    }
+                }
+                if (ucases.kind() == .array) {
+                    let u_count = ucases.len();
+                    for (uc in ucases.items()) {
+                        let cid = uc.get("id").as_str() ?? "";
+                        let st_s = uc.get("status").as_str() ?? "unknown";
+                        let case_ms_opt = uc.get("ms").as_f64();
+                        let dur: u64 = if let cm = case_ms_opt {
+                            cm as u64
+                        } else if (u_count > 0 && unit_total_ms > 0.0) {
+                            (unit_total_ms / (u_count as f64)) as u64
+                        } else {
+                            0
+                        };
+                        let (mod_n, test_n) = split_id_mod_name(cid);
+                        out.push(
+                            TestTreeItem {
+                                id: String::from(cid),
+                                package_name: pkg_name.clone(),
+                                module_name: move mod_n,
+                                test_name: move test_n,
+                                file_path: String::new(),
+                                status: status_from_str(st_s),
+                                duration_ms: dur,
+                                last_output: String::from(st_s),
+                            }
+                        );
+                    }
+                }
+                let pcases = root.get("program_cases");
+                if (pcases.kind() == .array) {
+                    for (pc in pcases.items()) {
+                        let cid = pc.get("id").as_str() ?? "";
+                        let pth = pc.get("path").as_str() ?? "";
+                        let st_s = pc.get("status").as_str() ?? "unknown";
+                        let case_ms = pc.get("ms").as_f64() ?? 0.0;
+                        let (mod_n, test_n) = split_id_mod_name(cid);
+                        out.push(
+                            TestTreeItem {
+                                id: String::from(cid),
+                                package_name: pkg_name.clone(),
+                                module_name: move mod_n,
+                                test_name: move test_n,
+                                file_path: discovery::normalize_rel_path(pth),
+                                status: status_from_str(st_s),
+                                duration_ms: case_ms as u64,
+                                last_output: String::from(st_s),
+                            }
+                        );
+                    }
+                }
+            },
+            err(_) => {},
+        }
+    }
+
+    // If timings JSON had no individual cases, fall back to stdout/stderr parsing.
+    if (
+        out.len() == 0 && (stdout_s.len() > 0 || stderr_s.len() > 0 || exit_code != 0)
+    ) {
+        let dur_fb = if (wall_ms > 0) { wall_ms } else { 1 };
+        out.push(
+            TestTreeItem {
+                id: String::from("suite::run"),
+                package_name: move pkg_name,
+                module_name: String::from("suite"),
+                test_name: String::from("test_run"),
+                file_path: String::new(),
+                status: if (exit_code == 0) {
+                    TestRunStatus::passed
+                } else {
+                    TestRunStatus::failed
+                },
+                duration_ms: dur_fb,
+                last_output: if (stderr_s.len() > 0) { move stderr_s } else { move stdout_s },
+            }
+        );
+    }
+
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real Build/Test Flame Graph & Inline Cost Profiler
+// ---------------------------------------------------------------------------
+
+/// One normalized flame-graph span parsed from `agni build --timings` or `agni test --timings`.
+pub struct ProfileFlameSpan {
+    pub name: String;
+    pub category: String;
+    pub start_ms: f64;
+    pub duration_ms: f64;
+    pub pct: f32;
+    pub depth: u8;
+    pub file_path: String;
+    pub line_1b: u32;
+}
+
+fn span_category_from_name(name: StringView): StringView {
+    if (
+        name.contains("link") || name.contains("runtime_stage") || name.contains("publish")
+    ) {
+        return "link";
+    }
+    if (
+        name.contains("llvm") || name.contains("cgu") || name.contains("object") ||
+            name.contains("partition") || name.contains("lower")
+    ) {
+        return "codegen";
+    }
+    if (name.contains("test")) {
+        return "test";
+    }
+    if (
+        name.contains("cache") || name.contains("snapshot") || name.contains("summary") ||
+            name.contains("metadata") || name.contains("load")
+    ) {
+        return "cache";
+    }
+    return "frontend";
+}
+
+fn span_depth_from_name(name: StringView): u8 {
+    let b = name.bytes();
+    var dots: u8 = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == b'.') {
+            dots += 1;
+        }
+        i += 1;
+    }
+    return if (dots > 7) { 7 } else { dots };
+}
+
+/// Parses real `agni build --timings` (`schema_version: "0.2"`) and `agni test --timings`
+/// (`schema: "agni-test-timings/1"`) JSON into normalized flame-graph spans.
+pub fn parse_agni_timings_json(json_text: StringView): ArrayList<ProfileFlameSpan> {
+    var spans = ArrayList<ProfileFlameSpan>::new();
+    let opts = json::Options::default();
+    let doc = match json::parse_with(json_text, &opts) {
+        ok(d) => move d,
+        err(_) => {
+            return spans;
+        },
+    };
+    let root = doc.root();
+    let total_ms = root.get("total_ms").as_f64() ?? 0.0;
+
+    // Format A: `agni test --timings` (`phases: [{name, ms, cache_hit?}]`)
+    let phases = root.get("phases");
+    if (phases.kind() == .array) {
+        var cursor_top: f64 = 0.0;
+        var cursor_nested: f64 = 0.0;
+        var sum_ms: f64 = 0.0;
+        for (ph in phases.items()) {
+            let ms = ph.get("ms").as_f64() ?? 0.0;
+            sum_ms += ms;
+        }
+        let denom = if (total_ms > 0.0) {
+            total_ms
+        } else if (sum_ms > 0.0) {
+            sum_ms
+        } else {
+            1.0
+        };
+        for (ph in phases.items()) {
+            let nm = ph.get("name").as_str() ?? "";
+            let ms = ph.get("ms").as_f64() ?? 0.0;
+            if (nm.bytes().len() == 0 || ms <= 0.0) {
+                continue;
+            }
+            let depth = span_depth_from_name(nm);
+            let start = if (depth == 0) {
+                let s = cursor_top;
+                cursor_top += ms;
+                cursor_nested = s;
+                s
+            } else {
+                let s = cursor_nested;
+                cursor_nested += ms;
+                s
+            };
+            let pct = ((ms / denom) * 100.0) as f32;
+            spans.push(
+                ProfileFlameSpan {
+                    name: String::from(nm),
+                    category: String::from(span_category_from_name(nm)),
+                    start_ms: start,
+                    duration_ms: ms,
+                    pct: pct,
+                    depth: depth,
+                    file_path: String::new(),
+                    line_1b: 0,
+                }
+            );
+        }
+        return spans;
+    }
+
+    // Format B: `agni build --timings` (`milliseconds: { stage: ms, ... }`)
+    let ms_obj = root.get("milliseconds");
+    if (ms_obj.kind() == .object) {
+        var sum_top: f64 = 0.0;
+        for (mem in ms_obj.members()) {
+            if (span_depth_from_name(mem.key) == 0) {
+                sum_top += mem.value.as_f64() ?? 0.0;
+            }
+        }
+        let denom = if (total_ms > 0.0) {
+            total_ms
+        } else if (sum_top > 0.0) {
+            sum_top
+        } else {
+            1.0
+        };
+        var cursor_top: f64 = 0.0;
+        var cursor_nested: f64 = 0.0;
+        for (mem in ms_obj.members()) {
+            let ms = mem.value.as_f64() ?? 0.0;
+            if (ms <= 0.0) {
+                continue;
+            }
+            let depth = span_depth_from_name(mem.key);
+            let start = if (depth == 0) {
+                let s = cursor_top;
+                cursor_top += ms;
+                cursor_nested = s;
+                s
+            } else {
+                let s = cursor_nested;
+                cursor_nested += ms;
+                s
+            };
+            let pct = ((ms / denom) * 100.0) as f32;
+            spans.push(
+                ProfileFlameSpan {
+                    name: String::from(mem.key),
+                    category: String::from(span_category_from_name(mem.key)),
+                    start_ms: start,
+                    duration_ms: ms,
+                    pct: pct,
+                    depth: depth,
+                    file_path: String::new(),
+                    line_1b: 0,
+                }
+            );
+        }
+    }
+
+    return spans;
+}
+
+/// Runs real `agni build --timings <tmp_json>` (dev or release) and parses the resulting flame spans.
+pub fn profile_package_build(
+    agni_bin: StringView,
+    package_dir: StringView,
+    release: bool
+): ArrayList<ProfileFlameSpan> {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            return ArrayList<ProfileFlameSpan>::new();
+        },
+    };
+    let timings_path = tmp.path().join("build_timings.json");
+    let timings_s = timings_path.as_path_view().to_string_lossy();
+
+    var cmd = Command::new(agni_bin).arg("build");
+    if (release) {
+        let c1 = (move cmd).arg("--release");
+        cmd = move c1;
+    }
+    let out_res = (move cmd).arg(
+        "--timings"
+    ).arg(timings_s.view()).cwd(package_dir).stdout(.piped).stderr(.piped).output();
+    match move out_res {
+        ok(_) => {},
+        err(_) => {
+            return ArrayList<ProfileFlameSpan>::new();
+        },
+    }
+    match fs::read_file(&timings_path) {
+        ok(bytes) => {
+            let text = slice_to_string_lossy(bytes.as_slice());
+            return parse_agni_timings_json(text.view());
+        },
+        err(_) => {
+            return ArrayList<ProfileFlameSpan>::new();
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Benchmark Runner & A/B Regression Comparator
+// ---------------------------------------------------------------------------
+
+/// One benchmark comparison row contrasting current run against a baseline measurement.
+pub struct BenchmarkResultRow {
+    pub name: String;
+    pub ns_per_op: f64;
+    pub baseline_ns: f64;
+    pub delta_pct: f64;
+    pub regressed: bool;
+}
+
+fn find_baseline_ns(
+    name: StringView,
+    baseline_names: Slice<String>,
+    baseline_ns: Slice<f64>
+): f64 {
+    let n = if (baseline_names.len() < baseline_ns.len()) {
+        baseline_names.len()
+    } else {
+        baseline_ns.len()
+    };
+    var i: usize = 0;
+    while (i < n) {
+        if (baseline_names[i].view() == name) {
+            return baseline_ns[i];
+        }
+        i += 1;
+    }
+    return 0.0;
+}
+
+fn parse_one_bench_item(
+    item: json::Value,
+    baseline_names: Slice<String>,
+    baseline_ns: Slice<f64>
+): BenchmarkResultRow? {
+    let nm = item.get("name").as_str() ?? "";
+    if (nm.bytes().len() == 0) {
+        return null;
+    }
+    var ns = item.get("ns_per_op").as_f64() ?? -1.0;
+    if (ns < 0.0) {
+        ns = item.get("median_ns").as_f64() ?? -1.0;
+    }
+    if (ns < 0.0) {
+        ns = item.get("mean_ns").as_f64() ?? 0.0;
+    }
+    let base = find_baseline_ns(nm, baseline_names, baseline_ns);
+    var delta_pct: f64 = 0.0;
+    var regressed = false;
+    if (base > 0.0) {
+        delta_pct = ((ns - base) / base) * 100.0;
+        regressed = delta_pct > 5.0;
+    }
+    return BenchmarkResultRow {
+        name: String::from(nm),
+        ns_per_op: ns,
+        baseline_ns: base,
+        delta_pct: delta_pct,
+        regressed: regressed,
+    };
+}
+
+/// Parses benchmark JSON output (`{"benchmarks":[...]}` or `[...]`) and flags regressions
+/// exceeding +5% vs the provided baseline arrays.
+pub fn parse_bench_json_and_compare(
+    json_text: StringView,
+    baseline_names: Slice<String>,
+    baseline_ns: Slice<f64>
+): ArrayList<BenchmarkResultRow> {
+    var rows = ArrayList<BenchmarkResultRow>::new();
+    let opts = json::Options::default();
+    let doc = match json::parse_with(json_text, &opts) {
+        ok(d) => move d,
+        err(_) => {
+            return rows;
+        },
+    };
+    let root = doc.root();
+    if (root.kind() == .array) {
+        for (item in root.items()) {
+            if let row = parse_one_bench_item(item, baseline_names, baseline_ns) {
+                rows.push(move row);
+            }
+        }
+        return rows;
+    }
+    let arr = root.get("benchmarks");
+    if (arr.kind() == .array) {
+        for (item in arr.items()) {
+            if let row = parse_one_bench_item(item, baseline_names, baseline_ns) {
+                rows.push(move row);
+            }
+        }
+        return rows;
+    }
+    let res_arr = root.get("results");
+    if (res_arr.kind() == .array) {
+        for (item in res_arr.items()) {
+            if let row = parse_one_bench_item(item, baseline_names, baseline_ns) {
+                rows.push(move row);
+            }
+        }
+    }
+    return rows;
+}
+
+// ---------------------------------------------------------------------------
+// 5. GUI Project Properties Editor (`agni.toml`)
+// ---------------------------------------------------------------------------
+
+/// Editable project build properties mapped to `[package]` and `[build]` in `agni.toml`.
+pub struct ProjectBuildProperties {
+    pub name: String;
+    pub version: String;
+    pub opt_level: u8;
+    pub debug_info: String;
+    pub lto: String;
+    pub sanitize: String;
+    pub edition: String;
+}
+
+fn default_build_props(): ProjectBuildProperties {
+    return ProjectBuildProperties {
+        name: String::new(),
+        version: String::new(),
+        opt_level: 0,
+        debug_info: String::from("lines"),
+        lto: String::from("off"),
+        sanitize: String::from("none"),
+        edition: String::from("2026"),
+    };
+}
+
+fn parse_u8_simple(s: StringView): u8 {
+    let b = s.bytes();
+    var v: u32 = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] >= b'0' && b[i] <= b'9') {
+            v = v * 10 + ((b[i] - b'0') as u32);
+            if (v > 3) {
+                return 3;
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    return v as u8;
+}
+
+/// Reads `[package]` and `[build]` build properties from `manifest_path` (`agni.toml`).
+pub fn read_project_build_properties(manifest_path: StringView): ProjectBuildProperties {
+    var props = default_build_props();
+    var bytes = ArrayList<u8>::new();
+    match fs::read_file(manifest_path) {
+        ok(b) => {
+            bytes = move b;
+        },
+        err(_) => {
+            return props;
+        },
+    }
+    let bs = bytes.as_slice();
+    var section: u8 = 0; // 1=package, 2=build
+    var pos: usize = 0;
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..end]);
+        let trimmed = line_s.view().trim();
+        if (trimmed.bytes().len() > 0 && !trimmed.starts_with("#")) {
+            if (trimmed.starts_with("[")) {
+                if (trimmed == "[package]" || trimmed.starts_with("[package] ")) {
+                    section = 1;
+                } else if (trimmed == "[build]" || trimmed.starts_with("[build] ")) {
+                    section = 2;
+                } else {
+                    section = 0;
+                }
+            } else {
+                let (key, val, ok_kv) = split_kv_line(trimmed);
+                if (ok_kv) {
+                    let kv = key.view();
+                    if (section == 1) {
+                        if (kv == "name") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                props.name = move q;
+                            }
+                        } else if (kv == "version") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                props.version = move q;
+                            }
+                        } else if (kv == "edition") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                props.edition = move q;
+                            }
+                        }
+                    } else if (section == 2) {
+                        if (kv == "opt_level" || kv == "opt-level") {
+                            props.opt_level = parse_u8_simple(val.view());
+                        } else if (kv == "debug_info" || kv == "debug") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                props.debug_info = move q;
+                            }
+                        } else if (kv == "lto") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                props.lto = move q;
+                            }
+                        } else if (kv == "sanitize") {
+                            let q = parse_quoted_toml_val(val.view());
+                            if (q.len() > 0) {
+                                props.sanitize = move q;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    return props;
+}
+
+fn is_safe_toml_scalar(s: StringView): bool {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 0x20 || ch > 0x7E || ch == b'"' || ch == b'\\') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn format_quoted_prop_line(key: StringView, val: StringView): String {
+    var s = String::from(key);
+    s.push_str(" = \"");
+    s.push_str(val);
+    s.push_byte(b'"');
+    return s;
+}
+
+fn format_opt_level_line(opt_level: u8): String {
+    var s = String::from("opt_level = ");
+    s.push_str(discovery::format_usize(opt_level as usize).view());
+    return s;
+}
+
+/// Atomically updates `[package]` (`name`, `version`, `edition`) and `[build]`
+/// (`opt_level`, `debug_info`, `lto`, `sanitize`) in `manifest_path` while preserving
+/// `[dependencies]` and all unrelated sections byte-for-byte.
+pub fn write_project_build_properties(
+    manifest_path: StringView,
+    props: &ProjectBuildProperties
+): void fails String {
+    if (props.opt_level > 3) {
+        return err(String::from("opt_level must be in range 0..=3"));
+    }
+    if (
+        !is_safe_toml_scalar(props.name.view()) ||
+            !is_safe_toml_scalar(props.version.view()) ||
+            !is_safe_toml_scalar(props.debug_info.view()) ||
+            !is_safe_toml_scalar(props.lto.view()) ||
+            !is_safe_toml_scalar(props.sanitize.view()) ||
+            !is_safe_toml_scalar(props.edition.view())
+    ) {
+        return err(String::from("property value contains unsafe control/quote character"));
+    }
+    var bytes = ArrayList<u8>::new();
+    match fs::read_file(manifest_path) {
+        ok(b) => {
+            bytes = move b;
+        },
+        err(_) => {
+            return err(String::from("failed reading manifest file"));
+        },
+    }
+    let bs = bytes.as_slice();
+    var eol: StringView = "\n";
+    var ei: usize = 0;
+    while (ei + 1 < bs.len()) {
+        if (bs[ei] == b'\r' && bs[ei + 1] == b'\n') {
+            eol = "\r\n";
+            break;
+        }
+        ei += 1;
+    }
+    let had_trailing_nl = bs.len() > 0 && bs[bs.len() - 1] == b'\n';
+
+    var out_lines = ArrayList<String>::new();
+    var section: u8 = 0; // 1=package, 2=build
+    var saw_build_section = false;
+    var pkg_wrote_name = false;
+    var pkg_wrote_ver = false;
+    var pkg_wrote_ed = false;
+    var build_wrote_opt = false;
+    var build_wrote_dbg = false;
+    var build_wrote_lto = false;
+    var build_wrote_san = false;
+
+    var pos: usize = 0;
+    while (pos <= bs.len()) {
+        var end = pos;
+        while (end < bs.len() && bs[end] != b'\n') {
+            end += 1;
+        }
+        var line_end = end;
+        if (line_end > pos && bs[line_end - 1] == b'\r') {
+            line_end -= 1;
+        }
+        let line_s = slice_to_string_lossy(bs[pos..line_end]);
+        let trimmed = line_s.view().trim();
+        if (end >= bs.len() && line_s.len() == 0 && had_trailing_nl) {
+            break;
+        }
+
+        if (trimmed.starts_with("[")) {
+            // Flush missing keys for the section we are leaving
+            if (section == 1) {
+                if (!pkg_wrote_name && props.name.len() > 0) {
+                    out_lines.push(format_quoted_prop_line("name", props.name.view()));
+                    pkg_wrote_name = true;
+                }
+                if (!pkg_wrote_ver && props.version.len() > 0) {
+                    out_lines.push(
+                        format_quoted_prop_line("version", props.version.view())
+                    );
+                    pkg_wrote_ver = true;
+                }
+                if (!pkg_wrote_ed && props.edition.len() > 0) {
+                    out_lines.push(
+                        format_quoted_prop_line("edition", props.edition.view())
+                    );
+                    pkg_wrote_ed = true;
+                }
+            } else if (section == 2) {
+                if (!build_wrote_opt) {
+                    out_lines.push(format_opt_level_line(props.opt_level));
+                    build_wrote_opt = true;
+                }
+                if (!build_wrote_dbg && props.debug_info.len() > 0) {
+                    out_lines.push(
+                        format_quoted_prop_line("debug_info", props.debug_info.view())
+                    );
+                    build_wrote_dbg = true;
+                }
+                if (!build_wrote_lto && props.lto.len() > 0) {
+                    out_lines.push(format_quoted_prop_line("lto", props.lto.view()));
+                    build_wrote_lto = true;
+                }
+                if (!build_wrote_san && props.sanitize.len() > 0) {
+                    out_lines.push(
+                        format_quoted_prop_line("sanitize", props.sanitize.view())
+                    );
+                    build_wrote_san = true;
+                }
+            }
+            if (trimmed == "[package]" || trimmed.starts_with("[package] ")) {
+                section = 1;
+            } else if (trimmed == "[build]" || trimmed.starts_with("[build] ")) {
+                section = 2;
+                saw_build_section = true;
+            } else {
+                section = 0;
+            }
+            out_lines.push(move line_s);
+        } else if (
+            section == 1 && trimmed.bytes().len() > 0 && !trimmed.starts_with("#")
+        ) {
+            let (key, _, ok_kv) = split_kv_line(trimmed);
+            let kv = key.view();
+            if (ok_kv && kv == "name" && props.name.len() > 0) {
+                out_lines.push(format_quoted_prop_line("name", props.name.view()));
+                pkg_wrote_name = true;
+            } else if (ok_kv && kv == "version" && props.version.len() > 0) {
+                out_lines.push(format_quoted_prop_line("version", props.version.view()));
+                pkg_wrote_ver = true;
+            } else if (ok_kv && kv == "edition" && props.edition.len() > 0) {
+                out_lines.push(format_quoted_prop_line("edition", props.edition.view()));
+                pkg_wrote_ed = true;
+            } else {
+                out_lines.push(move line_s);
+            }
+        } else if (
+            section == 2 && trimmed.bytes().len() > 0 && !trimmed.starts_with("#")
+        ) {
+            let (key, _, ok_kv) = split_kv_line(trimmed);
+            let kv = key.view();
+            if (ok_kv && (kv == "opt_level" || kv == "opt-level")) {
+                out_lines.push(format_opt_level_line(props.opt_level));
+                build_wrote_opt = true;
+            } else if (ok_kv && (kv == "debug_info" || kv == "debug")) {
+                out_lines.push(
+                    format_quoted_prop_line("debug_info", props.debug_info.view())
+                );
+                build_wrote_dbg = true;
+            } else if (ok_kv && kv == "lto") {
+                out_lines.push(format_quoted_prop_line("lto", props.lto.view()));
+                build_wrote_lto = true;
+            } else if (ok_kv && kv == "sanitize") {
+                out_lines.push(
+                    format_quoted_prop_line("sanitize", props.sanitize.view())
+                );
+                build_wrote_san = true;
+            } else {
+                out_lines.push(move line_s);
+            }
+        } else {
+            out_lines.push(move line_s);
+        }
+
+        if (end >= bs.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+
+    // Flush trailing section keys
+    if (section == 1) {
+        if (!pkg_wrote_name && props.name.len() > 0) {
+            out_lines.push(format_quoted_prop_line("name", props.name.view()));
+        }
+        if (!pkg_wrote_ver && props.version.len() > 0) {
+            out_lines.push(format_quoted_prop_line("version", props.version.view()));
+        }
+        if (!pkg_wrote_ed && props.edition.len() > 0) {
+            out_lines.push(format_quoted_prop_line("edition", props.edition.view()));
+        }
+    } else if (section == 2) {
+        if (!build_wrote_opt) {
+            out_lines.push(format_opt_level_line(props.opt_level));
+        }
+        if (!build_wrote_dbg && props.debug_info.len() > 0) {
+            out_lines.push(
+                format_quoted_prop_line("debug_info", props.debug_info.view())
+            );
+        }
+        if (!build_wrote_lto && props.lto.len() > 0) {
+            out_lines.push(format_quoted_prop_line("lto", props.lto.view()));
+        }
+        if (!build_wrote_san && props.sanitize.len() > 0) {
+            out_lines.push(format_quoted_prop_line("sanitize", props.sanitize.view()));
+        }
+    }
+
+    if (!saw_build_section) {
+        if (
+            out_lines.len() > 0 && out_lines.as_slice()[out_lines.len() - 1].len() > 0
+        ) {
+            out_lines.push(String::new());
+        }
+        out_lines.push(String::from("[build]"));
+        out_lines.push(format_opt_level_line(props.opt_level));
+        if (props.debug_info.len() > 0) {
+            out_lines.push(
+                format_quoted_prop_line("debug_info", props.debug_info.view())
+            );
+        }
+        if (props.lto.len() > 0) {
+            out_lines.push(format_quoted_prop_line("lto", props.lto.view()));
+        }
+        if (props.sanitize.len() > 0) {
+            out_lines.push(format_quoted_prop_line("sanitize", props.sanitize.view()));
+        }
+    }
+
+    var out = String::with_capacity(bs.len() + 128);
+    let ls = out_lines.as_slice();
+    var i: usize = 0;
+    while (i < ls.len()) {
+        out.push_str(ls[i].view());
+        out.push_str(eol);
+        i += 1;
+    }
+
+    match fs::write_atomic_durable(manifest_path, out.view().bytes()) {
+        ok() => {
+            return ok();
+        },
+        err(_) => {
+            return err(String::from("failed writing manifest atomically"));
+        },
+    }
+}

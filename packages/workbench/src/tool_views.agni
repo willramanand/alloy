@@ -148,6 +148,28 @@ pub enum LeftToolViewMode: u8 impl Copy {
     git = 3,
     packages = 4,
     timeline = 5,
+    solution = 6,
+}
+
+/// Multi-package Solution Graph row (`LeftToolViewMode::solution`, `W24`).
+pub struct SolutionPkgRow {
+    pub name: String;
+    pub path: String;
+    pub deps_summary: String;
+}
+
+/// Commit DAG graph row rendered inside Git `Graph` sub-mode (`W24`).
+pub struct GitGraphRow {
+    pub short_hash: String;
+    pub refs_label: String;
+    pub subject: String;
+    pub lane: u8;
+}
+
+/// Stash entry rendered inside Git `Stashes` sub-mode (`W24`).
+pub struct GitStashRow {
+    pub index_label: String;
+    pub message: String;
 }
 
 /// Entry displayed inside the File Timeline / Git Log view.
@@ -254,6 +276,12 @@ pub struct LeftToolModel {
     pub total_unstaged: usize;
     pub total_untracked: usize;
     pub total_conflicts: usize;
+    /// Wave 24 Git sub-mode (`0=Changes, 1=Graph, 2=Stashes`), Blame toggle, and Solution Graph.
+    pub git_sub_mode: u8;
+    pub blame_enabled: bool;
+    pub git_graph_rows: ArrayList<GitGraphRow>;
+    pub git_stash_rows: ArrayList<GitStashRow>;
+    pub solution_pkgs: ArrayList<SolutionPkgRow>;
 }
 
 /// Creates an empty `LeftToolModel`.
@@ -304,6 +332,11 @@ pub fn LeftToolModel::new(): LeftToolModel {
         total_unstaged: 0,
         total_untracked: 0,
         total_conflicts: 0,
+        git_sub_mode: 0,
+        blame_enabled: false,
+        git_graph_rows: ArrayList<GitGraphRow>::new(),
+        git_stash_rows: ArrayList<GitStashRow>::new(),
+        solution_pkgs: ArrayList<SolutionPkgRow>::new(),
     };
 }
 
@@ -429,14 +462,14 @@ fn explorer_row_visible(items: Slice<ExplorerEntry>, target: usize): bool {
 /// Hit-tests the Git sidebar commit message input box (`8..w-66, y in 34..56`).
 pub fn LeftToolModel.hit_test_git_commit_box(local_x: f32, local_y: f32, w: f32): bool {
     let box_end = if (w > 82.0) { w - 66.0 } else { w - 8.0 };
-    return self.mode == LeftToolViewMode::git && local_x >= 8.0 && local_x <= box_end &&
-        local_y >= 34.0 && local_y <= 56.0;
+    return self.mode == LeftToolViewMode::git && self.git_sub_mode == 0 && local_x >= 8.0 &&
+        local_x <= box_end && local_y >= 34.0 && local_y <= 56.0;
 }
 
 /// Hit-tests the Git sidebar green `[Commit]` button (`w-62..w-8, y in 34..56`).
 pub fn LeftToolModel.hit_test_git_commit_btn(local_x: f32, local_y: f32, w: f32): bool {
-    return self.mode == LeftToolViewMode::git && w > 82.0 && local_x >= w - 62.0 &&
-        local_x <= w - 8.0 && local_y >= 34.0 && local_y <= 56.0;
+    return self.mode == LeftToolViewMode::git && self.git_sub_mode == 0 && w > 82.0 &&
+        local_x >= w - 62.0 && local_x <= w - 8.0 && local_y >= 34.0 && local_y <= 56.0;
 }
 
 /// Hit-tests the Git header mini-toolbar (`1=stage_all, 2=unstage_all, 3=refresh`).
@@ -485,6 +518,9 @@ pub mut fn LeftToolModel.clamp_scroll(vis_cap: usize) {
         },
         .timeline => {
             total = self.timeline_entries.len();
+        },
+        .solution => {
+            total = self.solution_pkgs.len();
         },
     };
     let max_scroll = if (total > vis_cap) { total - vis_cap } else { 0 };
@@ -551,6 +587,9 @@ pub fn LeftToolModel.hit_test_ctx_menu(local_x: f32, local_y: f32, w: f32, h: f3
 /// Hit-tests a local Y pixel inside the left tool window to a logical row index,
 /// skipping hidden descendants of collapsed directories.
 pub fn LeftToolModel.hit_test_left_row(local_y: f32): usize? {
+    if (self.mode == LeftToolViewMode::git && self.git_sub_mode != 0) {
+        return null;
+    }
     let top_y: f32 = if (self.mode == LeftToolViewMode::search) {
         86.0
     } else if ((self.mode == LeftToolViewMode::project && self.inline_input_active) ||
@@ -586,6 +625,7 @@ pub fn LeftToolModel.hit_test_left_row(local_y: f32): usize? {
         .git => self.git_items.len(),
         .packages => self.packages.len(),
         .timeline => self.timeline_entries.len(),
+        .solution => self.solution_pkgs.len(),
     };
     if (visual_row >= count) {
         return null;
@@ -618,6 +658,7 @@ pub fn LeftToolModel.paint_left_tool(
         .git => "Git Changes",
         .packages => "Packages",
         .timeline => "Timeline",
+        .solution => "Solution Graph",
     };
     dl.text_ex(
         [14.0, 9.0],
@@ -665,6 +706,8 @@ pub fn LeftToolModel.paint_left_tool(
     let rh = if (self.row_height > 4.0) { self.row_height } else { 24.0 };
     let footer_h: f32 = if (self.mode == LeftToolViewMode::project && h > 160.0) {
         64.0
+    } else if (self.mode == LeftToolViewMode::git && h > 100.0) {
+        26.0
     } else {
         0.0
     };
@@ -708,7 +751,7 @@ pub fn LeftToolModel.paint_left_tool(
             p
         );
         y += 26.0;
-    } else if (self.mode == LeftToolViewMode::git) {
+    } else if (self.mode == LeftToolViewMode::git && self.git_sub_mode == 0) {
         let box_w = if (w > 82.0) { w - 74.0 } else { w - 16.0 };
         var disp_git = SingleLineInput::from_str(
             if (!self.git_commit_input.text.is_empty()) {
@@ -1078,82 +1121,259 @@ pub fn LeftToolModel.paint_left_tool(
             }
         },
         .git => {
-            if (!self.is_git_repo) {
-                dl.text_ex(
-                    [12.0, y + 6.0],
-                    "Not a Git repository",
-                    11.5,
-                    p.text_muted,
-                    CanvasTextOptions { family: FONT_UI, .. }
-                );
-            } else if (!self.git_error.is_empty()) {
-                dl.text_ex(
-                    [12.0, y + 6.0],
-                    self.git_error.view(),
-                    11.0,
-                    p.error,
-                    CanvasTextOptions {
-                        family: FONT_UI,
-                        max_width: if (w > 24.0) { w - 24.0 } else { 80.0 },
-                        ellipsis: true,
-                        ..
-                    }
-                );
-            }
-            var end = self.scroll_row + vis_cap;
-            if (end > self.git_items.len()) {
-                end = self.git_items.len();
-            }
-            for (var i = self.scroll_row; i < end; i += 1) {
-                let g = &self.git_items[i];
-                if (i == self.selected_idx) {
-                    dl.rounded_rect(
-                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
-                        5.0,
-                        CanvasShapeStyle {
-                            fill_rgba: p.elevated,
-                            stroke_rgba: 0,
-                            stroke_w: 0.0
-                        }
-                    );
-                } else if ((i as i32) == self.hover_row) {
-                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
-                    dl.rounded_rect(
-                        [6.0, y + 1.0, w - 12.0, rh - 2.0],
-                        5.0,
-                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+            if (self.git_sub_mode == 1) {
+                var end_g = self.scroll_row + vis_cap;
+                if (end_g > self.git_graph_rows.len()) {
+                    end_g = self.git_graph_rows.len();
+                }
+                if (self.git_graph_rows.is_empty()) {
+                    dl.text_ex(
+                        [12.0, y + 6.0],
+                        "No commit history",
+                        11.5,
+                        p.text_muted,
+                        CanvasTextOptions { family: FONT_UI, .. }
                     );
                 }
-                let bg: u32 = if (g.staged) { 0x192E_1BFF } else { 0x2E26_12FF };
-                let fg = if (g.staged) { p.success } else { p.warning };
+                for (var gi = self.scroll_row; gi < end_g; gi += 1) {
+                    let gr = &self.git_graph_rows[gi];
+                    let lx = 14.0 + ((gr.lane as f32) * 10.0);
+                    let lc = match gr.lane {
+                        0 => p.accent,
+                        1 => p.info,
+                        2 => p.success,
+                        _ => p.warning,
+                    };
+                    dl.line(
+                        [lx, y],
+                        [lx, y + rh],
+                        CanvasStroke { width: 1.5, color_rgba: p.border_subtle }
+                    );
+                    dl.circle(
+                        [lx, y + rh * 0.5],
+                        3.5,
+                        CanvasShapeStyle { fill_rgba: lc, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                    let tx: f32 = 44.0;
+                    dl.text_ex(
+                        [tx, y + 4.5],
+                        gr.short_hash.view(),
+                        10.0,
+                        p.accent,
+                        CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+                    );
+                    let subj_x = tx + 54.0;
+                    let subj_w = if (w > subj_x + 76.0) { w - subj_x - 76.0 } else { 40.0 };
+                    if (!gr.refs_label.is_empty()) {
+                        draw_badge(
+                            dl,
+                            subj_x,
+                            y + 4.0,
+                            44.0,
+                            15.0,
+                            p.accent_soft,
+                            p.accent,
+                            gr.refs_label.view()
+                        );
+                        dl.text_ex(
+                            [subj_x + 48.0, y + 4.5],
+                            gr.subject.view(),
+                            10.5,
+                            p.text_primary,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                max_width: if (subj_w > 48.0) { subj_w - 48.0 } else { 24.0 },
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                    } else {
+                        dl.text_ex(
+                            [subj_x, y + 4.5],
+                            gr.subject.view(),
+                            10.5,
+                            p.text_primary,
+                            CanvasTextOptions {
+                                family: FONT_UI,
+                                max_width: subj_w,
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                    }
+                    if (w >= 210.0) {
+                        draw_badge(
+                            dl,
+                            w - 70.0,
+                            y + 4.0,
+                            62.0,
+                            16.0,
+                            p.elevated,
+                            p.info,
+                            "Cherry-Pick"
+                        );
+                    }
+                    y += rh;
+                }
+            } else if (self.git_sub_mode == 2) {
                 draw_badge(
                     dl,
                     10.0,
-                    y + 4.0,
-                    22.0,
-                    16.0,
-                    bg,
-                    fg,
-                    g.status_code.view()
+                    y + 2.0,
+                    66.0,
+                    18.0,
+                    p.accent_soft,
+                    p.success,
+                    "+ Stash"
                 );
-                let avail_w = if (w > 82.0) { w - 82.0 } else { 40.0 };
-                dl.text_ex(
-                    [38.0, y + 4.5],
-                    g.path.view(),
-                    12.0,
-                    p.text_primary,
-                    CanvasTextOptions {
-                        family: FONT_UI,
-                        max_width: avail_w,
-                        ellipsis: true,
-                        ..
+                y += 26.0;
+                if (self.git_stash_rows.is_empty()) {
+                    dl.text_ex(
+                        [12.0, y + 6.0],
+                        "No stashes saved",
+                        11.5,
+                        p.text_muted,
+                        CanvasTextOptions { family: FONT_UI, .. }
+                    );
+                }
+                var end_s = self.scroll_row + vis_cap;
+                if (end_s > self.git_stash_rows.len()) {
+                    end_s = self.git_stash_rows.len();
+                }
+                for (var si = self.scroll_row; si < end_s; si += 1) {
+                    let sr = &self.git_stash_rows[si];
+                    dl.text_ex(
+                        [10.0, y + 4.5],
+                        sr.index_label.view(),
+                        10.0,
+                        p.warning,
+                        CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+                    );
+                    let mw = if (w > 186.0) { w - 186.0 } else { 40.0 };
+                    dl.text_ex(
+                        [62.0, y + 4.5],
+                        sr.message.view(),
+                        11.0,
+                        p.text_primary,
+                        CanvasTextOptions {
+                            family: FONT_UI,
+                            max_width: mw,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    if (w >= 190.0) {
+                        draw_badge(
+                            dl,
+                            w - 122.0,
+                            y + 4.0,
+                            34.0,
+                            16.0,
+                            p.elevated,
+                            p.success,
+                            "Pop"
+                        );
+                        draw_badge(
+                            dl,
+                            w - 84.0,
+                            y + 4.0,
+                            40.0,
+                            16.0,
+                            p.elevated,
+                            p.info,
+                            "Apply"
+                        );
+                        draw_badge(
+                            dl,
+                            w - 40.0,
+                            y + 4.0,
+                            34.0,
+                            16.0,
+                            p.elevated,
+                            p.error,
+                            "Drop"
+                        );
                     }
-                );
-                let act_lbl = if (g.staged) { "-" } else { "+" };
-                let act_bg: u32 = if (g.staged) { 0x331A_1BFF } else { 0x192E_1BFF };
-                let act_fg = if (g.staged) { p.warning } else { p.success };
-                draw_badge(dl, w - 34.0, y + 4.0, 22.0, 16.0, act_bg, act_fg, act_lbl);
-                y += rh;
+                    y += rh;
+                }
+            } else {
+                if (!self.is_git_repo) {
+                    dl.text_ex(
+                        [12.0, y + 6.0],
+                        "Not a Git repository",
+                        11.5,
+                        p.text_muted,
+                        CanvasTextOptions { family: FONT_UI, .. }
+                    );
+                } else if (!self.git_error.is_empty()) {
+                    dl.text_ex(
+                        [12.0, y + 6.0],
+                        self.git_error.view(),
+                        11.0,
+                        p.error,
+                        CanvasTextOptions {
+                            family: FONT_UI,
+                            max_width: if (w > 24.0) { w - 24.0 } else { 80.0 },
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                }
+                var end = self.scroll_row + vis_cap;
+                if (end > self.git_items.len()) {
+                    end = self.git_items.len();
+                }
+                for (var i = self.scroll_row; i < end; i += 1) {
+                    let g = &self.git_items[i];
+                    if (i == self.selected_idx) {
+                        dl.rounded_rect(
+                            [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                            5.0,
+                            CanvasShapeStyle {
+                                fill_rgba: p.elevated,
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                    } else if ((i as i32) == self.hover_row) {
+                        let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                        dl.rounded_rect(
+                            [6.0, y + 1.0, w - 12.0, rh - 2.0],
+                            5.0,
+                            CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                        );
+                    }
+                    let bg: u32 = if (g.staged) { 0x192E_1BFF } else { 0x2E26_12FF };
+                    let fg = if (g.staged) { p.success } else { p.warning };
+                    draw_badge(
+                        dl,
+                        10.0,
+                        y + 4.0,
+                        22.0,
+                        16.0,
+                        bg,
+                        fg,
+                        g.status_code.view()
+                    );
+                    let avail_w = if (w > 82.0) { w - 82.0 } else { 40.0 };
+                    dl.text_ex(
+                        [38.0, y + 4.5],
+                        g.path.view(),
+                        12.0,
+                        p.text_primary,
+                        CanvasTextOptions {
+                            family: FONT_UI,
+                            max_width: avail_w,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    let act_lbl = if (g.staged) { "-" } else { "+" };
+                    let act_bg: u32 = if (g.staged) { 0x331A_1BFF } else { 0x192E_1BFF };
+                    let act_fg = if (g.staged) { p.warning } else { p.success };
+                    draw_badge(dl, w - 34.0, y + 4.0, 22.0, 16.0, act_bg, act_fg, act_lbl);
+                    y += rh;
+                }
             }
         },
         .packages => {
@@ -1264,6 +1484,51 @@ pub fn LeftToolModel.paint_left_tool(
                 y += rh;
             }
         },
+        .solution => {
+            draw_badge(dl, 10.0, y, 86.0, 18.0, p.accent_soft, p.accent, "Properties");
+            y += 24.0;
+            for (i in 0..self.solution_pkgs.len()) {
+                if (y > h - 18.0) {
+                    break;
+                }
+                let sp = &self.solution_pkgs[i];
+                dl.rounded_rect(
+                    [8.0, y, if (w > 16.0) { w - 16.0 } else { 80.0 }, 36.0],
+                    4.0,
+                    CanvasShapeStyle {
+                        fill_rgba: p.bg_card,
+                        stroke_rgba: p.border_subtle,
+                        stroke_w: 1.0,
+                    }
+                );
+                dl.text_ex(
+                    [14.0, y + 4.0],
+                    sp.name.view(),
+                    11.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        weight: 600,
+                        max_width: if (w > 28.0) { w - 28.0 } else { 60.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [14.0, y + 20.0],
+                    sp.deps_summary.view(),
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: if (w > 28.0) { w - 28.0 } else { 60.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 42.0;
+            }
+        },
     };
     dl.pop_clip();
 
@@ -1322,6 +1587,59 @@ pub fn LeftToolModel.paint_left_tool(
             p.text_primary,
             CanvasTextOptions { family: FONT_UI, weight: 600, .. }
         );
+    } else if (self.mode == LeftToolViewMode::git && h > 100.0) {
+        let fy = h - 26.0;
+        dl.rect(
+            [0.0, fy, w - 1.0, 26.0],
+            CanvasShapeStyle { fill_rgba: p.bg_card, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+        dl.line(
+            [0.0, fy],
+            [w, fy],
+            CanvasStroke { width: 1.0, color_rgba: p.border }
+        );
+        draw_badge(
+            dl,
+            6.0,
+            fy + 4.0,
+            54.0,
+            18.0,
+            if (self.git_sub_mode == 0) { p.accent_soft } else { p.elevated },
+            if (self.git_sub_mode == 0) { p.accent } else { p.text_secondary },
+            "Changes"
+        );
+        draw_badge(
+            dl,
+            64.0,
+            fy + 4.0,
+            46.0,
+            18.0,
+            if (self.git_sub_mode == 1) { p.accent_soft } else { p.elevated },
+            if (self.git_sub_mode == 1) { p.accent } else { p.text_secondary },
+            "Graph"
+        );
+        draw_badge(
+            dl,
+            114.0,
+            fy + 4.0,
+            54.0,
+            18.0,
+            if (self.git_sub_mode == 2) { p.accent_soft } else { p.elevated },
+            if (self.git_sub_mode == 2) { p.accent } else { p.text_secondary },
+            "Stashes"
+        );
+        if (w >= 224.0) {
+            draw_badge(
+                dl,
+                172.0,
+                fy + 4.0,
+                48.0,
+                18.0,
+                if (self.blame_enabled) { p.accent_soft } else { p.elevated },
+                if (self.blame_enabled) { p.warning } else { p.text_secondary },
+                "Blame"
+            );
+        }
     }
 
     // Floating right-click context menu (`project`: 6 items, `git`: 3 items)
@@ -1492,6 +1810,84 @@ pub struct BottomToolModel {
     pub bp_condition_input: SingleLineInput;
     pub build_duration_ms: u32;
     pub profiler_spans: ArrayList<ProfilerSpanRow>;
+    /// Wave 24 Debug sub-modes (`0=Locals, 1=Memory, 2=Disasm&Regs, 3=Threads, 4=Diag`).
+    pub debug_sub_mode: u8;
+    pub mem_addr_text: String;
+    pub mem_rows: ArrayList<MemoryHexRow>;
+    pub disasm_rows: ArrayList<DisasmInstrRow>;
+    pub reg_rows: ArrayList<CpuRegRow>;
+    pub thread_rows: ArrayList<ThreadStackRow>;
+    pub diag_cpu_samples: ArrayList<f32>;
+    pub diag_mem_samples: ArrayList<f32>;
+    /// Wave 24 Profiler sub-modes (`0=Flame, 1=Live Diag, 2=Benchmarks, 3=Binary Size, 4=Coverage`).
+    pub profiler_sub_mode: u8;
+    pub flame_rows: ArrayList<ProfileFlameRow>;
+    pub bench_rows: ArrayList<BenchRow>;
+    pub bin_size_rows: ArrayList<BinSectionRow>;
+    pub coverage_rows: ArrayList<FileCoverageRow>;
+    /// Wave 24 Enterprise Test Explorer live-testing toggle.
+    pub live_unit_testing: bool;
+}
+
+/// 16-byte memory dump row rendered inside Debug `Memory` sub-mode (`W24`).
+pub struct MemoryHexRow {
+    pub addr: String;
+    pub hex_bytes: String;
+    pub ascii_text: String;
+    pub changed: bool;
+}
+
+/// Disassembled instruction row rendered inside Debug `Disasm&Regs` sub-mode (`W24`).
+pub struct DisasmInstrRow {
+    pub addr: String;
+    pub text: String;
+    pub is_ip: bool;
+}
+
+/// CPU register row rendered inside Debug `Disasm&Regs` sub-mode (`W24`).
+pub struct CpuRegRow {
+    pub name: String;
+    pub value: String;
+    pub changed: bool;
+}
+
+/// Thread + active frame row rendered inside Debug `Threads` sub-mode (`W24`).
+pub struct ThreadStackRow {
+    pub thread_id: u64;
+    pub label: String;
+    pub top_frame: String;
+}
+
+/// Horizontal flame-graph bar rendered inside Profiler `Flame` sub-mode (`W24`).
+pub struct ProfileFlameRow {
+    pub name: String;
+    pub ms: f64;
+    pub pct: f32;
+    pub depth: u8;
+}
+
+/// A/B benchmark row rendered inside Profiler `Benchmarks` sub-mode (`W24`).
+pub struct BenchRow {
+    pub name: String;
+    pub ns_per_op: f64;
+    pub baseline_ns: f64;
+    pub delta_pct: f32;
+    pub regressed: bool;
+}
+
+/// Binary section size row rendered inside Profiler `Binary Size` sub-mode (`W24`).
+pub struct BinSectionRow {
+    pub section: String;
+    pub bytes: u64;
+    pub pct: f32;
+}
+
+/// Per-file coverage progress row rendered inside Profiler `Coverage` sub-mode (`W24`).
+pub struct FileCoverageRow {
+    pub path: String;
+    pub covered_lines: u32;
+    pub total_lines: u32;
+    pub pct: f32;
 }
 
 /// Creates a default `BottomToolModel`.
@@ -1529,6 +1925,20 @@ pub fn BottomToolModel::new(): BottomToolModel {
         bp_condition_input: SingleLineInput::new(),
         build_duration_ms: 0,
         profiler_spans: ArrayList<ProfilerSpanRow>::new(),
+        debug_sub_mode: 0,
+        mem_addr_text: String::from("0x0"),
+        mem_rows: ArrayList<MemoryHexRow>::new(),
+        disasm_rows: ArrayList<DisasmInstrRow>::new(),
+        reg_rows: ArrayList<CpuRegRow>::new(),
+        thread_rows: ArrayList<ThreadStackRow>::new(),
+        diag_cpu_samples: ArrayList<f32>::new(),
+        diag_mem_samples: ArrayList<f32>::new(),
+        profiler_sub_mode: 0,
+        flame_rows: ArrayList<ProfileFlameRow>::new(),
+        bench_rows: ArrayList<BenchRow>::new(),
+        bin_size_rows: ArrayList<BinSectionRow>::new(),
+        coverage_rows: ArrayList<FileCoverageRow>::new(),
+        live_unit_testing: false,
     };
 }
 
@@ -1539,7 +1949,7 @@ pub fn BottomToolModel.hit_test_console_box(
     w: f32,
     h: f32
 ): bool {
-    if (self.mode != BottomToolViewMode::debug) {
+    if (self.mode != BottomToolViewMode::debug || self.debug_sub_mode != 0) {
         return false;
     }
     let p2 = w * 0.68;
@@ -1589,8 +1999,8 @@ pub fn BottomToolModel.hit_test_debug_cmd_btn(local_x: f32, local_y: f32): Strin
 /// Hit-tests the inline `[+ Watch]` button in the Variables pane header (`y 25..44`).
 pub fn BottomToolModel.hit_test_add_watch_btn(local_x: f32, local_y: f32, w: f32): bool {
     let p2 = w * 0.68;
-    return self.mode == BottomToolViewMode::debug && local_y >= 25.0 && local_y <= 44.0 &&
-        local_x >= p2 - 66.0 && local_x <= p2 - 4.0;
+    return self.mode == BottomToolViewMode::debug && self.debug_sub_mode == 0 && local_y >= 25.0 &&
+        local_y <= 44.0 && local_x >= p2 - 66.0 && local_x <= p2 - 4.0;
 }
 
 /// Hit-tests breakpoint row sub-actions: `(row_idx, action)` where `0=jump, 1=toggle, 2=delete, 3=condition`.
@@ -1600,7 +2010,10 @@ pub fn BottomToolModel.hit_test_bp_row_action(
     w: f32,
 ): (usize, u8)? {
     let p2 = w * 0.68;
-    if (self.mode != BottomToolViewMode::debug || local_x < p2 || local_y < 46.0) {
+    if (
+        self.mode != BottomToolViewMode::debug || self.debug_sub_mode != 0 || local_x < p2 ||
+            local_y < 46.0
+    ) {
         return null;
     }
     let row = ((local_y - 46.0) / 20.0) as usize;
@@ -1629,7 +2042,7 @@ pub fn BottomToolModel.hit_test_bottom_row(
 ): (u8, usize)? {
     match self.mode {
         .debug => {
-            if (local_y < 46.0) {
+            if (self.debug_sub_mode != 0 || local_y < 46.0) {
                 return null;
             }
             let row = ((local_y - 46.0) / 20.0) as usize;
@@ -1775,309 +2188,316 @@ pub fn BottomToolModel.paint_bottom_tool(
                     CanvasTextOptions { family: FONT_UI, weight: 600, .. }
                 );
             }
+            self.paint_debug_sub_tabs(dl, w, p);
+            if (self.debug_sub_mode != 0) {
+                dl.push_clip([0.0, 24.0, w, body_h]);
+                self.paint_debug_sub_body(dl, w, h, p);
+                dl.pop_clip();
+            } else {
 
-            let p1 = w * 0.30;
-            let p2 = w * 0.68;
-            let hdr_bg: u32 = if (p.is_dark) { 0x1819_1BFF } else { 0xECEE_F3FF };
-            dl.push_clip([0.0, 24.0, w, body_h]);
-            dl.rect(
-                [0.0, 24.0, w, 19.0],
-                CanvasShapeStyle { fill_rgba: hdr_bg, stroke_rgba: 0, stroke_w: 0.0 }
-            );
-            dl.line(
-                [0.0, 43.0],
-                [w, 43.0],
-                CanvasStroke { width: 1.0, color_rgba: p.border }
-            );
-            dl.line(
-                [p1, 24.0],
-                [p1, h],
-                CanvasStroke { width: 1.0, color_rgba: p.border }
-            );
-            dl.line(
-                [p2, 24.0],
-                [p2, h],
-                CanvasStroke { width: 1.0, color_rgba: p.border }
-            );
-
-            // Pane 1: Call Stack
-            dl.push_clip([0.0, 24.0, p1, body_h]);
-            dl.text_ex(
-                [10.0, 28.0],
-                "CALL STACK",
-                10.0,
-                p.text_muted,
-                CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
-            );
-            var y: f32 = 46.0;
-            for (i in 0..self.frames.len()) {
-                if (y > h - 16.0) {
-                    break;
-                }
-                let fr = &self.frames[i];
-                if (i == self.selected_frame_idx) {
-                    dl.rounded_rect(
-                        [4.0, y - 2.0, p1 - 8.0, 19.0],
-                        4.0,
-                        CanvasShapeStyle {
-                            fill_rgba: p.accent_soft,
-                            stroke_rgba: p.accent,
-                            stroke_w: 1.0
-                        }
-                    );
-                } else if (self.hover_pane == 0 && (i as i32) == self.hover_row) {
-                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
-                    dl.rounded_rect(
-                        [4.0, y - 2.0, p1 - 8.0, 19.0],
-                        4.0,
-                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
-                    );
-                }
-                dl.text_ex(
-                    [10.0, y],
-                    fr.function_name.view(),
-                    11.5,
-                    p.tok_function,
-                    CanvasTextOptions {
-                        family: FONT_CODE,
-                        weight: 600,
-                        max_width: if (p1 > 120.0) { p1 - 118.0 } else { 60.0 },
-                        ellipsis: true,
-                        ..
-                    },
+                let p1 = w * 0.30;
+                let p2 = w * 0.68;
+                let hdr_bg: u32 = if (p.is_dark) { 0x1819_1BFF } else { 0xECEE_F3FF };
+                dl.push_clip([0.0, 24.0, w, body_h]);
+                dl.rect(
+                    [0.0, 24.0, w, 19.0],
+                    CanvasShapeStyle { fill_rgba: hdr_bg, stroke_rgba: 0, stroke_w: 0.0 }
                 );
+                dl.line(
+                    [0.0, 43.0],
+                    [w, 43.0],
+                    CanvasStroke { width: 1.0, color_rgba: p.border }
+                );
+                dl.line(
+                    [p1, 24.0],
+                    [p1, h],
+                    CanvasStroke { width: 1.0, color_rgba: p.border }
+                );
+                dl.line(
+                    [p2, 24.0],
+                    [p2, h],
+                    CanvasStroke { width: 1.0, color_rgba: p.border }
+                );
+
+                // Pane 1: Call Stack
+                dl.push_clip([0.0, 24.0, p1, body_h]);
                 dl.text_ex(
-                    [p1 - 104.0, y + 1.0],
-                    fr.location.view(),
-                    10.5,
+                    [10.0, 28.0],
+                    "CALL STACK",
+                    10.0,
                     p.text_muted,
-                    CanvasTextOptions {
-                        family: FONT_CODE,
-                        max_width: 96.0,
-                        ellipsis: true,
-                        ..
-                    },
+                    CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
                 );
-                y += 20.0;
-            }
-            dl.pop_clip();
-
-            // Pane 2: Variables & Watches
-            dl.push_clip([p1, 24.0, p2 - p1, body_h]);
-            dl.text_ex(
-                [p1 + 10.0, 28.0],
-                "VARIABLES & WATCHES",
-                10.0,
-                p.text_muted,
-                CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
-            );
-            draw_badge(
-                dl,
-                p2 - 64.0,
-                25.0,
-                58.0,
-                16.0,
-                p.elevated,
-                p.accent,
-                "+ Watch"
-            );
-            y = 46.0;
-            if (self.watch_input_active) {
-                paint_single_line_input(
-                    dl,
-                    p1 + 8.0,
-                    y - 1.0,
-                    if (p2 - p1 > 16.0) { p2 - p1 - 16.0 } else { 80.0 },
-                    18.0,
-                    &self.watch_input,
-                    "Add watch expr...",
-                    self.caret_visible,
-                    10.5,
-                    p
-                );
-                y += 22.0;
-            }
-            let p2_w = p2 - p1;
-            for (i in 0..self.variables.len()) {
-                if (y > h - 16.0) {
-                    break;
-                }
-                let vr = &self.variables[i];
-                if (self.hover_pane == 1 && (i as i32) == self.hover_row) {
-                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
-                    dl.rounded_rect(
-                        [p1 + 4.0, y - 2.0, p2 - p1 - 8.0, 19.0],
-                        4.0,
-                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
-                    );
-                }
-                var chev: StringView = " ";
-                if (vr.expandable || vr.variables_reference > 0) {
-                    chev = if (vr.expanded) { "v" } else { ">" };
-                }
-                let indent_px = (vr.depth as f32) * 12.0;
-                dl.text_ex(
-                    [p1 + 8.0 + indent_px, y],
-                    chev,
-                    11.0,
-                    p.text_muted,
-                    CanvasTextOptions { family: FONT_UI, .. }
-                );
-                dl.text_ex(
-                    [p1 + 20.0 + indent_px, y],
-                    vr.name.view(),
-                    11.5,
-                    p.tok_variable,
-                    CanvasTextOptions {
-                        family: FONT_CODE,
-                        weight: 600,
-                        max_width: 82.0,
-                        ellipsis: true,
-                        ..
+                var y: f32 = 46.0;
+                for (i in 0..self.frames.len()) {
+                    if (y > h - 16.0) {
+                        break;
                     }
-                );
-                dl.text_ex(
-                    [p1 + 106.0, y],
-                    vr.type_name.view(),
-                    10.5,
-                    p.tok_type,
-                    CanvasTextOptions {
-                        family: FONT_CODE,
-                        max_width: 72.0,
-                        ellipsis: true,
-                        ..
+                    let fr = &self.frames[i];
+                    if (i == self.selected_frame_idx) {
+                        dl.rounded_rect(
+                            [4.0, y - 2.0, p1 - 8.0, 19.0],
+                            4.0,
+                            CanvasShapeStyle {
+                                fill_rgba: p.accent_soft,
+                                stroke_rgba: p.accent,
+                                stroke_w: 1.0
+                            }
+                        );
+                    } else if (self.hover_pane == 0 && (i as i32) == self.hover_row) {
+                        let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                        dl.rounded_rect(
+                            [4.0, y - 2.0, p1 - 8.0, 19.0],
+                            4.0,
+                            CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                        );
                     }
-                );
-                if (vr.optimized_out) {
-                    draw_badge(
-                        dl,
-                        p1 + 182.0,
-                        y - 1.0,
-                        98.0,
-                        16.0,
-                        p.elevated,
-                        p.warning,
-                        "[optimized out]"
-                    );
-                } else {
                     dl.text_ex(
-                        [p1 + 182.0, y],
-                        vr.value.view(),
+                        [10.0, y],
+                        fr.function_name.view(),
                         11.5,
-                        p.debug_pill_fg,
+                        p.tok_function,
                         CanvasTextOptions {
                             family: FONT_CODE,
-                            max_width: if (p2_w > 194.0) { p2_w - 194.0 } else { 40.0 },
+                            weight: 600,
+                            max_width: if (p1 > 120.0) { p1 - 118.0 } else { 60.0 },
                             ellipsis: true,
                             ..
                         },
                     );
-                }
-                y += 20.0;
-            }
-            dl.pop_clip();
-
-            // Pane 3: Breakpoints & Console
-            dl.push_clip([p2, 24.0, w - p2, body_h]);
-            dl.text_ex(
-                [p2 + 10.0, 28.0],
-                "BREAKPOINTS & CONSOLE",
-                10.0,
-                p.text_muted,
-                CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
-            );
-            y = 46.0;
-            for (i in 0..self.breakpoints.len()) {
-                if (y > h - 42.0) {
-                    break;
-                }
-                let bp = &self.breakpoints[i];
-                if (self.hover_pane == 2 && (i as i32) == self.hover_row) {
-                    let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
-                    dl.rounded_rect(
-                        [p2 + 4.0, y - 2.0, w - p2 - 8.0, 19.0],
-                        4.0,
-                        CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                    dl.text_ex(
+                        [p1 - 104.0, y + 1.0],
+                        fr.location.view(),
+                        10.5,
+                        p.text_muted,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: 96.0,
+                            ellipsis: true,
+                            ..
+                        },
                     );
+                    y += 20.0;
                 }
-                let dot_c = if (bp.enabled) { p.bp_active } else { p.bp_disabled };
-                dl.circle(
-                    [p2 + 14.0, y + 6.0],
-                    4.5,
-                    CanvasShapeStyle { fill_rgba: dot_c, stroke_rgba: 0, stroke_w: 0.0 }
-                );
+                dl.pop_clip();
+
+                // Pane 2: Variables & Watches
+                dl.push_clip([p1, 24.0, p2 - p1, body_h]);
                 dl.text_ex(
-                    [p2 + 24.0, y],
-                    bp.location.view(),
-                    11.5,
-                    p.text_primary,
-                    CanvasTextOptions {
-                        family: FONT_CODE,
-                        max_width: if (w - p2 > 76.0) { w - p2 - 76.0 } else { 60.0 },
-                        ellipsis: true,
-                        ..
-                    }
+                    [p1 + 10.0, 28.0],
+                    "VARIABLES & WATCHES",
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
                 );
                 draw_badge(
                     dl,
-                    w - 42.0,
-                    y,
-                    18.0,
-                    15.0,
-                    if (!bp.condition.is_empty()) { p.accent_soft } else { p.elevated },
-                    if (!bp.condition.is_empty()) { p.bp_conditional } else { p.text_muted },
-                    "?"
+                    p2 - 64.0,
+                    25.0,
+                    58.0,
+                    16.0,
+                    p.elevated,
+                    p.accent,
+                    "+ Watch"
                 );
-                draw_badge(dl, w - 21.0, y, 16.0, 15.0, p.elevated, p.error, "x");
-                y += 20.0;
-            }
-            if (self.bp_condition_idx >= 0) {
+                y = 46.0;
+                if (self.watch_input_active) {
+                    paint_single_line_input(
+                        dl,
+                        p1 + 8.0,
+                        y - 1.0,
+                        if (p2 - p1 > 16.0) { p2 - p1 - 16.0 } else { 80.0 },
+                        18.0,
+                        &self.watch_input,
+                        "Add watch expr...",
+                        self.caret_visible,
+                        10.5,
+                        p
+                    );
+                    y += 22.0;
+                }
+                let p2_w = p2 - p1;
+                for (i in 0..self.variables.len()) {
+                    if (y > h - 16.0) {
+                        break;
+                    }
+                    let vr = &self.variables[i];
+                    if (self.hover_pane == 1 && (i as i32) == self.hover_row) {
+                        let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                        dl.rounded_rect(
+                            [p1 + 4.0, y - 2.0, p2 - p1 - 8.0, 19.0],
+                            4.0,
+                            CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                        );
+                    }
+                    var chev: StringView = " ";
+                    if (vr.expandable || vr.variables_reference > 0) {
+                        chev = if (vr.expanded) { "v" } else { ">" };
+                    }
+                    let indent_px = (vr.depth as f32) * 12.0;
+                    dl.text_ex(
+                        [p1 + 8.0 + indent_px, y],
+                        chev,
+                        11.0,
+                        p.text_muted,
+                        CanvasTextOptions { family: FONT_UI, .. }
+                    );
+                    dl.text_ex(
+                        [p1 + 20.0 + indent_px, y],
+                        vr.name.view(),
+                        11.5,
+                        p.tok_variable,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            weight: 600,
+                            max_width: 82.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    dl.text_ex(
+                        [p1 + 106.0, y],
+                        vr.type_name.view(),
+                        10.5,
+                        p.tok_type,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: 72.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    if (vr.optimized_out) {
+                        draw_badge(
+                            dl,
+                            p1 + 182.0,
+                            y - 1.0,
+                            98.0,
+                            16.0,
+                            p.elevated,
+                            p.warning,
+                            "[optimized out]"
+                        );
+                    } else {
+                        dl.text_ex(
+                            [p1 + 182.0, y],
+                            vr.value.view(),
+                            11.5,
+                            p.debug_pill_fg,
+                            CanvasTextOptions {
+                                family: FONT_CODE,
+                                max_width: if (p2_w > 194.0) { p2_w - 194.0 } else { 40.0 },
+                                ellipsis: true,
+                                ..
+                            },
+                        );
+                    }
+                    y += 20.0;
+                }
+                dl.pop_clip();
+
+                // Pane 3: Breakpoints & Console
+                dl.push_clip([p2, 24.0, w - p2, body_h]);
+                dl.text_ex(
+                    [p2 + 10.0, 28.0],
+                    "BREAKPOINTS & CONSOLE",
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, letter_spacing: 0.4, .. }
+                );
+                y = 46.0;
+                for (i in 0..self.breakpoints.len()) {
+                    if (y > h - 42.0) {
+                        break;
+                    }
+                    let bp = &self.breakpoints[i];
+                    if (self.hover_pane == 2 && (i as i32) == self.hover_row) {
+                        let hbg: u32 = if (p.is_dark) { 0x2226_2FFF } else { 0xECEF_F4FF };
+                        dl.rounded_rect(
+                            [p2 + 4.0, y - 2.0, w - p2 - 8.0, 19.0],
+                            4.0,
+                            CanvasShapeStyle { fill_rgba: hbg, stroke_rgba: 0, stroke_w: 0.0 }
+                        );
+                    }
+                    let dot_c = if (bp.enabled) { p.bp_active } else { p.bp_disabled };
+                    dl.circle(
+                        [p2 + 14.0, y + 6.0],
+                        4.5,
+                        CanvasShapeStyle { fill_rgba: dot_c, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                    dl.text_ex(
+                        [p2 + 24.0, y],
+                        bp.location.view(),
+                        11.5,
+                        p.text_primary,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: if (w - p2 > 76.0) { w - p2 - 76.0 } else { 60.0 },
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    draw_badge(
+                        dl,
+                        w - 42.0,
+                        y,
+                        18.0,
+                        15.0,
+                        if (!bp.condition.is_empty()) { p.accent_soft } else { p.elevated },
+                        if (!bp.condition.is_empty()) { p.bp_conditional } else { p.text_muted },
+                        "?"
+                    );
+                    draw_badge(dl, w - 21.0, y, 16.0, 15.0, p.elevated, p.error, "x");
+                    y += 20.0;
+                }
+                if (self.bp_condition_idx >= 0) {
+                    paint_single_line_input(
+                        dl,
+                        p2 + 6.0,
+                        h - 50.0,
+                        if (w - p2 > 12.0) { w - p2 - 12.0 } else { 80.0 },
+                        20.0,
+                        &self.bp_condition_input,
+                        "BP condition...",
+                        self.caret_visible,
+                        10.5,
+                        p
+                    );
+                }
+                var disp_con = SingleLineInput::from_str(
+                    if (!self.debug_console_inp.text.is_empty()) {
+                        self.debug_console_inp.text.view()
+                    } else {
+                        self.debug_console_input.view()
+                    }
+                );
+                disp_con.caret = if (!self.debug_console_inp.text.is_empty()) {
+                    self.debug_console_inp.caret
+                } else {
+                    self.debug_console_input.view().bytes().len()
+                };
+                disp_con.sel_anchor = self.debug_console_inp.sel_anchor;
+                disp_con.focused = self.console_focused;
+                let con_ph = if (self.eval_console_line.is_empty()) {
+                    "> Evaluate expression..."
+                } else {
+                    self.eval_console_line.view()
+                };
                 paint_single_line_input(
                     dl,
                     p2 + 6.0,
-                    h - 50.0,
-                    if (w - p2 > 12.0) { w - p2 - 12.0 } else { 80.0 },
+                    h - 26.0,
+                    w - p2 - 12.0,
                     20.0,
-                    &self.bp_condition_input,
-                    "BP condition...",
+                    &disp_con,
+                    con_ph,
                     self.caret_visible,
-                    10.5,
+                    11.0,
                     p
                 );
+                dl.pop_clip();
+                dl.pop_clip();
             }
-            var disp_con = SingleLineInput::from_str(
-                if (!self.debug_console_inp.text.is_empty()) {
-                    self.debug_console_inp.text.view()
-                } else {
-                    self.debug_console_input.view()
-                }
-            );
-            disp_con.caret = if (!self.debug_console_inp.text.is_empty()) {
-                self.debug_console_inp.caret
-            } else {
-                self.debug_console_input.view().bytes().len()
-            };
-            disp_con.sel_anchor = self.debug_console_inp.sel_anchor;
-            disp_con.focused = self.console_focused;
-            let con_ph = if (self.eval_console_line.is_empty()) {
-                "> Evaluate expression..."
-            } else {
-                self.eval_console_line.view()
-            };
-            paint_single_line_input(
-                dl,
-                p2 + 6.0,
-                h - 26.0,
-                w - p2 - 12.0,
-                20.0,
-                &disp_con,
-                con_ph,
-                self.caret_visible,
-                11.0,
-                p
-            );
-            dl.pop_clip();
-            dl.pop_clip();
         },
         .problems => {
             var err_cnt: u32 = 0;
@@ -2176,17 +2596,40 @@ pub fn BottomToolModel.paint_bottom_tool(
                     fail_n += 1;
                 }
             }
-            var sum = String::from("TEST RUNNER  ");
+            var sum = String::from("TESTS ");
             push_u32_dec(&mut sum, pass_n);
-            sum.push_str(" passed, ");
+            sum.push_str("/");
             push_u32_dec(&mut sum, fail_n);
-            sum.push_str(" failed");
             dl.text_ex(
                 [10.0, 5.0],
                 sum.view(),
                 11.0,
                 p.text_secondary,
                 CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+            );
+            // Wave 24 Enterprise Test Explorer toolbar
+            draw_badge(dl, 104.0, 4.0, 56.0, 16.0, p.elevated, p.success, "Run All");
+            draw_badge(dl, 164.0, 4.0, 48.0, 16.0, p.elevated, p.error, "Failed");
+            draw_badge(dl, 216.0, 4.0, 62.0, 16.0, p.elevated, p.info, "Affected");
+            draw_badge(
+                dl,
+                282.0,
+                4.0,
+                64.0,
+                16.0,
+                if (self.live_unit_testing) { p.accent_soft } else { p.elevated },
+                if (self.live_unit_testing) { p.accent } else { p.text_secondary },
+                if (self.live_unit_testing) { "Live: ON" } else { "Live: OFF" }
+            );
+            draw_badge(
+                dl,
+                350.0,
+                4.0,
+                56.0,
+                16.0,
+                p.elevated,
+                p.text_secondary,
+                "Refresh"
             );
 
             dl.push_clip([0.0, 24.0, w, body_h]);
@@ -2224,6 +2667,7 @@ pub fn BottomToolModel.paint_bottom_tool(
                     .unknown => (p.text_muted, "UNK "),
                 };
                 draw_badge(dl, 8.0, y - 1.0, 44.0, 16.0, bg, fg, lbl);
+                let name_right: f32 = if (w > 340.0) { 210.0 } else { 142.0 };
                 dl.text_ex(
                     [58.0, y],
                     tr.name.view(),
@@ -2231,11 +2675,56 @@ pub fn BottomToolModel.paint_bottom_tool(
                     p.text_primary,
                     CanvasTextOptions {
                         family: FONT_CODE,
-                        max_width: if (w > 142.0) { w - 142.0 } else { 80.0 },
+                        max_width: if (w > name_right) { w - name_right } else { 80.0 },
                         ellipsis: true,
                         ..
                     }
                 );
+                if (w > 340.0) {
+                    let bar_x = w - 200.0;
+                    let bar_max: f32 = 42.0;
+                    var ms_f = tr.duration_ms as f32;
+                    if (ms_f > 200.0) {
+                        ms_f = 200.0;
+                    }
+                    let bw = (ms_f / 200.0) * bar_max;
+                    dl.rounded_rect(
+                        [bar_x, y + 4.0, bar_max, 6.0],
+                        2.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.elevated,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                    if (bw > 1.0) {
+                        dl.rounded_rect(
+                            [bar_x, y + 4.0, bw, 6.0],
+                            2.0,
+                            CanvasShapeStyle { fill_rgba: fg, stroke_rgba: 0, stroke_w: 0.0 }
+                        );
+                    }
+                    draw_badge(
+                        dl,
+                        w - 152.0,
+                        y - 1.0,
+                        36.0,
+                        16.0,
+                        p.elevated,
+                        p.success,
+                        "Run"
+                    );
+                    draw_badge(
+                        dl,
+                        w - 112.0,
+                        y - 1.0,
+                        36.0,
+                        16.0,
+                        p.elevated,
+                        p.info,
+                        "Dbg"
+                    );
+                }
                 dbuf.clear();
                 push_u32_dec(&mut dbuf, tr.duration_ms);
                 dbuf.push_str(" ms");
@@ -2311,52 +2800,191 @@ pub fn BottomToolModel.paint_bottom_tool(
             dl.pop_clip();
         },
         .profiler => {
-            dl.text_ex(
-                [10.0, 5.0],
-                "BUILD PROFILER — STAGE TIMINGS",
-                11.0,
-                p.text_secondary,
-                CanvasTextOptions { family: FONT_UI, weight: 600, .. }
-            );
+            self.paint_profiler_header(dl, p);
             dl.push_clip([0.0, 24.0, w, body_h]);
             var y: f32 = 30.0;
             var mbuf = String::with_capacity(16);
             let bar_max_w = if (w > 260.0) { w - 240.0 } else { 80.0 };
-            for (i in 0..self.profiler_spans.len()) {
-                if (y > h - 16.0) {
-                    break;
+            if (self.profiler_sub_mode == 0 && !self.flame_rows.is_empty()) {
+                for (i in 0..self.flame_rows.len()) {
+                    if (y > h - 16.0) {
+                        break;
+                    }
+                    let fr = &self.flame_rows[i];
+                    var pct = fr.pct;
+                    if (pct < 0.03) {
+                        pct = 0.03;
+                    }
+                    if (pct > 1.0) {
+                        pct = 1.0;
+                    }
+                    let ix = 10.0 + (fr.depth as f32) * 12.0;
+                    dl.rounded_rect(
+                        [ix, y, bar_max_w * pct, 16.0],
+                        3.0,
+                        CanvasShapeStyle {
+                            fill_rgba: 0xE063_26FF,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                    dl.text_ex(
+                        [ix + 6.0, y + 2.0],
+                        fr.name.view(),
+                        10.0,
+                        0xFFFF_FFFF,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: if (bar_max_w * pct > 12.0) {
+                                bar_max_w * pct - 12.0
+                            } else {
+                                40.0
+                            },
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    y += 20.0;
                 }
-                let sp = &self.profiler_spans[i];
-                dl.text_ex(
-                    [10.0, y],
-                    sp.stage_name.view(),
-                    11.5,
-                    p.text_primary,
-                    CanvasTextOptions { family: FONT_UI, max_width: 124.0, ellipsis: true, .. }
-                );
-                var pct = sp.percent_of_total;
-                if (pct < 0.02) {
-                    pct = 0.02;
+            } else if (self.profiler_sub_mode == 2) {
+                for (i in 0..self.bench_rows.len()) {
+                    if (y > h - 16.0) {
+                        break;
+                    }
+                    let br = &self.bench_rows[i];
+                    dl.text_ex(
+                        [10.0, y],
+                        br.name.view(),
+                        11.0,
+                        p.text_primary,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: 220.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    draw_badge(
+                        dl,
+                        240.0,
+                        y - 1.0,
+                        68.0,
+                        16.0,
+                        if (br.regressed) { 0x331A_1BFF } else { 0x192E_1BFF },
+                        if (br.regressed) { p.error } else { p.success },
+                        if (br.regressed) { "REGRESS" } else { "OK" }
+                    );
+                    y += 20.0;
                 }
-                if (pct > 1.0) {
-                    pct = 1.0;
+            } else if (self.profiler_sub_mode == 3) {
+                for (i in 0..self.bin_size_rows.len()) {
+                    if (y > h - 16.0) {
+                        break;
+                    }
+                    let bs = &self.bin_size_rows[i];
+                    dl.text_ex(
+                        [10.0, y],
+                        bs.section.view(),
+                        11.0,
+                        p.text_primary,
+                        CanvasTextOptions { family: FONT_CODE, .. }
+                    );
+                    var pct = bs.pct;
+                    if (pct < 0.02) {
+                        pct = 0.02;
+                    }
+                    if (pct > 1.0) {
+                        pct = 1.0;
+                    }
+                    dl.rounded_rect(
+                        [120.0, y + 2.0, bar_max_w * pct, 12.0],
+                        3.0,
+                        CanvasShapeStyle { fill_rgba: p.info, stroke_rgba: 0, stroke_w: 0.0 }
+                    );
+                    y += 20.0;
                 }
-                dl.rounded_rect(
-                    [140.0, y + 2.0, bar_max_w * pct, 12.0],
-                    3.0,
-                    CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 }
-                );
-                mbuf.clear();
-                push_u32_dec(&mut mbuf, sp.duration_ms);
-                mbuf.push_str(" ms");
-                dl.text_ex(
-                    [w - 72.0, y],
-                    mbuf.view(),
-                    11.0,
-                    p.tok_number,
-                    CanvasTextOptions { family: FONT_CODE, .. }
-                );
-                y += 22.0;
+            } else if (self.profiler_sub_mode == 4) {
+                for (i in 0..self.coverage_rows.len()) {
+                    if (y > h - 16.0) {
+                        break;
+                    }
+                    let cr = &self.coverage_rows[i];
+                    dl.text_ex(
+                        [10.0, y],
+                        cr.path.view(),
+                        11.0,
+                        p.text_primary,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: 180.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    var pct = cr.pct;
+                    if (pct < 0.02) {
+                        pct = 0.02;
+                    }
+                    if (pct > 1.0) {
+                        pct = 1.0;
+                    }
+                    dl.rounded_rect(
+                        [200.0, y + 2.0, bar_max_w * pct, 12.0],
+                        3.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.success,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                    y += 20.0;
+                }
+            } else {
+                for (i in 0..self.profiler_spans.len()) {
+                    if (y > h - 16.0) {
+                        break;
+                    }
+                    let sp = &self.profiler_spans[i];
+                    dl.text_ex(
+                        [10.0, y],
+                        sp.stage_name.view(),
+                        11.5,
+                        p.text_primary,
+                        CanvasTextOptions {
+                            family: FONT_UI,
+                            max_width: 124.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    var pct = sp.percent_of_total;
+                    if (pct < 0.02) {
+                        pct = 0.02;
+                    }
+                    if (pct > 1.0) {
+                        pct = 1.0;
+                    }
+                    dl.rounded_rect(
+                        [140.0, y + 2.0, bar_max_w * pct, 12.0],
+                        3.0,
+                        CanvasShapeStyle {
+                            fill_rgba: p.accent,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                    mbuf.clear();
+                    push_u32_dec(&mut mbuf, sp.duration_ms);
+                    mbuf.push_str(" ms");
+                    dl.text_ex(
+                        [w - 72.0, y],
+                        mbuf.view(),
+                        11.0,
+                        p.tok_number,
+                        CanvasTextOptions { family: FONT_CODE, .. }
+                    );
+                    y += 22.0;
+                }
             }
             dl.pop_clip();
         },
@@ -2621,6 +3249,62 @@ pub enum RightToolViewMode: u8 impl Copy {
     layout = 1,
     docs = 2,
     refactor = 3,
+    compiler_asm = 4,
+    call_hierarchy = 5,
+    architecture = 6,
+    uix_live_tree = 7,
+}
+
+/// 64B cache-line summary badge (`W24`).
+pub struct CacheLineBadge {
+    pub index: u32;
+    pub used_bytes: u32;
+    pub straddles: bool;
+}
+
+/// Enum layout breakdown row (`W24`).
+pub struct EnumLayoutRow {
+    pub name: String;
+    pub size_bytes: u32;
+    pub tag_bytes: u32;
+    pub detail: String;
+}
+
+/// x86-64 disassembly line rendered inside `RightToolViewMode::compiler_asm` (`W24`).
+pub struct CompilerAsmRow {
+    pub offset: String;
+    pub text: String;
+    pub source_line_1b: u32;
+}
+
+/// Caller/Callee row rendered inside `RightToolViewMode::call_hierarchy` (`W24`).
+pub struct CallHierRow {
+    pub is_caller: bool;
+    pub symbol: String;
+    pub location: String;
+    pub line_1b: u32;
+}
+
+/// Architecture module row (`W24`).
+pub struct ArchNodeRow {
+    pub name: String;
+    pub metrics: String;
+    pub in_cycle: bool;
+}
+
+/// Unsafe/FFI audit row (`W24`).
+pub struct UnsafeAuditRow {
+    pub file: String;
+    pub line_1b: u32;
+    pub summary: String;
+}
+
+/// Live Seam scene node row rendered inside `RightToolViewMode::uix_live_tree` (`W24`).
+pub struct UixTreeRow {
+    pub depth: u8;
+    pub node_id: String;
+    pub tag: String;
+    pub bounds: String;
 }
 
 /// Ownership / borrow event card rendered in the right inspector.
@@ -2694,6 +3378,21 @@ pub struct RightToolModel {
     pub advisor_rows: ArrayList<AdvisorRow>;
     pub layout_fields: ArrayList<LayoutFieldRow>;
     pub refactor_rows: ArrayList<RefactorDiffRow>;
+    /// Wave 24 Right Dock enterprise inspectors.
+    pub cache_lines: ArrayList<CacheLineBadge>;
+    pub enum_layouts: ArrayList<EnumLayoutRow>;
+    pub ownership_inline_hints_on: bool;
+    pub compiler_asm_opt: u8;
+    pub compiler_asm_summary: String;
+    pub compiler_asm_rows: ArrayList<CompilerAsmRow>;
+    pub call_hier_rows: ArrayList<CallHierRow>;
+    pub arch_kpi_summary: String;
+    pub arch_has_cycle: bool;
+    pub arch_nodes: ArrayList<ArchNodeRow>;
+    pub unsafe_audit_rows: ArrayList<UnsafeAuditRow>;
+    pub uix_tree_stats: String;
+    pub uix_tree_rows: ArrayList<UixTreeRow>;
+    pub active_cursor_line_1b: u32;
 }
 
 /// Creates a default `RightToolModel`.
@@ -2723,6 +3422,20 @@ pub fn RightToolModel::new(): RightToolModel {
         advisor_rows: ArrayList<AdvisorRow>::new(),
         layout_fields: ArrayList<LayoutFieldRow>::new(),
         refactor_rows: ArrayList<RefactorDiffRow>::new(),
+        cache_lines: ArrayList<CacheLineBadge>::new(),
+        enum_layouts: ArrayList<EnumLayoutRow>::new(),
+        ownership_inline_hints_on: false,
+        compiler_asm_opt: 0,
+        compiler_asm_summary: String::new(),
+        compiler_asm_rows: ArrayList<CompilerAsmRow>::new(),
+        call_hier_rows: ArrayList<CallHierRow>::new(),
+        arch_kpi_summary: String::new(),
+        arch_has_cycle: false,
+        arch_nodes: ArrayList<ArchNodeRow>::new(),
+        unsafe_audit_rows: ArrayList<UnsafeAuditRow>::new(),
+        uix_tree_stats: String::new(),
+        uix_tree_rows: ArrayList<UixTreeRow>::new(),
+        active_cursor_line_1b: 1,
     };
 }
 
@@ -2775,12 +3488,112 @@ pub fn RightToolModel.hit_test_pin_btn(local_x: f32, local_y: f32, w: f32): bool
         local_y >= py - 4.0 && local_y <= py + 24.0;
 }
 
+/// Hit-tests the Refactor semantic toolbar (`y in 52..72`).
+pub fn RightToolModel.hit_test_semantic_refactor(local_x: f32, local_y: f32): StringView {
+    let py = 52.0 - self.scroll_y;
+    if (self.mode != RightToolViewMode::refactor || local_y < py || local_y > py + 20.0) {
+        return "";
+    }
+    if (local_x >= 12.0 && local_x < 82.0) {
+        return "extract_fn";
+    }
+    if (local_x >= 86.0 && local_x < 134.0) {
+        return "inline";
+    }
+    if (local_x >= 138.0 && local_x < 196.0) {
+        return "gen_test";
+    }
+    if (local_x >= 200.0 && local_x < 268.0) {
+        return "gen_match";
+    }
+    if (local_x >= 272.0 && local_x <= 364.0) {
+        return "reorder_struct";
+    }
+    return "";
+}
+
+/// Hit-tests the Ownership `[Inline Hints: ON/OFF]` toggle button.
+pub fn RightToolModel.hit_test_ownership_inline_btn(local_x: f32, local_y: f32): bool {
+    let py = 52.0 - self.scroll_y;
+    return self.mode == RightToolViewMode::ownership && local_x >= 16.0 && local_x <= 138.0 &&
+        local_y >= py && local_y <= py + 20.0;
+}
+
+/// Hit-tests `Compiler IR/ASM` toolbar (`0=-O0, 2=-O2, 99=Refresh, -1=none`).
+pub fn RightToolModel.hit_test_compiler_asm_toolbar(local_x: f32, local_y: f32): i32 {
+    let py = 52.0 - self.scroll_y;
+    if (self.mode != RightToolViewMode::compiler_asm || local_y < py || local_y > py + 20.0) {
+        return -1;
+    }
+    if (local_x >= 12.0 && local_x < 46.0) {
+        return 0;
+    }
+    if (local_x >= 50.0 && local_x < 84.0) {
+        return 2;
+    }
+    if (local_x >= 88.0 && local_x <= 144.0) {
+        return 99;
+    }
+    return -1;
+}
+
+/// Hit-tests a `Compiler IR/ASM` row, returning its 1-based source line or `0`.
+pub fn RightToolModel.hit_test_compiler_asm_row(local_y: f32): u32 {
+    if (self.mode != RightToolViewMode::compiler_asm) {
+        return 0;
+    }
+    let start_y = 52.0 - self.scroll_y + 24.0 + (if (!self.compiler_asm_summary.is_empty()) {
+        18.0
+    } else {
+        0.0
+    });
+    if (local_y < start_y) {
+        return 0;
+    }
+    let idx = ((local_y - start_y) / 17.0) as usize;
+    if (idx < self.compiler_asm_rows.len()) {
+        return self.compiler_asm_rows[idx].source_line_1b;
+    }
+    return 0;
+}
+
+/// Hit-tests a `Call Hierarchy` row, returning its 1-based source line or `0`.
+pub fn RightToolModel.hit_test_call_hier_row(local_y: f32): u32 {
+    let start_y = 52.0 - self.scroll_y + 20.0;
+    if (self.mode != RightToolViewMode::call_hierarchy || local_y < start_y) {
+        return 0;
+    }
+    let idx = ((local_y - start_y) / 20.0) as usize;
+    if (idx < self.call_hier_rows.len()) {
+        return self.call_hier_rows[idx].line_1b;
+    }
+    return 0;
+}
+
+/// Hit-tests an `Architecture` unsafe/FFI audit row, returning its index or `null`.
+pub fn RightToolModel.hit_test_unsafe_audit_row(local_y: f32): usize? {
+    if (
+        self.mode != RightToolViewMode::architecture || self.unsafe_audit_rows.is_empty()
+    ) {
+        return null;
+    }
+    let start_y = 52.0 - self.scroll_y + 20.0 + (if (self.arch_has_cycle) { 26.0 } else { 0.0 }) + (self.arch_nodes.len() as f32) * 19.0 + 26.0;
+    if (local_y < start_y) {
+        return null;
+    }
+    let idx = ((local_y - start_y) / 18.0) as usize;
+    if (idx < self.unsafe_audit_rows.len()) {
+        return idx;
+    }
+    return null;
+}
+
 /// Hit-tests Refactor Preview buttons (`1=Apply All, 2=Cancel`).
 pub fn RightToolModel.hit_test_refactor_btns(local_x: f32, local_y: f32): u8 {
     if (self.mode != RightToolViewMode::refactor || self.refactor_rows.is_empty()) {
         return 0;
     }
-    let py = 52.0 - self.scroll_y;
+    let py = 52.0 - self.scroll_y + 24.0;
     if (local_y >= py && local_y <= py + 22.0) {
         if (local_x >= 12.0 && local_x <= 88.0) {
             return 1;
@@ -2882,13 +3695,16 @@ pub fn hit_test_right_tab(local_x: f32, local_y: f32, w: f32): RightToolViewMode
     if (local_x < 106.0) {
         return RightToolViewMode::layout;
     }
-    if (local_x < 204.0) {
+    if (local_x < 188.0) {
         return RightToolViewMode::ownership;
     }
-    if (local_x < w - 40.0) {
+    if (local_x < 244.0) {
         return RightToolViewMode::docs;
     }
-    return RightToolViewMode::refactor;
+    if (local_x >= w - 40.0) {
+        return RightToolViewMode::refactor;
+    }
+    return null;
 }
 
 fn short_field_label(name: StringView): StringView {
@@ -2987,9 +3803,24 @@ pub fn RightToolModel.paint_right_tool(
     var y: f32 = 52.0 - self.scroll_y;
     match self.mode {
         .ownership => {
+            draw_badge(
+                dl,
+                16.0,
+                y,
+                122.0,
+                18.0,
+                if (self.ownership_inline_hints_on) { p.accent_soft } else { p.elevated },
+                if (self.ownership_inline_hints_on) { p.accent } else { p.text_secondary },
+                if (self.ownership_inline_hints_on) {
+                    "Inline Hints: ON"
+                } else {
+                    "Inline Hints: OFF"
+                }
+            );
             if (self.is_stale) {
                 draw_badge(dl, w - 62.0, y, 48.0, 16.0, 0x2E26_12FF, p.warning, "STALE");
             }
+            y += 24.0;
             for (i in 0..self.ownership_events.len()) {
                 if (y > h - 46.0) {
                     break;
@@ -3583,6 +4414,115 @@ pub fn RightToolModel.paint_right_tool(
                         }
                     );
                 }
+                y += 30.0;
+                if (!self.cache_lines.is_empty()) {
+                    dl.text_ex(
+                        [pad_x, y],
+                        "64B CACHE LINES",
+                        10.0,
+                        p.text_muted,
+                        CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+                    );
+                    y += 16.0;
+                    for (ci in 0..self.cache_lines.len()) {
+                        if (y > h - 18.0) {
+                            break;
+                        }
+                        let cl = &self.cache_lines[ci];
+                        var cl_lbl = String::from("CL");
+                        push_u32_dec(&mut cl_lbl, cl.index);
+                        cl_lbl.push_str(": ");
+                        push_u32_dec(&mut cl_lbl, cl.used_bytes);
+                        cl_lbl.push_str("/64B");
+                        if (cl.straddles) {
+                            cl_lbl.push_str(" !");
+                        }
+                        let cbg: u32 = if (cl.straddles) { 0x331A_1BFF } else { p.elevated };
+                        let cfg: u32 = if (cl.straddles) { p.warning } else { p.text_secondary };
+                        let bw = if (w > pad_x * 2.0) { w - pad_x * 2.0 } else { 120.0 };
+                        dl.rounded_rect(
+                            [pad_x, y, bw, 14.0],
+                            3.0,
+                            CanvasShapeStyle { fill_rgba: cbg, stroke_rgba: 0, stroke_w: 0.0 }
+                        );
+                        var pct_b = cl.used_bytes;
+                        if (pct_b > 64) {
+                            pct_b = 64;
+                        }
+                        let fw = (pct_b as f32 / 64.0) * bw;
+                        dl.rounded_rect(
+                            [pad_x, y, fw, 14.0],
+                            3.0,
+                            CanvasShapeStyle {
+                                fill_rgba: if (cl.straddles) {
+                                    0xF5B7_4266
+                                } else {
+                                    p.accent_soft
+                                },
+                                stroke_rgba: 0,
+                                stroke_w: 0.0
+                            }
+                        );
+                        dl.text_ex(
+                            [pad_x + 6.0, y + 1.0],
+                            cl_lbl.view(),
+                            9.5,
+                            cfg,
+                            CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+                        );
+                        y += 18.0;
+                    }
+                    y += 4.0;
+                }
+                if (!self.enum_layouts.is_empty()) {
+                    dl.text_ex(
+                        [pad_x, y],
+                        "ENUM LAYOUTS",
+                        10.0,
+                        p.text_muted,
+                        CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+                    );
+                    y += 16.0;
+                    for (ei in 0..self.enum_layouts.len()) {
+                        if (y > h - 18.0) {
+                            break;
+                        }
+                        let el = &self.enum_layouts[ei];
+                        var el_hdr = String::from(el.name.view());
+                        el_hdr.push_str(" (");
+                        push_u32_dec(&mut el_hdr, el.size_bytes);
+                        el_hdr.push_str("B, tag ");
+                        push_u32_dec(&mut el_hdr, el.tag_bytes);
+                        el_hdr.push_str("B)");
+                        dl.text_ex(
+                            [pad_x, y],
+                            el_hdr.view(),
+                            10.5,
+                            p.text_primary,
+                            CanvasTextOptions {
+                                family: FONT_CODE,
+                                weight: 600,
+                                max_width: w - pad_x * 2.0,
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 14.0;
+                        dl.text_ex(
+                            [pad_x + 6.0, y],
+                            el.detail.view(),
+                            9.5,
+                            p.text_muted,
+                            CanvasTextOptions {
+                                family: FONT_CODE,
+                                max_width: w - pad_x * 2.0 - 6.0,
+                                ellipsis: true,
+                                ..
+                            }
+                        );
+                        y += 16.0;
+                    }
+                }
             }
         },
         .docs => {
@@ -3903,6 +4843,22 @@ pub fn RightToolModel.paint_right_tool(
             }
         },
         .refactor => {
+            // Wave 24 semantic refactor toolbar
+            draw_badge(dl, 12.0, y, 70.0, 18.0, p.elevated, p.accent, "Extract Fn");
+            draw_badge(dl, 86.0, y, 48.0, 18.0, p.elevated, p.accent, "Inline");
+            draw_badge(dl, 138.0, y, 58.0, 18.0, p.elevated, p.accent, "Gen Test");
+            draw_badge(dl, 200.0, y, 68.0, 18.0, p.elevated, p.accent, "Gen Match");
+            draw_badge(
+                dl,
+                272.0,
+                y,
+                92.0,
+                18.0,
+                p.elevated,
+                p.accent,
+                "Reorder Struct"
+            );
+            y += 24.0;
             if (!self.refactor_rows.is_empty()) {
                 draw_badge(dl, 12.0, y, 76.0, 20.0, 0x192E_1BFF, p.success, "Apply All");
                 draw_badge(dl, 96.0, y, 64.0, 20.0, 0x331A_1BFF, p.error, "Cancel");
@@ -3953,6 +4909,282 @@ pub fn RightToolModel.paint_right_tool(
                     }
                 );
                 y += 22.0;
+            }
+        },
+        .compiler_asm => {
+            draw_badge(
+                dl,
+                12.0,
+                y,
+                34.0,
+                18.0,
+                if (self.compiler_asm_opt == 0) { p.accent_soft } else { p.elevated },
+                if (self.compiler_asm_opt == 0) { p.accent } else { p.text_secondary },
+                "-O0"
+            );
+            draw_badge(
+                dl,
+                50.0,
+                y,
+                34.0,
+                18.0,
+                if (self.compiler_asm_opt == 2) { p.accent_soft } else { p.elevated },
+                if (self.compiler_asm_opt == 2) { p.accent } else { p.text_secondary },
+                "-O2"
+            );
+            draw_badge(dl, 88.0, y, 56.0, 18.0, p.elevated, p.text_primary, "Refresh");
+            y += 24.0;
+            if (!self.compiler_asm_summary.is_empty()) {
+                dl.text_ex(
+                    [12.0, y],
+                    self.compiler_asm_summary.view(),
+                    10.5,
+                    p.text_secondary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: w - 24.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 18.0;
+            }
+            for (i in 0..self.compiler_asm_rows.len()) {
+                if (y > h - 18.0) {
+                    break;
+                }
+                let ar = &self.compiler_asm_rows[i];
+                let active = ar.source_line_1b > 0 &&
+                    ar.source_line_1b == self.active_cursor_line_1b;
+                if (active) {
+                    dl.rect(
+                        [8.0, y - 1.0, w - 16.0, 17.0],
+                        CanvasShapeStyle {
+                            fill_rgba: p.accent_soft,
+                            stroke_rgba: 0,
+                            stroke_w: 0.0
+                        }
+                    );
+                }
+                dl.text_ex(
+                    [12.0, y],
+                    ar.offset.view(),
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
+                dl.text_ex(
+                    [66.0, y],
+                    ar.text.view(),
+                    10.5,
+                    if (active) { p.text_primary } else { p.text_secondary },
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: if (w > 78.0) { w - 78.0 } else { 60.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 17.0;
+            }
+        },
+        .call_hierarchy => {
+            dl.text_ex(
+                [12.0, y],
+                "CALL HIERARCHY",
+                10.5,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+            );
+            y += 20.0;
+            for (i in 0..self.call_hier_rows.len()) {
+                if (y > h - 18.0) {
+                    break;
+                }
+                let cr = &self.call_hier_rows[i];
+                let tag = if (cr.is_caller) { "<-" } else { "->" };
+                let col = if (cr.is_caller) { p.info } else { p.success };
+                dl.text_ex(
+                    [12.0, y],
+                    tag,
+                    11.0,
+                    col,
+                    CanvasTextOptions { family: FONT_CODE, weight: 700, .. }
+                );
+                dl.text_ex(
+                    [32.0, y],
+                    cr.symbol.view(),
+                    11.0,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: if (w > 120.0) { w - 120.0 } else { 60.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [w - 84.0, y],
+                    cr.location.view(),
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 76.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 20.0;
+            }
+        },
+        .architecture => {
+            dl.text_ex(
+                [12.0, y],
+                self.arch_kpi_summary.view(),
+                10.5,
+                p.text_primary,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: w - 24.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            y += 20.0;
+            if (self.arch_has_cycle) {
+                dl.rounded_rect(
+                    [12.0, y, w - 24.0, 20.0],
+                    4.0,
+                    CanvasShapeStyle {
+                        fill_rgba: 0x331A_1BFF,
+                        stroke_rgba: p.error,
+                        stroke_w: 1.0
+                    }
+                );
+                dl.text_ex(
+                    [20.0, y + 4.0],
+                    "Dependency cycle detected",
+                    10.5,
+                    p.error,
+                    CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                );
+                y += 26.0;
+            }
+            for (i in 0..self.arch_nodes.len()) {
+                if (y > h - 18.0) {
+                    break;
+                }
+                let nd = &self.arch_nodes[i];
+                dl.text_ex(
+                    [12.0, y],
+                    nd.name.view(),
+                    11.0,
+                    if (nd.in_cycle) { p.error } else { p.text_primary },
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 140.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [156.0, y],
+                    nd.metrics.view(),
+                    10.0,
+                    p.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: if (w > 168.0) { w - 168.0 } else { 60.0 },
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 19.0;
+            }
+            if (!self.unsafe_audit_rows.is_empty()) {
+                y += 8.0;
+                dl.text_ex(
+                    [12.0, y],
+                    "UNSAFE / FFI AUDIT",
+                    10.0,
+                    p.warning,
+                    CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+                );
+                y += 18.0;
+                for (ui in 0..self.unsafe_audit_rows.len()) {
+                    if (y > h - 18.0) {
+                        break;
+                    }
+                    let ur = &self.unsafe_audit_rows[ui];
+                    dl.text_ex(
+                        [12.0, y],
+                        ur.summary.view(),
+                        10.5,
+                        p.warning,
+                        CanvasTextOptions {
+                            family: FONT_CODE,
+                            max_width: w - 24.0,
+                            ellipsis: true,
+                            ..
+                        }
+                    );
+                    y += 18.0;
+                }
+            }
+        },
+        .uix_live_tree => {
+            dl.text_ex(
+                [12.0, y],
+                self.uix_tree_stats.view(),
+                10.5,
+                p.accent,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: w - 24.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            y += 20.0;
+            for (i in 0..self.uix_tree_rows.len()) {
+                if (y > h - 18.0) {
+                    break;
+                }
+                let tr = &self.uix_tree_rows[i];
+                let ind = (tr.depth as f32) * 10.0;
+                dl.text_ex(
+                    [12.0 + ind, y],
+                    tr.tag.view(),
+                    10.5,
+                    p.tok_keyword,
+                    CanvasTextOptions { family: FONT_CODE, .. }
+                );
+                dl.text_ex(
+                    [76.0 + ind, y],
+                    tr.node_id.view(),
+                    10.5,
+                    p.text_primary,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 110.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                dl.text_ex(
+                    [w - 92.0, y],
+                    tr.bounds.view(),
+                    9.5,
+                    p.text_muted,
+                    CanvasTextOptions {
+                        family: FONT_CODE,
+                        max_width: 84.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                y += 17.0;
             }
         },
     };
@@ -5492,7 +6724,750 @@ pub fn hit_test_settings_modal(x: f32, y: f32, w: f32, h: f32): SettingsModalHit
     return SettingsModalHit::none;
 }
 
-/// Renders the interactive Settings modal inside `settings-canvas` (`640x440`).
+/// Hit-tests the Tests Enterprise toolbar (`"all"`, `"failed"`, `"affected"`, `"toggle_live"`, `"refresh"`).
+pub fn BottomToolModel.hit_test_tests_toolbar(local_x: f32, local_y: f32): StringView {
+    if (self.mode != BottomToolViewMode::tests || local_y < 0.0 || local_y > 24.0) {
+        return "";
+    }
+    if (local_x >= 104.0 && local_x < 160.0) {
+        return "all";
+    }
+    if (local_x >= 164.0 && local_x < 212.0) {
+        return "failed";
+    }
+    if (local_x >= 216.0 && local_x < 278.0) {
+        return "affected";
+    }
+    if (local_x >= 282.0 && local_x < 346.0) {
+        return "toggle_live";
+    }
+    if (local_x >= 350.0 && local_x <= 406.0) {
+        return "refresh";
+    }
+    return "";
+}
+
+/// Hit-tests Debug sub-mode selector (`0=Locals, 1=Memory, 2=Disasm&Regs, 3=Threads, 4=Diag, -1=none`).
+pub fn BottomToolModel.hit_test_debug_sub_mode(local_x: f32, local_y: f32): i32 {
+    if (self.mode != BottomToolViewMode::debug || local_y < 0.0 || local_y > 24.0) {
+        return -1;
+    }
+    if (local_x >= 584.0 && local_x < 632.0) {
+        return 0;
+    }
+    if (local_x >= 636.0 && local_x < 688.0) {
+        return 1;
+    }
+    if (local_x >= 692.0 && local_x < 766.0) {
+        return 2;
+    }
+    if (local_x >= 770.0 && local_x < 824.0) {
+        return 3;
+    }
+    if (local_x >= 828.0 && local_x < 866.0) {
+        return 4;
+    }
+    return -1;
+}
+
+/// Hit-tests Profiler sub-mode selector (`0=Flame, 1=Live Diag, 2=Benchmarks, 3=Binary Size, 4=Coverage, -1=none`).
+pub fn BottomToolModel.hit_test_profiler_sub_mode(local_x: f32, local_y: f32): i32 {
+    if (self.mode != BottomToolViewMode::profiler || local_y < 0.0 || local_y > 24.0) {
+        return -1;
+    }
+    if (local_x >= 10.0 && local_x < 56.0) {
+        return 0;
+    }
+    if (local_x >= 60.0 && local_x < 120.0) {
+        return 1;
+    }
+    if (local_x >= 124.0 && local_x < 198.0) {
+        return 2;
+    }
+    if (local_x >= 202.0 && local_x < 274.0) {
+        return 3;
+    }
+    if (local_x >= 278.0 && local_x < 340.0) {
+        return 4;
+    }
+    return -1;
+}
+
+/// Hit-tests Profiler action buttons (`"profile_build"`, `"profile_tests"`, `"run_bench"`).
+pub fn BottomToolModel.hit_test_profiler_action(local_x: f32, local_y: f32): StringView {
+    if (self.mode != BottomToolViewMode::profiler || local_y < 0.0 || local_y > 24.0) {
+        return "";
+    }
+    if (local_x >= 352.0 && local_x < 434.0) {
+        return "profile_build";
+    }
+    if (local_x >= 438.0 && local_x < 520.0) {
+        return "profile_tests";
+    }
+    if (local_x >= 524.0 && local_x <= 594.0) {
+        return "run_bench";
+    }
+    return "";
+}
+
+/// Hit-tests Git sub-mode footer pills (`0=Changes, 1=Graph, 2=Stashes, 3=Blame toggle, -1=none`).
+pub fn LeftToolModel.hit_test_git_sub_mode(local_x: f32, local_y: f32, h: f32): i32 {
+    if (
+        self.mode != LeftToolViewMode::git || h <= 100.0 || local_y < h - 26.0 || local_y > h
+    ) {
+        return -1;
+    }
+    if (local_x >= 6.0 && local_x < 60.0) {
+        return 0;
+    }
+    if (local_x >= 64.0 && local_x < 110.0) {
+        return 1;
+    }
+    if (local_x >= 114.0 && local_x < 168.0) {
+        return 2;
+    }
+    if (local_x >= 172.0 && local_x <= 220.0) {
+        return 3;
+    }
+    return -1;
+}
+
+/// Hit-tests `[Cherry-Pick]` button on Git Graph rows (`git_sub_mode == 1`). Returns row index or `null`.
+pub fn LeftToolModel.hit_test_git_graph_cherry_pick(
+    local_x: f32,
+    local_y: f32,
+    w: f32
+): usize? {
+    if (
+        self.mode != LeftToolViewMode::git || self.git_sub_mode != 1 || w < 210.0 || local_y < 34.0
+    ) {
+        return null;
+    }
+    if (local_x < w - 70.0 || local_x > w - 8.0) {
+        return null;
+    }
+    let rh = if (self.row_height > 4.0) { self.row_height } else { 24.0 };
+    let idx = self.scroll_row + (((local_y - 34.0) / rh) as usize);
+    if (idx < self.git_graph_rows.len()) {
+        return idx;
+    }
+    return null;
+}
+
+/// Hit-tests Git Stashes actions (`git_sub_mode == 2`): `("create", 0)` or `("pop"|"apply"|"drop", row_idx)`.
+pub fn LeftToolModel.hit_test_git_stash_action(
+    local_x: f32,
+    local_y: f32,
+    w: f32
+): (StringView, usize)? {
+    if (self.mode != LeftToolViewMode::git || self.git_sub_mode != 2 || local_y < 34.0) {
+        return null;
+    }
+    if (local_y <= 56.0 && local_x >= 10.0 && local_x <= 76.0) {
+        return ("create", 0);
+    }
+    if (local_y < 60.0 || w < 190.0) {
+        return null;
+    }
+    let rh = if (self.row_height > 4.0) { self.row_height } else { 24.0 };
+    let idx = self.scroll_row + (((local_y - 60.0) / rh) as usize);
+    if (idx >= self.git_stash_rows.len()) {
+        return null;
+    }
+    if (local_x >= w - 122.0 && local_x < w - 88.0) {
+        return ("pop", idx);
+    }
+    if (local_x >= w - 84.0 && local_x < w - 44.0) {
+        return ("apply", idx);
+    }
+    if (local_x >= w - 40.0 && local_x <= w - 6.0) {
+        return ("drop", idx);
+    }
+    return null;
+}
+
+/// Hit-tests extra Debug action buttons (`"set_next"`, `"data_bp"`, `"exc_panic"`).
+pub fn BottomToolModel.hit_test_debug_extra_btn(
+    local_x: f32,
+    local_y: f32,
+    w: f32
+): StringView {
+    if (
+        self.mode != BottomToolViewMode::debug || self.debug_sub_mode == 0 || w < 480.0 ||
+            local_y < 24.0 || local_y > 44.0
+    ) {
+        return "";
+    }
+    if (local_x >= w - 208.0 && local_x < w - 146.0) {
+        return "set_next";
+    }
+    if (local_x >= w - 142.0 && local_x < w - 74.0) {
+        return "data_bp";
+    }
+    if (local_x >= w - 70.0 && local_x <= w - 6.0) {
+        return "exc_panic";
+    }
+    return "";
+}
+
+/// Hit-tests Test Explorer row sub-actions (`0=jump, 1=run, 2=debug`).
+pub fn BottomToolModel.hit_test_test_row_action(
+    local_x: f32,
+    local_y: f32,
+    w: f32
+): (usize, u8)? {
+    if (self.mode != BottomToolViewMode::tests || local_y < 28.0) {
+        return null;
+    }
+    let idx = ((local_y - 28.0) / 22.0) as usize;
+    if (idx >= self.test_rows.len()) {
+        return null;
+    }
+    if (w > 340.0) {
+        if (local_x >= w - 152.0 && local_x < w - 116.0) {
+            return (idx, 1);
+        }
+        if (local_x >= w - 112.0 && local_x < w - 76.0) {
+            return (idx, 2);
+        }
+    }
+    return (idx, 0);
+}
+
+/// Hit-tests the Solution Graph `[Properties]` button (`LeftToolViewMode::solution`).
+pub fn LeftToolModel.hit_test_solution_props_btn(local_x: f32, local_y: f32): bool {
+    return self.mode == LeftToolViewMode::solution && local_x >= 10.0 && local_x <= 96.0 &&
+        local_y >= 34.0 && local_y <= 54.0;
+}
+
+/// Hit-tests the Settings modal `[Editor | Build & Project]` tab strip (`0=Editor, 1=Build & Project, -1=none`).
+pub fn hit_test_settings_tab(x: f32, y: f32): i32 {
+    if (y < 14.0 || y > 40.0) {
+        return -1;
+    }
+    if (x >= 220.0 && x < 290.0) {
+        return 0;
+    }
+    if (x >= 296.0 && x < 420.0) {
+        return 1;
+    }
+    return -1;
+}
+
+/// Interactive controls inside the Settings `[Build & Project]` tab (`W24`).
+pub enum ProjectPropsHit: u8 impl Copy {
+    none = 0,
+    opt_cycle = 1,
+    debug_info_cycle = 2,
+    lto_toggle = 3,
+    sanitize_toggle = 4,
+    auto_debug_layout = 5,
+    live_testing = 6,
+    show_codelens = 7,
+    show_inline_blame = 8,
+    save_props = 9,
+}
+
+/// Hit-tests local `(x, y)` inside Settings `[Build & Project]` tab.
+pub fn hit_test_project_props_tab(x: f32, y: f32, w: f32, h: f32): ProjectPropsHit {
+    if (x < 0.0 || x > w || y < 0.0 || y > h) {
+        return ProjectPropsHit::none;
+    }
+    if (y >= h - 46.0 && y <= h - 14.0 && x >= 16.0 && x <= 176.0) {
+        return ProjectPropsHit::save_props;
+    }
+    let cx: f32 = 260.0;
+    if (x < cx || x > cx + 180.0) {
+        return ProjectPropsHit::none;
+    }
+    if (y >= 64.0 && y < 94.0) {
+        return ProjectPropsHit::opt_cycle;
+    }
+    if (y >= 102.0 && y < 132.0) {
+        return ProjectPropsHit::debug_info_cycle;
+    }
+    if (y >= 140.0 && y < 170.0) {
+        return ProjectPropsHit::lto_toggle;
+    }
+    if (y >= 178.0 && y < 208.0) {
+        return ProjectPropsHit::sanitize_toggle;
+    }
+    if (y >= 216.0 && y < 246.0) {
+        return ProjectPropsHit::auto_debug_layout;
+    }
+    if (y >= 254.0 && y < 284.0) {
+        return ProjectPropsHit::live_testing;
+    }
+    if (y >= 292.0 && y < 322.0) {
+        return ProjectPropsHit::show_codelens;
+    }
+    if (y >= 330.0 && y < 360.0) {
+        return ProjectPropsHit::show_inline_blame;
+    }
+    return ProjectPropsHit::none;
+}
+
+/// Renders the Settings `[Build & Project]` tab inside `settings-canvas`.
+pub fn paint_settings_project_props_tab(
+    dl: &mut CanvasDrawList,
+    w: f32,
+    h: f32,
+    opt_level: u8,
+    debug_info: StringView,
+    lto_on: bool,
+    sanitize_on: bool,
+    auto_debug_layout: bool,
+    live_testing: bool,
+    show_codelens: bool,
+    show_inline_blame: bool,
+    p: &StudioPalette,
+) {
+    dl.clear();
+    dl.rounded_rect(
+        [0.0, 0.0, w, h],
+        6.0,
+        CanvasShapeStyle {
+            fill_rgba: if (p.is_dark) { 0x1B1E_24FF } else { 0xFFFF_FFFF },
+            stroke_rgba: 0xFF91_4DFF,
+            stroke_w: 1.0,
+        }
+    );
+    dl.text_ex(
+        [20.0, 16.0],
+        "Settings",
+        15.0,
+        p.text_primary,
+        CanvasTextOptions { family: FONT_UI, weight: 700, .. }
+    );
+    draw_badge(dl, 220.0, 14.0, 70.0, 24.0, p.elevated, p.text_secondary, "Editor");
+    draw_badge(
+        dl,
+        296.0,
+        14.0,
+        124.0,
+        24.0,
+        p.accent_soft,
+        p.accent,
+        "Build & Project"
+    );
+    dl.line(
+        [0.0, 48.0],
+        [w, 48.0],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
+    let labels: StringView[8] = [
+        "Optimization Level",
+        "Debug Info",
+        "Link-Time Opt (LTO)",
+        "Sanitizer",
+        "Auto Debug Layout",
+        "Live Unit Testing",
+        "Show CodeLens",
+        "Show Inline Blame",
+    ];
+    for (i in 0..8) {
+        dl.text_ex(
+            [24.0, 70.0 + (i as f32) * 38.0],
+            labels[i],
+            12.0,
+            p.text_secondary,
+            CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+        );
+    }
+    var obuf = String::from("-O");
+    push_u32_dec(&mut obuf, opt_level as u32);
+    draw_badge(
+        dl,
+        260.0,
+        66.0,
+        140.0,
+        24.0,
+        p.elevated,
+        p.text_primary,
+        obuf.view()
+    );
+    draw_badge(dl, 260.0, 104.0, 140.0, 24.0, p.elevated, p.text_primary, debug_info);
+    draw_badge(
+        dl,
+        260.0,
+        142.0,
+        140.0,
+        24.0,
+        p.elevated,
+        p.text_primary,
+        if (lto_on) { "full" } else { "off" }
+    );
+    draw_badge(
+        dl,
+        260.0,
+        180.0,
+        140.0,
+        24.0,
+        p.elevated,
+        p.text_primary,
+        if (sanitize_on) { "address" } else { "none" }
+    );
+    draw_badge(
+        dl,
+        260.0,
+        218.0,
+        140.0,
+        24.0,
+        if (auto_debug_layout) { p.accent_soft } else { p.elevated },
+        if (auto_debug_layout) { p.accent } else { p.text_secondary },
+        if (auto_debug_layout) { "On" } else { "Off" }
+    );
+    draw_badge(
+        dl,
+        260.0,
+        256.0,
+        140.0,
+        24.0,
+        if (live_testing) { p.accent_soft } else { p.elevated },
+        if (live_testing) { p.accent } else { p.text_secondary },
+        if (live_testing) { "On" } else { "Off" }
+    );
+    draw_badge(
+        dl,
+        260.0,
+        294.0,
+        140.0,
+        24.0,
+        if (show_codelens) { p.accent_soft } else { p.elevated },
+        if (show_codelens) { p.accent } else { p.text_secondary },
+        if (show_codelens) { "On" } else { "Off" }
+    );
+    draw_badge(
+        dl,
+        260.0,
+        332.0,
+        140.0,
+        24.0,
+        if (show_inline_blame) { p.accent_soft } else { p.elevated },
+        if (show_inline_blame) { p.accent } else { p.text_secondary },
+        if (show_inline_blame) { "On" } else { "Off" }
+    );
+    dl.line(
+        [0.0, h - 56.0],
+        [w, h - 56.0],
+        CanvasStroke { width: 1.0, color_rgba: p.border }
+    );
+    draw_badge(
+        dl,
+        16.0,
+        h - 44.0,
+        160.0,
+        28.0,
+        0x192E_1BFF,
+        p.success,
+        "Save to agni.toml"
+    );
+    draw_badge(dl, w - 90.0, h - 44.0, 74.0, 28.0, p.accent_soft, p.accent, "Close");
+}
+
+/// Renders the Wave 24 Profiler sub-mode views (`0=Flame, 1=Live Diag, 2=Benchmarks, 3=Binary Size, 4=Coverage`).
+fn BottomToolModel.paint_profiler_header(dl: &mut CanvasDrawList, p: &StudioPalette) {
+    let tabs: (StringView, f32, f32)[5] = [
+        ("Flame", 10.0, 46.0),
+        ("Live Diag", 60.0, 60.0),
+        ("Benchmarks", 124.0, 74.0),
+        ("Binary Size", 202.0, 72.0),
+        ("Coverage", 278.0, 62.0),
+    ];
+    for (ti in 0..5) {
+        let act = (self.profiler_sub_mode as usize) == ti;
+        draw_badge(
+            dl,
+            tabs[ti].1,
+            4.0,
+            tabs[ti].2,
+            16.0,
+            if (act) { p.accent_soft } else { p.elevated },
+            if (act) { p.accent } else { p.text_secondary },
+            tabs[ti].0
+        );
+    }
+    draw_badge(dl, 352.0, 4.0, 82.0, 16.0, p.elevated, p.success, "Profile Build");
+    draw_badge(dl, 438.0, 4.0, 82.0, 16.0, p.elevated, p.info, "Profile Tests");
+    draw_badge(dl, 524.0, 4.0, 70.0, 16.0, p.elevated, p.accent, "Run Bench");
+}
+
+/// Renders the Wave 24 Debug sub-mode switcher pill bar (`Locals | Memory | Disasm&Regs | Threads | Diag`).
+fn BottomToolModel.paint_debug_sub_tabs(
+    dl: &mut CanvasDrawList,
+    w: f32,
+    p: &StudioPalette
+) {
+    if (w < 870.0) {
+        return;
+    }
+    let tabs: (StringView, f32, f32)[5] = [
+        ("Locals", 584.0, 48.0),
+        ("Memory", 636.0, 52.0),
+        ("Disasm&Regs", 692.0, 74.0),
+        ("Threads", 770.0, 54.0),
+        ("Diag", 828.0, 38.0),
+    ];
+    for (ti in 0..5) {
+        let act = (self.debug_sub_mode as usize) == ti;
+        draw_badge(
+            dl,
+            tabs[ti].1,
+            3.0,
+            tabs[ti].2,
+            18.0,
+            if (act) { p.accent_soft } else { p.elevated },
+            if (act) { p.accent } else { p.text_secondary },
+            tabs[ti].0
+        );
+    }
+}
+
+/// Renders Debug sub-modes `1..4` (`Memory`, `Disasm&Regs`, `Threads`, `Diag`).
+fn BottomToolModel.paint_debug_sub_body(
+    dl: &mut CanvasDrawList,
+    w: f32,
+    h: f32,
+    p: &StudioPalette
+) {
+    if (w >= 480.0) {
+        draw_badge(dl, w - 208.0, 26.0, 62.0, 16.0, p.elevated, p.warning, "Set Next");
+        draw_badge(dl, w - 142.0, 26.0, 68.0, 16.0, p.elevated, p.info, "+ Data BP");
+        draw_badge(dl, w - 70.0, 26.0, 64.0, 16.0, p.elevated, p.error, "Exc: Panic");
+    }
+    var y: f32 = 46.0;
+    if (self.debug_sub_mode == 1) {
+        dl.text_ex(
+            [10.0, y],
+            self.mem_addr_text.view(),
+            10.5,
+            p.accent,
+            CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+        );
+        y += 20.0;
+        for (i in 0..self.mem_rows.len()) {
+            if (y > h - 14.0) {
+                break;
+            }
+            let mr = &self.mem_rows[i];
+            dl.text_ex(
+                [10.0, y],
+                mr.addr.view(),
+                10.5,
+                p.text_muted,
+                CanvasTextOptions { family: FONT_CODE, .. }
+            );
+            dl.text_ex(
+                [96.0, y],
+                mr.hex_bytes.view(),
+                10.5,
+                if (mr.changed) { 0xFF91_4DFF } else { p.text_primary },
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: if (w > 240.0) { w - 240.0 } else { 120.0 },
+                    ellipsis: true,
+                    ..
+                }
+            );
+            dl.text_ex(
+                [w - 134.0, y],
+                mr.ascii_text.view(),
+                10.5,
+                p.text_secondary,
+                CanvasTextOptions { family: FONT_CODE, max_width: 124.0, ellipsis: true, .. }
+            );
+            y += 18.0;
+        }
+    } else if (self.debug_sub_mode == 2) {
+        let mid = w * 0.58;
+        var ry: f32 = 46.0;
+        for (i in 0..self.disasm_rows.len()) {
+            if (ry > h - 14.0) {
+                break;
+            }
+            let dr = &self.disasm_rows[i];
+            dl.text_ex(
+                [10.0, ry],
+                if (dr.is_ip) { "=>" } else { "  " },
+                10.5,
+                p.exec_arrow,
+                CanvasTextOptions { family: FONT_CODE, weight: 700, .. }
+            );
+            dl.text_ex(
+                [30.0, ry],
+                dr.addr.view(),
+                10.0,
+                p.text_muted,
+                CanvasTextOptions { family: FONT_CODE, .. }
+            );
+            dl.text_ex(
+                [112.0, ry],
+                dr.text.view(),
+                10.5,
+                p.text_primary,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: if (mid > 122.0) { mid - 122.0 } else { 80.0 },
+                    ellipsis: true,
+                    ..
+                }
+            );
+            ry += 17.0;
+        }
+        var rgy: f32 = 46.0;
+        for (i in 0..self.reg_rows.len()) {
+            if (rgy > h - 14.0) {
+                break;
+            }
+            let rr = &self.reg_rows[i];
+            dl.text_ex(
+                [mid + 10.0, rgy],
+                rr.name.view(),
+                10.5,
+                p.info,
+                CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+            );
+            dl.text_ex(
+                [mid + 64.0, rgy],
+                rr.value.view(),
+                10.5,
+                if (rr.changed) { 0xFF91_4DFF } else { p.text_primary },
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: if (w - mid > 74.0) { w - mid - 74.0 } else { 60.0 },
+                    ellipsis: true,
+                    ..
+                }
+            );
+            rgy += 17.0;
+        }
+    } else if (self.debug_sub_mode == 3) {
+        for (i in 0..self.thread_rows.len()) {
+            if (y > h - 14.0) {
+                break;
+            }
+            let tr = &self.thread_rows[i];
+            dl.text_ex(
+                [10.0, y],
+                tr.label.view(),
+                11.0,
+                p.info,
+                CanvasTextOptions { family: FONT_CODE, weight: 600, .. }
+            );
+            dl.text_ex(
+                [150.0, y],
+                tr.top_frame.view(),
+                11.0,
+                p.text_primary,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    max_width: if (w > 164.0) { w - 164.0 } else { 80.0 },
+                    ellipsis: true,
+                    ..
+                }
+            );
+            y += 19.0;
+        }
+    } else {
+        dl.text_ex(
+            [10.0, y],
+            "LIVE CPU % / MEMORY MB",
+            10.5,
+            p.text_secondary,
+            CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+        );
+        let n = self.diag_cpu_samples.len();
+        if (n > 0) {
+            let bw = if (w > 40.0) { (w - 40.0) / (n as f32) } else { 4.0 };
+            for (i in 0..n) {
+                var cpu = self.diag_cpu_samples[i];
+                if (cpu > 100.0) {
+                    cpu = 100.0;
+                }
+                let bh = (cpu / 100.0) * 60.0;
+                dl.rect(
+                    [
+                        16.0 + (i as f32) * bw,
+                        h - 18.0 - bh,
+                        if (bw > 2.0) { bw - 1.0 } else { 1.0 },
+                        bh
+                    ],
+                    CanvasShapeStyle { fill_rgba: p.accent, stroke_rgba: 0, stroke_w: 0.0 }
+                );
+            }
+        }
+    }
+}
+
+/// Renders the Settings modal (`tab 0=Editor` with tab strip header; delegates to `paint_settings_project_props_tab` for `tab 1`).
+pub fn paint_settings_modal_with_tabs(
+    dl: &mut CanvasDrawList,
+    w: f32,
+    h: f32,
+    settings_tab: u8,
+    font_size: f32,
+    tab_width: u32,
+    insert_spaces: bool,
+    is_light_theme: bool,
+    word_wrap: bool,
+    format_on_save: bool,
+    external_reload_policy: u8,
+    preferred_shell: StringView,
+    opt_level: u8,
+    debug_info: StringView,
+    lto_on: bool,
+    sanitize_on: bool,
+    auto_debug_layout: bool,
+    live_testing: bool,
+    show_codelens: bool,
+    show_inline_blame: bool,
+    p: &StudioPalette,
+) {
+    if (settings_tab == 1) {
+        paint_settings_project_props_tab(
+            dl,
+            w,
+            h,
+            opt_level,
+            debug_info,
+            lto_on,
+            sanitize_on,
+            auto_debug_layout,
+            live_testing,
+            show_codelens,
+            show_inline_blame,
+            p
+        );
+        return;
+    }
+    paint_settings_modal(
+        dl,
+        w,
+        h,
+        font_size,
+        tab_width,
+        insert_spaces,
+        is_light_theme,
+        word_wrap,
+        format_on_save,
+        external_reload_policy,
+        preferred_shell,
+        p
+    );
+    draw_badge(dl, 220.0, 14.0, 70.0, 24.0, p.accent_soft, p.accent, "Editor");
+    draw_badge(
+        dl,
+        296.0,
+        14.0,
+        124.0,
+        24.0,
+        p.elevated,
+        p.text_secondary,
+        "Build & Project"
+    );
+}
+
+/// Renders the `Editor` tab contents of the Settings modal.
 pub fn paint_settings_modal(
     dl: &mut CanvasDrawList,
     w: f32,

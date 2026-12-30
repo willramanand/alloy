@@ -1,0 +1,741 @@
+/// Wave 23 Live Compiler Explorer & Binary Size Inspector (`compiler_explorer`).
+/// Discovers `llvm-objdump` and `llvm-size` portably (zero hardcoded user paths),
+/// compiles `.agni` source with `--debug=lines --opt-level=<N>`, parses disassembly
+/// synced to 1-based source lines, and reads executable section sizes via `llvm-size -A`.
+module compiler_explorer;
+
+import qualify;
+
+import std::collection::array_list::ArrayList;
+import std::env;
+import std::fs;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+
+/// One parsed disassembly instruction line synced to an optional source line.
+pub struct CompilerDisasmLine {
+    pub addr: String;
+    pub bytes_hex: String;
+    pub mnemonic: String;
+    pub operands: String;
+    pub symbol: String;
+    pub source_line_1b: u32;
+}
+
+/// Complete output of `compile_and_disassemble`.
+pub struct CompilerExplorerResult {
+    pub ok: bool;
+    pub opt_level: u8;
+    pub tool_used: String;
+    pub lines: ArrayList<CompilerDisasmLine>;
+    pub error_msg: String;
+}
+
+/// Size entry for one binary section reported by `llvm-size -A`.
+pub struct BinarySectionSize {
+    pub name: String;
+    pub size_bytes: u64;
+    pub pct: f32;
+}
+
+fn path_exists_ce(p: StringView): bool {
+    return match fs::exists(p) {
+        ok(e) => e,
+        // Treat unreadable/missing paths cleanly as absent during tool discovery.
+        err(_e) => false,
+    };
+}
+
+fn env_var_ce(name: StringView): String? {
+    return match env::var_str(name) {
+        ok(v) => v,
+        // Missing environment variable is normal during portable tool lookup.
+        err(_e) => null,
+    };
+}
+
+fn resolve_llvm_tool(base_name: StringView, win_exe: StringView): String {
+    if let dir = env_var_ce("LLVM_DIR") {
+        if (!dir.is_empty()) {
+            var p1 = dir.clone();
+            p1.push_str("\\bin\\");
+            p1.push_str(win_exe);
+            if (path_exists_ce(p1.view())) {
+                return p1;
+            }
+            var p2 = move dir;
+            p2.push_str("\\");
+            p2.push_str(win_exe);
+            if (path_exists_ce(p2.view())) {
+                return p2;
+            }
+        }
+    }
+    if let pf = env_var_ce("ProgramFiles") {
+        var p = move pf;
+        p.push_str("\\LLVM\\bin\\");
+        p.push_str(win_exe);
+        if (path_exists_ce(p.view())) {
+            return p;
+        }
+    }
+    var std_win = String::from("C:\\Program Files\\LLVM\\bin\\");
+    std_win.push_str(win_exe);
+    if (path_exists_ce(std_win.view())) {
+        return std_win;
+    }
+    // Check PATH via `where.exe` on Windows, else fall back to bare tool name.
+    match Command::new("where.exe").arg(base_name).stdout(.piped).stderr(.piped).output() {
+        ok(o) => {
+            if (o.status.success()) {
+                let txt = String::from_utf8_lossy(o.stdout.as_slice());
+                let tv = txt.view().trim();
+                if (!tv.is_empty()) {
+                    if let nl = tv.find("\n") {
+                        return String::from(tv.slice(0, nl).trim());
+                    }
+                    return String::from(tv);
+                }
+            }
+        },
+        // `where.exe` unavailable (e.g. non-Windows host); fall back to bare name on PATH.
+        err(_e) => {},
+    }
+    return String::from(base_name);
+}
+
+fn is_hex_digit(b: u8): bool {
+    return (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+}
+
+fn is_all_hex(s: StringView): bool {
+    if (s.is_empty()) {
+        return false;
+    }
+    let bs = s.bytes();
+    for (i in 0..bs.len()) {
+        if (!is_hex_digit(bs[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parse_symbol_header(trimmed: StringView): StringView? {
+    // Format: `0000000140001000 <main>:`
+    if (!trimmed.ends_with(">:")) {
+        return null;
+    }
+    if let lt = trimmed.find("<") {
+        let addr_part = trimmed.slice(0, lt).trim();
+        if (is_all_hex(addr_part)) {
+            return trimmed.slice(lt + 1, trimmed.byte_len() - 2);
+        }
+    }
+    return null;
+}
+
+fn parse_source_line_marker(trimmed: StringView): u32? {
+    // llvm-objdump source line markers look like `; C:\path\file.agni:12` or `; file.agni:12`
+    if (!trimmed.starts_with(";")) {
+        return null;
+    }
+    let body = trimmed.slice(1, trimmed.byte_len()).trim();
+    if let col = body.rfind(":") {
+        let tail = body.slice(col + 1, body.byte_len()).trim();
+        // Exclude Windows drive letter colon (e.g. `C:\...`)
+        if (tail.is_empty() || tail.contains("\\") || tail.contains("/")) {
+            return null;
+        }
+        // Strip optional `:col` suffix if present on trailing digit token.
+        var num_s = tail;
+        if let sp = tail.find(" ") {
+            num_s = tail.slice(0, sp);
+        }
+        match num_s.parse<u32>() {
+            ok(v) => {
+                if (v > 0) {
+                    return v;
+                }
+            },
+            // Non-numeric comment line; ignore safely.
+            err(_e) => {},
+        }
+    }
+    return null;
+}
+
+fn is_two_hex_byte(tok: StringView): bool {
+    return tok.byte_len() == 2 && is_hex_digit(tok.byte(0)) && is_hex_digit(tok.byte(1));
+}
+
+fn parse_instruction_line(
+    trimmed: StringView,
+    cur_sym: StringView,
+    cur_line: u32
+): CompilerDisasmLine? {
+    // Format: `140001000: 55 48 89 e5  pushq %rbp` (or tab-separated bytes / mnemonic)
+    var colon_idx: usize = 0;
+    if let ci = trimmed.find(":") {
+        colon_idx = ci;
+    } else {
+        return null;
+    }
+    let addr = trimmed.slice(0, colon_idx).trim();
+    if (addr.byte_len() < 4 || !is_all_hex(addr)) {
+        return null;
+    }
+    let rest = trimmed.slice(colon_idx + 1, trimmed.byte_len()).trim();
+    if (rest.is_empty()) {
+        return null;
+    }
+
+    // Consume leading 2-hex-digit opcode bytes.
+    var bytes_end: usize = 0;
+    let rb = rest.bytes();
+    var p: usize = 0;
+    var byte_count: usize = 0;
+    while (p < rb.len()) {
+        while (p < rb.len() && (rb[p] == b' ' || rb[p] == b'\t')) {
+            p += 1;
+        }
+        var q = p;
+        while (q < rb.len() && rb[q] != b' ' && rb[q] != b'\t') {
+            q += 1;
+        }
+        let tok = rest.slice(p, q);
+        if (is_two_hex_byte(tok)) {
+            bytes_end = q;
+            byte_count += 1;
+            p = q;
+        } else {
+            break;
+        }
+    }
+    if (byte_count == 0) {
+        return null;
+    }
+    let bytes_hex = rest.slice(0, bytes_end).trim();
+    let insn = rest.slice(bytes_end, rb.len()).trim();
+    if (insn.is_empty()) {
+        return null;
+    }
+    var mnem = insn;
+    var ops: StringView = "";
+    let ib = insn.bytes();
+    for (i in 0..ib.len()) {
+        if (ib[i] == b' ' || ib[i] == b'\t') {
+            mnem = insn.slice(0, i);
+            ops = insn.slice(i + 1, ib.len()).trim();
+            break;
+        }
+    }
+    return CompilerDisasmLine {
+        addr: String::from(addr),
+        bytes_hex: String::from(bytes_hex),
+        mnemonic: String::from(mnem),
+        operands: String::from(ops),
+        symbol: String::from(cur_sym),
+        source_line_1b: cur_line,
+    };
+}
+
+/// Parses raw `llvm-objdump -d -S --line-numbers --demangle` output into `CompilerDisasmLine` rows.
+pub fn parse_objdump_output(raw: StringView): ArrayList<CompilerDisasmLine> {
+    var out = ArrayList<CompilerDisasmLine>::new();
+    var cur_sym = String::new();
+    var cur_line: u32 = 0;
+
+    var pos: usize = 0;
+    let total = raw.byte_len();
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && raw.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let trimmed = raw.slice(pos, line_end).trim();
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+        if (trimmed.is_empty()) {
+            continue;
+        }
+        if let sym = parse_symbol_header(trimmed) {
+            cur_sym = String::from(sym);
+            cur_line = 0;
+            continue;
+        }
+        if let sl = parse_source_line_marker(trimmed) {
+            cur_line = sl;
+            continue;
+        }
+        if let insn = parse_instruction_line(trimmed, cur_sym.view(), cur_line) {
+            out.push(move insn);
+        }
+    }
+    return out;
+}
+
+struct PdbLineEntry {
+    start_off: u64;
+    end_off: u64;
+    off: u64;
+    line_1b: u32;
+}
+
+fn hex_val_digit(b: u8): u64? {
+    if (b >= b'0' && b <= b'9') {
+        return (b - b'0') as u64;
+    }
+    if (b >= b'a' && b <= b'f') {
+        return (b - b'a' + 10) as u64;
+    }
+    if (b >= b'A' && b <= b'F') {
+        return (b - b'A' + 10) as u64;
+    }
+    return null;
+}
+
+fn parse_hex_u64(s: StringView): u64? {
+    let t = s.trim();
+    if (t.is_empty()) {
+        return null;
+    }
+    var acc: u64 = 0;
+    let bs = t.bytes();
+    for (i in 0..bs.len()) {
+        if let d = hex_val_digit(bs[i]) {
+            acc = (acc << 4) | d;
+        } else {
+            return null;
+        }
+    }
+    return acc;
+}
+
+fn ce_basename(p: StringView): StringView {
+    let bs = p.bytes();
+    var last: usize = 0;
+    for (i in 0..bs.len()) {
+        if (bs[i] == b'\\' || bs[i] == b'/') {
+            last = i + 1;
+        }
+    }
+    return p.slice(last, bs.len());
+}
+
+fn find_text_section_base(raw_objdump: StringView): u64 {
+    var pos: usize = 0;
+    let total = raw_objdump.byte_len();
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && raw_objdump.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let trimmed = raw_objdump.slice(pos, line_end).trim();
+        pos = if (line_end < total) { line_end + 1 } else { total };
+        if (trimmed.ends_with("<.text>:")) {
+            if let lt = trimmed.find("<") {
+                if let v = parse_hex_u64(trimmed.slice(0, lt).trim()) {
+                    return v;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn parse_pdb_line_entries(
+    raw_pdb: StringView,
+    source_base: StringView
+): ArrayList<PdbLineEntry> {
+    var out = ArrayList<PdbLineEntry>::new();
+    var in_target_file = false;
+    var cur_start: u64 = 0;
+    var cur_end: u64 = 0;
+    var has_range = false;
+
+    var pos: usize = 0;
+    let total = raw_pdb.byte_len();
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && raw_pdb.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let trimmed = raw_pdb.slice(pos, line_end).trim();
+        pos = if (line_end < total) { line_end + 1 } else { total };
+
+        if (trimmed.starts_with("Mod ")) {
+            in_target_file = false;
+            has_range = false;
+            continue;
+        }
+        if (
+            trimmed.ends_with("(no checksum)") || trimmed.contains("(MD5:") ||
+                trimmed.contains("(SHA")
+        ) {
+            let file_part = if let lp = trimmed.find(
+                "("
+            ) { trimmed.slice(0, lp).trim() } else { trimmed };
+            in_target_file = ce_basename(file_part).eq_ignore_ascii_case(source_base);
+            has_range = false;
+            continue;
+        }
+        if (!in_target_file || trimmed.is_empty()) {
+            continue;
+        }
+        if (trimmed.starts_with("0001:") && trimmed.contains("-")) {
+            let after_sec = trimmed.slice(5, trimmed.byte_len());
+            if let dash = after_sec.find("-") {
+                let s_hex = after_sec.slice(0, dash).trim();
+                var e_part = after_sec.slice(dash + 1, after_sec.byte_len()).trim();
+                if let comma = e_part.find(",") {
+                    e_part = e_part.slice(0, comma).trim();
+                }
+                if let s_val = parse_hex_u64(s_hex) {
+                    if let e_val = parse_hex_u64(e_part) {
+                        cur_start = s_val;
+                        cur_end = e_val;
+                        has_range = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (has_range) {
+            // Parse whitespace-delimited `<line_dec> <off_hex>` pairs (skipping optional `!`).
+            let tb = trimmed.bytes();
+            var p: usize = 0;
+            while (p < tb.len()) {
+                while (
+                    p < tb.len() && (tb[p] == b' ' || tb[p] == b'\t' || tb[p] == b'!')
+                ) {
+                    p += 1;
+                }
+                var q1 = p;
+                while (
+                    q1 < tb.len() && tb[q1] != b' ' && tb[q1] != b'\t' && tb[q1] != b'!'
+                ) {
+                    q1 += 1;
+                }
+                if (q1 == p) {
+                    break;
+                }
+                let line_tok = trimmed.slice(p, q1);
+                p = q1;
+                while (
+                    p < tb.len() && (tb[p] == b' ' || tb[p] == b'\t' || tb[p] == b'!')
+                ) {
+                    p += 1;
+                }
+                var q2 = p;
+                while (
+                    q2 < tb.len() && tb[q2] != b' ' && tb[q2] != b'\t' && tb[q2] != b'!'
+                ) {
+                    q2 += 1;
+                }
+                if (q2 == p) {
+                    break;
+                }
+                let off_tok = trimmed.slice(p, q2);
+                p = q2;
+                var line_num: u32 = 0;
+                match line_tok.parse<u32>() {
+                    ok(v) => {
+                        line_num = v;
+                    },
+                    // Ignore non-numeric tokens on PDB dump line.
+                    err(_e) => {
+                        continue;
+                    },
+                }
+                if (line_num > 0) {
+                    if let off_v = parse_hex_u64(off_tok) {
+                        out.push(
+                            PdbLineEntry {
+                                start_off: cur_start,
+                                end_off: cur_end,
+                                off: off_v,
+                                line_1b: line_num,
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn enrich_lines_from_pdb(
+    pdb_path: StringView,
+    text_base: u64,
+    source_file: StringView,
+    lines: &mut ArrayList<CompilerDisasmLine>
+) {
+    if (text_base == 0 || !path_exists_ce(pdb_path)) {
+        return;
+    }
+    let pdbutil = resolve_llvm_tool("llvm-pdbutil", "llvm-pdbutil.exe");
+    var raw_pdb = String::new();
+    match Command::new(
+        pdbutil.view()
+    ).arg("dump").arg("-l").arg(pdb_path).stdout(.piped).stderr(.piped).output() {
+        ok(o) => {
+            if (!o.status.success()) {
+                return;
+            }
+            raw_pdb = String::from_utf8_lossy(o.stdout.as_slice());
+        },
+        // `llvm-pdbutil` unavailable; leave objdump lines untouched.
+        err(_e) => {
+            return;
+        },
+    }
+    let entries = parse_pdb_line_entries(raw_pdb.view(), ce_basename(source_file));
+    if (entries.len() == 0) {
+        return;
+    }
+    for (i in 0..lines.len()) {
+        if (lines[i].source_line_1b != 0) {
+            continue;
+        }
+        if let va = parse_hex_u64(lines[i].addr.view()) {
+            if (va < text_base) {
+                continue;
+            }
+            let rva = va - text_base;
+            var best_line: u32 = 0;
+            var best_off: u64 = 0;
+            var found = false;
+            for (ei in 0..entries.len()) {
+                let e = &entries[ei];
+                if (rva >= e.start_off && rva <= e.end_off && rva >= e.off) {
+                    if (!found || e.off >= best_off) {
+                        best_off = e.off;
+                        best_line = e.line_1b;
+                        found = true;
+                    }
+                }
+            }
+            if (found) {
+                lines[i].source_line_1b = best_line;
+            }
+        }
+    }
+}
+
+/// Compiles `source_file` with `--debug=lines --opt-level=<opt_level>` and disassembles via
+/// `llvm-objdump -d -S --line-numbers --demangle`.
+pub fn compile_and_disassemble(
+    agni_bin: StringView,
+    source_file: StringView,
+    opt_level: u8
+): CompilerExplorerResult {
+    let clamped_opt: u8 = if (opt_level > 3) { 3 } else { opt_level };
+    let tool = resolve_llvm_tool("llvm-objdump", "llvm-objdump.exe");
+
+    let resolved_agni = if (agni_bin.is_empty()) {
+        qualify::resolve_default_agni_exe()
+    } else {
+        String::from(agni_bin)
+    };
+
+    let tmp_dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => {
+            return CompilerExplorerResult {
+                ok: false,
+                opt_level: clamped_opt,
+                tool_used: move tool,
+                lines: ArrayList<CompilerDisasmLine>::new(),
+                error_msg: String::from("failed to create temporary build directory"),
+            };
+        },
+    };
+    var exe_path = String::from_utf8_lossy(tmp_dir.path().as_bytes());
+    exe_path.push_str("\\ce_target.exe");
+
+    var opt_arg = String::from("--opt-level=");
+    opt_arg.fmt_unsigned(clamped_opt, 0, b'D', 0);
+
+    let bout = match Command::new(
+        resolved_agni.view()
+    ).arg(
+        "build"
+    ).arg(
+        source_file
+    ).arg(
+        "--debug=lines"
+    ).arg(
+        opt_arg.view()
+    ).arg("-o").arg(exe_path.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => move o,
+        err(_e) => {
+            return CompilerExplorerResult {
+                ok: false,
+                opt_level: clamped_opt,
+                tool_used: move tool,
+                lines: ArrayList<CompilerDisasmLine>::new(),
+                error_msg: String::from("failed to spawn agni build"),
+            };
+        },
+    };
+    if (!bout.status.success()) {
+        let serr = String::from_utf8_lossy(bout.stderr.as_slice());
+        return CompilerExplorerResult {
+            ok: false,
+            opt_level: clamped_opt,
+            tool_used: move tool,
+            lines: ArrayList<CompilerDisasmLine>::new(),
+            error_msg: move serr,
+        };
+    }
+
+    let dout = match Command::new(
+        tool.view()
+    ).arg(
+        "-d"
+    ).arg(
+        "-S"
+    ).arg(
+        "--line-numbers"
+    ).arg("--demangle").arg(exe_path.view()).stdout(.piped).stderr(.piped).output() {
+        ok(o) => move o,
+        err(_e) => {
+            return CompilerExplorerResult {
+                ok: false,
+                opt_level: clamped_opt,
+                tool_used: move tool,
+                lines: ArrayList<CompilerDisasmLine>::new(),
+                error_msg: String::from("failed to spawn llvm-objdump"),
+            };
+        },
+    };
+    if (!dout.status.success()) {
+        let serr = String::from_utf8_lossy(dout.stderr.as_slice());
+        return CompilerExplorerResult {
+            ok: false,
+            opt_level: clamped_opt,
+            tool_used: move tool,
+            lines: ArrayList<CompilerDisasmLine>::new(),
+            error_msg: move serr,
+        };
+    }
+    let raw_asm = String::from_utf8_lossy(dout.stdout.as_slice());
+    var parsed = parse_objdump_output(raw_asm.view());
+    var saw_source_line = false;
+    for (i in 0..parsed.len()) {
+        if (parsed[i].source_line_1b > 0) {
+            saw_source_line = true;
+            break;
+        }
+    }
+    if (!saw_source_line) {
+        var pdb_path = String::from_utf8_lossy(tmp_dir.path().as_bytes());
+        pdb_path.push_str("\\ce_target.pdb");
+        let text_base = find_text_section_base(raw_asm.view());
+        enrich_lines_from_pdb(pdb_path.view(), text_base, source_file, &mut parsed);
+    }
+    return CompilerExplorerResult {
+        ok: true,
+        opt_level: clamped_opt,
+        tool_used: move tool,
+        lines: move parsed,
+        error_msg: String::new(),
+    };
+}
+
+/// Parses `llvm-size -A` output into normalized `BinarySectionSize` entries.
+pub fn parse_llvm_size_output(raw: StringView): ArrayList<BinarySectionSize> {
+    var out = ArrayList<BinarySectionSize>::new();
+    var total_bytes: u64 = 0;
+
+    var pos: usize = 0;
+    let total = raw.byte_len();
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && raw.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let trimmed = raw.slice(pos, line_end).trim();
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+        if (
+            trimmed.is_empty() || trimmed.starts_with("section") || trimmed.starts_with("Total") ||
+                trimmed.ends_with(":")
+        ) {
+            continue;
+        }
+        // Tokenize first two whitespace-delimited columns: `<section_name> <size>`.
+        let tb = trimmed.bytes();
+        var i: usize = 0;
+        while (i < tb.len() && tb[i] != b' ' && tb[i] != b'\t') {
+            i += 1;
+        }
+        let name = trimmed.slice(0, i);
+        while (i < tb.len() && (tb[i] == b' ' || tb[i] == b'\t')) {
+            i += 1;
+        }
+        var j = i;
+        while (j < tb.len() && tb[j] != b' ' && tb[j] != b'\t') {
+            j += 1;
+        }
+        let sz_tok = trimmed.slice(i, j);
+        match sz_tok.parse<u64>() {
+            ok(sz) => {
+                if (sz > 0 && !name.is_empty()) {
+                    total_bytes += sz;
+                    out.push(
+                        BinarySectionSize {
+                            name: String::from(name),
+                            size_bytes: sz,
+                            pct: 0.0,
+                        }
+                    );
+                }
+            },
+            // Header/non-section row; ignore cleanly.
+            err(_e) => {},
+        }
+    }
+
+    if (total_bytes > 0) {
+        let tf = total_bytes as f64;
+        for (k in 0..out.len()) {
+            // Bounded: percentage is in [0.0, 100.0] and fits accurately in f32.
+            out[k].pct = (((out[k].size_bytes as f64) * 100.0) / tf) as f32;
+        }
+    }
+    return out;
+}
+
+/// Inspects executable section sizes using real `llvm-size -A <exe_path>`.
+pub fn inspect_binary_sections(exe_path: StringView): ArrayList<BinarySectionSize> {
+    if (exe_path.is_empty() || !path_exists_ce(exe_path)) {
+        return ArrayList<BinarySectionSize>::new();
+    }
+    let tool = resolve_llvm_tool("llvm-size", "llvm-size.exe");
+    match Command::new(
+        tool.view()
+    ).arg("-A").arg(exe_path).stdout(.piped).stderr(.piped).output() {
+        ok(o) => {
+            if (!o.status.success()) {
+                return ArrayList<BinarySectionSize>::new();
+            }
+            let txt = String::from_utf8_lossy(o.stdout.as_slice());
+            return parse_llvm_size_output(txt.view());
+        },
+        // `llvm-size` missing or failed to spawn; return empty list honestly.
+        err(_e) => {
+            return ArrayList<BinarySectionSize>::new();
+        },
+    }
+}

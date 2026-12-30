@@ -1,0 +1,330 @@
+/// Live OS process telemetry (memory, CPU%, page faults) and bounded ring history (Wave 23).
+/// Windows uses real `kernel32.dll` (`GetCurrentProcess`, `GetCurrentProcessId`, `OpenProcess`,
+/// `CloseHandle`, `GetProcessTimes`, `K32GetProcessMemoryInfo`); zero fake numbers or hardcoded paths.
+module process_telemetry;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+@target::os("windows")
+import std::memory::core as memory;
+import std::thread;
+
+@target::os("windows")
+c struct ProcessMemoryCounters {
+    cb: u32;
+    page_fault_count: u32;
+    peak_working_set_size: usize;
+    working_set_size: usize;
+    quota_peak_paged: usize;
+    quota_paged: usize;
+    quota_peak_non_paged: usize;
+    quota_non_paged: usize;
+    pagefile_usage: usize;
+    peak_pagefile_usage: usize;
+}
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GetCurrentProcess(): c_size;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GetCurrentProcessId(): u32;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn OpenProcess(desired_access: u32, inherit_handle: c_int, process_id: u32): c_size;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn CloseHandle(handle: c_size): c_int;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn GetProcessTimes(
+    process: c_size,
+    creation_time: u32*,
+    exit_time: u32*,
+    kernel_time: u32*,
+    user_time: u32*
+): c_int;
+
+@target::os("windows")
+@link::library("kernel32")
+extern C fn K32GetProcessMemoryInfo(
+    process: c_size,
+    counters: ProcessMemoryCounters*,
+    cb: u32
+): c_int;
+
+@target::os("windows")
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+/// Single live telemetry sample for an OS process.
+pub struct ProcessTelemetrySample: Copy {
+    pub pid: u32;
+    pub timestamp_ms: u64;
+    pub working_set_kb: u64;
+    pub peak_working_set_kb: u64;
+    pub private_kb: u64;
+    pub cpu_kernel_us: u64;
+    pub cpu_user_us: u64;
+    pub cpu_pct: f32;
+    pub page_faults: u32;
+    pub valid: bool;
+}
+
+/// Returns an empty invalid telemetry sample.
+pub fn ProcessTelemetrySample::invalid(pid: u32): ProcessTelemetrySample {
+    return ProcessTelemetrySample {
+        pid: pid,
+        timestamp_ms: 0,
+        working_set_kb: 0,
+        peak_working_set_kb: 0,
+        private_kb: 0,
+        cpu_kernel_us: 0,
+        cpu_user_us: 0,
+        cpu_pct: 0.0,
+        page_faults: 0,
+        valid: false,
+    };
+}
+
+struct PrevCpuSample {
+    pid: u32;
+    timestamp_ms: u64;
+    kernel_us: u64;
+    user_us: u64;
+}
+
+/// Tracks previous CPU timestamps per PID to compute real `cpu_pct` deltas across samples.
+pub struct TelemetryTracker {
+    prev: ArrayList<PrevCpuSample>;
+    cpu_count: usize;
+}
+
+/// Creates a new `TelemetryTracker`.
+pub fn TelemetryTracker::new(): TelemetryTracker {
+    var cpus = thread::available_parallelism();
+    if (cpus == 0) {
+        cpus = 1;
+    }
+    return TelemetryTracker { prev: ArrayList<PrevCpuSample>::new(), cpu_count: cpus, };
+}
+
+fn TelemetryTracker.find_prev(pid: u32): usize? {
+    for (i in 0..self.prev.len()) {
+        if (self.prev[i].pid == pid) {
+            return i;
+        }
+    }
+    return null;
+}
+
+mut fn TelemetryTracker.compute_and_store_cpu_pct(
+    pid: u32,
+    now_ms: u64,
+    kernel_us: u64,
+    user_us: u64
+): f32 {
+    var pct: f32 = 0.0;
+    if let idx = self.find_prev(pid) {
+        let p = self.prev[idx];
+        if (now_ms > p.timestamp_ms && kernel_us >= p.kernel_us && user_us >= p.user_us) {
+            let wall_us = (now_ms - p.timestamp_ms) * 1000;
+            let cpu_us = (kernel_us - p.kernel_us) + (user_us - p.user_us);
+            if (wall_us > 0) {
+                let raw = ((cpu_us as f64) * 100.0) / ((wall_us as f64) * (self.cpu_count as f64));
+                if (raw < 0.0) {
+                    pct = 0.0;
+                } else if (raw > 100.0) {
+                    pct = 100.0;
+                } else {
+                    // Clamped to [0.0, 100.0] before narrowing to f32.
+                    pct = raw as f32;
+                }
+            }
+        }
+        self.prev[idx] = PrevCpuSample {
+            pid: pid,
+            timestamp_ms: now_ms,
+            kernel_us: kernel_us,
+            user_us: user_us,
+        };
+    } else {
+        self.prev.push(
+            PrevCpuSample {
+                pid: pid,
+                timestamp_ms: now_ms,
+                kernel_us: kernel_us,
+                user_us: user_us,
+            }
+        );
+    }
+    return pct;
+}
+
+@target::os("windows")
+fn filetime_to_us(ft: Slice<u32>): u64 {
+    let ticks = (ft[0] as u64) | ((ft[1] as u64) << 32);
+    return ticks / 10;
+}
+
+/// Samples live OS memory and CPU counters for `pid` (`pid == 0` samples the current process).
+@target::os("windows")
+pub mut fn TelemetryTracker.sample_process(pid: u32): ProcessTelemetrySample {
+    var target_pid = pid;
+    var handle: usize = 0;
+    var must_close = false;
+    /// SAFETY(ffi): Queries live process handle (`GetCurrentProcess` pseudo-handle is never closed; `OpenProcess` handle is closed on every exit path).
+    unsafe {
+        if (target_pid == 0) {
+            target_pid = GetCurrentProcessId();
+            handle = GetCurrentProcess();
+        } else {
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target_pid);
+            if (handle == 0) {
+                return ProcessTelemetrySample::invalid(target_pid);
+            }
+            must_close = true;
+        }
+        var pmc = ProcessMemoryCounters {
+            cb: memory::size_of<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged: 0,
+            quota_paged: 0,
+            quota_peak_non_paged: 0,
+            quota_non_paged: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let mem_ok = K32GetProcessMemoryInfo(handle, &raw mut pmc, pmc.cb) != 0;
+        var ct: u32[2] = [0; 2];
+        var et: u32[2] = [0; 2];
+        var kt: u32[2] = [0; 2];
+        var ut: u32[2] = [0; 2];
+        let time_ok = GetProcessTimes(
+            handle,
+            &raw mut ct[0],
+            &raw mut et[0],
+            &raw mut kt[0],
+            &raw mut ut[0]
+        ) != 0;
+        if (must_close) {
+            CloseHandle(handle);
+        }
+        if (!mem_ok) {
+            return ProcessTelemetrySample::invalid(target_pid);
+        }
+        let now_ms = file_io::now_unix_ms();
+        let kernel_us = if (time_ok) { filetime_to_us(kt[0..2]) } else { 0 };
+        let user_us = if (time_ok) { filetime_to_us(ut[0..2]) } else { 0 };
+        let cpu_pct = if (time_ok) {
+            self.compute_and_store_cpu_pct(target_pid, now_ms, kernel_us, user_us)
+        } else {
+            0.0
+        };
+        return ProcessTelemetrySample {
+            pid: target_pid,
+            timestamp_ms: now_ms,
+            working_set_kb: (pmc.working_set_size as u64) / 1024,
+            peak_working_set_kb: (pmc.peak_working_set_size as u64) / 1024,
+            private_kb: (pmc.pagefile_usage as u64) / 1024,
+            cpu_kernel_us: kernel_us,
+            cpu_user_us: user_us,
+            cpu_pct: cpu_pct,
+            page_faults: pmc.page_fault_count,
+            valid: true,
+        };
+    }
+}
+
+/// POSIX fallback returning `valid = false` cleanly (zero fake telemetry numbers).
+@target::family("posix")
+pub mut fn TelemetryTracker.sample_process(pid: u32): ProcessTelemetrySample {
+    return ProcessTelemetrySample::invalid(pid);
+}
+
+/// Maximum samples retained in `TelemetryHistory`.
+pub const TELEMETRY_HISTORY_CAP: usize = 120;
+
+/// Bounded ring buffer retaining the most recent 120 telemetry samples.
+pub struct TelemetryHistory {
+    samples: ArrayList<ProcessTelemetrySample>;
+    head: usize;
+    count: usize;
+}
+
+/// Creates an empty `TelemetryHistory` (capacity 120).
+pub fn TelemetryHistory::new(): TelemetryHistory {
+    var buf = ArrayList<ProcessTelemetrySample>::with_capacity(TELEMETRY_HISTORY_CAP);
+    let empty = ProcessTelemetrySample::invalid(0);
+    for (_i in 0..TELEMETRY_HISTORY_CAP) {
+        buf.push(empty);
+    }
+    return TelemetryHistory { samples: move buf, head: 0, count: 0 };
+}
+
+/// Appends one telemetry sample into the bounded ring buffer (evicting oldest when full).
+pub mut fn TelemetryHistory.push(sample: ProcessTelemetrySample) {
+    self.samples[self.head] = sample;
+    self.head = (self.head + 1) % TELEMETRY_HISTORY_CAP;
+    if (self.count < TELEMETRY_HISTORY_CAP) {
+        self.count += 1;
+    }
+}
+
+/// Number of samples currently retained (`0..=120`).
+pub fn TelemetryHistory.len(): usize => self.count;
+
+/// Returns the most recently pushed sample, or `null` if empty.
+pub fn TelemetryHistory.latest(): ProcessTelemetrySample? {
+    if (self.count == 0) {
+        return null;
+    }
+    let idx = if (self.head == 0) { TELEMETRY_HISTORY_CAP - 1 } else { self.head - 1 };
+    return self.samples[idx];
+}
+
+/// Returns the sample at logical index `i` (`0` = oldest retained sample).
+pub fn TelemetryHistory.at(i: usize): ProcessTelemetrySample? {
+    if (i >= self.count) {
+        return null;
+    }
+    let start = if (self.count < TELEMETRY_HISTORY_CAP) { 0 } else { self.head };
+    return self.samples[(start + i) % TELEMETRY_HISTORY_CAP];
+}
+
+/// Returns the peak `working_set_kb` across all valid retained samples.
+pub fn TelemetryHistory.max_mem_kb(): u64 {
+    var max_v: u64 = 0;
+    for (i in 0..self.count) {
+        if let s = self.at(i) {
+            if (s.valid && s.working_set_kb > max_v) {
+                max_v = s.working_set_kb;
+            }
+        }
+    }
+    return max_v;
+}
+
+/// Returns average `cpu_pct` across all valid retained samples (`0.0` if none).
+pub fn TelemetryHistory.avg_cpu_pct(): f32 {
+    var sum: f64 = 0.0;
+    var n: usize = 0;
+    for (i in 0..self.count) {
+        if let s = self.at(i) {
+            if (s.valid) {
+                sum += s.cpu_pct as f64;
+                n += 1;
+            }
+        }
+    }
+    if (n == 0) {
+        return 0.0;
+    }
+    // Average of bounded [0.0, 100.0] percentages narrows cleanly to f32.
+    return (sum / (n as f64)) as f32;
+}

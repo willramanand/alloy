@@ -1,0 +1,226 @@
+module wave23_telemetry_test;
+
+import studio_platform::{
+    AlloyUserSettings,
+    BenchmarkBaselineEntry,
+    ProcessTelemetrySample,
+    SavedLayoutProfile,
+    TELEMETRY_HISTORY_CAP,
+    TelemetryHistory,
+    TelemetryTracker,
+    WorkspaceLayoutPreset,
+    bench_baseline_path,
+    bytes_eq,
+    default_layout_profiles,
+    load_bench_baseline,
+    load_user_settings_at,
+    save_bench_baseline,
+    save_user_settings_at,
+};
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::string::String;
+import std::thread;
+import std::time::duration::Duration;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn test_live_process_telemetry() {
+    var tracker = TelemetryTracker::new();
+    let s1: ProcessTelemetrySample = tracker.sample_process(0);
+    @target::os("windows") {
+        assert(s1.valid, "live Win32 sample_process(0) must be valid");
+        assert(s1.pid > 0, "live pid > 0");
+        assert(s1.working_set_kb > 0, "live working_set_kb > 0");
+        assert(
+            s1.peak_working_set_kb >= s1.working_set_kb,
+            "peak_working_set_kb >= working_set_kb"
+        );
+        // Do a small real CPU burst then sample again verifying delta CPU% bounds.
+        var acc: u64 = 0;
+        for (i in 0..50000) {
+            acc = acc +% (i as u64) * 3;
+        }
+        assert(acc > 0, "cpu burn prevented elision");
+        thread::sleep(Duration::from_millis(20));
+        let s2 = tracker.sample_process(0);
+        assert(s2.valid && s2.pid == s1.pid, "second sample matches pid");
+        assert(s2.timestamp_ms >= s1.timestamp_ms, "monotonic timestamp");
+        assert(s2.cpu_pct >= 0.0 && s2.cpu_pct <= 100.0, "cpu_pct in [0, 100]");
+        // Nonexistent PID fails cleanly without panicking.
+        let bad = tracker.sample_process(0xFFFFFFF0);
+        assert(!bad.valid, "invalid pid returns valid=false");
+    }
+
+    // Ring buffer capacity, max_mem_kb, avg_cpu_pct, latest().
+    var hist = TelemetryHistory::new();
+    assert(hist.len() == 0 && hist.latest() == null, "empty history");
+    for (i in 0..150) {
+        let mem: u64 = (1000 + i * 10) as u64;
+        let cpu: f32 = if (i % 2 == 0) { 10.0 } else { 30.0 };
+        hist.push(
+            ProcessTelemetrySample {
+                pid: 42,
+                timestamp_ms: i as u64,
+                working_set_kb: mem,
+                peak_working_set_kb: mem,
+                private_kb: mem,
+                cpu_kernel_us: 0,
+                cpu_user_us: 0,
+                cpu_pct: cpu,
+                page_faults: 0,
+                valid: true,
+            }
+        );
+    }
+    assert(hist.len() == TELEMETRY_HISTORY_CAP, "history capped at 120");
+    assert(hist.max_mem_kb() == 2490, "max_mem_kb tracks latest retained peak");
+    let avg = hist.avg_cpu_pct();
+    assert(avg > 19.5 && avg < 20.5, "avg_cpu_pct ~20.0");
+    if let last = hist.latest() {
+        assert(last.working_set_kb == 2490 && last.timestamp_ms == 149, "latest exact");
+    } else {
+        assert(false, "expected latest sample");
+    }
+}
+
+fn preset_eq(a: WorkspaceLayoutPreset, b: WorkspaceLayoutPreset): bool {
+    return a.raw() == b.raw();
+}
+
+fn test_layout_profiles_and_settings_wave23() {
+    let profiles: ArrayList<SavedLayoutProfile> = default_layout_profiles();
+    assert(profiles.len() == 4, "4 default layout profiles");
+    assert(preset_eq(profiles[0].preset, .coding), "preset 0 coding");
+    assert(preset_eq(profiles[1].preset, .debugging), "preset 1 debugging");
+    assert(preset_eq(profiles[2].preset, .profiling), "preset 2 profiling");
+    assert(preset_eq(profiles[3].preset, .review), "preset 3 review");
+    assert(
+        profiles[1].bottom_open && bytes_eq(
+            profiles[1].bottom_tab.as_bytes(),
+            "debug".bytes()
+        ),
+        "debug profile opens debug tab"
+    );
+    assert(
+        profiles[2].bottom_open && bytes_eq(
+            profiles[2].bottom_tab.as_bytes(),
+            "profiler".bytes()
+        ),
+        "profiling profile opens profiler tab"
+    );
+    assert(profiles[3].split_open, "review profile enables split editor");
+
+    // Round-trip new Wave 23 AlloyUserSettings fields.
+    let td = must_td();
+    let sp = td.path().join(PathView::new("settings.json"));
+    var s = AlloyUserSettings::defaults();
+    s.active_layout_preset = 2;
+    s.auto_switch_debug_layout = false;
+    s.live_unit_testing = true;
+    s.show_codelens = false;
+    s.show_inline_blame = true;
+    assert(save_user_settings_at(sp.view(), &s), "save wave23 settings");
+    let loaded = load_user_settings_at(sp.view());
+    assert(loaded.active_layout_preset == 2, "active_layout_preset preserved");
+    assert(!loaded.auto_switch_debug_layout, "auto_switch_debug_layout preserved");
+    assert(loaded.live_unit_testing, "live_unit_testing preserved");
+    assert(!loaded.show_codelens, "show_codelens preserved");
+    assert(loaded.show_inline_blame, "show_inline_blame preserved");
+
+    // Backward compat: old settings.json without Wave 23 fields loads sensible defaults.
+    let old_p = td.path().join(PathView::new("old_settings.json"));
+    match fs::write_file(
+        old_p.view(),
+        "{\"schema_version\":1,\"font_size\":16,\"tab_size\":4,\"insert_spaces\":true,\"is_light_theme\":false,\"word_wrap\":false,\"format_on_save\":false,\"external_reload_mode\":\"prompt\",\"preferred_shell\":\"pwsh\"}".bytes()
+    ) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "write old settings");
+        },
+    }
+    let old_l = load_user_settings_at(old_p.view());
+    assert(old_l.font_size == 16, "legacy font_size loaded");
+    assert(old_l.active_layout_preset == 0, "default layout preset 0");
+    assert(old_l.auto_switch_debug_layout, "default auto_switch_debug_layout true");
+    assert(!old_l.live_unit_testing, "default live_unit_testing false");
+    assert(old_l.show_codelens, "default show_codelens true");
+    assert(!old_l.show_inline_blame, "default show_inline_blame false");
+}
+
+fn test_bench_baseline_persistence() {
+    let td = must_td();
+    let root_s = String::from_utf8_lossy(td.path().as_bytes());
+    let bp = bench_baseline_path(&root_s);
+    assert(!bp.is_empty(), "bench_baseline_path non-empty");
+    assert(load_bench_baseline(&root_s).len() == 0, "missing baseline returns empty");
+
+    var entries = ArrayList<BenchmarkBaselineEntry>::new();
+    entries.push(
+        BenchmarkBaselineEntry {
+            name: String::from("piece_tree_insert_1k"),
+            mean_ms: 1.2345,
+            p95_ms: 2.5,
+            min_ms: 0.9,
+            max_ms: 3.125,
+            iterations: 200,
+            recorded_at_ms: 1735570000000,
+        }
+    );
+    entries.push(
+        BenchmarkBaselineEntry {
+            name: String::from("search — café"),
+            mean_ms: 12.0,
+            p95_ms: 18.75,
+            min_ms: 10.0,
+            max_ms: 22.0,
+            iterations: 50,
+            recorded_at_ms: 1735570000123,
+        }
+    );
+    assert(save_bench_baseline(&root_s, entries.as_slice()), "save bench baseline");
+
+    let loaded = load_bench_baseline(&root_s);
+    assert(loaded.len() == 2, "2 baseline entries loaded");
+    assert(
+        bytes_eq(loaded[0].name.as_bytes(), "piece_tree_insert_1k".bytes()),
+        "entry 0 name exact"
+    );
+    assert(
+        loaded[0].mean_ms > 1.23 && loaded[0].mean_ms < 1.24,
+        "entry 0 mean_ms exact"
+    );
+    assert(loaded[0].iterations == 200, "entry 0 iterations exact");
+    assert(
+        bytes_eq(loaded[1].name.as_bytes(), "search — café".bytes()),
+        "entry 1 UTF-8 name exact"
+    );
+    assert(loaded[1].p95_ms > 18.7 && loaded[1].p95_ms < 18.8, "entry 1 p95_ms exact");
+
+    // Corrupt baseline JSON returns empty list cleanly.
+    match fs::write_file(PathView::new(&bp), "{corrupt".bytes()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "write corrupt baseline");
+        },
+    }
+    assert(load_bench_baseline(&root_s).len() == 0, "corrupt baseline returns empty");
+}
+
+fn main() {
+    test_live_process_telemetry();
+    test_layout_profiles_and_settings_wave23();
+    test_bench_baseline_persistence();
+}

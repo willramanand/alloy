@@ -1,0 +1,435 @@
+/// Enterprise editor display annotations: CodeLens actions, line coverage states,
+/// line profiling heat costs, inline git blame, pinned debugger DataTips, and inline
+/// ownership/borrow/move/drop/allocation hints.
+///
+/// All collections stay synchronized with live line edits via `shift_after_line_edit`
+/// without underflow, panics, or stale deleted-line ghosts.
+module enterprise_annotations;
+
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+const USIZE_MAX: usize = 18446744073709551615;
+const I64_MAX_USIZE: usize = 9223372036854775807;
+const I64_MIN: i64 = -9223372036854775807 - 1;
+
+/// Actionable CodeLens entry anchored to a zero-based logical document line.
+pub struct CodeLensEntry {
+    pub line_0b: usize;
+    pub label: String;
+    pub action_id: String;
+    pub target_symbol: String;
+}
+
+/// Execution coverage classification for a single logical line.
+pub enum LineCoverageState: u8 impl Copy {
+    none = 0,
+    covered = 1,
+    uncovered = 2,
+    partial = 3,
+}
+
+/// Profiling cost attribution attached to a single logical line.
+pub struct LineProfileCost {
+    pub line_0b: usize;
+    pub self_ms: f64;
+    pub total_ms: f64;
+    pub pct: f32;
+    pub sample_count: u64;
+}
+
+/// Inline Git blame summary attached to a single logical line.
+pub struct LineBlameInfo {
+    pub line_0b: usize;
+    pub short_hash: String;
+    pub author: String;
+    pub date: String;
+    pub summary: String;
+}
+
+/// Pinned live debugger DataTip anchored to a source line and expression.
+pub struct PinnedDataTip {
+    pub id: u32;
+    pub line_0b: usize;
+    pub col: usize;
+    pub expr: String;
+    pub value: String;
+    pub type_name: String;
+    pub changed: bool;
+}
+
+/// Category of inline ownership/memory inlay hint.
+pub enum OwnershipHintKind: u8 impl Copy {
+    shared_borrow = 0,
+    mut_borrow = 1,
+    move_val = 2,
+    drop_point = 3,
+    heap_alloc = 4,
+}
+
+/// Inline ownership, borrow, move, drop, or heap-allocation hint anchored to `(line_0b, col)`.
+pub struct OwnershipHint {
+    pub line_0b: usize;
+    pub col: usize;
+    pub kind: OwnershipHintKind;
+    pub label: String;
+}
+
+fn clone_code_lens(e: &CodeLensEntry): CodeLensEntry {
+    return CodeLensEntry {
+        line_0b: e.line_0b,
+        label: e.label.clone(),
+        action_id: e.action_id.clone(),
+        target_symbol: e.target_symbol.clone(),
+    };
+}
+
+fn clone_profile_cost(c: &LineProfileCost): LineProfileCost {
+    return LineProfileCost {
+        line_0b: c.line_0b,
+        self_ms: c.self_ms,
+        total_ms: c.total_ms,
+        pct: c.pct,
+        sample_count: c.sample_count,
+    };
+}
+
+fn clone_blame_info(b: &LineBlameInfo): LineBlameInfo {
+    return LineBlameInfo {
+        line_0b: b.line_0b,
+        short_hash: b.short_hash.clone(),
+        author: b.author.clone(),
+        date: b.date.clone(),
+        summary: b.summary.clone(),
+    };
+}
+
+fn clone_data_tip(t: &PinnedDataTip): PinnedDataTip {
+    return PinnedDataTip {
+        id: t.id,
+        line_0b: t.line_0b,
+        col: t.col,
+        expr: t.expr.clone(),
+        value: t.value.clone(),
+        type_name: t.type_name.clone(),
+        changed: t.changed,
+    };
+}
+
+fn clone_ownership_hint(h: &OwnershipHint): OwnershipHint {
+    return OwnershipHint {
+        line_0b: h.line_0b,
+        col: h.col,
+        kind: h.kind,
+        label: h.label.clone(),
+    };
+}
+
+/// Maps a logical line across an edit at `edit_line_0b` with delta `line_delta`.
+/// Returns `null` if the line falls inside the deleted range and should be dropped.
+/// Saturates safely on overflow and handles `i64::MIN` without panic.
+fn shift_line_index(line_0b: usize, edit_line_0b: usize, line_delta: i64): usize? {
+    if (line_delta == 0 || line_0b < edit_line_0b) {
+        return line_0b;
+    }
+    if (line_delta > 0) {
+        let add = line_delta as usize;
+        if (add > USIZE_MAX - line_0b) {
+            return USIZE_MAX;
+        }
+        return line_0b + add;
+    }
+    let del_count: usize = if (line_delta == I64_MIN) {
+        I64_MAX_USIZE + 1
+    } else {
+        (-line_delta) as usize
+    };
+    let offset_from_edit = line_0b - edit_line_0b;
+    if (offset_from_edit < del_count) {
+        return null;
+    }
+    return line_0b - del_count;
+}
+
+/// Combined container for all per-document enterprise editor display annotations.
+pub struct DocumentAnnotations {
+    pub code_lenses: ArrayList<CodeLensEntry>;
+    pub coverage: ArrayList<LineCoverageState>;
+    pub profile_costs: ArrayList<LineProfileCost>;
+    pub blame: ArrayList<LineBlameInfo>;
+    pub data_tips: ArrayList<PinnedDataTip>;
+    pub ownership_hints: ArrayList<OwnershipHint>;
+    next_tip_id: u32;
+}
+
+/// Creates an empty `DocumentAnnotations` container.
+pub fn DocumentAnnotations::new(): DocumentAnnotations {
+    return DocumentAnnotations {
+        code_lenses: ArrayList<CodeLensEntry>::new(),
+        coverage: ArrayList<LineCoverageState>::new(),
+        profile_costs: ArrayList<LineProfileCost>::new(),
+        blame: ArrayList<LineBlameInfo>::new(),
+        data_tips: ArrayList<PinnedDataTip>::new(),
+        ownership_hints: ArrayList<OwnershipHint>::new(),
+        next_tip_id: 1,
+    };
+}
+
+/// Clears all annotation collections without resetting `next_tip_id`.
+pub mut fn DocumentAnnotations.clear() {
+    self.code_lenses.clear();
+    self.coverage.clear();
+    self.profile_costs.clear();
+    self.blame.clear();
+    self.data_tips.clear();
+    self.ownership_hints.clear();
+}
+
+/// Sets the coverage state for `line_0b`, padding intermediate missing entries with `.none`.
+pub mut fn DocumentAnnotations.set_coverage(line_0b: usize, state: LineCoverageState) {
+    while (self.coverage.len() <= line_0b) {
+        self.coverage.push(.none);
+    }
+    self.coverage[line_0b] = state;
+}
+
+/// Returns the coverage state for `line_0b` (or `.none` when out of bounds).
+pub fn DocumentAnnotations.lookup_coverage(line_0b: usize): LineCoverageState {
+    if (line_0b >= self.coverage.len()) {
+        return .none;
+    }
+    return self.coverage[line_0b];
+}
+
+/// Returns the index into `self.profile_costs` matching `line_0b`, or `null` if absent.
+pub fn DocumentAnnotations.lookup_profile_cost(line_0b: usize): usize? {
+    var i: usize = 0;
+    while (i < self.profile_costs.len()) {
+        if (self.profile_costs[i].line_0b == line_0b) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Returns the index into `self.blame` matching `line_0b`, or `null` if absent.
+pub fn DocumentAnnotations.lookup_blame(line_0b: usize): usize? {
+    var i: usize = 0;
+    while (i < self.blame.len()) {
+        if (self.blame[i].line_0b == line_0b) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Pins (or updates) a debugger DataTip deduplicated by `(line_0b, expr)`.
+/// Updates mark `changed = true` iff `value` differs from the previously stored value.
+/// Returns the stable DataTip ID.
+pub mut fn DocumentAnnotations.pin_data_tip(
+    line_0b: usize,
+    col: usize,
+    expr: StringView,
+    value: StringView,
+    type_name: StringView
+): u32 {
+    var i: usize = 0;
+    while (i < self.data_tips.len()) {
+        if (
+            self.data_tips[i].line_0b == line_0b && self.data_tips[i].expr.view() == expr
+        ) {
+            let value_changed = self.data_tips[i].value.view() != value;
+            self.data_tips[i].col = col;
+            self.data_tips[i].value = String::from(value);
+            self.data_tips[i].type_name = String::from(type_name);
+            self.data_tips[i].changed = value_changed;
+            return self.data_tips[i].id;
+        }
+        i += 1;
+    }
+    let id = self.next_tip_id;
+    self.next_tip_id = self.next_tip_id +% 1;
+    if (self.next_tip_id == 0) {
+        self.next_tip_id = 1;
+    }
+    self.data_tips.push(
+        PinnedDataTip {
+            id: id,
+            line_0b: line_0b,
+            col: col,
+            expr: String::from(expr),
+            value: String::from(value),
+            type_name: String::from(type_name),
+            changed: false,
+        }
+    );
+    return id;
+}
+
+/// Removes the pinned DataTip with matching `id`, preserving order. Returns true if removed.
+pub mut fn DocumentAnnotations.unpin_data_tip(id: u32): bool {
+    var found = false;
+    var i: usize = 0;
+    while (i < self.data_tips.len()) {
+        if (self.data_tips[i].id == id) {
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    if (!found) {
+        return false;
+    }
+    var next = ArrayList<PinnedDataTip>::with_capacity(self.data_tips.len() - 1);
+    var k: usize = 0;
+    while (k < self.data_tips.len()) {
+        if (k != i) {
+            next.push(clone_data_tip(&self.data_tips[k]));
+        }
+        k += 1;
+    }
+    self.data_tips = move next;
+    return true;
+}
+
+/// Shifts all 6 annotation collections cleanly when lines are inserted (`line_delta > 0`)
+/// or deleted (`line_delta < 0`) starting at `edit_line_0b`. Entries on deleted lines are
+/// dropped cleanly without underflow or panics.
+pub mut fn DocumentAnnotations.shift_after_line_edit(edit_line_0b: usize, line_delta: i64) {
+    if (line_delta == 0) {
+        return;
+    }
+
+    // 1. CodeLens entries.
+    var next_lenses = ArrayList<CodeLensEntry>::with_capacity(self.code_lenses.len());
+    var i: usize = 0;
+    while (i < self.code_lenses.len()) {
+        if let mapped = shift_line_index(
+            self.code_lenses[i].line_0b,
+            edit_line_0b,
+            line_delta
+        ) {
+            var copy = clone_code_lens(&self.code_lenses[i]);
+            copy.line_0b = mapped;
+            next_lenses.push(move copy);
+        }
+        i += 1;
+    }
+    self.code_lenses = move next_lenses;
+
+    // 2. Dense coverage vector.
+    let cov_len = self.coverage.len();
+    if (edit_line_0b < cov_len) {
+        if (line_delta > 0) {
+            let ins_count = line_delta as usize;
+            var next_cov = ArrayList<LineCoverageState>::with_capacity(cov_len + ins_count);
+            var ci: usize = 0;
+            while (ci < edit_line_0b) {
+                next_cov.push(self.coverage[ci]);
+                ci += 1;
+            }
+            var pad: usize = 0;
+            while (pad < ins_count) {
+                next_cov.push(.none);
+                pad += 1;
+            }
+            while (ci < cov_len) {
+                next_cov.push(self.coverage[ci]);
+                ci += 1;
+            }
+            self.coverage = move next_cov;
+        } else {
+            let del_count: usize = if (line_delta == I64_MIN) {
+                I64_MAX_USIZE + 1
+            } else {
+                (-line_delta) as usize
+            };
+            let rem_after = cov_len - edit_line_0b;
+            let actual_del = if (del_count > rem_after) { rem_after } else { del_count };
+            let skip_end = edit_line_0b + actual_del;
+            var next_cov = ArrayList<LineCoverageState>::with_capacity(cov_len - actual_del);
+            var ci: usize = 0;
+            while (ci < edit_line_0b) {
+                next_cov.push(self.coverage[ci]);
+                ci += 1;
+            }
+            var tail = skip_end;
+            while (tail < cov_len) {
+                next_cov.push(self.coverage[tail]);
+                tail += 1;
+            }
+            self.coverage = move next_cov;
+        }
+    }
+
+    // 3. Profile costs.
+    var next_prof = ArrayList<LineProfileCost>::with_capacity(self.profile_costs.len());
+    var pi: usize = 0;
+    while (pi < self.profile_costs.len()) {
+        if let mapped = shift_line_index(
+            self.profile_costs[pi].line_0b,
+            edit_line_0b,
+            line_delta
+        ) {
+            var copy = clone_profile_cost(&self.profile_costs[pi]);
+            copy.line_0b = mapped;
+            next_prof.push(move copy);
+        }
+        pi += 1;
+    }
+    self.profile_costs = move next_prof;
+
+    // 4. Inline Git blame entries.
+    var next_blame = ArrayList<LineBlameInfo>::with_capacity(self.blame.len());
+    var bi: usize = 0;
+    while (bi < self.blame.len()) {
+        if let mapped = shift_line_index(
+            self.blame[bi].line_0b,
+            edit_line_0b,
+            line_delta
+        ) {
+            var copy = clone_blame_info(&self.blame[bi]);
+            copy.line_0b = mapped;
+            next_blame.push(move copy);
+        }
+        bi += 1;
+    }
+    self.blame = move next_blame;
+
+    // 5. Pinned debugger DataTips.
+    var next_tips = ArrayList<PinnedDataTip>::with_capacity(self.data_tips.len());
+    var ti: usize = 0;
+    while (ti < self.data_tips.len()) {
+        if let mapped = shift_line_index(
+            self.data_tips[ti].line_0b,
+            edit_line_0b,
+            line_delta
+        ) {
+            var copy = clone_data_tip(&self.data_tips[ti]);
+            copy.line_0b = mapped;
+            next_tips.push(move copy);
+        }
+        ti += 1;
+    }
+    self.data_tips = move next_tips;
+
+    // 6. Ownership / borrow / move / drop / heap hints.
+    var next_hints = ArrayList<OwnershipHint>::with_capacity(self.ownership_hints.len());
+    var hi: usize = 0;
+    while (hi < self.ownership_hints.len()) {
+        if let mapped = shift_line_index(
+            self.ownership_hints[hi].line_0b,
+            edit_line_0b,
+            line_delta
+        ) {
+            var copy = clone_ownership_hint(&self.ownership_hints[hi]);
+            copy.line_0b = mapped;
+            next_hints.push(move copy);
+        }
+        hi += 1;
+    }
+    self.ownership_hints = move next_hints;
+}

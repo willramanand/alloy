@@ -11,6 +11,7 @@ import std::path::PathView;
 import std::string::String;
 import std::string::StringView;
 import studio_debug_inspect;
+import studio_editor_model;
 import studio_language;
 import studio_platform;
 import studio_workbench;
@@ -413,6 +414,45 @@ fn apply_struct_layout_to_right_tool(
         wb.right_tool.selected_layout_field_idx = mi;
     } else if (wb.right_tool.selected_layout_field_idx >= wb.right_tool.layout_fields.len()) {
         wb.right_tool.selected_layout_field_idx = 0;
+    }
+
+    // Wave 25: 64B cache-line straddle badges from real `analyze_cache_lines`.
+    wb.right_tool.cache_lines.clear();
+    let cl_rep = studio_debug_inspect::analyze_cache_lines(&analyzed.layout);
+    let touched = cl_rep.cache_lines_touched;
+    let total_sz = cl_rep.total_size;
+    var cli: usize = 0;
+    while (cli < touched && cli < 8) {
+        let cl_start = cli * 64;
+        let used = if (total_sz > cl_start + 64) {
+            64
+        } else if (total_sz > cl_start) {
+            total_sz - cl_start
+        } else {
+            0
+        };
+        var straddles = false;
+        var sfi: usize = 0;
+        while (sfi < analyzed.layout.fields.len()) {
+            let f = &analyzed.layout.fields[sfi];
+            if (f.size > 0) {
+                let f_s = f.offset / 64;
+                let f_e = (f.offset + f.size - 1) / 64;
+                if (f_s != f_e && (f_s == cli || f_e == cli)) {
+                    straddles = true;
+                    break;
+                }
+            }
+            sfi += 1;
+        }
+        wb.right_tool.cache_lines.push(
+            studio_workbench::CacheLineBadge {
+                index: cli as u32, // cache line index < 8 fits u32
+                used_bytes: used as u32, // used bytes <= 64 fits u32
+                straddles: straddles,
+            }
+        );
+        cli += 1;
     }
     return clone_str(analyzed.layout.type_name.view());
 }
@@ -1145,6 +1185,86 @@ pub fn sync_inspectors_cached(
             } else {
                 clone_str(sdoc.doc_body.view())
             };
+
+            // Wave 25: Enum layout breakdown via `analyze_enum_layouts`.
+            wb.right_tool.enum_layouts.clear();
+            let enums = studio_debug_inspect::analyze_enum_layouts(src_view);
+            var eni: usize = 0;
+            while (eni < enums.len()) {
+                let en = &enums[eni];
+                var det = String::from("payload ");
+                det.push_str(
+                    studio_platform::format_u64(en.max_payload_bytes as u64).view()
+                );
+                det.push_str("B, ");
+                det.push_str(
+                    studio_platform::format_u64(en.variant_count as u64).view()
+                );
+                det.push_str(" variants");
+                wb.right_tool.enum_layouts.push(
+                    studio_workbench::EnumLayoutRow {
+                        name: clone_str(en.name.view()),
+                        size_bytes: en.total_size as u32, // enum size fits u32
+                        tag_bytes: en.tag_bytes as u32, // tag size fits u32
+                        detail: move det,
+                    }
+                );
+                eni += 1;
+            }
+
+            // Wave 25: Live CodeLens & inline ownership inlay hints.
+            wb.primary_view.annotations.code_lenses.clear();
+            if (wb.primary_view.show_codelens) {
+                var single_ws = ArrayList<studio_language::WorkspaceSourceFile>::new();
+                single_ws.push(
+                    studio_language::WorkspaceSourceFile {
+                        rel_path: clone_str(rel_or_abs_path),
+                        content: clone_str(src_view),
+                    }
+                );
+                let lenses = studio_language::compute_codelens_for_file(
+                    rel_or_abs_path,
+                    src_view,
+                    single_ws.as_slice(),
+                );
+                var li: usize = 0;
+                while (li < lenses.len()) {
+                    let cl = &lenses[li];
+                    wb.primary_view.annotations.code_lenses.push(
+                        studio_editor_model::CodeLensEntry {
+                            line_0b: cl.line_0b,
+                            label: clone_str(cl.label.view()),
+                            action_id: clone_str(cl.action_kind.view()),
+                            target_symbol: clone_str(cl.symbol.view()),
+                        }
+                    );
+                    li += 1;
+                }
+            }
+            wb.primary_view.annotations.ownership_hints.clear();
+            if (wb.primary_view.show_ownership_hints) {
+                let ohints = studio_language::compute_inline_ownership_hints(src_view);
+                var ohi: usize = 0;
+                while (ohi < ohints.len()) {
+                    let oh = &ohints[ohi];
+                    let hkind = match oh.kind {
+                        0 => studio_editor_model::OwnershipHintKind::shared_borrow,
+                        1 => studio_editor_model::OwnershipHintKind::mut_borrow,
+                        2 => studio_editor_model::OwnershipHintKind::move_val,
+                        3 => studio_editor_model::OwnershipHintKind::drop_point,
+                        _ => studio_editor_model::OwnershipHintKind::heap_alloc,
+                    };
+                    wb.primary_view.annotations.ownership_hints.push(
+                        studio_editor_model::OwnershipHint {
+                            line_0b: oh.line_0b,
+                            col: oh.col,
+                            kind: hkind,
+                            label: clone_str(oh.label.view()),
+                        }
+                    );
+                    ohi += 1;
+                }
+            }
         } else if (lang_id == studio_language::AlloyLangId::markdown) {
             let blocks = studio_language::parse_markdown_preview(src_view);
             var bi: usize = 0;

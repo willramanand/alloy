@@ -2192,3 +2192,255 @@ pub fn analyze_agni_file_advisories(
 
     return out;
 }
+
+/// Wave 23: 64-byte cache-line analysis for a concrete `TypeLayout`.
+pub struct CacheLineReport {
+    pub total_size: usize;
+    pub cache_lines_touched: usize;
+    pub straddling_fields: ArrayList<String>;
+    pub wasted_padding_bytes: usize;
+    pub waste_pct: f32;
+}
+
+/// Analyzes how `lay` maps onto 64-byte CPU cache lines and reports straddling fields and padding %.
+pub fn analyze_cache_lines(lay: &layout::TypeLayout): CacheLineReport {
+    var straddling = ArrayList<String>::new();
+    let total = lay.size;
+    let touched = if (total == 0) { 0 } else { (total + 63) / 64 };
+    for (i in 0..lay.fields.len()) {
+        let f = &lay.fields[i];
+        if (f.size > 0) {
+            let start_cl = f.offset / 64;
+            let end_cl = (f.offset + f.size - 1) / 64;
+            if (end_cl > start_cl) {
+                straddling.push(f.name.clone());
+            }
+        }
+    }
+    let wasted = lay.internal_padding + lay.tail_padding;
+    let pct: f32 = if (total > 0) {
+        (((wasted as f64) * 100.0) / (total as f64)) as f32
+    } else {
+        0.0
+    };
+    return CacheLineReport {
+        total_size: total,
+        cache_lines_touched: touched,
+        straddling_fields: move straddling,
+        wasted_padding_bytes: wasted,
+        waste_pct: pct,
+    };
+}
+
+/// Wave 23: Summary of discriminant tag and payload layout for one Agni `enum`.
+pub struct EnumLayoutSummary {
+    pub name: String;
+    pub tag_bytes: usize;
+    pub max_payload_bytes: usize;
+    pub total_size: usize;
+    pub variant_count: usize;
+}
+
+fn compute_enum_variant_payload(
+    body: StringView,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownSizeEntry>
+): (usize, usize) {
+    let inner = body.trim();
+    if (inner.is_empty()) {
+        return (0, 1);
+    }
+    var cur_off: usize = 0;
+    var max_al: usize = 1;
+    let bs = inner.bytes();
+    var start: usize = 0;
+    var da: i32 = 0;
+    var dp: i32 = 0;
+    var db: i32 = 0;
+    var i: usize = 0;
+    while (i <= bs.len()) {
+        var is_sep = false;
+        if (i == bs.len()) {
+            is_sep = true;
+        } else {
+            let ch = bs[i];
+            if (ch == b'<') {
+                da += 1;
+            } else if (ch == b'>' && da > 0) {
+                da -= 1;
+            } else if (ch == b'(') {
+                dp += 1;
+            } else if (ch == b')' && dp > 0) {
+                dp -= 1;
+            } else if (ch == b'[') {
+                db += 1;
+            } else if (ch == b']' && db > 0) {
+                db -= 1;
+            } else if ((ch == b',' || ch == b';') && da == 0 && dp == 0 && db == 0) {
+                is_sep = true;
+            }
+        }
+        if (is_sep) {
+            let piece = inner.slice(start, i).trim();
+            if (!piece.is_empty()) {
+                var ty_s = piece;
+                if let col = piece.find(":") {
+                    ty_s = piece.slice(col + 1, piece.byte_len()).trim();
+                }
+                let abi = resolve_abi(ty_s, target, known, 0);
+                let sz = abi.0;
+                let al = if (abi.1 > 0) { abi.1 } else { 1 };
+                cur_off = align_up(cur_off, al) + sz;
+                if (al > max_al) {
+                    max_al = al;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return (align_up(cur_off, max_al), max_al);
+}
+
+fn summarize_enum_body(
+    name: StringView,
+    body: StringView,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownSizeEntry>
+): EnumLayoutSummary {
+    var variant_count: usize = 0;
+    var max_payload: usize = 0;
+    var max_align: usize = 1;
+
+    let bs = body.bytes();
+    var p: usize = 0;
+    while (p < bs.len()) {
+        while (
+            p < bs.len() &&
+                (bs[p] == b' ' || bs[p] == b'\t' || bs[p] == b'\r' || bs[p] == b'\n' ||
+                    bs[p] == b',')
+        ) {
+            p += 1;
+        }
+        if (p >= bs.len()) {
+            break;
+        }
+        // Skip line comments inside enum bodies.
+        if (bs[p] == b'/' && p + 1 < bs.len() && bs[p + 1] == b'/') {
+            while (p < bs.len() && bs[p] != b'\n') {
+                p += 1;
+            }
+            continue;
+        }
+        if (!is_ident_start(bs[p])) {
+            p += 1;
+            continue;
+        }
+        while (p < bs.len() && is_ident_char(bs[p])) {
+            p += 1;
+        }
+        variant_count += 1;
+        while (p < bs.len() && (bs[p] == b' ' || bs[p] == b'\t')) {
+            p += 1;
+        }
+        if (p < bs.len() && (bs[p] == b'{' || bs[p] == b'(')) {
+            let open_ch = bs[p];
+            let close_ch = if (open_ch == b'{') { b'}' } else { b')' };
+            let inner_start = p + 1;
+            var depth: i32 = 1;
+            p += 1;
+            while (p < bs.len() && depth > 0) {
+                if (bs[p] == open_ch) {
+                    depth += 1;
+                } else if (bs[p] == close_ch) {
+                    depth -= 1;
+                }
+                p += 1;
+            }
+            let inner_end = if (p > inner_start) { p - 1 } else { inner_start };
+            let pl = compute_enum_variant_payload(
+                body.slice(inner_start, inner_end),
+                target,
+                known
+            );
+            if (pl.0 > max_payload) {
+                max_payload = pl.0;
+            }
+            if (pl.1 > max_align) {
+                max_align = pl.1;
+            }
+        }
+        // Skip optional `= <discriminant>` tail until comma/newline.
+        while (p < bs.len() && bs[p] != b',' && bs[p] != b'\n') {
+            p += 1;
+        }
+    }
+
+    let tag_bytes: usize = if (variant_count <= 256) {
+        1
+    } else if (variant_count <= 65536) {
+        2
+    } else {
+        4
+    };
+    let total_size = if (max_payload == 0) {
+        tag_bytes
+    } else {
+        let overall_align = if (tag_bytes > max_align) { tag_bytes } else { max_align };
+        align_up(align_up(tag_bytes, max_align) + max_payload, overall_align)
+    };
+    return EnumLayoutSummary {
+        name: String::from(name),
+        tag_bytes: tag_bytes,
+        max_payload_bytes: max_payload,
+        total_size: total_size,
+        variant_count: variant_count,
+    };
+}
+
+/// Analyzes tag size, max payload size, total size, and variant count for all `enum` declarations.
+pub fn analyze_enum_layouts(src: StringView): ArrayList<EnumLayoutSummary> {
+    var out = ArrayList<EnumLayoutSummary>::new();
+    let target = layout::target_windows_x64();
+    let structs = parse_structs_for_advisor(src);
+    let known = build_known_table(structs.as_slice(), &target);
+
+    var pos: usize = 0;
+    let total = src.byte_len();
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && src.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let line_raw = src.slice(pos, line_end);
+        let parts = split_code_and_line_comment(line_raw);
+        let code = parts.0.trim();
+        let next_pos = if (line_end < total) { line_end + 1 } else { total };
+        if let ename = parse_enum_decl_name(code) {
+            if let rel_ob = line_raw.find("{") {
+                let body_start = pos + rel_ob + 1;
+                var depth: i32 = 1;
+                var p = body_start;
+                while (p < total && depth > 0) {
+                    let ch = src.byte(p);
+                    if (ch == b'{') {
+                        depth += 1;
+                    } else if (ch == b'}') {
+                        depth -= 1;
+                    }
+                    p += 1;
+                }
+                if (depth == 0 && p > body_start) {
+                    let body = src.slice(body_start, p - 1);
+                    out.push(
+                        summarize_enum_body(ename, body, &target, known.as_slice())
+                    );
+                    pos = p;
+                    continue;
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    return out;
+}

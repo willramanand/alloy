@@ -1,0 +1,309 @@
+/// Wave 23 tests for `enterprise_annotations`:
+/// - Line insertion and deletion drift across all 6 annotation collections
+/// - Boundary deletions (line 0, beyond EOF, `i64::MIN`, delta 0)
+/// - `lookup_coverage`, `lookup_profile_cost`, `lookup_blame`
+/// - `pin_data_tip` dedup, value-change tracking, multi-line separation, and `unpin_data_tip`
+module main;
+
+import std::option;
+import std::string::String;
+import studio_editor_model as em;
+
+fn cov_eq(a: em::LineCoverageState, b: em::LineCoverageState): bool {
+    return a.raw() == b.raw();
+}
+
+fn hint_eq(a: em::OwnershipHintKind, b: em::OwnershipHintKind): bool {
+    return a.raw() == b.raw();
+}
+
+fn seed_annotations(): em::DocumentAnnotations {
+    var ann = em::DocumentAnnotations::new();
+
+    // CodeLens at lines 0, 5, 10.
+    ann.code_lenses.push(
+        em::CodeLensEntry {
+            line_0b: 0,
+            label: String::from("Run main"),
+            action_id: String::from("studio.run"),
+            target_symbol: String::from("main"),
+        }
+    );
+    ann.code_lenses.push(
+        em::CodeLensEntry {
+            line_0b: 5,
+            label: String::from("2 refs"),
+            action_id: String::from("studio.refs"),
+            target_symbol: String::from("helper"),
+        }
+    );
+    ann.code_lenses.push(
+        em::CodeLensEntry {
+            line_0b: 10,
+            label: String::from("Run test"),
+            action_id: String::from("studio.test"),
+            target_symbol: String::from("test_a"),
+        }
+    );
+
+    // Dense coverage lines 0..11.
+    ann.set_coverage(0, .covered);
+    ann.set_coverage(5, .partial);
+    ann.set_coverage(6, .uncovered);
+    ann.set_coverage(10, .covered);
+
+    // Profile costs at lines 0, 5, 10.
+    ann.profile_costs.push(
+        em::LineProfileCost {
+            line_0b: 0,
+            self_ms: 1.5,
+            total_ms: 4.0,
+            pct: 12.5,
+            sample_count: 10
+        }
+    );
+    ann.profile_costs.push(
+        em::LineProfileCost {
+            line_0b: 5,
+            self_ms: 8.2,
+            total_ms: 9.0,
+            pct: 65.0,
+            sample_count: 82
+        }
+    );
+    ann.profile_costs.push(
+        em::LineProfileCost {
+            line_0b: 10,
+            self_ms: 0.4,
+            total_ms: 0.4,
+            pct: 3.0,
+            sample_count: 4
+        }
+    );
+
+    // Inline blame at lines 0, 5, 10.
+    ann.blame.push(
+        em::LineBlameInfo {
+            line_0b: 0,
+            short_hash: String::from("aaa1111"),
+            author: String::from("Alice"),
+            date: String::from("2026-12-01"),
+            summary: String::from("init"),
+        }
+    );
+    ann.blame.push(
+        em::LineBlameInfo {
+            line_0b: 5,
+            short_hash: String::from("bbb2222"),
+            author: String::from("Bob"),
+            date: String::from("2026-12-10"),
+            summary: String::from("hot path"),
+        }
+    );
+    ann.blame.push(
+        em::LineBlameInfo {
+            line_0b: 10,
+            short_hash: String::from("ccc3333"),
+            author: String::from("Carol"),
+            date: String::from("2026-12-20"),
+            summary: String::from("add test"),
+        }
+    );
+
+    // Pinned DataTips at lines 0, 5, 10.
+    ann.pin_data_tip(0, 4, "argc", "1", "i32");
+    ann.pin_data_tip(5, 8, "acc", "42", "u64");
+    ann.pin_data_tip(10, 6, "ok", "true", "bool");
+
+    // Ownership hints at lines 0, 5, 10.
+    ann.ownership_hints.push(
+        em::OwnershipHint {
+            line_0b: 0,
+            col: 2,
+            kind: .heap_alloc,
+            label: String::from("alloc"),
+        }
+    );
+    ann.ownership_hints.push(
+        em::OwnershipHint {
+            line_0b: 5,
+            col: 12,
+            kind: .mut_borrow,
+            label: String::from("&mut buf"),
+        }
+    );
+    ann.ownership_hints.push(
+        em::OwnershipHint {
+            line_0b: 10,
+            col: 4,
+            kind: .drop_point,
+            label: String::from("drop"),
+        }
+    );
+
+    return ann;
+}
+
+fn test_insert_and_delete_drift_all_six_types() {
+    var ann = seed_annotations();
+
+    // Zero delta is a strict no-op.
+    ann.shift_after_line_edit(5, 0);
+    assert(ann.code_lenses[1].line_0b == 5, "delta 0 leaves lenses unchanged");
+    assert(
+        cov_eq(ann.lookup_coverage(5), .partial),
+        "delta 0 leaves coverage unchanged"
+    );
+
+    // Insert 3 lines at line 5 -> line 0 stays, lines 5 & 10 shift to 8 & 13.
+    ann.shift_after_line_edit(5, 3);
+    assert(ann.code_lenses[0].line_0b == 0, "lens 0 unchanged");
+    assert(ann.code_lenses[1].line_0b == 8, "lens 5 -> 8");
+    assert(ann.code_lenses[2].line_0b == 13, "lens 10 -> 13");
+
+    assert(cov_eq(ann.lookup_coverage(0), .covered), "cov 0 unchanged");
+    assert(cov_eq(ann.lookup_coverage(5), .none), "inserted cov 5 is none");
+    assert(cov_eq(ann.lookup_coverage(7), .none), "inserted cov 7 is none");
+    assert(cov_eq(ann.lookup_coverage(8), .partial), "cov 5 -> 8");
+    assert(cov_eq(ann.lookup_coverage(9), .uncovered), "cov 6 -> 9");
+    assert(cov_eq(ann.lookup_coverage(13), .covered), "cov 10 -> 13");
+    assert(cov_eq(ann.lookup_coverage(999), .none), "oob coverage returns none");
+
+    assert(ann.lookup_profile_cost(5).is_none(), "old profile line 5 empty");
+    assert(ann.lookup_profile_cost(8).expect("prof 8") == 1, "profile 5 -> 8");
+    assert(ann.lookup_profile_cost(13).expect("prof 13") == 2, "profile 10 -> 13");
+
+    assert(ann.lookup_blame(5).is_none(), "old blame line 5 empty");
+    let bi8 = ann.lookup_blame(8).expect("blame 8");
+    assert(ann.blame[bi8].author.view() == "Bob", "blame Bob shifted to 8");
+    assert(ann.lookup_blame(13).expect("blame 13") == 2, "blame Carol shifted to 13");
+
+    assert(ann.data_tips[0].line_0b == 0, "tip 0 unchanged");
+    assert(ann.data_tips[1].line_0b == 8, "tip 5 -> 8");
+    assert(ann.data_tips[2].line_0b == 13, "tip 10 -> 13");
+
+    assert(ann.ownership_hints[0].line_0b == 0, "hint 0 unchanged");
+    assert(
+        ann.ownership_hints[1].line_0b == 8 && hint_eq(
+            ann.ownership_hints[1].kind,
+            .mut_borrow
+        ),
+        "hint 5 -> 8"
+    );
+    assert(
+        ann.ownership_hints[2].line_0b == 13 && hint_eq(
+            ann.ownership_hints[2].kind,
+            .drop_point
+        ),
+        "hint 10 -> 13"
+    );
+
+    // Delete 3 lines starting at line 7 (deletes lines 7, 8, 9 -> drops entries at line 8 & cov 9; shifts 13 -> 10).
+    ann.shift_after_line_edit(7, -3);
+    assert(ann.code_lenses.len() == 2, "lens at deleted line 8 dropped");
+    assert(
+        ann.code_lenses[0].line_0b == 0 && ann.code_lenses[1].line_0b == 10,
+        "lens 13 -> 10"
+    );
+
+    assert(cov_eq(ann.lookup_coverage(0), .covered), "cov 0 still covered");
+    assert(cov_eq(ann.lookup_coverage(10), .covered), "cov 13 -> 10");
+
+    assert(ann.profile_costs.len() == 2, "profile at deleted line 8 dropped");
+    assert(ann.lookup_profile_cost(10).expect("prof 10") == 1, "profile 13 -> 10");
+
+    assert(ann.blame.len() == 2, "blame at deleted line 8 dropped");
+    assert(ann.lookup_blame(10).expect("blame 10") == 1, "blame 13 -> 10");
+
+    assert(ann.data_tips.len() == 2, "tip at deleted line 8 dropped");
+    assert(ann.data_tips[1].line_0b == 10, "tip 13 -> 10");
+
+    assert(ann.ownership_hints.len() == 2, "hint at deleted line 8 dropped");
+    assert(ann.ownership_hints[1].line_0b == 10, "hint 13 -> 10");
+}
+
+fn test_boundary_deletions_line_zero_and_beyond_eof() {
+    var ann = seed_annotations();
+
+    // Deleting line 0 drops line 0 entries and shifts line 5 -> 4, line 10 -> 9 without underflow.
+    ann.shift_after_line_edit(0, -1);
+    assert(ann.code_lenses.len() == 2, "line 0 lens dropped");
+    assert(
+        ann.code_lenses[0].line_0b == 4 && ann.code_lenses[1].line_0b == 9,
+        "shifted after line 0 delete"
+    );
+    assert(cov_eq(ann.lookup_coverage(4), .partial), "cov 5 -> 4");
+    assert(cov_eq(ann.lookup_coverage(5), .uncovered), "cov 6 -> 5");
+    assert(cov_eq(ann.lookup_coverage(9), .covered), "cov 10 -> 9");
+
+    // Deleting beyond EOF leaves all existing entries untouched and never panics.
+    ann.shift_after_line_edit(100, -50);
+    assert(
+        ann.code_lenses.len() == 2 && ann.code_lenses[1].line_0b == 9,
+        "delete beyond EOF is no-op"
+    );
+    assert(cov_eq(ann.lookup_coverage(9), .covered), "cov 9 intact after EOF delete");
+
+    // Extreme i64::MIN delete starting at line 9 drops line 9 without overflow/panic.
+    let i64_min: i64 = -9223372036854775807 - 1;
+    ann.shift_after_line_edit(9, i64_min);
+    assert(
+        ann.code_lenses.len() == 1 && ann.code_lenses[0].line_0b == 4,
+        "i64::MIN dropped tail safely"
+    );
+    assert(ann.coverage.len() == 9, "coverage truncated cleanly to line 9");
+
+    // Deleting at line 0 with large negative count clears everything cleanly.
+    ann.shift_after_line_edit(0, -9999);
+    assert(ann.code_lenses.is_empty(), "all lenses dropped");
+    assert(ann.coverage.is_empty(), "coverage cleared");
+    assert(ann.profile_costs.is_empty(), "profile costs cleared");
+    assert(ann.blame.is_empty(), "blame cleared");
+    assert(ann.data_tips.is_empty(), "data tips cleared");
+    assert(ann.ownership_hints.is_empty(), "ownership hints cleared");
+}
+
+fn test_pinned_data_tip_dedup_change_and_unpin() {
+    var ann = em::DocumentAnnotations::new();
+
+    let id1 = ann.pin_data_tip(12, 4, "sum", "10", "i64");
+    assert(id1 == 1 && ann.data_tips.len() == 1, "first tip id=1");
+    assert(!ann.data_tips[0].changed, "new tip starts unchanged");
+
+    // Same (line, expr), same value -> deduped, changed=false, same ID.
+    let id1_same = ann.pin_data_tip(12, 4, "sum", "10", "i64");
+    assert(id1_same == id1 && ann.data_tips.len() == 1, "deduped on same value");
+    assert(!ann.data_tips[0].changed, "identical value keeps changed=false");
+
+    // Same (line, expr), NEW value -> deduped, changed=true, same ID.
+    let id1_mod = ann.pin_data_tip(12, 6, "sum", "25", "i64");
+    assert(id1_mod == id1 && ann.data_tips.len() == 1, "deduped on updated value");
+    assert(ann.data_tips[0].changed, "modified value sets changed=true");
+    assert(
+        ann.data_tips[0].col == 6 && ann.data_tips[0].value.view() == "25",
+        "col & value updated"
+    );
+
+    // Re-updating with same new value clears changed flag.
+    let id1_stable = ann.pin_data_tip(12, 6, "sum", "25", "i64");
+    assert(id1_stable == id1 && !ann.data_tips[0].changed, "stable value clears changed");
+
+    // Same expr on a different line creates a distinct tip.
+    let id2 = ann.pin_data_tip(20, 4, "sum", "99", "i64");
+    assert(id2 != id1 && ann.data_tips.len() == 2, "distinct line gets distinct ID");
+
+    // Unpin existing and missing IDs.
+    assert(ann.unpin_data_tip(id1), "unpin id1 succeeds");
+    assert(!ann.unpin_data_tip(id1), "second unpin returns false");
+    assert(!ann.unpin_data_tip(999), "missing unpin returns false");
+    assert(
+        ann.data_tips.len() == 1 && ann.data_tips[0].id == id2,
+        "remaining tip intact"
+    );
+}
+
+fn main() {
+    test_insert_and_delete_drift_all_six_types();
+    test_boundary_deletions_line_zero_and_beyond_eof();
+    test_pinned_data_tip_dedup_change_and_unpin();
+}

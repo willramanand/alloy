@@ -1,0 +1,253 @@
+/// Wave 23 E2E tests for Multi-Package Solution Graph, Enterprise Test Explorer,
+/// Real Build/Test Flame Profiler, Benchmark A/B Comparator, and GUI Manifest Properties Editor.
+module solution_profiler_test;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_build_test::discovery;
+import studio_build_test::solution_profiler;
+
+fn write_text(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing temp fixture file");
+}
+
+fn main() {
+    let agni_bin_owned = discovery::resolve_agni_bin();
+    let agni_bin = agni_bin_owned.view();
+
+    // 1. Multi-Package Solution Graph on REAL agni-studio repo root
+    let has_rel = match fs::exists("../../packages") {
+        ok(b) => b,
+        err(_) => false,
+    };
+    let repo_root: StringView = if (has_rel) { "../.." } else { "c:/repos/agni-studio" };
+    let graph = solution_profiler::discover_solution_graph(repo_root);
+    assert(graph.packages.len() >= 10, "real repo must expose >= 10 solution packages");
+    assert(
+        graph.startup_package.view() == "agni_studio",
+        "startup package must be agni_studio"
+    );
+    assert(
+        graph.packages.as_slice()[0].path_deps.len() >= 5,
+        "root agni_studio must have real path_deps edges"
+    );
+    assert(
+        graph.packages.as_slice()[0].registry_deps.len() >= 2,
+        "root agni_studio must have real registry_deps edges (seam, veyl)"
+    );
+    assert(graph.target_triples.len() > 0, "agni capabilities must return target triples");
+    assert(graph.sanitizers.len() > 0, "agni capabilities must return sanitizers");
+
+    // 2. Real temp Agni package: discover_test_tree, run_test_suite_profiled, profile_package_build
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let pkg_root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(pkg_root.view());
+    discard fs::create_dir_all(&rpv.join("src"));
+    let manifest_p = rpv.join("agni.toml");
+    write_text(
+        &manifest_p.as_path_view(),
+        "[package]\nname = \"prof_demo\"\nversion = \"0.2.0\"\nlicense = \"MIT\"\nentry = \"src/main.agni\"\n"
+    );
+    write_text(
+        &rpv.join("src").as_path_view().join("main.agni").as_path_view(),
+        "module main;\ntest \"adds_ok\" { assert(1 + 1 == 2); }\ntest \"sub_ok\" { assert(3 - 1 == 2); }\nfn main() {}\n"
+    );
+
+    let tree = solution_profiler::discover_test_tree(agni_bin, pkg_root.view(), "prof_demo");
+    assert(tree.len() == 2, "discover_test_tree must discover both real inline tests");
+
+    let timings_file = rpv.join("test_timings.json").as_path_view().to_string_lossy();
+    let ran = solution_profiler::run_test_suite_profiled(
+        agni_bin,
+        pkg_root.view(),
+        "",
+        false,
+        false,
+        timings_file.view()
+    );
+    assert(ran.len() == 2, "run_test_suite_profiled must return 2 real profiled test items");
+    assert(
+        ran.as_slice()[0].status == .passed && ran.as_slice()[1].status == .passed,
+        "both inline tests must pass"
+    );
+
+    // Parse the real test timings JSON into flame spans
+    let test_timings_raw = match fs::read_to_string(timings_file.view()) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    let test_spans = solution_profiler::parse_agni_timings_json(test_timings_raw.view());
+    assert(test_spans.len() >= 3, "test timings JSON must produce flame spans");
+
+    // Profile real `agni build --timings` (before breaking main.agni for stale-timings check)
+    let build_spans = solution_profiler::profile_package_build(
+        agni_bin,
+        pkg_root.view(),
+        false
+    );
+    assert(build_spans.len() >= 5, "real agni build --timings must produce >= 5 flame spans");
+    var saw_nested = false;
+    let bss = build_spans.as_slice();
+    var bi: usize = 0;
+    while (bi < bss.len()) {
+        assert(bss[bi].duration_ms > 0.0, "flame span duration must be positive");
+        if (bss[bi].depth > 0) {
+            saw_nested = true;
+        }
+        bi += 1;
+    }
+    assert(saw_nested, "build flame graph must include nested compiler stage spans (depth > 0)");
+
+    // Regression: reusing timings_file on a compile-broken file must NOT report stale Run-1 passes
+    write_text(
+        &rpv.join("src").as_path_view().join("main.agni").as_path_view(),
+        "module main;\nfn main() { let broken: i32 = \"nope\"; }\n"
+    );
+    let broken_run = solution_profiler::run_test_suite_profiled(
+        agni_bin,
+        pkg_root.view(),
+        "",
+        false,
+        false,
+        timings_file.view()
+    );
+    var br_i: usize = 0;
+    while (br_i < broken_run.len()) {
+        assert(
+            broken_run.as_slice()[br_i].status != .passed,
+            "stale timings JSON must never report passed after compile error"
+        );
+        br_i += 1;
+    }
+
+    // 3. GUI Project Properties Editor round-trip preserving [dependencies]!
+    write_text(
+        &manifest_p.as_path_view(),
+        "[package]\nname = \"prof_demo\"\nversion = \"0.2.0\"\nlicense = \"MIT\"\nentry = \"src/main.agni\"\n\n[dependencies]\nfake_dep = \"1.0.0\"\n"
+    );
+    let manifest_s = manifest_p.as_path_view().to_string_lossy();
+    var props = solution_profiler::read_project_build_properties(manifest_s.view());
+    assert(props.name.view() == "prof_demo", "read name");
+    assert(props.version.view() == "0.2.0", "read version");
+    props.version = String::from("0.3.1");
+    props.opt_level = 2;
+    props.debug_info = String::from("full");
+    props.lto = String::from("thin");
+    props.sanitize = String::from("address");
+    props.edition = String::from("2026");
+
+    let write_ok = match solution_profiler::write_project_build_properties(
+        manifest_s.view(),
+        &props
+    ) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(write_ok, "write_project_build_properties must succeed");
+
+    let props2 = solution_profiler::read_project_build_properties(manifest_s.view());
+    assert(props2.version.view() == "0.3.1", "roundtrip version");
+    assert(props2.opt_level == 2, "roundtrip opt_level");
+    assert(props2.debug_info.view() == "full", "roundtrip debug_info");
+    assert(props2.lto.view() == "thin", "roundtrip lto");
+    assert(props2.sanitize.view() == "address", "roundtrip sanitize");
+    assert(props2.edition.view() == "2026", "roundtrip edition");
+
+    let raw_after = match fs::read_to_string(manifest_s.view()) {
+        ok(s) => move s,
+        err(_) => String::new(),
+    };
+    assert(
+        raw_after.view().contains("fake_dep = \"1.0.0\""),
+        "write_project_build_properties must preserve [dependencies]"
+    );
+
+    // Unsafe quote injection must fail cleanly
+    var bad_props = move props2;
+    bad_props.lto = String::from("thin\"\n[evil]");
+    let bad_ok = match solution_profiler::write_project_build_properties(
+        manifest_s.view(),
+        &bad_props
+    ) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(!bad_ok, "unsafe quote/newline property must be rejected");
+
+    // Invalid opt_level > 3 must fail cleanly
+    var bad_opt = move bad_props;
+    bad_opt.lto = String::from("thin");
+    bad_opt.opt_level = 4;
+    let bad_opt_ok = match solution_profiler::write_project_build_properties(
+        manifest_s.view(),
+        &bad_opt
+    ) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(!bad_opt_ok, "opt_level > 3 must be rejected");
+
+    // Flush missing name/version/edition when leaving [package] before [dependencies]
+    let min_manifest = rpv.join("minimal_pkg.toml");
+    let min_s = min_manifest.as_path_view().to_string_lossy();
+    write_text(
+        &min_manifest.as_path_view(),
+        "[package]\nlicense = \"MIT\"\n\n[dependencies]\nfake_dep = \"1.0.0\"\n"
+    );
+    bad_opt.opt_level = 1;
+    let min_ok = match solution_profiler::write_project_build_properties(
+        min_s.view(),
+        &bad_opt
+    ) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(min_ok, "write minimal manifest must succeed");
+    let min_props = solution_profiler::read_project_build_properties(min_s.view());
+    assert(
+        min_props.name.view() == "prof_demo",
+        "flushed missing name before [dependencies]"
+    );
+    assert(
+        min_props.version.view() == "0.3.1",
+        "flushed missing version before [dependencies]"
+    );
+    assert(
+        min_props.edition.view() == "2026",
+        "flushed missing edition before [dependencies]"
+    );
+
+    // 4. Benchmark JSON parser & A/B regression detector
+    var base_names = ArrayList<String>::new();
+    var base_ns = ArrayList<f64>::new();
+    base_names.push(String::from("parse_100k"));
+    base_ns.push(1000.0);
+    base_names.push(String::from("lookup_id"));
+    base_ns.push(200.0);
+    let bench_json = "{\"benchmarks\":[{\"name\":\"parse_100k\",\"ns_per_op\":1200.0},{\"name\":\"lookup_id\",\"ns_per_op\":195.0}]}";
+    let brows = solution_profiler::parse_bench_json_and_compare(
+        bench_json,
+        base_names.as_slice(),
+        base_ns.as_slice()
+    );
+    assert(brows.len() == 2, "must parse both benchmark rows");
+    assert(brows.as_slice()[0].regressed, "parse_100k (+20%) must be flagged regressed");
+    assert(
+        !brows.as_slice()[1].regressed,
+        "lookup_id (-2.5%) must NOT be flagged regressed"
+    );
+    assert(brows.as_slice()[0].delta_pct > 19.0, "delta_pct must reflect +20%");
+}

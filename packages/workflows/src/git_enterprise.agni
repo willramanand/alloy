@@ -1,0 +1,946 @@
+/// Enterprise Git workflows (Wave 23, Pillar 6):
+/// - 3-way visual merge conflict parser & byte-accurate resolver (standard + diff3 `|||||||`, LF/CRLF safe)
+/// - Interactive Git commit DAG graph with deterministic swim-lane assignment
+/// - Inline Git blame (`git blame --line-porcelain`) with per-hash metadata cache
+/// - Safe non-interactive stash manager & cherry-pick operations
+module git_enterprise;
+
+import git_adapter::GitError;
+import git_adapter::format_git_op_summary;
+import git_adapter::format_usize_dec;
+import git_adapter::is_safe_git_rel_path;
+import git_adapter::run_git_noninteractive_timeout;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::ops;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+
+// ============================================================================
+// Shared byte helpers (UTF-8 safe: never push raw bytes to String directly)
+// ============================================================================
+
+struct LineSpan {
+    start: usize;
+    content_end: usize;
+    full_end: usize;
+}
+
+fn split_lines_spans(bytes: Slice<u8>): ArrayList<LineSpan> {
+    var out = ArrayList<LineSpan>::new();
+    var pos: usize = 0;
+    let n = bytes.len();
+    while (pos < n) {
+        let start = pos;
+        while (pos < n && bytes[pos] != 10) {
+            pos += 1;
+        }
+        var content_end = pos;
+        if (content_end > start && bytes[content_end - 1] == 13) {
+            content_end -= 1;
+        }
+        var full_end = pos;
+        if (full_end < n && bytes[full_end] == 10) {
+            full_end += 1;
+        }
+        out.push(LineSpan { start: start, content_end: content_end, full_end: full_end, });
+        pos = full_end;
+    }
+    return out;
+}
+
+fn append_slice(dst: &mut ArrayList<u8>, src: Slice<u8>) {
+    var i: usize = 0;
+    while (i < src.len()) {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn bytes_has_prefix(hay: Slice<u8>, prefix: Slice<u8>): bool {
+    if (hay.len() < prefix.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < prefix.len()) {
+        if (hay[i] != prefix[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn trim_ascii_bytes(b: Slice<u8>): Slice<u8> {
+    var s: usize = 0;
+    var e = b.len();
+    while (s < e && (b[s] == 32 || b[s] == 9 || b[s] == 13)) {
+        s += 1;
+    }
+    while (e > s && (b[e - 1] == 32 || b[e - 1] == 9 || b[e - 1] == 13)) {
+        e -= 1;
+    }
+    return b[s..e];
+}
+
+fn is_blank_str(s: StringView): bool {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch != 32 && ch != 9 && ch != 10 && ch != 13) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn parse_u32_ascii(b: Slice<u8>): u32 {
+    var acc: u32 = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 48 || ch > 57) {
+            break;
+        }
+        acc = acc * 10 + ((ch - 48) as u32);
+        i += 1;
+    }
+    return acc;
+}
+
+fn parse_i64_ascii(b: Slice<u8>): i64 {
+    if (b.len() == 0) {
+        return 0;
+    }
+    var neg = false;
+    var i: usize = 0;
+    if (b[0] == 45) {
+        neg = true;
+        i = 1;
+    }
+    var acc: i64 = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 48 || ch > 57) {
+            break;
+        }
+        acc = acc * 10 + ((ch - 48) as i64);
+        i += 1;
+    }
+    return if (neg) { -acc } else { acc };
+}
+
+fn find_byte(b: Slice<u8>, from: usize, needle: u8): usize {
+    var i = from;
+    while (i < b.len()) {
+        if (b[i] == needle) {
+            return i;
+        }
+        i += 1;
+    }
+    return b.len();
+}
+
+fn is_hex_byte(ch: u8): bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102);
+}
+
+// ============================================================================
+// 1. 3-Way Visual Merge Conflict Resolver
+// ============================================================================
+
+/// Resolution choice for a single merge conflict hunk.
+pub enum ConflictChoice: Copy, ops::Eq {
+    unresolved,
+    accept_current,
+    accept_incoming,
+    accept_both,
+}
+
+/// Parsed Git merge conflict hunk (supports standard 2-way and diff3 `|||||||` markers).
+pub struct MergeConflictHunk {
+    pub id: usize;
+    pub start_line_0b: usize;
+    pub end_line_0b: usize;
+    pub current_label: String;
+    pub incoming_label: String;
+    pub current_text: String;
+    pub base_text: String;
+    pub incoming_text: String;
+    pub choice: ConflictChoice;
+}
+
+fn is_repeat_marker(line: Slice<u8>, ch: u8, exact_only: bool): bool {
+    if (line.len() < 7) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < 7) {
+        if (line[i] != ch) {
+            return false;
+        }
+        i += 1;
+    }
+    if (exact_only) {
+        return line.len() == 7;
+    }
+    return line.len() == 7 || line[7] == 32;
+}
+
+fn marker_label(line: Slice<u8>): String {
+    if (line.len() <= 7) {
+        return String::new();
+    }
+    let trimmed = trim_ascii_bytes(line[7..line.len()]);
+    return String::from_utf8_lossy(trimmed);
+}
+
+/// Parses standard `<<<<<<<` / `=======` / `>>>>>>>` and diff3 `|||||||` conflict blocks.
+/// Preserves exact UTF-8 content and CRLF/LF line endings byte-for-byte.
+pub fn parse_merge_conflicts(content: StringView): ArrayList<MergeConflictHunk> {
+    let bytes = content.bytes();
+    let lines = split_lines_spans(bytes);
+    var out = ArrayList<MergeConflictHunk>::new();
+
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let cur_line = bytes[lines[i].start..lines[i].content_end];
+        if (!is_repeat_marker(cur_line, 60, false)) {
+            // '<' * 7
+            i += 1;
+            continue;
+        }
+
+        let start_idx = i;
+        let current_label = marker_label(cur_line);
+        let cur_text_start = lines[i].full_end;
+        var cur_text_end = cur_text_start;
+        var base_text_start: usize = 0;
+        var base_text_end: usize = 0;
+        var has_base = false;
+        var inc_text_start: usize = 0;
+        var inc_text_end: usize = 0;
+        var seen_sep = false;
+        var found_end = false;
+        var incoming_label = String::new();
+        var j = i + 1;
+
+        while (j < lines.len()) {
+            let lj = bytes[lines[j].start..lines[j].content_end];
+            if (!seen_sep && !has_base && is_repeat_marker(lj, 124, false)) {
+                // '|' * 7 (diff3 base marker)
+                cur_text_end = lines[j].start;
+                base_text_start = lines[j].full_end;
+                has_base = true;
+            } else if (!seen_sep && is_repeat_marker(lj, 61, true)) {
+                // '=' * 7
+                if (has_base) {
+                    base_text_end = lines[j].start;
+                } else {
+                    cur_text_end = lines[j].start;
+                }
+                inc_text_start = lines[j].full_end;
+                seen_sep = true;
+            } else if (seen_sep && is_repeat_marker(lj, 62, false)) {
+                // '>' * 7
+                inc_text_end = lines[j].start;
+                incoming_label = marker_label(lj);
+                found_end = true;
+                break;
+            }
+            j += 1;
+        }
+
+        if (!found_end) {
+            // Truncated/unterminated marker block: stop without emitting corrupt hunk.
+            break;
+        }
+
+        let current_text = String::from_utf8_lossy(bytes[cur_text_start..cur_text_end]);
+        let base_text = if (has_base) {
+            String::from_utf8_lossy(bytes[base_text_start..base_text_end])
+        } else {
+            String::new()
+        };
+        let incoming_text = String::from_utf8_lossy(bytes[inc_text_start..inc_text_end]);
+
+        out.push(
+            MergeConflictHunk {
+                id: out.len(),
+                start_line_0b: start_idx,
+                end_line_0b: j,
+                current_label: move current_label,
+                incoming_label: move incoming_label,
+                current_text: move current_text,
+                base_text: move base_text,
+                incoming_text: move incoming_text,
+                choice: .unresolved,
+            }
+        );
+        i = j + 1;
+    }
+
+    return out;
+}
+
+/// Applies resolved hunk choices to `content`, leaving unresolved hunks and surrounding
+/// text intact byte-accurately (preserving LF/CRLF and non-ASCII UTF-8).
+pub fn apply_merge_resolutions(
+    content: StringView,
+    hunks: Slice<MergeConflictHunk>
+): String {
+    if (hunks.len() == 0) {
+        return String::from(content);
+    }
+    let bytes = content.bytes();
+    let lines = split_lines_spans(bytes);
+    var out = ArrayList<u8>::with_capacity(bytes.len());
+
+    var line_idx: usize = 0;
+    var hunk_idx: usize = 0;
+    while (line_idx < lines.len()) {
+        if (hunk_idx < hunks.len() && line_idx == hunks[hunk_idx].start_line_0b) {
+            let h = &hunks[hunk_idx];
+            if (h.end_line_0b >= h.start_line_0b && h.end_line_0b < lines.len()) {
+                match h.choice {
+                    .accept_current => {
+                        append_slice(&mut out, h.current_text.as_bytes());
+                    },
+                    .accept_incoming => {
+                        append_slice(&mut out, h.incoming_text.as_bytes());
+                    },
+                    .accept_both => {
+                        append_slice(&mut out, h.current_text.as_bytes());
+                        append_slice(&mut out, h.incoming_text.as_bytes());
+                    },
+                    .unresolved => {
+                        let span_start = lines[h.start_line_0b].start;
+                        let span_end = lines[h.end_line_0b].full_end;
+                        append_slice(&mut out, bytes[span_start..span_end]);
+                    },
+                }
+                line_idx = h.end_line_0b + 1;
+                hunk_idx += 1;
+                continue;
+            }
+            hunk_idx += 1;
+        }
+        append_slice(
+            &mut out,
+            bytes[lines[line_idx].start..lines[line_idx].full_end]
+        );
+        line_idx += 1;
+    }
+
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+/// Counts hunks whose resolution choice is still `.unresolved`.
+pub fn count_unresolved_conflicts(hunks: Slice<MergeConflictHunk>): usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < hunks.len()) {
+        if (hunks[i].choice == ConflictChoice::unresolved) {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// ============================================================================
+// 2. Interactive Git Graph (Commit DAG with Deterministic Swim-Lanes)
+// ============================================================================
+
+/// Commit node in the topological Git DAG with assigned swim-lane column.
+pub struct GitGraphCommit {
+    pub hash: String;
+    pub short_hash: String;
+    pub parents: ArrayList<String>;
+    pub refs: String;
+    pub author: String;
+    pub rel_date: String;
+    pub subject: String;
+    pub lane: usize;
+}
+
+fn find_lane_slot(active: &ArrayList<String>, target: StringView): usize {
+    var i: usize = 0;
+    while (i < active.len()) {
+        if (active[i].view() == target) {
+            return i;
+        }
+        i += 1;
+    }
+    return active.len();
+}
+
+fn assign_commit_lanes(commits: &mut ArrayList<GitGraphCommit>) {
+    var active = ArrayList<String>::new();
+    var ci: usize = 0;
+    while (ci < commits.len()) {
+        let hash_v = commits[ci].hash.view();
+        var lane = find_lane_slot(&active, hash_v);
+        if (lane < active.len()) {
+            // Clear any duplicate slots tracking this same commit (post-merge convergence).
+            var k = lane + 1;
+            while (k < active.len()) {
+                if (active[k].view() == hash_v) {
+                    active[k] = String::new();
+                }
+                k += 1;
+            }
+        } else {
+            let free_slot = find_lane_slot(&active, "");
+            if (free_slot < active.len()) {
+                lane = free_slot;
+            } else {
+                lane = active.len();
+                active.push(String::new());
+            }
+        }
+
+        commits[ci].lane = lane;
+
+        if (commits[ci].parents.len() == 0) {
+            active[lane] = String::new();
+        } else {
+            let p0_v = commits[ci].parents[0].view();
+            let existing_p0 = find_lane_slot(&active, p0_v);
+            if (existing_p0 < active.len() && existing_p0 != lane) {
+                active[lane] = String::new();
+            } else {
+                active[lane] = commits[ci].parents[0].clone();
+            }
+
+            var pi: usize = 1;
+            while (pi < commits[ci].parents.len()) {
+                let pv = commits[ci].parents[pi].view();
+                if (find_lane_slot(&active, pv) == active.len()) {
+                    let free_p = find_lane_slot(&active, "");
+                    if (free_p < active.len()) {
+                        active[free_p] = commits[ci].parents[pi].clone();
+                    } else {
+                        active.push(commits[ci].parents[pi].clone());
+                    }
+                }
+                pi += 1;
+            }
+        }
+        ci += 1;
+    }
+}
+
+/// Runs `git log --all --topo-order` and assigns deterministic swim-lane indices
+/// for branch visualization. Returns an empty list on an unborn repository.
+pub fn git_commit_graph(
+    repo_dir: StringView,
+    limit: usize
+): ArrayList<GitGraphCommit> fails GitError {
+    if (limit == 0) {
+        return ok(ArrayList<GitGraphCommit>::new());
+    }
+    let repo_pv = PathView::new(repo_dir);
+    let limit_s = format_usize_dec(limit);
+    let args: StringView[7] = [
+        "log",
+        "--all",
+        "--topo-order",
+        "-n",
+        limit_s.view(),
+        "--format=%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ar%x1f%s",
+        ""
+    ];
+    // Pass exactly 6 args (no trailing empty arg).
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        _stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..6], 15000);
+    if (!ok_run) {
+        let rev_args: StringView[3] = ["rev-parse", "--verify", "HEAD"];
+        let (
+            has_head,
+            _ec2,
+            _o2,
+            _e2
+        ) = run_git_noninteractive_timeout(repo_pv, rev_args[0..3], 5000);
+        if (!has_head) {
+            return ok(ArrayList<GitGraphCommit>::new());
+        }
+        return err(GitError::command_failed);
+    }
+
+    var commits = ArrayList<GitGraphCommit>::new();
+    let bs = stdout_b.as_slice();
+    let lines = split_lines_spans(bs);
+    var li: usize = 0;
+    while (li < lines.len() && commits.len() < limit) {
+        let rec = bs[lines[li].start..lines[li].content_end];
+        if (rec.len() == 0) {
+            li += 1;
+            continue;
+        }
+        // Unit separator 0x1F (31) separates the 7 fields.
+        let s0 = find_byte(rec, 0, 31);
+        if (s0 >= rec.len()) {
+            li += 1;
+            continue;
+        }
+        let s1 = find_byte(rec, s0 + 1, 31);
+        if (s1 >= rec.len()) {
+            li += 1;
+            continue;
+        }
+        let s2 = find_byte(rec, s1 + 1, 31);
+        if (s2 >= rec.len()) {
+            li += 1;
+            continue;
+        }
+        let s3 = find_byte(rec, s2 + 1, 31);
+        if (s3 >= rec.len()) {
+            li += 1;
+            continue;
+        }
+        let s4 = find_byte(rec, s3 + 1, 31);
+        if (s4 >= rec.len()) {
+            li += 1;
+            continue;
+        }
+        let s5 = find_byte(rec, s4 + 1, 31);
+        if (s5 >= rec.len()) {
+            li += 1;
+            continue;
+        }
+
+        let hash_s = String::from_utf8_lossy(rec[0..s0]);
+        let short_s = String::from_utf8_lossy(rec[(s0 + 1)..s1]);
+        let parents_raw = rec[(s1 + 1)..s2];
+        var parents = ArrayList<String>::new();
+        var pp: usize = 0;
+        while (pp < parents_raw.len()) {
+            while (pp < parents_raw.len() && parents_raw[pp] == 32) {
+                pp += 1;
+            }
+            if (pp >= parents_raw.len()) {
+                break;
+            }
+            let pe = find_byte(parents_raw, pp, 32);
+            if (pe > pp) {
+                parents.push(String::from_utf8_lossy(parents_raw[pp..pe]));
+            }
+            pp = pe + 1;
+        }
+        let refs_s = String::from_utf8_lossy(rec[(s2 + 1)..s3]);
+        let author_s = String::from_utf8_lossy(rec[(s3 + 1)..s4]);
+        let rel_date_s = String::from_utf8_lossy(rec[(s4 + 1)..s5]);
+        let subject_s = String::from_utf8_lossy(rec[(s5 + 1)..rec.len()]);
+
+        commits.push(
+            GitGraphCommit {
+                hash: move hash_s,
+                short_hash: move short_s,
+                parents: move parents,
+                refs: move refs_s,
+                author: move author_s,
+                rel_date: move rel_date_s,
+                subject: move subject_s,
+                lane: 0,
+            }
+        );
+        li += 1;
+    }
+
+    assign_commit_lanes(&mut commits);
+    return ok(commits);
+}
+
+// ============================================================================
+// 3. Inline Git Blame (`git blame --line-porcelain`)
+// ============================================================================
+
+/// Per-line blame annotation.
+pub struct GitBlameLine {
+    pub line_1b: u32;
+    pub short_hash: String;
+    pub author: String;
+    pub date_unix: i64;
+    pub summary: String;
+}
+
+struct BlameMeta {
+    short_hash: String;
+    author: String;
+    date_unix: i64;
+    summary: String;
+}
+
+fn is_blame_header_line(line: Slice<u8>): bool {
+    if (line.len() < 43) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < 40) {
+        if (!is_hex_byte(line[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return line[40] == 32;
+}
+
+/// Runs `git blame --line-porcelain -- <rel_path>` and parses every line,
+/// caching commit metadata by full SHA so repeated hashes stay O(1).
+pub fn git_blame_file(
+    repo_dir: StringView,
+    rel_path: StringView
+): ArrayList<GitBlameLine> fails GitError {
+    if (!is_safe_git_rel_path(rel_path)) {
+        return err(GitError::io_error);
+    }
+    let repo_pv = PathView::new(repo_dir);
+    let args: StringView[4] = ["blame", "--line-porcelain", "--", rel_path];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        _stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..4], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+
+    let bs = stdout_b.as_slice();
+    let lines = split_lines_spans(bs);
+    var out = ArrayList<GitBlameLine>::new();
+    var meta_pool = ArrayList<BlameMeta>::new();
+    var meta_map = Map<String, usize>::new();
+
+    var in_entry = false;
+    var cur_hash = String::new();
+    var cur_line_1b: u32 = 0;
+    var cur_author = String::new();
+    var cur_date_unix: i64 = 0;
+    var cur_summary = String::new();
+    var saw_author = false;
+    var saw_date = false;
+    var saw_summary = false;
+
+    let author_pfx = "author ".bytes();
+    let time_pfx = "author-time ".bytes();
+    let summary_pfx = "summary ".bytes();
+
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let line = bs[lines[i].start..lines[i].content_end];
+        if (!in_entry) {
+            if (is_blame_header_line(line)) {
+                cur_hash = String::from_utf8_lossy(line[0..40]);
+                let sp1 = find_byte(line, 41, 32);
+                let sp2 = find_byte(line, sp1 + 1, 32);
+                cur_line_1b = parse_u32_ascii(line[(sp1 + 1)..sp2]);
+                cur_author = String::new();
+                cur_date_unix = 0;
+                cur_summary = String::new();
+                saw_author = false;
+                saw_date = false;
+                saw_summary = false;
+                in_entry = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (line.len() > 0 && line[0] == 9) {
+            // Source line (starts with TAB) terminates the porcelain entry.
+            var meta_idx: usize = meta_pool.len();
+            if let existing = meta_map.get(&cur_hash) {
+                meta_idx = *existing;
+                if (saw_author) {
+                    meta_pool[meta_idx].author = cur_author.clone();
+                }
+                if (saw_date) {
+                    meta_pool[meta_idx].date_unix = cur_date_unix;
+                }
+                if (saw_summary) {
+                    meta_pool[meta_idx].summary = cur_summary.clone();
+                }
+            } else {
+                let hb = cur_hash.as_bytes();
+                let short_len = if (hb.len() >= 8) { 8 } else { hb.len() };
+                let sh = String::from_utf8_lossy(hb[0..short_len]);
+                meta_pool.push(
+                    BlameMeta {
+                        short_hash: move sh,
+                        author: cur_author.clone(),
+                        date_unix: cur_date_unix,
+                        summary: cur_summary.clone(),
+                    }
+                );
+                meta_map.insert(cur_hash.clone(), meta_idx);
+            }
+
+            let m = &meta_pool[meta_idx];
+            out.push(
+                GitBlameLine {
+                    line_1b: cur_line_1b,
+                    short_hash: m.short_hash.clone(),
+                    author: m.author.clone(),
+                    date_unix: m.date_unix,
+                    summary: m.summary.clone(),
+                }
+            );
+            in_entry = false;
+        } else if (bytes_has_prefix(line, author_pfx)) {
+            cur_author = String::from_utf8_lossy(line[author_pfx.len()..line.len()]);
+            saw_author = true;
+        } else if (bytes_has_prefix(line, time_pfx)) {
+            cur_date_unix = parse_i64_ascii(line[time_pfx.len()..line.len()]);
+            saw_date = true;
+        } else if (bytes_has_prefix(line, summary_pfx)) {
+            cur_summary = String::from_utf8_lossy(
+                line[summary_pfx.len()..line.len()]
+            );
+            saw_summary = true;
+        }
+        i += 1;
+    }
+
+    return ok(out);
+}
+
+// ============================================================================
+// 4. Stash Manager & Cherry-Pick Operations
+// ============================================================================
+
+/// Parsed entry from `git stash list`.
+pub struct GitStashEntry {
+    pub index: usize;
+    pub ref_name: String;
+    pub branch: String;
+    pub message: String;
+}
+
+/// Validates a stash ref strictly as `stash@{<digits>}` (blocks flag injection / arbitrary refs).
+pub fn is_safe_stash_ref(ref_name: StringView): bool {
+    let b = ref_name.bytes();
+    let pfx = "stash@{".bytes();
+    if (b.len() < pfx.len() + 2) {
+        return false;
+    }
+    if (!bytes_has_prefix(b, pfx)) {
+        return false;
+    }
+    if (b[b.len() - 1] != 125) {
+        // '}'
+        return false;
+    }
+    var i = pfx.len();
+    while (i < b.len() - 1) {
+        if (b[i] < 48 || b[i] > 57) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Validates a Git commit hash strictly as 4..=64 ASCII hex characters.
+pub fn is_safe_commit_hash(commit_hash: StringView): bool {
+    let b = commit_hash.bytes();
+    if (b.len() < 4 || b.len() > 64) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (!is_hex_byte(b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn split_stash_branch_and_msg(raw: Slice<u8>): (String, String) {
+    let wip_pfx = "WIP on ".bytes();
+    let on_pfx = "On ".bytes();
+    var rest = raw;
+    if (bytes_has_prefix(raw, wip_pfx)) {
+        rest = raw[wip_pfx.len()..raw.len()];
+    } else if (bytes_has_prefix(raw, on_pfx)) {
+        rest = raw[on_pfx.len()..raw.len()];
+    } else {
+        return (String::new(), String::from_utf8_lossy(raw));
+    }
+    let colon = find_byte(rest, 0, 58); // ':'
+    if (colon >= rest.len()) {
+        return (String::new(), String::from_utf8_lossy(raw));
+    }
+    let branch_s = String::from_utf8_lossy(trim_ascii_bytes(rest[0..colon]));
+    let msg_slice = if (colon + 1 < rest.len()) {
+        trim_ascii_bytes(rest[(colon + 1)..rest.len()])
+    } else {
+        rest[0..0]
+    };
+    return (move branch_s, String::from_utf8_lossy(msg_slice));
+}
+
+/// Lists all stashes in the repository via `git stash list`.
+pub fn git_stash_list(repo_dir: StringView): ArrayList<GitStashEntry> fails GitError {
+    let repo_pv = PathView::new(repo_dir);
+    let args: StringView[3] = ["stash", "list", "--format=%gd%x1f%gs"];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        _stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..3], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+
+    var out = ArrayList<GitStashEntry>::new();
+    let bs = stdout_b.as_slice();
+    let lines = split_lines_spans(bs);
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let rec = bs[lines[i].start..lines[i].content_end];
+        if (rec.len() == 0) {
+            i += 1;
+            continue;
+        }
+        let sep = find_byte(rec, 0, 31);
+        if (sep >= rec.len()) {
+            i += 1;
+            continue;
+        }
+        let ref_s = String::from_utf8_lossy(rec[0..sep]);
+        let (branch_s, msg_s) = split_stash_branch_and_msg(rec[(sep + 1)..rec.len()]);
+        out.push(
+            GitStashEntry {
+                index: out.len(),
+                ref_name: move ref_s,
+                branch: move branch_s,
+                message: move msg_s,
+            }
+        );
+        i += 1;
+    }
+    return ok(out);
+}
+
+/// Saves local modifications to a new stash entry via non-interactive `git stash push`.
+pub fn git_stash_push(repo_dir: StringView, message: StringView): String fails GitError {
+    let repo_pv = PathView::new(repo_dir);
+    if (is_blank_str(message)) {
+        let args: StringView[2] = ["stash", "push"];
+        let (
+            ok_run,
+            _ec,
+            stdout_b,
+            stderr_b
+        ) = run_git_noninteractive_timeout(repo_pv, args[0..2], 15000);
+        if (!ok_run) {
+            return err(GitError::command_failed);
+        }
+        return ok(
+            format_git_op_summary(
+                stdout_b.as_slice(),
+                stderr_b.as_slice(),
+                "stashed changes"
+            )
+        );
+    }
+    let args: StringView[4] = ["stash", "push", "-m", message];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..4], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(
+            stdout_b.as_slice(),
+            stderr_b.as_slice(),
+            "stashed changes"
+        )
+    );
+}
+
+/// Applies or pops a validated `stash@{N}` entry.
+pub fn git_stash_apply(
+    repo_dir: StringView,
+    ref_name: StringView,
+    pop: bool
+): String fails GitError {
+    if (!is_safe_stash_ref(ref_name)) {
+        return err(GitError::command_failed);
+    }
+    let repo_pv = PathView::new(repo_dir);
+    let sub = if (pop) { "pop" } else { "apply" };
+    let args: StringView[3] = ["stash", sub, ref_name];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..3], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    let fb = if (pop) { "stash popped" } else { "stash applied" };
+    return ok(format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), fb));
+}
+
+/// Drops a validated `stash@{N}` entry.
+pub fn git_stash_drop(repo_dir: StringView, ref_name: StringView): String fails GitError {
+    if (!is_safe_stash_ref(ref_name)) {
+        return err(GitError::command_failed);
+    }
+    let repo_pv = PathView::new(repo_dir);
+    let args: StringView[3] = ["stash", "drop", ref_name];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..3], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(stdout_b.as_slice(), stderr_b.as_slice(), "stash dropped")
+    );
+}
+
+/// Cherry-picks a validated commit hash onto HEAD via non-interactive `git cherry-pick`.
+pub fn git_cherry_pick(repo_dir: StringView, commit_hash: StringView): String fails GitError {
+    if (!is_safe_commit_hash(commit_hash)) {
+        return err(GitError::command_failed);
+    }
+    let repo_pv = PathView::new(repo_dir);
+    let args: StringView[2] = ["cherry-pick", commit_hash];
+    let (
+        ok_run,
+        _ec,
+        stdout_b,
+        stderr_b
+    ) = run_git_noninteractive_timeout(repo_pv, args[0..2], 15000);
+    if (!ok_run) {
+        return err(GitError::command_failed);
+    }
+    return ok(
+        format_git_op_summary(
+            stdout_b.as_slice(),
+            stderr_b.as_slice(),
+            "cherry-pick complete"
+        )
+    );
+}

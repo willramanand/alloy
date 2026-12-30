@@ -165,11 +165,12 @@ pub fn BreakpointSpec::simple(line: i64): BreakpointSpec {
     };
 }
 
-/// Wave 20 breakpoint specification supporting conditional breakpoints, logpoints,
-/// and explicit enabled/disabled filtering before DAP transmission.
+/// Wave 20/23 breakpoint specification supporting conditional breakpoints, hit conditions,
+/// logpoints, and explicit enabled/disabled filtering before DAP transmission.
 pub struct BreakpointRequestSpec {
     pub line: u32;
     pub condition: String;
+    pub hit_condition: String;
     pub log_message: String;
     pub enabled: bool;
 }
@@ -180,6 +181,46 @@ pub struct DapVariable {
     pub type_name: String;
     pub value: String;
     pub variables_reference: u64;
+}
+
+/// Wave 23 parallel-stacks frame entry.
+pub struct DapStackFrame {
+    pub id: i64;
+    pub name: String;
+    pub source_path: String;
+    pub line: u32;
+    pub column: u32;
+    pub instruction_pointer: String;
+}
+
+/// Wave 23 thread with resolved stack trace frames (Parallel Stacks).
+pub struct DapThread {
+    pub id: i64;
+    pub name: String;
+    pub frames: ArrayList<DapStackFrame>;
+}
+
+/// Wave 23 CPU register entry with change tracking vs previous stop.
+pub struct DapRegister {
+    pub name: String;
+    pub value: String;
+    pub changed: bool;
+}
+
+/// Wave 23 live disassembly instruction returned by DAP `disassemble`.
+pub struct DapDisasmInstruction {
+    pub address: String;
+    pub instruction_bytes: String;
+    pub instruction: String;
+    pub symbol: String;
+    pub line: u32;
+}
+
+/// Wave 23 live memory dump decoded from DAP `readMemory` base64 payload.
+pub struct DapMemoryDump {
+    pub base_address: String;
+    pub bytes: ArrayList<u8>;
+    pub changed_mask: ArrayList<bool>;
 }
 
 pub struct BreakpointRecord {
@@ -797,6 +838,10 @@ pub fn encode_set_breakpoints_request_json(
         if (include_condition && !sp.condition.is_empty()) {
             cond = sp.condition.clone();
         }
+        var hit_c = String::new();
+        if (include_condition && !sp.hit_condition.is_empty()) {
+            hit_c = sp.hit_condition.clone();
+        }
         var log_m = String::new();
         if (include_log_message && !sp.log_message.is_empty()) {
             log_m = sp.log_message.clone();
@@ -805,6 +850,7 @@ pub fn encode_set_breakpoints_request_json(
             BreakpointRequestSpec {
                 line: sp.line,
                 condition: move cond,
+                hit_condition: move hit_c,
                 log_message: move log_m,
                 enabled: true,
             }
@@ -836,6 +882,10 @@ pub fn encode_set_breakpoints_request_json(
                 if (!owned[i].condition.is_empty()) {
                     try w.key("condition");
                     try w.string(owned[i].condition.view());
+                }
+                if (!owned[i].hit_condition.is_empty()) {
+                    try w.key("hitCondition");
+                    try w.string(owned[i].hit_condition.view());
                 }
                 if (!owned[i].log_message.is_empty()) {
                     try w.key("logMessage");
@@ -923,7 +973,7 @@ pub mut fn DapSession.set_breakpoints_detailed_specs(
                 BreakpointSpec {
                     line: specs[i].line as i64,
                     condition: specs[i].condition.clone(),
-                    hit_condition: String::new(),
+                    hit_condition: specs[i].hit_condition.clone(),
                     log_message: specs[i].log_message.clone(),
                 }
             );
@@ -996,6 +1046,543 @@ pub mut fn DapSession.evaluate_hover(
             return null;
         },
     }
+}
+
+fn b64_val(b: u8): i32 {
+    if (b >= b'A' && b <= b'Z') {
+        return (b - b'A') as i32;
+    }
+    if (b >= b'a' && b <= b'z') {
+        return (b - b'a') as i32 + 26;
+    }
+    if (b >= b'0' && b <= b'9') {
+        return (b - b'0') as i32 + 52;
+    }
+    if (b == b'+') {
+        return 62;
+    }
+    if (b == b'/') {
+        return 63;
+    }
+    return -1;
+}
+
+/// Real RFC 4648 Base64 decoder used for DAP `readMemory` payloads.
+pub fn base64_decode(input: StringView): ArrayList<u8> {
+    var out = ArrayList<u8>::new();
+    let bs = input.bytes();
+    var buf: u32 = 0;
+    var bits: u32 = 0;
+    for (i in 0..bs.len()) {
+        let ch = bs[i];
+        if (ch == b'=' || ch == b' ' || ch == b'\r' || ch == b'\n' || ch == b'\t') {
+            continue;
+        }
+        let v = b64_val(ch);
+        if (v < 0) {
+            break;
+        }
+        // Safe: v is strictly in 0..64.
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            // Intentional byte extraction after shift.
+            let byte_out = ((buf >> bits) & 0xFF) as u8;
+            out.push(byte_out);
+        }
+    }
+    return out;
+}
+
+/// Fetches all active threads along with their top stack frames (`Parallel Stacks`).
+pub mut fn DapSession.fetch_all_threads_with_stacks(
+    timeout_ms: u64
+): ArrayList<DapThread> fails DapError {
+    let tlist = try self.threads(timeout_ms);
+    var out = ArrayList<DapThread>::new();
+    for (ti in 0..tlist.len()) {
+        let th = &tlist[ti];
+        var frames_out = ArrayList<DapStackFrame>::new();
+        match self.stack_trace(th.id, 0, 32, timeout_ms) {
+            ok(flist) => {
+                for (fi in 0..flist.len()) {
+                    let f = &flist[fi];
+                    // Bounded: source line/col fit in u32; clamp negatives to 0.
+                    let ln: u32 = if (f.line > 0) { f.line as u32 } else { 0 };
+                    let cl: u32 = if (f.column > 0) { f.column as u32 } else { 0 };
+                    frames_out.push(
+                        DapStackFrame {
+                            id: f.frame_handle.raw_id,
+                            name: f.name.clone(),
+                            source_path: f.source_path.clone(),
+                            line: ln,
+                            column: cl,
+                            instruction_pointer: f.instruction_pointer.clone(),
+                        }
+                    );
+                }
+            },
+            // Some secondary OS threads may not supply frames during stop; keep thread entry.
+            err(_e) => {},
+        }
+        out.push(
+            DapThread { id: th.id, name: th.name.clone(), frames: move frames_out, }
+        );
+    }
+    return ok(move out);
+}
+
+/// Fetches CPU registers for `frame_id` by locating the DAP `Registers` scope.
+pub mut fn DapSession.fetch_registers(
+    frame_id: i64,
+    timeout_ms: u64
+): ArrayList<DapRegister> fails DapError {
+    let fh = StopHandle { generation: self.stop_generation, raw_id: frame_id };
+    let scs = try self.scopes(fh, timeout_ms);
+    var reg_handle: StopHandle? = null;
+    for (i in 0..scs.len()) {
+        if (
+            scs[i].name.view().contains_ignore_ascii_case("register") ||
+                scs[i].presentation_hint.view().contains_ignore_ascii_case("register")
+        ) {
+            reg_handle = scs[i].variables_handle;
+            break;
+        }
+    }
+    var out = ArrayList<DapRegister>::new();
+    if let rh = reg_handle {
+        let page = try self.variables_page(
+            rh,
+            0,
+            value_format::MAX_INITIAL_ITEMS,
+            0,
+            value_format::MAX_EXPAND_BYTES,
+            timeout_ms
+        );
+        for (i in 0..page.items.len()) {
+            let it = &page.items[i];
+            if (
+                it.variables_ref > 0 && it.name.view().contains_ignore_ascii_case("general")
+            ) {
+                // Unpack LLDB's nested "General Purpose Registers" child group.
+                let grp_h = StopHandle {
+                    generation: self.stop_generation,
+                    raw_id: it.variables_ref,
+                };
+                match self.variables_page(
+                    grp_h,
+                    0,
+                    value_format::MAX_INITIAL_ITEMS,
+                    1,
+                    value_format::MAX_EXPAND_BYTES,
+                    timeout_ms
+                ) {
+                    ok(sub) => {
+                        for (si in 0..sub.items.len()) {
+                            out.push(
+                                DapRegister {
+                                    name: sub.items[si].name.clone(),
+                                    value: sub.items[si].display_value.clone(),
+                                    changed: false,
+                                }
+                            );
+                        }
+                    },
+                    // Fall back to keeping the group entry if child fetch fails.
+                    err(_e) => {
+                        out.push(
+                            DapRegister {
+                                name: it.name.clone(),
+                                value: it.display_value.clone(),
+                                changed: false,
+                            }
+                        );
+                    },
+                }
+            } else {
+                out.push(
+                    DapRegister {
+                        name: it.name.clone(),
+                        value: it.display_value.clone(),
+                        changed: false,
+                    }
+                );
+            }
+        }
+    }
+    return ok(move out);
+}
+
+/// Disassembles `count` instructions starting at `memory_ref` via DAP `disassemble`.
+pub mut fn DapSession.disassemble(
+    memory_ref: StringView,
+    count: i64,
+    timeout_ms: u64
+): ArrayList<DapDisasmInstruction> fails DapError {
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    let mref_copy = String::from(memory_ref);
+    let safe_count = if (count <= 0) { 16 } else { count };
+    let payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("disassemble");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("memoryReference");
+            try w.string(mref_copy.view());
+            try w.key("instructionCount");
+            try w.int(safe_count);
+            try w.key("resolveSymbols");
+            try w.boolean(true);
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "disassemble", "encode failed"));
+        },
+    };
+    try self.send_raw(payload.view(), "disassemble");
+    let raw = try self.wait_for_response(seq, "disassemble", timeout_ms);
+    try ensure_response_ok(raw.view(), "disassemble");
+    let doc = match json::parse(raw.view()) {
+        ok(d) => move d,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "disassemble", "invalid response JSON"));
+        },
+    };
+    var out = ArrayList<DapDisasmInstruction>::new();
+    let arr = doc.root().get("body").get("instructions");
+    if (arr.kind() == .array) {
+        var it = arr.items();
+        while (true) {
+            if let ins = it.next() {
+                let raw_ln = json_i64_or_zero(ins.get("line"));
+                // Bounded: source line numbers fit in u32; clamp negatives to 0.
+                let ln: u32 = if (raw_ln > 0) { raw_ln as u32 } else { 0 };
+                out.push(
+                    DapDisasmInstruction {
+                        address: json_str_or_empty(ins.get("address")),
+                        instruction_bytes: json_str_or_empty(ins.get("instructionBytes")),
+                        instruction: json_str_or_empty(ins.get("instruction")),
+                        symbol: json_str_or_empty(ins.get("symbol")),
+                        line: ln,
+                    }
+                );
+            } else {
+                break;
+            }
+        }
+    }
+    return ok(move out);
+}
+
+/// Reads `count` raw bytes from `memory_ref` via DAP `readMemory`, decodes base64,
+/// and computes a byte-level `changed_mask` diff against `prev_bytes`.
+pub mut fn DapSession.read_memory(
+    memory_ref: StringView,
+    count: i64,
+    prev_bytes: Slice<u8>,
+    timeout_ms: u64
+): DapMemoryDump fails DapError {
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    let mref_copy = String::from(memory_ref);
+    let safe_count = if (count <= 0) { 64 } else { count };
+    let payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("readMemory");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("memoryReference");
+            try w.string(mref_copy.view());
+            try w.key("count");
+            try w.int(safe_count);
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "readMemory", "encode failed"));
+        },
+    };
+    try self.send_raw(payload.view(), "readMemory");
+    let raw = try self.wait_for_response(seq, "readMemory", timeout_ms);
+    try ensure_response_ok(raw.view(), "readMemory");
+    let doc = match json::parse(raw.view()) {
+        ok(d) => move d,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "readMemory", "invalid response JSON"));
+        },
+    };
+    let body = doc.root().get("body");
+    let base_addr = json_str_or_empty(body.get("address"));
+    let data_b64 = json_str_or_empty(body.get("data"));
+    let decoded = base64_decode(data_b64.view());
+    var changed = ArrayList<bool>::with_capacity(decoded.len());
+    for (i in 0..decoded.len()) {
+        if (i < prev_bytes.len()) {
+            changed.push(decoded[i] != prev_bytes[i]);
+        } else {
+            changed.push(false);
+        }
+    }
+    return ok(
+        DapMemoryDump {
+            base_address: move base_addr,
+            bytes: move decoded,
+            changed_mask: move changed,
+        }
+    );
+}
+
+/// Requests a hardware data breakpoint (watchpoint) via `dataBreakpointInfo` -> `setDataBreakpoints`.
+pub mut fn DapSession.set_data_breakpoint(
+    frame_id: i64,
+    name: StringView,
+    access_type: StringView,
+    timeout_ms: u64
+): bool fails DapError {
+    let seq1 = self.next_seq;
+    self.next_seq += 1;
+    let nm_copy = String::from(name);
+    let info_payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq1);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("dataBreakpointInfo");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("frameId");
+            try w.int(frame_id);
+            try w.key("name");
+            try w.string(nm_copy.view());
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "dataBreakpointInfo", "encode failed"));
+        },
+    };
+    try self.send_raw(info_payload.view(), "dataBreakpointInfo");
+    let raw1 = try self.wait_for_response(seq1, "dataBreakpointInfo", timeout_ms);
+    try ensure_response_ok(raw1.view(), "dataBreakpointInfo");
+    let doc1 = match json::parse(raw1.view()) {
+        ok(d) => move d,
+        err(_e) => {
+            return err(
+                dap_err(.protocol_error, "dataBreakpointInfo", "invalid response JSON")
+            );
+        },
+    };
+    let data_id = json_str_or_empty(doc1.root().get("body").get("dataId"));
+    if (data_id.is_empty()) {
+        return ok(false);
+    }
+
+    let seq2 = self.next_seq;
+    self.next_seq += 1;
+    let acc_copy = if (access_type.is_empty()) {
+        String::from("write")
+    } else {
+        String::from(access_type)
+    };
+    let set_payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq2);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("setDataBreakpoints");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("breakpoints");
+            try w.begin_array();
+            try w.begin_object();
+            try w.key("dataId");
+            try w.string(data_id.view());
+            try w.key("accessType");
+            try w.string(acc_copy.view());
+            try w.end_object();
+            try w.end_array();
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "setDataBreakpoints", "encode failed"));
+        },
+    };
+    try self.send_raw(set_payload.view(), "setDataBreakpoints");
+    let raw2 = try self.wait_for_response(seq2, "setDataBreakpoints", timeout_ms);
+    try ensure_response_ok(raw2.view(), "setDataBreakpoints");
+    return ok(true);
+}
+
+/// Moves execution pointer to `(source_path, line)` via DAP `gotoTargets` -> `goto`.
+pub mut fn DapSession.set_next_statement(
+    thread_id: i64,
+    source_path: StringView,
+    line: u32,
+    timeout_ms: u64
+): bool fails DapError {
+    let seq1 = self.next_seq;
+    self.next_seq += 1;
+    let src_copy = String::from(source_path);
+    let t_payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq1);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("gotoTargets");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("source");
+            try w.begin_object();
+            try w.key("path");
+            try w.string(src_copy.view());
+            try w.end_object();
+            try w.key("line");
+            try w.int(line as i64);
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "gotoTargets", "encode failed"));
+        },
+    };
+    try self.send_raw(t_payload.view(), "gotoTargets");
+    let raw1 = try self.wait_for_response(seq1, "gotoTargets", timeout_ms);
+    try ensure_response_ok(raw1.view(), "gotoTargets");
+    let doc1 = match json::parse(raw1.view()) {
+        ok(d) => move d,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "gotoTargets", "invalid response JSON"));
+        },
+    };
+    let targets = doc1.root().get("body").get("targets");
+    var target_id: i64 = 0;
+    var found = false;
+    if (targets.kind() == .array) {
+        var it = targets.items();
+        if let first = it.next() {
+            target_id = json_i64_or_zero(first.get("id"));
+            found = true;
+        }
+    }
+    if (!found) {
+        return ok(false);
+    }
+
+    let seq2 = self.next_seq;
+    self.next_seq += 1;
+    let g_payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq2);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("goto");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("threadId");
+            try w.int(thread_id);
+            try w.key("targetId");
+            try w.int(target_id);
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "goto", "encode failed"));
+        },
+    };
+    try self.send_raw(g_payload.view(), "goto");
+    let raw2 = try self.wait_for_response(seq2, "goto", timeout_ms);
+    try ensure_response_ok(raw2.view(), "goto");
+    return ok(true);
+}
+
+/// Configures exception breakpoints via DAP `setExceptionBreakpoints`.
+pub mut fn DapSession.set_exception_breakpoints(
+    filters: Slice<String>,
+    timeout_ms: u64
+): bool fails DapError {
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    var owned = ArrayList<String>::new();
+    for (i in 0..filters.len()) {
+        owned.push(filters[i].clone());
+    }
+    let payload = match writer::to_compact_string(
+        fn(w: &mut writer::Writer): Result<void, JsonError> {
+            try w.begin_object();
+            try w.key("seq");
+            try w.int(seq);
+            try w.key("type");
+            try w.string("request");
+            try w.key("command");
+            try w.string("setExceptionBreakpoints");
+            try w.key("arguments");
+            try w.begin_object();
+            try w.key("filters");
+            try w.begin_array();
+            for (i in 0..owned.len()) {
+                try w.string(owned[i].view());
+            }
+            try w.end_array();
+            try w.end_object();
+            try w.end_object();
+            return ok();
+        }
+    ) {
+        ok(s) => move s,
+        err(_e) => {
+            return err(dap_err(.protocol_error, "setExceptionBreakpoints", "encode failed"));
+        },
+    };
+    try self.send_raw(payload.view(), "setExceptionBreakpoints");
+    let raw = try self.wait_for_response(seq, "setExceptionBreakpoints", timeout_ms);
+    try ensure_response_ok(raw.view(), "setExceptionBreakpoints");
+    return ok(true);
 }
 
 /// Synchronizes logical breakpoints with optional condition, hitCondition, and logMessage fields.

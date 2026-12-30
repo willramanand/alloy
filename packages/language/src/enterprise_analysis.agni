@@ -1,0 +1,1819 @@
+module enterprise_analysis;
+
+import context;
+import syntax;
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+// ------------------------------------------------------------------ shared public types
+
+/// Source file entry passed into Wave 23 enterprise analysis passes.
+pub struct WorkspaceSourceFile {
+    pub rel_path: String;
+    pub content: String;
+}
+
+/// Actionable inline CodeLens annotation placed above a declaration line.
+/// `action_kind`: `"refs"`, `"run_test"`, `"debug_test"`, `"optimize_layout"`, `"complexity"`.
+pub struct CodeLensItem {
+    pub line_0b: usize;
+    pub label: String;
+    pub action_kind: String;
+    pub symbol: String;
+}
+
+/// Incoming caller or outgoing callee entry in Call Hierarchy.
+pub struct CallHierarchyEntry {
+    pub symbol: String;
+    pub rel_path: String;
+    pub line_1b: u32;
+    pub col_1b: u32;
+    pub snippet: String;
+    pub is_incoming: bool;
+}
+
+/// Node in the workspace Architecture Dependency Graph (Code Map).
+pub struct ArchGraphNode {
+    pub id: String;
+    pub kind: String;
+    pub loc: usize;
+    pub fn_count: usize;
+    pub max_complexity: u32;
+    pub unsafe_count: usize;
+    pub in_cycle: bool;
+}
+
+/// Directed import dependency edge between two `ArchGraphNode`s.
+pub struct ArchGraphEdge {
+    pub from_id: String;
+    pub to_id: String;
+    pub import_spec: String;
+}
+
+/// Cataloged `unsafe`, `extern`, or raw pointer (`*mut` / `*const`) audit item.
+pub struct UnsafeAuditEntry {
+    pub rel_path: String;
+    pub line_1b: u32;
+    pub kind: String;
+    pub snippet: String;
+}
+
+/// Full architecture dependency graph, cycles, complexity metrics, and unsafe audit report.
+pub struct ArchitectureReport {
+    pub nodes: ArrayList<ArchGraphNode>;
+    pub edges: ArrayList<ArchGraphEdge>;
+    pub cycles: ArrayList<String>;
+    pub unsafe_items: ArrayList<UnsafeAuditEntry>;
+    pub total_loc: usize;
+    pub avg_complexity: f32;
+}
+
+/// Inline ownership / borrow / move / drop / heap-allocation hint.
+/// `kind`: `0 = shared_borrow`, `1 = mut_borrow`, `2 = move_val`, `3 = drop_point`, `4 = heap_alloc`.
+pub struct InlineOwnershipHint {
+    pub line_0b: usize;
+    pub col: usize;
+    pub kind: u8;
+    pub label: String;
+}
+
+// ------------------------------------------------------------------ low-level UTF-8-safe byte helpers
+
+struct LineRange {
+    start: usize;
+    end: usize;
+}
+
+fn is_ascii_alpha(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+}
+
+fn is_ascii_digit(b: u8): bool {
+    return b >= b'0' && b <= b'9';
+}
+
+fn is_ident_start(b: u8): bool {
+    return is_ascii_alpha(b) || b == b'_';
+}
+
+fn is_ident_cont(b: u8): bool {
+    return is_ascii_alpha(b) || is_ascii_digit(b) || b == b'_';
+}
+
+fn is_hws(b: u8): bool {
+    return b == b' ' || b == b'\t';
+}
+
+fn trim_hws(bytes: Slice<u8>, s: usize, e: usize): (usize, usize) {
+    var a = s;
+    var b = e;
+    while (a < b && is_hws(bytes[a])) {
+        a += 1;
+    }
+    while (b > a && is_hws(bytes[b - 1])) {
+        b -= 1;
+    }
+    return (a, b);
+}
+
+fn slice_eq(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s != lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn slice_starts_with(bytes: Slice<u8>, s: usize, e: usize, lit: StringView): bool {
+    let lb = lit.bytes();
+    if (e - s < lb.len()) {
+        return false;
+    }
+    for (i in 0..lb.len()) {
+        if (bytes[s + i] != lb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn contains_bytes(hay: Slice<u8>, needle: StringView): bool {
+    let nb = needle.bytes();
+    if (nb.len() == 0 || nb.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + nb.len() <= hay.len()) {
+        var ok_m = true;
+        for (j in 0..nb.len()) {
+            if (hay[i + j] != nb[j]) {
+                ok_m = false;
+                break;
+            }
+        }
+        if (ok_m) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn split_lines(bytes: Slice<u8>): ArrayList<LineRange> {
+    var out = ArrayList<LineRange>::new();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        out.push(LineRange { start: ls, end: le });
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn fmt_u32(v: u32): String {
+    if (v == 0) {
+        return String::from("0");
+    }
+    var n = v;
+    var rev = ArrayList<u8>::new();
+    while (n > 0) {
+        rev.push(b'0' + ((n % 10) as u8));
+        n /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+fn fmt_usize(v: usize): String {
+    if (v == 0) {
+        return String::from("0");
+    }
+    var n = v;
+    var rev = ArrayList<u8>::new();
+    while (n > 0) {
+        rev.push(b'0' + ((n % 10) as u8));
+        n /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+fn truncate_utf8_safe(bytes: Slice<u8>, max_bytes: usize): Slice<u8> {
+    if (bytes.len() <= max_bytes) {
+        return bytes;
+    }
+    var e = max_bytes;
+    while (e > 0 && bytes[e] >= 0x80 && bytes[e] < 0xC0) {
+        e -= 1;
+    }
+    return bytes[0..e];
+}
+
+fn trimmed_snippet(bytes: Slice<u8>, ls: usize, le: usize): String {
+    let (ts, te) = trim_hws(bytes, ls, le);
+    return String::from_utf8_lossy(truncate_utf8_safe(bytes[ts..te], 160));
+}
+
+fn is_control_callee_kw(w: Slice<u8>): bool {
+    return slice_eq(w, 0, w.len(), "if") || slice_eq(w, 0, w.len(), "else") ||
+        slice_eq(w, 0, w.len(), "while") || slice_eq(w, 0, w.len(), "for") ||
+        slice_eq(w, 0, w.len(), "match") || slice_eq(w, 0, w.len(), "return") ||
+        slice_eq(w, 0, w.len(), "switch") || slice_eq(w, 0, w.len(), "catch") ||
+        slice_eq(w, 0, w.len(), "sizeof") || slice_eq(w, 0, w.len(), "fn") ||
+        slice_eq(w, 0, w.len(), "loop") || slice_eq(w, 0, w.len(), "move");
+}
+
+fn contains_str(list: &ArrayList<String>, target: StringView): bool {
+    for (i in 0..list.len()) {
+        if (context::str_eq(list[i].view(), target)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Counts comment/string-aware whole-word identifier occurrences in `bytes`.
+/// When `skip_pos` is true, excludes the single exact occurrence at `(skip_line_0b, skip_col_0b)`.
+fn count_ident_refs_in_bytes(
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    symbol: StringView,
+    skip_pos: bool,
+    skip_line_0b: usize,
+    skip_col_0b: usize
+): usize {
+    let sb = symbol.bytes();
+    if (sb.len() == 0) {
+        return 0;
+    }
+    var count: usize = 0;
+    var block_cmt: i32 = 0;
+    for (li in 0..lines.len()) {
+        let lr = lines[li];
+        var p = lr.start;
+        var in_str = false;
+        var in_chr = false;
+        while (p < lr.end) {
+            let b = bytes[p];
+            if (block_cmt > 0) {
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    block_cmt -= 1;
+                    p += 2;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_str) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                block_cmt += 1;
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = true;
+                p += 1;
+                continue;
+            }
+            if (is_ident_start(b)) {
+                let s = p;
+                while (p < lr.end && is_ident_cont(bytes[p])) {
+                    p += 1;
+                }
+                if (p - s == sb.len() && slice_eq(bytes, s, p, symbol)) {
+                    let col = s - lr.start;
+                    if (!(skip_pos && li == skip_line_0b && col == skip_col_0b)) {
+                        count += 1;
+                    }
+                }
+                continue;
+            }
+            p += 1;
+        }
+    }
+    return count;
+}
+
+/// Finds the 0-based closing `}` line of a brace-delimited block starting on `start_line_0b`.
+fn find_block_close_line(
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    start_line_0b: usize
+): usize {
+    var depth: i32 = 0;
+    var saw_open = false;
+    var block_cmt: i32 = 0;
+    var li = start_line_0b;
+    while (li < lines.len()) {
+        let lr = lines[li];
+        var p = lr.start;
+        var in_str = false;
+        var in_chr = false;
+        while (p < lr.end) {
+            let b = bytes[p];
+            if (block_cmt > 0) {
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    block_cmt -= 1;
+                    p += 2;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_str) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                block_cmt += 1;
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = true;
+            } else if (b == b'\'') {
+                in_chr = true;
+            } else if (b == b';' && !saw_open) {
+                return li;
+            } else if (b == b'{') {
+                depth += 1;
+                saw_open = true;
+            } else if (b == b'}' && saw_open) {
+                depth -= 1;
+                if (depth == 0) {
+                    return li;
+                }
+            }
+            p += 1;
+        }
+        li += 1;
+    }
+    return if (lines.len() > 0) { lines.len() - 1 } else { 0 };
+}
+
+/// Computes real cyclomatic complexity (`1` + `if`/`while`/`for`/`match` arms `=>`/`&&`/`||`).
+fn compute_fn_complexity(
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    start_line_0b: usize,
+    end_line_0b: usize
+): u32 {
+    var cc: u32 = 1;
+    var block_cmt: i32 = 0;
+    var li = start_line_0b;
+    while (li <= end_line_0b && li < lines.len()) {
+        let lr = lines[li];
+        var p = lr.start;
+        var in_str = false;
+        var in_chr = false;
+        while (p < lr.end) {
+            let b = bytes[p];
+            if (block_cmt > 0) {
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    block_cmt -= 1;
+                    p += 2;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_str) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                block_cmt += 1;
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = true;
+                p += 1;
+                continue;
+            }
+            if (p + 1 < lr.end && b == b'&' && bytes[p + 1] == b'&') {
+                cc += 1;
+                p += 2;
+                continue;
+            }
+            if (p + 1 < lr.end && b == b'|' && bytes[p + 1] == b'|') {
+                cc += 1;
+                p += 2;
+                continue;
+            }
+            if (p + 1 < lr.end && b == b'=' && bytes[p + 1] == b'>') {
+                cc += 1;
+                p += 2;
+                continue;
+            }
+            if (is_ident_start(b)) {
+                let s = p;
+                while (p < lr.end && is_ident_cont(bytes[p])) {
+                    p += 1;
+                }
+                if (
+                    slice_eq(bytes, s, p, "if") || slice_eq(bytes, s, p, "while") ||
+                        slice_eq(bytes, s, p, "for")
+                ) {
+                    cc += 1;
+                }
+                continue;
+            }
+            p += 1;
+        }
+        li += 1;
+    }
+    return cc;
+}
+
+fn line_has_test_attr(
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    decl_line_0b: usize
+): bool {
+    var k = decl_line_0b;
+    var checked: usize = 0;
+    while (k > 0 && checked < 3) {
+        k -= 1;
+        checked += 1;
+        let (ts, te) = trim_hws(bytes, lines[k].start, lines[k].end);
+        if (ts == te) {
+            continue;
+        }
+        if (slice_starts_with(bytes, ts, te, "//")) {
+            continue;
+        }
+        if (slice_starts_with(bytes, ts, te, "@test")) {
+            return true;
+        }
+        if (bytes[ts] != b'@') {
+            break;
+        }
+    }
+    let (ds, de) = trim_hws(bytes, lines[decl_line_0b].start, lines[decl_line_0b].end);
+    return slice_starts_with(bytes, ds, de, "@test") ||
+        slice_starts_with(bytes, ds, de, "test ");
+}
+
+fn count_struct_fields(
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    start_line_0b: usize,
+    end_line_0b: usize
+): usize {
+    var fields: usize = 0;
+    var depth: i32 = 0;
+    var li = start_line_0b;
+    while (li <= end_line_0b && li < lines.len()) {
+        let lr = lines[li];
+        let (ts, te) = trim_hws(bytes, lr.start, lr.end);
+        if (
+            depth == 1 && ts < te && !slice_starts_with(bytes, ts, te, "//") && bytes[ts] != b'}'
+        ) {
+            var has_colon = false;
+            for (q in ts..te) {
+                if (bytes[q] == b':' && (q + 1 == te || bytes[q + 1] != b':')) {
+                    has_colon = true;
+                    break;
+                }
+            }
+            if (has_colon) {
+                fields += 1;
+            }
+        }
+        for (q in ts..te) {
+            if (bytes[q] == b'{') {
+                depth += 1;
+            } else if (bytes[q] == b'}' && depth > 0) {
+                depth -= 1;
+            }
+        }
+        li += 1;
+    }
+    return fields;
+}
+
+// ------------------------------------------------------------------ 1. CodeLens engine
+
+/// Computes real CodeLens items (workspace ref counts, `@test` Run/Debug, complexity, struct hint).
+pub fn compute_codelens_for_file(
+    rel_path: StringView,
+    content: StringView,
+    workspace_files: Slice<WorkspaceSourceFile>
+): ArrayList<CodeLensItem> {
+    var out = ArrayList<CodeLensItem>::new();
+    let tree = syntax::AgniSyntaxEngine::full_parse(content);
+    let bytes = content.bytes();
+    let lines = split_lines(bytes);
+
+    for (i in 0..tree.symbols.len()) {
+        let sym = &tree.symbols[i];
+        let sk = syntax::symbol_kind_id(sym.kind);
+        if (sk == syntax::symbol_kind_id(.module_decl)) {
+            continue;
+        }
+        let decl_line = sym.name_span.start_utf8.line as usize;
+        let decl_col = sym.name_span.start_utf8.col as usize;
+        let name = sym.name.view();
+        if (name.is_empty() || decl_line >= lines.len()) {
+            continue;
+        }
+
+        // Count real workspace-wide references (excluding this declaration site).
+        var refs = count_ident_refs_in_bytes(bytes, &lines, name, true, decl_line, decl_col);
+        for (fi in 0..workspace_files.len()) {
+            let wf = &workspace_files[fi];
+            if (context::str_eq(wf.rel_path.view(), rel_path)) {
+                continue;
+            }
+            let fb = wf.content.as_bytes();
+            let fl = split_lines(fb);
+            refs += count_ident_refs_in_bytes(fb, &fl, name, false, 0, 0);
+        }
+
+        var ref_label = fmt_usize(refs);
+        ref_label.push_str(if (refs == 1) { " reference" } else { " references" });
+        out.push(
+            CodeLensItem {
+                line_0b: decl_line,
+                label: move ref_label,
+                action_kind: String::from("refs"),
+                symbol: sym.name.clone(),
+            }
+        );
+
+        let is_fn = sk == syntax::symbol_kind_id(.function_decl);
+        let is_test = sk == syntax::symbol_kind_id(.test_decl) ||
+            (is_fn && line_has_test_attr(bytes, &lines, decl_line));
+        if (is_test) {
+            out.push(
+                CodeLensItem {
+                    line_0b: decl_line,
+                    label: String::from("Run Test"),
+                    action_kind: String::from("run_test"),
+                    symbol: sym.name.clone(),
+                }
+            );
+            out.push(
+                CodeLensItem {
+                    line_0b: decl_line,
+                    label: String::from("Debug Test"),
+                    action_kind: String::from("debug_test"),
+                    symbol: sym.name.clone(),
+                }
+            );
+        }
+
+        if (is_fn || sk == syntax::symbol_kind_id(.test_decl)) {
+            let close_line = find_block_close_line(bytes, &lines, decl_line);
+            let cc = compute_fn_complexity(bytes, &lines, decl_line, close_line);
+            var cc_lbl = String::from("CC ");
+            let cc_s = fmt_u32(cc);
+            cc_lbl.push_str(cc_s.view());
+            out.push(
+                CodeLensItem {
+                    line_0b: decl_line,
+                    label: move cc_lbl,
+                    action_kind: String::from("complexity"),
+                    symbol: sym.name.clone(),
+                }
+            );
+        } else if (sk == syntax::symbol_kind_id(.struct_decl)) {
+            let close_line = find_block_close_line(bytes, &lines, decl_line);
+            let fcount = count_struct_fields(bytes, &lines, decl_line, close_line);
+            var s_lbl = fmt_usize(fcount);
+            s_lbl.push_str(if (fcount == 1) { " field" } else { " fields" });
+            if (fcount >= 2) {
+                s_lbl.push_str(" · align hint");
+            }
+            out.push(
+                CodeLensItem {
+                    line_0b: decl_line,
+                    label: move s_lbl,
+                    action_kind: String::from("optimize_layout"),
+                    symbol: sym.name.clone(),
+                }
+            );
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ 2. Call Hierarchy (Incoming & Outgoing)
+
+fn find_enclosing_fn_name(
+    tree: &syntax::SyntaxTree,
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    target_line_0b: usize
+): String {
+    var best_name = String::from("<module>");
+    var best_span: usize = 999999999;
+    for (i in 0..tree.symbols.len()) {
+        let s = &tree.symbols[i];
+        let sk = syntax::symbol_kind_id(s.kind);
+        if (
+            sk != syntax::symbol_kind_id(.function_decl) &&
+                sk != syntax::symbol_kind_id(.test_decl)
+        ) {
+            continue;
+        }
+        let start_l = s.name_span.start_utf8.line as usize;
+        let end_l = find_block_close_line(bytes, lines, start_l);
+        if (start_l <= target_line_0b && target_line_0b <= end_l) {
+            let span = end_l - start_l;
+            if (span <= best_span) {
+                best_span = span;
+                best_name = s.name.clone();
+            }
+        }
+    }
+    return best_name;
+}
+
+fn is_decl_line_for(line: Slice<u8>, s: usize, symbol: StringView): bool {
+    let pref = line[0..s];
+    if (contains_bytes(pref, "{") || contains_bytes(pref, "(")) {
+        return false;
+    }
+    if (contains_bytes(pref, "fn ")) {
+        // Handle `fn Type.symbol(`
+        if (s > 0 && line[s - 1] == b'.') {
+            return true;
+        }
+        // Handle `fn Type::symbol(`
+        if (s >= 2 && line[s - 1] == b':' && line[s - 2] == b':') {
+            return true;
+        }
+        let (ts, te) = trim_hws(pref, 0, pref.len());
+        if (te - ts >= 2 && slice_eq(pref, te - 2, te, "fn")) {
+            return true;
+        }
+    }
+    discard symbol;
+    return false;
+}
+
+/// Computes incoming callers (`is_incoming = true`) and outgoing callees (`is_incoming = false`)
+/// for `symbol` across `workspace_files`.
+pub fn compute_call_hierarchy(
+    symbol: StringView,
+    workspace_files: Slice<WorkspaceSourceFile>
+): ArrayList<CallHierarchyEntry> {
+    var out = ArrayList<CallHierarchyEntry>::new();
+    let sb = symbol.bytes();
+    if (sb.len() == 0) {
+        return out;
+    }
+
+    // Incoming callers across all files.
+    for (fi in 0..workspace_files.len()) {
+        let wf = &workspace_files[fi];
+        let bytes = wf.content.as_bytes();
+        let lines = split_lines(bytes);
+        let tree = syntax::AgniSyntaxEngine::full_parse(wf.content.view());
+        var block_cmt: i32 = 0;
+        for (li in 0..lines.len()) {
+            let lr = lines[li];
+            var p = lr.start;
+            var in_str = false;
+            var in_chr = false;
+            while (p < lr.end) {
+                let b = bytes[p];
+                if (block_cmt > 0) {
+                    if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                        block_cmt += 1;
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                        block_cmt -= 1;
+                        p += 2;
+                        continue;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (in_str) {
+                    if (b == b'\\' && p + 1 < lr.end) {
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'"') {
+                        in_str = false;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (in_chr) {
+                    if (b == b'\\' && p + 1 < lr.end) {
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'\'') {
+                        in_chr = false;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    break;
+                }
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = true;
+                    p += 1;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = true;
+                    p += 1;
+                    continue;
+                }
+                if (is_ident_start(b)) {
+                    let s = p;
+                    while (p < lr.end && is_ident_cont(bytes[p])) {
+                        p += 1;
+                    }
+                    if (p - s == sb.len() && slice_eq(bytes, s, p, symbol)) {
+                        var ap = p;
+                        while (ap < lr.end && is_hws(bytes[ap])) {
+                            ap += 1;
+                        }
+                        if (
+                            ap < lr.end && bytes[ap] == b'(' &&
+                                !is_decl_line_for(
+                                    bytes[lr.start..lr.end],
+                                    s - lr.start,
+                                    symbol
+                                )
+                        ) {
+                            let caller = find_enclosing_fn_name(&tree, bytes, &lines, li);
+                            out.push(
+                                CallHierarchyEntry {
+                                    symbol: move caller,
+                                    rel_path: wf.rel_path.clone(),
+                                    line_1b: (li + 1) as u32,
+                                    col_1b: ((s - lr.start) + 1) as u32,
+                                    snippet: trimmed_snippet(bytes, lr.start, lr.end),
+                                    is_incoming: true,
+                                }
+                            );
+                        }
+                    }
+                    continue;
+                }
+                p += 1;
+            }
+        }
+    }
+
+    // Outgoing callees from the first matching declaration body.
+    var seen_callees = ArrayList<String>::new();
+    for (fi in 0..workspace_files.len()) {
+        let wf = &workspace_files[fi];
+        let bytes = wf.content.as_bytes();
+        let lines = split_lines(bytes);
+        let tree = syntax::AgniSyntaxEngine::full_parse(wf.content.view());
+        var found_decl = false;
+        var decl_start: usize = 0;
+        var decl_end: usize = 0;
+        for (si in 0..tree.symbols.len()) {
+            let sym = &tree.symbols[si];
+            let sk = syntax::symbol_kind_id(sym.kind);
+            if (
+                (sk == syntax::symbol_kind_id(.function_decl) ||
+                    sk == syntax::symbol_kind_id(.test_decl)) &&
+                    context::str_eq(sym.name.view(), symbol)
+            ) {
+                decl_start = sym.name_span.start_utf8.line as usize;
+                decl_end = find_block_close_line(bytes, &lines, decl_start);
+                found_decl = true;
+                break;
+            }
+        }
+        if (!found_decl) {
+            continue;
+        }
+        var block_cmt: i32 = 0;
+        var li = decl_start;
+        while (li <= decl_end && li < lines.len()) {
+            let lr = lines[li];
+            var p = lr.start;
+            var in_str = false;
+            var in_chr = false;
+            while (p < lr.end) {
+                let b = bytes[p];
+                if (block_cmt > 0) {
+                    if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                        block_cmt += 1;
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                        block_cmt -= 1;
+                        p += 2;
+                        continue;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (in_str) {
+                    if (b == b'\\' && p + 1 < lr.end) {
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'"') {
+                        in_str = false;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (in_chr) {
+                    if (b == b'\\' && p + 1 < lr.end) {
+                        p += 2;
+                        continue;
+                    }
+                    if (b == b'\'') {
+                        in_chr = false;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    break;
+                }
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = true;
+                    p += 1;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = true;
+                    p += 1;
+                    continue;
+                }
+                if (is_ident_start(b)) {
+                    let s = p;
+                    while (p < lr.end && is_ident_cont(bytes[p])) {
+                        p += 1;
+                    }
+                    var ap = p;
+                    while (ap < lr.end && is_hws(bytes[ap])) {
+                        ap += 1;
+                    }
+                    if (ap < lr.end && bytes[ap] == b'(') {
+                        let w = bytes[s..p];
+                        if (
+                            !is_control_callee_kw(w) &&
+                                !(li == decl_start &&
+                                    is_decl_line_for(
+                                        bytes[lr.start..lr.end],
+                                        s - lr.start,
+                                        symbol
+                                    ))
+                        ) {
+                            let cname = String::from_utf8_lossy(w);
+                            if (!contains_str(&seen_callees, cname.view())) {
+                                seen_callees.push(cname.clone());
+                                out.push(
+                                    CallHierarchyEntry {
+                                        symbol: move cname,
+                                        rel_path: wf.rel_path.clone(),
+                                        line_1b: (li + 1) as u32,
+                                        col_1b: ((s - lr.start) + 1) as u32,
+                                        snippet: trimmed_snippet(bytes, lr.start, lr.end),
+                                        is_incoming: false,
+                                    }
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                p += 1;
+            }
+            li += 1;
+        }
+        break;
+    }
+
+    return out;
+}
+
+// ------------------------------------------------------------------ 3. Architecture Dependency Graph + Cycle Detector + Unsafe Audit
+
+fn extract_mod_id(rel_path: StringView, content: StringView): (String, String) {
+    let bytes = content.bytes();
+    let lines = split_lines(bytes);
+    for (li in 0..lines.len()) {
+        let (ts, te) = trim_hws(bytes, lines[li].start, lines[li].end);
+        if (slice_starts_with(bytes, ts, te, "module ")) {
+            var p = ts + 7;
+            while (p < te && is_hws(bytes[p])) {
+                p += 1;
+            }
+            let ms = p;
+            while (p < te && bytes[p] != b';' && !is_hws(bytes[p])) {
+                p += 1;
+            }
+            if (p > ms) {
+                return (
+                    String::from_utf8_lossy(bytes[ms..p]),
+                    String::from("module")
+                );
+            }
+        }
+    }
+    // Fallback to basename without extension.
+    let pb = rel_path.bytes();
+    var start: usize = 0;
+    for (i in 0..pb.len()) {
+        if (pb[i] == b'/' || pb[i] == b'\\') {
+            start = i + 1;
+        }
+    }
+    var end = pb.len();
+    var k = end;
+    while (k > start) {
+        k -= 1;
+        if (pb[k] == b'.') {
+            end = k;
+            break;
+        }
+    }
+    return (String::from_utf8_lossy(pb[start..end]), String::from("file"));
+}
+
+fn find_node_index_for_import(nodes: &ArrayList<ArchGraphNode>, spec: StringView): usize? {
+    // 1. Exact match on node id.
+    for (i in 0..nodes.len()) {
+        if (context::str_eq(nodes[i].id.view(), spec)) {
+            return i;
+        }
+    }
+    // 2. Strip trailing `::symbol` segment and retry.
+    let sb = spec.bytes();
+    var last_sep: usize? = null;
+    var k: usize = 0;
+    while (k + 1 < sb.len()) {
+        if (sb[k] == b':' && sb[k + 1] == b':') {
+            last_sep = k;
+            k += 2;
+            continue;
+        }
+        k += 1;
+    }
+    if let ls = last_sep {
+        let parent = String::from_utf8_lossy(sb[0..ls]);
+        for (i in 0..nodes.len()) {
+            if (context::str_eq(nodes[i].id.view(), parent.view())) {
+                return i;
+            }
+        }
+        // Check last segment of parent vs last segment of node id.
+        let p_bytes = parent.as_bytes();
+        var ps: usize = 0;
+        var q: usize = 0;
+        while (q + 1 < p_bytes.len()) {
+            if (p_bytes[q] == b':' && p_bytes[q + 1] == b':') {
+                ps = q + 2;
+                q += 2;
+                continue;
+            }
+            q += 1;
+        }
+        let seg = String::from_utf8_lossy(p_bytes[ps..p_bytes.len()]);
+        for (i in 0..nodes.len()) {
+            if (context::str_eq(nodes[i].id.view(), seg.view())) {
+                return i;
+            }
+        }
+    }
+    // 3. Match single segment against node id ONLY on exact equality or `::` boundary.
+    for (i in 0..nodes.len()) {
+        let nid = nodes[i].id.view();
+        if (context::str_eq(nid, spec)) {
+            return i;
+        }
+        if (nid.byte_len() > spec.byte_len() + 2 && nid.ends_with(spec)) {
+            let nb = nid.bytes();
+            let sep_pos = nb.len() - spec.byte_len() - 2;
+            if (nb[sep_pos] == b':' && nb[sep_pos + 1] == b':') {
+                return i;
+            }
+        }
+    }
+    return null;
+}
+
+fn scan_unsafe_in_file(
+    rel_path: StringView,
+    bytes: Slice<u8>,
+    lines: &ArrayList<LineRange>,
+    out: &mut ArrayList<UnsafeAuditEntry>
+): usize {
+    var count: usize = 0;
+    var block_cmt: i32 = 0;
+    for (li in 0..lines.len()) {
+        let lr = lines[li];
+        var p = lr.start;
+        var in_str = false;
+        var in_chr = false;
+        while (p < lr.end) {
+            let b = bytes[p];
+            if (block_cmt > 0) {
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    block_cmt -= 1;
+                    p += 2;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_str) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                block_cmt += 1;
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'*') {
+                let mut_ok = slice_starts_with(bytes, p, lr.end, "*mut") &&
+                    (p + 4 == lr.end || !is_ident_cont(bytes[p + 4]));
+                let const_ok = slice_starts_with(bytes, p, lr.end, "*const") &&
+                    (p + 6 == lr.end || !is_ident_cont(bytes[p + 6]));
+                if (mut_ok || const_ok) {
+                    count += 1;
+                    out.push(
+                        UnsafeAuditEntry {
+                            rel_path: String::from(rel_path),
+                            line_1b: (li + 1) as u32,
+                            kind: String::from("raw_ptr"),
+                            snippet: trimmed_snippet(bytes, lr.start, lr.end),
+                        }
+                    );
+                    p += if (const_ok) { 6 } else { 4 };
+                    continue;
+                }
+            }
+            if (is_ident_start(b)) {
+                let s = p;
+                while (p < lr.end && is_ident_cont(bytes[p])) {
+                    p += 1;
+                }
+                if (slice_eq(bytes, s, p, "unsafe")) {
+                    count += 1;
+                    out.push(
+                        UnsafeAuditEntry {
+                            rel_path: String::from(rel_path),
+                            line_1b: (li + 1) as u32,
+                            kind: String::from("unsafe"),
+                            snippet: trimmed_snippet(bytes, lr.start, lr.end),
+                        }
+                    );
+                } else if (slice_eq(bytes, s, p, "extern")) {
+                    count += 1;
+                    out.push(
+                        UnsafeAuditEntry {
+                            rel_path: String::from(rel_path),
+                            line_1b: (li + 1) as u32,
+                            kind: String::from("extern"),
+                            snippet: trimmed_snippet(bytes, lr.start, lr.end),
+                        }
+                    );
+                }
+                continue;
+            }
+            p += 1;
+        }
+    }
+    return count;
+}
+
+fn dfs_find_cycles(
+    u: usize,
+    adj: &ArrayList<ArrayList<usize>>,
+    color: &mut ArrayList<u8>,
+    stack: &mut ArrayList<usize>,
+    nodes: &mut ArrayList<ArchGraphNode>,
+    cycles: &mut ArrayList<String>
+) {
+    color[u] = 1;
+    stack.push(u);
+    let nbrs = &adj[u];
+    for (ei in 0..nbrs.len()) {
+        let v = nbrs[ei];
+        if (color[v] == 0) {
+            dfs_find_cycles(v, adj, color, stack, nodes, cycles);
+        } else if (color[v] == 1) {
+            // Back-edge v -> ... -> u -> v found!
+            var start_k: usize = 0;
+            for (sk in 0..stack.len()) {
+                if (stack[sk] == v) {
+                    start_k = sk;
+                    break;
+                }
+            }
+            var chain = String::new();
+            for (ck in start_k..stack.len()) {
+                let ni = stack[ck];
+                nodes[ni].in_cycle = true;
+                if (ck > start_k) {
+                    chain.push_str(" -> ");
+                }
+                chain.push_str(nodes[ni].id.view());
+            }
+            chain.push_str(" -> ");
+            chain.push_str(nodes[v].id.view());
+            if (!contains_str(cycles, chain.view())) {
+                cycles.push(move chain);
+            }
+        }
+    }
+    discard stack.pop();
+    color[u] = 2;
+}
+
+/// Computes workspace architecture graph, import edges, DFS cycle chains,
+/// cyclomatic complexity metrics, and `unsafe`/`extern`/raw-pointer audit report.
+pub fn compute_architecture_report(
+    workspace_files: Slice<WorkspaceSourceFile>
+): ArchitectureReport {
+    var nodes = ArrayList<ArchGraphNode>::new();
+    var edges = ArrayList<ArchGraphEdge>::new();
+    var cycles = ArrayList<String>::new();
+    var unsafe_items = ArrayList<UnsafeAuditEntry>::new();
+    var total_loc: usize = 0;
+    var total_fns: usize = 0;
+    var total_cc: u64 = 0;
+
+    // Pass 1: nodes + metrics + unsafe audit.
+    for (fi in 0..workspace_files.len()) {
+        let wf = &workspace_files[fi];
+        let bytes = wf.content.as_bytes();
+        let lines = split_lines(bytes);
+        let (id, kind) = extract_mod_id(wf.rel_path.view(), wf.content.view());
+        let loc = lines.len();
+        total_loc += loc;
+
+        let tree = syntax::AgniSyntaxEngine::full_parse(wf.content.view());
+        var fn_count: usize = 0;
+        var max_cc: u32 = 0;
+        for (si in 0..tree.symbols.len()) {
+            let sym = &tree.symbols[si];
+            let sk = syntax::symbol_kind_id(sym.kind);
+            if (
+                sk == syntax::symbol_kind_id(.function_decl) ||
+                    sk == syntax::symbol_kind_id(.test_decl)
+            ) {
+                fn_count += 1;
+                let s_l = sym.name_span.start_utf8.line as usize;
+                let e_l = find_block_close_line(bytes, &lines, s_l);
+                let cc = compute_fn_complexity(bytes, &lines, s_l, e_l);
+                if (cc > max_cc) {
+                    max_cc = cc;
+                }
+                total_fns += 1;
+                total_cc += cc as u64;
+            }
+        }
+        let u_cnt = scan_unsafe_in_file(
+            wf.rel_path.view(),
+            bytes,
+            &lines,
+            &mut unsafe_items
+        );
+        nodes.push(
+            ArchGraphNode {
+                id: move id,
+                kind: move kind,
+                loc: loc,
+                fn_count: fn_count,
+                max_complexity: max_cc,
+                unsafe_count: u_cnt,
+                in_cycle: false,
+            }
+        );
+    }
+
+    // Pass 2: real `import` / `pub import` edges.
+    var adj = ArrayList<ArrayList<usize>>::with_capacity(nodes.len());
+    for (ni in 0..nodes.len()) {
+        adj.push(ArrayList<usize>::new());
+    }
+    for (fi in 0..workspace_files.len()) {
+        let bytes = workspace_files[fi].content.as_bytes();
+        let lines = split_lines(bytes);
+        var block_cmt: i32 = 0;
+        for (li in 0..lines.len()) {
+            let lr = lines[li];
+            // Strip leading block comments before matching `import` / `pub import`.
+            var p = lr.start;
+            while (p < lr.end) {
+                if (block_cmt > 0) {
+                    if (bytes[p] == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                        block_cmt += 1;
+                        p += 2;
+                        continue;
+                    }
+                    if (bytes[p] == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                        block_cmt -= 1;
+                        p += 2;
+                        continue;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (is_hws(bytes[p])) {
+                    p += 1;
+                    continue;
+                }
+                if (bytes[p] == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                break;
+            }
+            if (block_cmt > 0) {
+                continue;
+            }
+            let (ts, te) = trim_hws(bytes, p, lr.end);
+            var imp_off: usize = 0;
+            if (slice_starts_with(bytes, ts, te, "pub import ")) {
+                imp_off = ts + 11;
+            } else if (slice_starts_with(bytes, ts, te, "import ")) {
+                imp_off = ts + 7;
+            } else {
+                continue;
+            }
+            while (imp_off < te && is_hws(bytes[imp_off])) {
+                imp_off += 1;
+            }
+            var imp_end = imp_off;
+            while (imp_end < te && bytes[imp_end] != b';' && !is_hws(bytes[imp_end])) {
+                imp_end += 1;
+            }
+            if (imp_end <= imp_off) {
+                continue;
+            }
+            let spec = String::from_utf8_lossy(bytes[imp_off..imp_end]);
+            if let to_idx = find_node_index_for_import(&nodes, spec.view()) {
+                if (to_idx != fi) {
+                    var exists = false;
+                    for (ek in 0..adj[fi].len()) {
+                        if (adj[fi][ek] == to_idx) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) {
+                        adj[fi].push(to_idx);
+                        edges.push(
+                            ArchGraphEdge {
+                                from_id: nodes[fi].id.clone(),
+                                to_id: nodes[to_idx].id.clone(),
+                                import_spec: move spec,
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: 3-color DFS cycle detection.
+    var color = ArrayList<u8>::with_capacity(nodes.len());
+    for (ni in 0..nodes.len()) {
+        color.push(0);
+    }
+    var stack = ArrayList<usize>::new();
+    for (ni in 0..nodes.len()) {
+        if (color[ni] == 0) {
+            dfs_find_cycles(ni, &adj, &mut color, &mut stack, &mut nodes, &mut cycles);
+        }
+    }
+
+    let avg_cc: f32 = if (total_fns > 0) { (total_cc as f32) / (total_fns as f32) } else { 0.0 };
+
+    return ArchitectureReport {
+        nodes: move nodes,
+        edges: move edges,
+        cycles: move cycles,
+        unsafe_items: move unsafe_items,
+        total_loc: total_loc,
+        avg_complexity: avg_cc,
+    };
+}
+
+// ------------------------------------------------------------------ 4. Inline ownership / borrow / move / drop / heap-alloc hints
+
+struct OwnedLocal {
+    name: String;
+    depth: i32;
+}
+
+fn find_heap_alloc_col(line_bytes: Slice<u8>): usize? {
+    var p: usize = 0;
+    var in_str = false;
+    var in_chr = false;
+    while (p < line_bytes.len()) {
+        let b = line_bytes[p];
+        if (in_str) {
+            if (b == b'\\' && p + 1 < line_bytes.len()) {
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = false;
+            }
+            p += 1;
+            continue;
+        }
+        if (in_chr) {
+            if (b == b'\\' && p + 1 < line_bytes.len()) {
+                p += 2;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = false;
+            }
+            p += 1;
+            continue;
+        }
+        if (b == b'/' && p + 1 < line_bytes.len() && line_bytes[p + 1] == b'/') {
+            break;
+        }
+        if (b == b'"') {
+            in_str = true;
+            p += 1;
+            continue;
+        }
+        if (b == b'\'') {
+            in_chr = true;
+            p += 1;
+            continue;
+        }
+        if (slice_starts_with(line_bytes, p, line_bytes.len(), "Box::new")) {
+            return p;
+        }
+        if (slice_starts_with(line_bytes, p, line_bytes.len(), "String::from")) {
+            return p;
+        }
+        if (slice_starts_with(line_bytes, p, line_bytes.len(), "ArrayList")) {
+            var q = p + 9;
+            if (q < line_bytes.len() && line_bytes[q] == b'<') {
+                var gd: i32 = 1;
+                q += 1;
+                while (q < line_bytes.len() && gd > 0) {
+                    if (line_bytes[q] == b'<') {
+                        gd += 1;
+                    } else if (line_bytes[q] == b'>') {
+                        gd -= 1;
+                    }
+                    q += 1;
+                }
+            }
+            if (slice_starts_with(line_bytes, q, line_bytes.len(), "::new")) {
+                return p;
+            }
+        }
+        if (slice_starts_with(line_bytes, p, line_bytes.len(), "HashMap")) {
+            var q = p + 7;
+            if (q < line_bytes.len() && line_bytes[q] == b'<') {
+                var gd: i32 = 1;
+                q += 1;
+                while (q < line_bytes.len() && gd > 0) {
+                    if (line_bytes[q] == b'<') {
+                        gd += 1;
+                    } else if (line_bytes[q] == b'>') {
+                        gd -= 1;
+                    }
+                    q += 1;
+                }
+            }
+            if (slice_starts_with(line_bytes, q, line_bytes.len(), "::new")) {
+                return p;
+            }
+        }
+        p += 1;
+    }
+    return null;
+}
+
+fn is_unary_borrow_context(bytes: Slice<u8>, line_start: usize, pos: usize): bool {
+    var k = pos;
+    while (k > line_start && is_hws(bytes[k - 1])) {
+        k -= 1;
+    }
+    if (k == line_start) {
+        return true;
+    }
+    let prev = bytes[k - 1];
+    // Unary borrow follows operators/delimiters (`(`, `[`, `{`, `,`, `;`, `:`, `=`, `!`, `<`, `>`, `+`, `-`, `*`, `/`) or keywords (`return`, `in`, `let`, `var`).
+    if (
+        prev == b'(' || prev == b'[' || prev == b'{' || prev == b',' || prev == b';' ||
+            prev == b':' || prev == b'=' || prev == b'!' || prev == b'<' || prev == b'>' ||
+            prev == b'+' || prev == b'-' || prev == b'*' || prev == b'/' || prev == b'&' ||
+            prev == b'|'
+    ) {
+        return true;
+    }
+    return false;
+}
+
+fn remove_owned_by_name(owned: &mut ArrayList<OwnedLocal>, name: StringView): bool {
+    var k = owned.len();
+    while (k > 0) {
+        k -= 1;
+        if (context::str_eq(owned[k].name.view(), name)) {
+            discard owned.remove(k);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Computes inline ownership/borrow/move/drop/heap-alloc hints for Agni source code.
+/// `kind`: `0 = shared_borrow`, `1 = mut_borrow`, `2 = move_val`, `3 = drop_point`, `4 = heap_alloc`.
+pub fn compute_inline_ownership_hints(content: StringView): ArrayList<InlineOwnershipHint> {
+    var out = ArrayList<InlineOwnershipHint>::new();
+    let bytes = content.bytes();
+    let lines = split_lines(bytes);
+    var scope_depth: i32 = 0;
+    var owned = ArrayList<OwnedLocal>::new();
+    var block_cmt: i32 = 0;
+
+    for (li in 0..lines.len()) {
+        let lr = lines[li];
+        var p = lr.start;
+        var in_str = false;
+        var in_chr = false;
+        var code_bytes = ArrayList<u8>::new();
+        var cur_let_name = String::new();
+        var cur_line_saw_let = false;
+        while (p < lr.end) {
+            let b = bytes[p];
+            if (block_cmt > 0) {
+                if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                    block_cmt += 1;
+                    p += 2;
+                    continue;
+                }
+                if (b == b'*' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                    block_cmt -= 1;
+                    p += 2;
+                    continue;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_str) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'"') {
+                    in_str = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (in_chr) {
+                if (b == b'\\' && p + 1 < lr.end) {
+                    p += 2;
+                    continue;
+                }
+                if (b == b'\'') {
+                    in_chr = false;
+                }
+                p += 1;
+                continue;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'/') {
+                break;
+            }
+            if (b == b'/' && p + 1 < lr.end && bytes[p + 1] == b'*') {
+                block_cmt += 1;
+                p += 2;
+                continue;
+            }
+            if (b == b'"') {
+                in_str = true;
+                p += 1;
+                continue;
+            }
+            if (b == b'\'') {
+                in_chr = true;
+                p += 1;
+                continue;
+            }
+
+            let col = p - lr.start;
+            code_bytes.push(b);
+
+            if (b == b'&') {
+                if (p + 1 < lr.end && bytes[p + 1] == b'&') {
+                    code_bytes.push(bytes[p + 1]);
+                    p += 2;
+                    continue;
+                }
+                if (p + 1 < lr.end && bytes[p + 1] == b'=') {
+                    code_bytes.push(bytes[p + 1]);
+                    p += 2;
+                    continue;
+                }
+                if (is_unary_borrow_context(bytes, lr.start, p)) {
+                    if (slice_starts_with(bytes, p, lr.end, "&mut")) {
+                        let after_m = p + 4;
+                        if (after_m == lr.end || !is_ident_cont(bytes[after_m])) {
+                            out.push(
+                                InlineOwnershipHint {
+                                    line_0b: li,
+                                    col: col,
+                                    kind: 1,
+                                    label: String::from("mut borrow"),
+                                }
+                            );
+                            code_bytes.extend_from_slice("mut".bytes());
+                            p += 4;
+                            continue;
+                        }
+                    }
+                    out.push(
+                        InlineOwnershipHint {
+                            line_0b: li,
+                            col: col,
+                            kind: 0,
+                            label: String::from("borrow"),
+                        }
+                    );
+                }
+                p += 1;
+                continue;
+            }
+
+            if (is_ident_start(b)) {
+                let s = p;
+                while (p < lr.end && is_ident_cont(bytes[p])) {
+                    if (p > s) {
+                        code_bytes.push(bytes[p]);
+                    }
+                    p += 1;
+                }
+                if (slice_eq(bytes, s, p, "let") || slice_eq(bytes, s, p, "var")) {
+                    var np = p;
+                    while (np < lr.end && is_hws(bytes[np])) {
+                        np += 1;
+                    }
+                    let ns = np;
+                    while (np < lr.end && is_ident_cont(bytes[np])) {
+                        np += 1;
+                    }
+                    if (np > ns) {
+                        cur_let_name = String::from_utf8_lossy(bytes[ns..np]);
+                        cur_line_saw_let = true;
+                    }
+                } else if (slice_eq(bytes, s, p, "move")) {
+                    out.push(
+                        InlineOwnershipHint {
+                            line_0b: li,
+                            col: s - lr.start,
+                            kind: 2,
+                            label: String::from("move"),
+                        }
+                    );
+                    // Read moved identifier and transfer ownership (`let dst = move src`).
+                    var mp = p;
+                    while (mp < lr.end && is_hws(bytes[mp])) {
+                        mp += 1;
+                    }
+                    let ms = mp;
+                    while (mp < lr.end && is_ident_cont(bytes[mp])) {
+                        mp += 1;
+                    }
+                    if (mp > ms) {
+                        let moved_src = String::from_utf8_lossy(bytes[ms..mp]);
+                        let was_owned = remove_owned_by_name(&mut owned, moved_src.view());
+                        if (was_owned && cur_line_saw_let && !cur_let_name.is_empty()) {
+                            owned.push(
+                                OwnedLocal {
+                                    name: cur_let_name.clone(),
+                                    depth: scope_depth,
+                                }
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (b == b'{') {
+                scope_depth += 1;
+            } else if (b == b'}') {
+                var k = owned.len();
+                while (k > 0) {
+                    k -= 1;
+                    if (owned[k].depth == scope_depth) {
+                        var dlbl = String::from("drop ");
+                        dlbl.push_str(owned[k].name.view());
+                        out.push(
+                            InlineOwnershipHint {
+                                line_0b: li,
+                                col: col,
+                                kind: 3,
+                                label: move dlbl,
+                            }
+                        );
+                        discard owned.remove(k);
+                    }
+                }
+                if (scope_depth > 0) {
+                    scope_depth -= 1;
+                }
+            }
+            p += 1;
+        }
+
+        // Check real heap allocation constructor with accurate column.
+        if let alloc_col = find_heap_alloc_col(bytes[lr.start..lr.end]) {
+            out.push(
+                InlineOwnershipHint {
+                    line_0b: li,
+                    col: alloc_col,
+                    kind: 4,
+                    label: String::from("heap alloc"),
+                }
+            );
+            if (scope_depth > 0 && cur_line_saw_let && !cur_let_name.is_empty()) {
+                owned.push(OwnedLocal { name: move cur_let_name, depth: scope_depth });
+            }
+        }
+    }
+
+    return out;
+}

@@ -1,0 +1,247 @@
+/// E2E compile-verified tests for Wave 23 `semantic_refactors`:
+/// proves ALL 6 generated refactorings compile cleanly with live Agni (`agni check`).
+module semantic_refactors_test;
+
+import semantic_refactors;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import toolchain;
+
+fn assert_agni_compiles(
+    tmp_dir: StringView,
+    file_name: StringView,
+    source: StringView,
+    label: StringView
+) {
+    var path = String::from(tmp_dir);
+    if (!path.view().ends_with("/") && !path.view().ends_with("\\")) {
+        path.push('\\');
+    }
+    path.push_str(file_name);
+    match fs::write_file(path.view(), source.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, label);
+            return;
+        },
+    }
+    let agni_exe = toolchain::resolve_default_agni_path();
+    let res = Command::new(agni_exe.view()).arg("check").arg(path.view()).output();
+    match move res {
+        ok(out) => {
+            if (!out.status.success()) {
+                let err_txt = String::from_utf8_lossy(out.stderr.as_slice());
+                assert(false, err_txt.view());
+            }
+        },
+        err(_) => {
+            assert(false, "failed to spawn agni check");
+        },
+    }
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "tempdir");
+            return;
+        },
+    };
+    let tmp_s = tmp.path().to_string_lossy();
+
+    // 1. Extract Function (free variable + mutation + single return)
+    let ef_src = "module ef_demo;\npub fn compute(a: i64, b: i64): i64 {\n    let doubled = a * 2;\n    var sum = doubled + b;\n    return sum;\n}\n";
+    let sel = "let doubled = a * 2;";
+    let sel_start = if let p = ef_src.view().find(sel) { p } else { 0 };
+    let sel_end = sel_start + sel.byte_len();
+    let ef_plan = semantic_refactors::plan_extract_function(
+        "ef_demo.agni",
+        ef_src,
+        sel_start,
+        sel_end,
+        "calc_doubled"
+    );
+    assert(ef_plan.ok && ef_plan.edits.len() == 2, "extract_function ok");
+    let ef_out = semantic_refactors::apply_edits_to_text(ef_src, ef_plan.edits.as_slice());
+    assert(ef_out.view().contains("fn calc_doubled(a: i64): i64"), "extracted sig");
+    assert_agni_compiles(
+        tmp_s.view(),
+        "ef_demo.agni",
+        ef_out.view(),
+        "extract_function compiles"
+    );
+
+    // 2. Inline Variable (compound expr gets parens; mutated var refused)
+    let iv_src = "module iv_demo;\npub fn f(x: i64, y: i64): i64 {\n    let total = x + y;\n    return total * 2;\n}\n";
+    let iv_plan = semantic_refactors::plan_inline_variable("iv_demo.agni", iv_src, 3);
+    assert(iv_plan.ok && iv_plan.edits.len() == 2, "inline_variable ok");
+    let iv_out = semantic_refactors::apply_edits_to_text(iv_src, iv_plan.edits.as_slice());
+    assert(iv_out.view().contains("return (x + y) * 2;"), "compound expr parenthesized");
+    assert_agni_compiles(
+        tmp_s.view(),
+        "iv_demo.agni",
+        iv_out.view(),
+        "inline_variable compiles"
+    );
+
+    let iv_bad = "module iv_bad;\npub fn f(): i64 {\n    let x = 1;\n    x = 2;\n    return x;\n}\n";
+    assert(
+        !semantic_refactors::plan_inline_variable("iv_bad.agni", iv_bad, 3).ok,
+        "mutated let refused"
+    );
+
+    // 3. Change Signature (cross-file reorder + extra param/arg)
+    let cs_src = "module cs_demo;\nfn combine(a: i64, b: i64): i64 {\n    return a - b;\n}\npub fn run(): i64 {\n    return combine(10, 3);\n}\n";
+    var cs_files = ArrayList<(String, String)>::new();
+    cs_files.push((String::from("cs_demo.agni"), String::from(cs_src)));
+    let order: usize[2] = [1, 0];
+    let cs_plan = semantic_refactors::plan_change_signature(
+        cs_files.as_slice(),
+        "combine",
+        order[0..2],
+        "c: i64",
+        "0"
+    );
+    assert(cs_plan.ok && cs_plan.edits.len() == 2, "change_signature ok");
+    let cs_out = semantic_refactors::apply_edits_to_text(cs_src, cs_plan.edits.as_slice());
+    assert(
+        cs_out.view().contains("fn combine(b: i64, a: i64, c: i64)"),
+        "decl reordered"
+    );
+    assert(cs_out.view().contains("combine(3, 10, 0)"), "call reordered");
+    assert_agni_compiles(
+        tmp_s.view(),
+        "cs_demo.agni",
+        cs_out.view(),
+        "change_signature compiles"
+    );
+
+    // 4. Generate Unit Test
+    let gt_src = "module gt_demo;\npub fn add_vals(a: i64, b: i64): i64 {\n    return a + b;\n}\n";
+    let gt_plan = semantic_refactors::plan_generate_unit_test("gt_demo.agni", gt_src, 2);
+    assert(gt_plan.ok && gt_plan.edits.len() == 1, "generate_unit_test ok");
+    let gt_out = semantic_refactors::apply_edits_to_text(gt_src, gt_plan.edits.as_slice());
+    assert(gt_out.view().contains("test \"test_add_vals\""), "test block generated");
+    assert_agni_compiles(
+        tmp_s.view(),
+        "gt_demo.agni",
+        gt_out.view(),
+        "generate_unit_test compiles"
+    );
+
+    // 5. Generate Match Arms
+    let gm_src = "module gm_demo;\npub enum Color: Copy {\n    red,\n    green,\n    blue,\n}\npub fn pick(value: Color) {\n    /*INS*/\n}\n";
+    let ins_pos = if let p = gm_src.view().find("/*INS*/") { p } else { 0 };
+    let gm_plan = semantic_refactors::plan_generate_match_arms(
+        "gm_demo.agni",
+        gm_src,
+        "Color",
+        ins_pos
+    );
+    assert(gm_plan.ok && gm_plan.edits.len() == 1, "generate_match_arms ok");
+    let gm_out = semantic_refactors::apply_edits_to_text(gm_src, gm_plan.edits.as_slice());
+    assert(
+        gm_out.view().contains(".red => {},") && gm_out.view().contains(".blue => {},"),
+        "all arms emitted"
+    );
+    assert_agni_compiles(
+        tmp_s.view(),
+        "gm_demo.agni",
+        gm_out.view(),
+        "generate_match_arms compiles"
+    );
+
+    // 6. Safe Struct Reorder (24B -> 16B, preserves docs, refuses c struct)
+    let sr_src = "module sr_demo;\npub struct Padded {\n    /// Flag A\n    pub a: bool;\n    pub big: u64;\n    pub b: bool;\n}\npub fn make(): Padded {\n    return Padded { a: true, big: 7, b: false };\n}\n";
+    var sr_files = ArrayList<(String, String)>::new();
+    sr_files.push((String::from("sr_demo.agni"), String::from(sr_src)));
+    let sr_plan = semantic_refactors::plan_safe_struct_reorder(sr_files.as_slice(), "Padded");
+    assert(
+        sr_plan.ok && sr_plan.title.view().contains("24B -> 16B"),
+        "24B -> 16B padding reduction"
+    );
+    let sr_out = semantic_refactors::apply_edits_to_text(sr_src, sr_plan.edits.as_slice());
+    assert(sr_out.view().contains("/// Flag A"), "doc comment preserved");
+    assert_agni_compiles(
+        tmp_s.view(),
+        "sr_demo.agni",
+        sr_out.view(),
+        "safe_struct_reorder compiles"
+    );
+
+    let c_src = "module c_demo;\npub c struct Wire { a: u8; b: u64; }\n";
+    var c_files = ArrayList<(String, String)>::new();
+    c_files.push((String::from("c_demo.agni"), String::from(c_src)));
+    assert(
+        !semantic_refactors::plan_safe_struct_reorder(c_files.as_slice(), "Wire").ok,
+        "refuses c struct"
+    );
+
+    // Comment ending in 'c' (`/// Basic struct`) MUST NOT false-positive as `c struct`!
+    let basic_src = "module basic_demo;\n/// Basic struct comment ending in c\npub struct BasicPad {\n    pub a: bool;\n    pub big: u64;\n    pub b: bool;\n}\n";
+    var basic_files = ArrayList<(String, String)>::new();
+    basic_files.push((String::from("basic_demo.agni"), String::from(basic_src)));
+    let basic_plan = semantic_refactors::plan_safe_struct_reorder(
+        basic_files.as_slice(),
+        "BasicPad"
+    );
+    assert(
+        basic_plan.ok && basic_plan.title.view().contains("24B -> 16B"),
+        "Basic struct doc comment must NOT trigger c struct refusal"
+    );
+
+    // Multi-line @repr/@packed/@align far above struct (>80B) MUST be refused!
+    let far_attr_src = "module attr_demo;\n@repr(C)\n/// Very long documentation line pushing attribute well past 80 bytes before the struct declaration line itself\n/// Second documentation line to guarantee distance exceeds eighty bytes easily\npub struct PinnedFar {\n    a: u8;\n    b: u64;\n}\n";
+    var far_files = ArrayList<(String, String)>::new();
+    far_files.push((String::from("attr_demo.agni"), String::from(far_attr_src)));
+    assert(
+        !semantic_refactors::plan_safe_struct_reorder(far_files.as_slice(), "PinnedFar").ok,
+        "refuses @repr >80B above struct"
+    );
+    let packed_src = "module pk_demo;\n@packed\npub struct Pk {\n    a: u8;\n    b: u64;\n}\n";
+    var pk_files = ArrayList<(String, String)>::new();
+    pk_files.push((String::from("pk_demo.agni"), String::from(packed_src)));
+    assert(
+        !semantic_refactors::plan_safe_struct_reorder(pk_files.as_slice(), "Pk").ok,
+        "refuses @packed struct"
+    );
+    let align_src = "module al_demo;\n@align(16)\npub struct Al {\n    a: u8;\n    b: u64;\n}\n";
+    var al_files = ArrayList<(String, String)>::new();
+    al_files.push((String::from("al_demo.agni"), String::from(align_src)));
+    assert(
+        !semantic_refactors::plan_safe_struct_reorder(al_files.as_slice(), "Al").ok,
+        "refuses @align struct"
+    );
+
+    // Overlapping edits in apply_edits_to_text MUST fail safe and return original src unchanged.
+    let ov_src = "abcdefghij";
+    var ov_edits = ArrayList<semantic_refactors::SemanticTextEdit>::new();
+    ov_edits.push(
+        semantic_refactors::SemanticTextEdit {
+            rel_path: String::from("ov.agni"),
+            start_byte: 2,
+            end_byte: 6,
+            replacement: String::from("XXXX"),
+            preview_before: String::from("cdef"),
+            preview_after: String::from("XXXX"),
+            line_1b: 1,
+        }
+    );
+    ov_edits.push(
+        semantic_refactors::SemanticTextEdit {
+            rel_path: String::from("ov.agni"),
+            start_byte: 4,
+            end_byte: 8,
+            replacement: String::from("YYYY"),
+            preview_before: String::from("efgh"),
+            preview_after: String::from("YYYY"),
+            line_1b: 1,
+        }
+    );
+    let ov_out = semantic_refactors::apply_edits_to_text(ov_src, ov_edits.as_slice());
+    assert(ov_out.view() == ov_src, "overlapping edits must return original src untouched");
+}

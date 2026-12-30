@@ -93,6 +93,14 @@ pub enum DebugWorkerReq {
     },
     expand_variable { pub var_ref: u64, },
     eval_hover { pub expr: String, pub frame_id: u64, },
+    fetch_threads,
+    fetch_registers,
+    disassemble { pub mem_ref: String, pub count: i64, },
+    read_memory { pub mem_ref: String, pub count: i64, },
+    set_data_bp { pub name: String, pub access_type: String, },
+    set_next_statement { pub source_path: String, pub line: u32, },
+    set_exception_bps { pub filters: ArrayList<String>, },
+    run_to_line { pub abs_path: String, pub line: u32, },
     stop_session,
     shutdown,
 }
@@ -149,6 +157,13 @@ pub struct DebugSnapshotPayload {
     pub locals: ArrayList<DebugLocalSnap>;
     pub watches: ArrayList<DebugWatchSnap>;
     pub breakpoints: ArrayList<DebugBreakpointSnap>;
+    pub threads: ArrayList<studio_debug_inspect::DapThread>;
+    pub registers: ArrayList<studio_debug_inspect::DapRegister>;
+    pub disasm: ArrayList<studio_debug_inspect::DapDisasmInstruction>;
+    pub mem_base_addr: String;
+    pub mem_bytes: ArrayList<u8>;
+    pub mem_changed: ArrayList<bool>;
+    pub active_ip: String;
 }
 
 fn empty_snapshot(
@@ -169,6 +184,13 @@ fn empty_snapshot(
         locals: ArrayList<DebugLocalSnap>::new(),
         watches: ArrayList<DebugWatchSnap>::new(),
         breakpoints: ArrayList<DebugBreakpointSnap>::new(),
+        threads: ArrayList<studio_debug_inspect::DapThread>::new(),
+        registers: ArrayList<studio_debug_inspect::DapRegister>::new(),
+        disasm: ArrayList<studio_debug_inspect::DapDisasmInstruction>::new(),
+        mem_base_addr: String::new(),
+        mem_bytes: ArrayList<u8>::new(),
+        mem_changed: ArrayList<bool>::new(),
+        active_ip: String::new(),
     };
 }
 
@@ -186,6 +208,7 @@ fn build_snapshot_from_controller(
         snap.stop_file = af.source_path.clone();
         // Bounded: source line numbers fit in u32; clamp negatives to 0.
         snap.stop_line = if (af.line > 0) { af.line as u32 } else { 0 };
+        snap.active_ip = af.instruction_pointer.clone();
     } else if (ctrl.active_line > 0) {
         snap.stop_file = ctrl.active_file.clone();
         // Bounded: source line numbers fit in u32; clamp negatives to 0.
@@ -436,6 +459,7 @@ fn run_debug_worker_loop(
     var ctrl_opt: studio_debug_inspect::IdeDebugController? = null;
     var last_build_log = String::new();
     var last_eval_line = String::from("> ");
+    var last_mem_bytes = ArrayList<u8>::new();
 
     var running_loop = true;
     while (running_loop) {
@@ -995,6 +1019,284 @@ fn run_debug_worker_loop(
                                     last_build_log.view(),
                                     last_eval_line.view(),
                                 ),
+                            );
+                        }
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .fetch_threads => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let ts = ctrl.fetch_all_threads_with_stacks(DEBUG_OP_TIMEOUT_MS);
+                        var snap = build_snapshot_from_controller(
+                            &ctrl,
+                            if (ctrl.is_paused) {
+                                DebugWorkerState::stopped
+                            } else {
+                                DebugWorkerState::running
+                            },
+                            format_pause_status(&ctrl).view(),
+                            last_build_log.view(),
+                            last_eval_line.view(),
+                        );
+                        snap.threads = move ts;
+                        emit_snapshot(&resp_tx, move snap);
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .fetch_registers => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let fid: i64 = if (ctrl.active_frame_idx < ctrl.frames.len()) {
+                            ctrl.frames[ctrl.active_frame_idx].frame_handle.raw_id
+                        } else {
+                            0
+                        };
+                        let regs = ctrl.fetch_registers(fid, DEBUG_OP_TIMEOUT_MS);
+                        var snap = build_snapshot_from_controller(
+                            &ctrl,
+                            if (ctrl.is_paused) {
+                                DebugWorkerState::stopped
+                            } else {
+                                DebugWorkerState::running
+                            },
+                            format_pause_status(&ctrl).view(),
+                            last_build_log.view(),
+                            last_eval_line.view(),
+                        );
+                        snap.registers = move regs;
+                        emit_snapshot(&resp_tx, move snap);
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .disassemble { mem_ref, count } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        var effective_ref = move mem_ref;
+                        if (
+                            effective_ref.view().bytes().is_empty() &&
+                                ctrl.active_frame_idx < ctrl.frames.len()
+                        ) {
+                            effective_ref = ctrl.frames[ctrl.active_frame_idx].instruction_pointer.clone();
+                        }
+                        let insns = ctrl.disassemble(
+                            effective_ref.view(),
+                            count,
+                            DEBUG_OP_TIMEOUT_MS,
+                        );
+                        var snap = build_snapshot_from_controller(
+                            &ctrl,
+                            if (ctrl.is_paused) {
+                                DebugWorkerState::stopped
+                            } else {
+                                DebugWorkerState::running
+                            },
+                            format_pause_status(&ctrl).view(),
+                            last_build_log.view(),
+                            last_eval_line.view(),
+                        );
+                        snap.disasm = move insns;
+                        emit_snapshot(&resp_tx, move snap);
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .read_memory { mem_ref, count } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let dump = ctrl.read_memory(
+                            mem_ref.view(),
+                            count,
+                            last_mem_bytes.as_slice(),
+                            DEBUG_OP_TIMEOUT_MS,
+                        );
+                        if (!dump.bytes.is_empty()) {
+                            last_mem_bytes = dump.bytes.clone();
+                        }
+                        var snap = build_snapshot_from_controller(
+                            &ctrl,
+                            if (ctrl.is_paused) {
+                                DebugWorkerState::stopped
+                            } else {
+                                DebugWorkerState::running
+                            },
+                            format_pause_status(&ctrl).view(),
+                            last_build_log.view(),
+                            last_eval_line.view(),
+                        );
+                        snap.mem_base_addr = move dump.base_address;
+                        snap.mem_bytes = move dump.bytes;
+                        snap.mem_changed = move dump.changed_mask;
+                        emit_snapshot(&resp_tx, move snap);
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .set_data_bp { name, access_type } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let fid: i64 = if (ctrl.active_frame_idx < ctrl.frames.len()) {
+                            ctrl.frames[ctrl.active_frame_idx].frame_handle.raw_id
+                        } else {
+                            0
+                        };
+                        let ok_dbp = ctrl.set_data_breakpoint(
+                            fid,
+                            name.view(),
+                            access_type.view(),
+                            DEBUG_OP_TIMEOUT_MS,
+                        );
+                        last_eval_line = if (ok_dbp) {
+                            var m = String::from("> [data-bp] watching ");
+                            m.push_str(name.view());
+                            move m
+                        } else {
+                            String::from("> [data-bp] unsupported or failed")
+                        };
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                if (ctrl.is_paused) {
+                                    DebugWorkerState::stopped
+                                } else {
+                                    DebugWorkerState::running
+                                },
+                                format_pause_status(&ctrl).view(),
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .set_next_statement { source_path, line } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let ok_ns = ctrl.set_next_statement(
+                            ctrl.active_thread_id,
+                            source_path.view(),
+                            line,
+                            DEBUG_OP_TIMEOUT_MS,
+                        );
+                        last_eval_line = if (ok_ns) {
+                            String::from("> [set-next] jumped")
+                        } else {
+                            String::from("> [set-next] adapter refused")
+                        };
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                if (ctrl.is_paused) {
+                                    DebugWorkerState::stopped
+                                } else {
+                                    DebugWorkerState::running
+                                },
+                                format_pause_status(&ctrl).view(),
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .set_exception_bps { filters } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        let ok_ex = ctrl.set_exception_breakpoints(
+                            filters.as_slice(),
+                            DEBUG_OP_TIMEOUT_MS,
+                        );
+                        last_eval_line = if (ok_ex) {
+                            String::from("> [exceptions] breakpoints updated")
+                        } else {
+                            String::from("> [exceptions] adapter refused")
+                        };
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                if (ctrl.is_paused) {
+                                    DebugWorkerState::stopped
+                                } else {
+                                    DebugWorkerState::running
+                                },
+                                format_pause_status(&ctrl).view(),
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .run_to_line { abs_path, line } => {
+                    let c_in = move ctrl_opt;
+                    ctrl_opt = null;
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        var had_user_bp = false;
+                        for (bi in 0..ctrl.breakpoints.items.len()) {
+                            let bp = &ctrl.breakpoints.items[bi];
+                            if (
+                                bp.line == (line as i64) && bp.file_path.view() == abs_path.view()
+                            ) {
+                                had_user_bp = true;
+                                break;
+                            }
+                        }
+                        var tmp_bp_id: u64 = 0;
+                        if (!had_user_bp) {
+                            tmp_bp_id = ctrl.breakpoints.add_line(
+                                abs_path.view(),
+                                line as i64,
+                            );
+                            // Best-effort temp BP sync before continuing execution.
+                            discard ctrl.sync_breakpoints(
+                                abs_path.view(),
+                                DEBUG_OP_TIMEOUT_MS,
+                            );
+                        }
+                        match ctrl.continue_exec(DEBUG_OP_TIMEOUT_MS) {
+                            ok() => {
+                                handle_wait_for_pause(
+                                    &mut ctrl,
+                                    &resp_tx,
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                );
+                            },
+                            err(_) => {
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        DebugWorkerState::stopped,
+                                        "RUN-TO-LINE FAILED",
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                        };
+                        if (!had_user_bp && tmp_bp_id > 0) {
+                            ctrl.breakpoints.remove(tmp_bp_id);
+                            // Best-effort removal sync so temp run-to-line BP never persists.
+                            discard ctrl.sync_breakpoints(
+                                abs_path.view(),
+                                DEBUG_OP_TIMEOUT_MS,
                             );
                         }
                         ctrl_opt = move ctrl;

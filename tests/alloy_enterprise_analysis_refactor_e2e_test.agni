@@ -1,0 +1,443 @@
+/// Wave 26 Pillar 4 Live E2E Enterprise Test Suite (`tests/alloy_enterprise_analysis_refactor_e2e_test.agni`):
+/// Exercises real multi-module CodeLens, Call Hierarchy, Architecture DAG cycle detection,
+/// cyclomatic complexity, unsafe audit, inline ownership hints, DocumentAnnotations line-edit shifting,
+/// StudioWorkbench repaint, AND all 6 semantic refactorings verified by REAL `agni check`.
+module alloy_enterprise_analysis_refactor_e2e_test;
+
+import seam;
+import std::collection::ArrayList;
+import std::fs;
+import std::io;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import studio_editor_model;
+import studio_language;
+import studio_platform;
+import studio_refactor_pkg;
+import studio_workbench;
+
+fn join_win_path(dir: StringView, leaf: StringView): String {
+    var out = String::from(dir);
+    if (
+        !out.is_empty() && !out.view().ends_with("\\") && !out.view().ends_with("/")
+    ) {
+        out.push('\\');
+    }
+    out.push_str(leaf);
+    return out;
+}
+
+fn assert_agni_checks_clean(
+    tmp_dir: StringView,
+    file_name: StringView,
+    source: StringView,
+    label: StringView
+) {
+    let fpath = join_win_path(tmp_dir, file_name);
+    match fs::write_file(fpath.view(), source.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, label);
+            return;
+        },
+    };
+    let agni_exe = studio_platform::resolve_agni_executable("");
+    let res = Command::new(
+        agni_exe.view()
+    ).arg("check").arg(fpath.view()).stdout(.piped).stderr(.piped).output();
+    match move res {
+        ok(out) => {
+            if (!out.status.success()) {
+                let err_txt = String::from_utf8_lossy(out.stderr.as_slice());
+                discard io::println(label);
+                discard io::println(err_txt.view());
+                assert(false, label);
+            }
+        },
+        err(_) => {
+            assert(false, "failed to spawn agni check");
+        },
+    };
+}
+
+fn test_analysis_codelens_call_hier_arch_and_annotations(
+    wb: &mut studio_workbench::StudioWorkbench,
+    tmp_dir: StringView
+) {
+    // Build a real multi-module fixture with circular import (mod_a <-> mod_b),
+    // branching logic, unsafe block, unoptimized struct, and test function.
+    let mod_a_src: StringView = "module mod_a;\nimport mod_b;\n\npub struct PaddedItem {\n    flag: u8;\n    payload: u64;\n    kind: u8;\n}\n\npub fn target_leaf(x: i64): i64 {\n    if (x > 10) {\n        return x * 2;\n    } else if (x > 0) {\n        return x + 5;\n    }\n    return 0;\n}\n\npub fn entry_caller(n: i64): i64 {\n    let local_s = String::from(\"hello\");\n    let moved_s = move local_s;\n    let a = target_leaf(n);\n    let b = mod_b::helper_b(a);\n    let _m = moved_s.len();\n    return b;\n}\n\ntest \"sample_unit\" {\n    assert(target_leaf(4) == 9, \"ok\");\n}\n";
+    let mod_b_src: StringView = "module mod_b;\nimport mod_a;\n\npub fn helper_b(v: i64): i64 {\n    var acc = v;\n    unsafe {\n        acc = acc + 1;\n    }\n    if (acc > 20) {\n        return mod_a::target_leaf(acc);\n    }\n    return acc;\n}\n";
+
+    let mod_a_path = join_win_path(tmp_dir, "mod_a.agni");
+    let mod_b_path = join_win_path(tmp_dir, "mod_b.agni");
+    match fs::write_file(mod_a_path.view(), mod_a_src.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write mod_a.agni failed");
+        },
+    };
+    match fs::write_file(mod_b_path.view(), mod_b_src.bytes()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "write mod_b.agni failed");
+        },
+    };
+
+    var ws_files = ArrayList<studio_language::WorkspaceSourceFile>::new();
+    ws_files.push(
+        studio_language::WorkspaceSourceFile {
+            rel_path: String::from("mod_a.agni"),
+            content: String::from(mod_a_src),
+        }
+    );
+    ws_files.push(
+        studio_language::WorkspaceSourceFile {
+            rel_path: String::from("mod_b.agni"),
+            content: String::from(mod_b_src),
+        }
+    );
+
+    // 1. CodeLens
+    let lenses = studio_language::compute_codelens_for_file(
+        "mod_a.agni",
+        mod_a_src,
+        ws_files.as_slice()
+    );
+    assert(!lenses.is_empty(), "compute_codelens_for_file returned lenses");
+    var found_refs_lens = false;
+    var found_test_lens = false;
+    var found_layout_lens = false;
+    for (i in 0..lenses.len()) {
+        let ak = lenses[i].action_kind.view();
+        if (ak == "refs") {
+            found_refs_lens = true;
+        } else if (ak == "run_test") {
+            found_test_lens = true;
+        } else if (ak == "optimize_layout") {
+            found_layout_lens = true;
+        }
+    }
+    assert(found_refs_lens, "CodeLens includes refs annotation");
+    assert(found_test_lens || found_layout_lens, "CodeLens includes test/layout annotation");
+
+    // 2. Call Hierarchy (both incoming callers & outgoing callees for entry_caller / target_leaf)
+    let hier_leaf = studio_language::compute_call_hierarchy(
+        "target_leaf",
+        ws_files.as_slice()
+    );
+    assert(!hier_leaf.is_empty(), "call hierarchy for target_leaf non-empty");
+    var has_incoming = false;
+    for (hi in 0..hier_leaf.len()) {
+        if (hier_leaf[hi].is_incoming) {
+            has_incoming = true;
+        }
+    }
+    assert(has_incoming, "call hierarchy found incoming callers of target_leaf");
+
+    let hier_entry = studio_language::compute_call_hierarchy(
+        "entry_caller",
+        ws_files.as_slice()
+    );
+    var has_outgoing = false;
+    for (hi in 0..hier_entry.len()) {
+        if (!hier_entry[hi].is_incoming) {
+            has_outgoing = true;
+        }
+    }
+    assert(has_outgoing, "call hierarchy found outgoing callees of entry_caller");
+
+    // 3. Architecture Report (cycle detection mod_a <-> mod_b, complexity, unsafe audit)
+    let arch = studio_language::compute_architecture_report(ws_files.as_slice());
+    assert(arch.nodes.len() >= 2, "architecture graph includes both modules");
+    assert(
+        !arch.cycles.is_empty(),
+        "architecture report detected mod_a <-> mod_b import cycle"
+    );
+    assert(
+        !arch.unsafe_items.is_empty(),
+        "architecture report audited unsafe block in mod_b"
+    );
+    assert(
+        arch.total_loc > 0 && arch.avg_complexity >= 1.0,
+        "architecture metrics populated"
+    );
+
+    // 4. Inline ownership hints
+    let ohints = studio_language::compute_inline_ownership_hints(mod_a_src);
+    assert(!ohints.is_empty(), "compute_inline_ownership_hints returned real hints");
+
+    // 5. Feed annotations + call hierarchy + architecture into StudioWorkbench and verify line-edit shift
+    wb.open_persistent_document(mod_a_path.view(), "mod_a.agni", mod_a_src);
+    wb.primary_view.annotations.code_lenses.clear();
+    let orig_first_line = lenses[0].line_0b;
+    for (li in 0..lenses.len()) {
+        wb.primary_view.annotations.code_lenses.push(
+            studio_editor_model::CodeLensEntry {
+                line_0b: lenses[li].line_0b,
+                label: lenses[li].label.clone(),
+                action_id: lenses[li].action_kind.clone(),
+                target_symbol: lenses[li].symbol.clone(),
+            }
+        );
+    }
+    wb.primary_view.annotations.ownership_hints.clear();
+    for (oi in 0..ohints.len()) {
+        let hk = match ohints[oi].kind {
+            0 => studio_editor_model::OwnershipHintKind::shared_borrow,
+            1 => studio_editor_model::OwnershipHintKind::mut_borrow,
+            2 => studio_editor_model::OwnershipHintKind::move_val,
+            3 => studio_editor_model::OwnershipHintKind::drop_point,
+            _ => studio_editor_model::OwnershipHintKind::heap_alloc,
+        };
+        wb.primary_view.annotations.ownership_hints.push(
+            studio_editor_model::OwnershipHint {
+                line_0b: ohints[oi].line_0b,
+                col: ohints[oi].col,
+                kind: hk,
+                label: ohints[oi].label.clone(),
+            }
+        );
+    }
+
+    // Shift annotations by +3 lines inserted at line 0
+    wb.primary_view.annotations.shift_after_line_edit(0, 3);
+    assert(
+        wb.primary_view.annotations.code_lenses[0].line_0b == orig_first_line + 3,
+        "CodeLens shifted cleanly by +3 lines"
+    );
+
+    // Populate RightToolModel call_hierarchy & architecture views and repaint
+    wb.shell.right_dock_open = true;
+    wb.right_tool.call_hier_rows.clear();
+    for (hi in 0..hier_leaf.len()) {
+        wb.right_tool.call_hier_rows.push(
+            studio_workbench::CallHierRow {
+                is_caller: hier_leaf[hi].is_incoming,
+                symbol: hier_leaf[hi].symbol.clone(),
+                location: hier_leaf[hi].rel_path.clone(),
+                line_1b: hier_leaf[hi].line_1b,
+            }
+        );
+    }
+    wb.right_tool.mode = studio_workbench::RightToolViewMode::call_hierarchy;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 10);
+    match wb.paint_and_step(48) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "call_hierarchy repaint failed");
+        },
+    };
+
+    wb.right_tool.arch_has_cycle = !arch.cycles.is_empty();
+    wb.right_tool.arch_kpi_summary = String::from("cycle detected");
+    wb.right_tool.arch_nodes.clear();
+    for (ni in 0..arch.nodes.len()) {
+        wb.right_tool.arch_nodes.push(
+            studio_workbench::ArchNodeRow {
+                name: arch.nodes[ni].id.clone(),
+                metrics: String::from("metrics"),
+                in_cycle: arch.nodes[ni].in_cycle,
+            }
+        );
+    }
+    wb.right_tool.unsafe_audit_rows.clear();
+    for (ui in 0..arch.unsafe_items.len()) {
+        wb.right_tool.unsafe_audit_rows.push(
+            studio_workbench::UnsafeAuditRow {
+                file: arch.unsafe_items[ui].rel_path.clone(),
+                line_1b: arch.unsafe_items[ui].line_1b,
+                summary: arch.unsafe_items[ui].kind.clone(),
+            }
+        );
+    }
+    wb.right_tool.mode = studio_workbench::RightToolViewMode::architecture;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+    match wb.paint_and_step(64) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "architecture repaint failed");
+        },
+    };
+}
+
+fn test_all_6_semantic_refactors_compile_with_real_agni(tmp_dir: StringView) {
+    // 1. Extract Function
+    let ef_src = "module ref_ef;\npub fn compute(a: i64, b: i64): i64 {\n    let doubled = a * 2;\n    var sum = doubled + b;\n    return sum;\n}\n";
+    let sel = "let doubled = a * 2;";
+    let sel_start = if let p = ef_src.view().find(sel) { p } else { 0 };
+    let ef_plan = studio_refactor_pkg::plan_semantic_extract_function(
+        "ref_ef.agni",
+        ef_src,
+        sel_start,
+        sel_start + sel.byte_len(),
+        "calc_doubled"
+    );
+    assert(ef_plan.ok && !ef_plan.edits.is_empty(), "plan_semantic_extract_function ok");
+    let ef_out = studio_refactor_pkg::apply_edits_to_text(ef_src, ef_plan.edits.as_slice());
+    assert(
+        ef_out.view().contains("fn calc_doubled"),
+        "extract_fn emitted fn calc_doubled"
+    );
+    assert(
+        ef_out.view().contains("calc_doubled("),
+        "extract_fn replaced selection with call"
+    );
+    assert_agni_checks_clean(
+        tmp_dir,
+        "ref_ef.agni",
+        ef_out.view(),
+        "extract_fn agni check"
+    );
+
+    // 2. Inline Variable
+    let iv_src = "module ref_iv;\npub fn calc(x: i64, y: i64): i64 {\n    let total = x + y;\n    return total * 2;\n}\n";
+    let iv_plan = studio_refactor_pkg::plan_inline_variable("ref_iv.agni", iv_src, 3);
+    assert(iv_plan.ok && !iv_plan.edits.is_empty(), "plan_inline_variable ok");
+    let iv_out = studio_refactor_pkg::apply_edits_to_text(iv_src, iv_plan.edits.as_slice());
+    assert(
+        !iv_out.view().contains("let total"),
+        "inline_var removed let total binding"
+    );
+    assert(
+        iv_out.view().contains("(x + y) * 2"),
+        "inline_var preserved precedence with parens"
+    );
+    assert_agni_checks_clean(
+        tmp_dir,
+        "ref_iv.agni",
+        iv_out.view(),
+        "inline_var agni check"
+    );
+
+    // 3. Change Signature
+    let cs_src = "module ref_cs;\nfn combine(a: i64, b: i64): i64 {\n    return a - b;\n}\npub fn run(): i64 {\n    return combine(10, 3);\n}\n";
+    var cs_files = ArrayList<(String, String)>::new();
+    cs_files.push((String::from("ref_cs.agni"), String::from(cs_src)));
+    let order: usize[2] = [1, 0];
+    let cs_plan = studio_refactor_pkg::plan_semantic_change_signature(
+        cs_files.as_slice(),
+        "combine",
+        order[0..2],
+        "scale: i64",
+        "1"
+    );
+    assert(cs_plan.ok && !cs_plan.edits.is_empty(), "plan_semantic_change_signature ok");
+    let cs_out = studio_refactor_pkg::apply_edits_to_text(cs_src, cs_plan.edits.as_slice());
+    assert(
+        cs_out.view().contains(
+            "scale: i64"
+        ) && cs_out.view().contains("combine(b: i64, a: i64, scale: i64)"),
+        "change_sig updated declaration signature"
+    );
+    assert(
+        cs_out.view().contains("combine(3, 10, 1)"),
+        "change_sig reordered call site and inserted default arg"
+    );
+    assert_agni_checks_clean(
+        tmp_dir,
+        "ref_cs.agni",
+        cs_out.view(),
+        "change_sig agni check"
+    );
+
+    // 4. Generate Unit Test
+    let gt_src = "module ref_gt;\npub fn add_nums(a: i64, b: i64): i64 {\n    return a + b;\n}\n";
+    let gt_plan = studio_refactor_pkg::plan_generate_unit_test("ref_gt.agni", gt_src, 2);
+    assert(gt_plan.ok && !gt_plan.edits.is_empty(), "plan_generate_unit_test ok");
+    let gt_out = studio_refactor_pkg::apply_edits_to_text(gt_src, gt_plan.edits.as_slice());
+    assert(gt_out.view().contains("test "), "generate_unit_test emitted test block");
+    assert_agni_checks_clean(tmp_dir, "ref_gt.agni", gt_out.view(), "gen_test agni check");
+
+    // 5. Generate Match Arms
+    let gm_src = "module ref_gm;\npub enum Color: Copy {\n    red,\n    green,\n    blue,\n}\npub fn pick(value: Color) {\n    /*INS*/\n}\n";
+    let ins_pos = if let p = gm_src.view().find("/*INS*/") { p } else { 0 };
+    let gm_plan = studio_refactor_pkg::plan_generate_match_arms(
+        "ref_gm.agni",
+        gm_src,
+        "Color",
+        ins_pos
+    );
+    assert(gm_plan.ok && !gm_plan.edits.is_empty(), "plan_generate_match_arms ok");
+    let gm_out = studio_refactor_pkg::apply_edits_to_text(gm_src, gm_plan.edits.as_slice());
+    assert(
+        gm_out.view().contains(
+            ".red"
+        ) && gm_out.view().contains(".green") && gm_out.view().contains(".blue"),
+        "generate_match_arms emitted all Color variant arms"
+    );
+    assert_agni_checks_clean(tmp_dir, "ref_gm.agni", gm_out.view(), "gen_match agni check");
+
+    // 6. Safe Struct Reorder (minimizing padding)
+    let sr_src = "module ref_sr;\npub struct Padded {\n    a: u8;\n    big: i64;\n    b: u8;\n}\npub fn make_p(): Padded {\n    return Padded { a: 1, big: 2, b: 3 };\n}\n";
+    var sr_files = ArrayList<(String, String)>::new();
+    sr_files.push((String::from("ref_sr.agni"), String::from(sr_src)));
+    let sr_plan = studio_refactor_pkg::plan_safe_struct_reorder(
+        sr_files.as_slice(),
+        "Padded"
+    );
+    assert(sr_plan.ok && !sr_plan.edits.is_empty(), "plan_safe_struct_reorder ok");
+    let sr_out = studio_refactor_pkg::apply_edits_to_text(sr_src, sr_plan.edits.as_slice());
+    let big_pos = sr_out.view().find("big: i64");
+    let a_pos = sr_out.view().find("a: u8");
+    if let bp = big_pos {
+        if let ap = a_pos {
+            assert(bp < ap, "safe_struct_reorder moved big: i64 before a: u8");
+        } else {
+            assert(false, "a: u8 missing after struct reorder");
+        }
+    } else {
+        assert(false, "big: i64 missing after struct reorder");
+    }
+    assert_agni_checks_clean(
+        tmp_dir,
+        "ref_sr.agni",
+        sr_out.view(),
+        "reorder_struct agni check"
+    );
+}
+
+fn main() {
+    let td = match fs::TempDir::new() {
+        ok(d) => move d,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let tmp_dir = td.path().to_string_lossy();
+
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Enterprise Analysis E2E",
+        1440,
+        900,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app headless failed");
+            return;
+        },
+    };
+    match wb.paint_and_step(16) {
+        ok(_) => {},
+        err(_) => {
+            assert(false, "initial paint failed");
+        },
+    };
+
+    test_analysis_codelens_call_hier_arch_and_annotations(&mut wb, tmp_dir.view());
+    test_all_6_semantic_refactors_compile_with_real_agni(tmp_dir.view());
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed assertions.
+        },
+    };
+    discard io::println(
+        "ENTERPRISE_ANALYSIS_REFACTOR_E2E: OK (analysis=4 refactors_agni_checked=6)"
+    );
+}

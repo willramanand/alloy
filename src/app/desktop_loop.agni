@@ -21,6 +21,7 @@ import app::controller;
 import app::debug_term;
 import app::diag_store;
 import app::doc_lifecycle;
+import app::enterprise_ops;
 import app::inspectors;
 import seam;
 import std::collection::ArrayList;
@@ -33,6 +34,7 @@ import studio_build_test;
 import studio_debug_inspect;
 import studio_editor_model;
 import studio_language;
+import studio_refactor_pkg;
 import studio_platform;
 import studio_workbench;
 import studio_workflows;
@@ -127,6 +129,7 @@ fn build_bp_specs_for_file(
             studio_debug_inspect::BreakpointRequestSpec {
                 line: e.line,
                 condition: inspectors::clone_str(e.condition.view()),
+                hit_condition: inspectors::clone_str(e.hit_condition.view()),
                 log_message: inspectors::clone_str(e.log_message.view()),
                 enabled: e.enabled,
             }
@@ -1082,6 +1085,7 @@ pub fn run_interactive_desktop_ex(
         &mut probe_cache,
     );
     controller::load_and_apply_user_settings(&mut wb);
+    enterprise_ops::load_project_props_into_wb(&mut wb, project_dir);
     controller::restore_workspace_session(
         &mut wb,
         &mut lifecycle,
@@ -1139,6 +1143,29 @@ pub fn run_interactive_desktop_ex(
     var build_rx_opt: mpsc::Receiver<async_tasks::AsyncBuildResult>? = null;
     var search_rx_opt: mpsc::Receiver<async_tasks::AsyncSearchResult>? = null;
     var toolchain_rx_opt: mpsc::Receiver<async_tasks::AsyncToolchainScanResult>? = null;
+    var asm_rx_opt: mpsc::Receiver<enterprise_ops::AsyncCompilerAsmResult>? = null;
+    var call_hier_rx_opt: mpsc::Receiver<enterprise_ops::AsyncCallHierResult>? = null;
+    var arch_rx_opt: mpsc::Receiver<enterprise_ops::AsyncArchReportResult>? = null;
+    var solution_rx_opt: mpsc::Receiver<enterprise_ops::AsyncSolutionResult>? = null;
+    var test_tree_rx_opt: mpsc::Receiver<enterprise_ops::AsyncTestTreeResult>? = null;
+    var flame_rx_opt: mpsc::Receiver<enterprise_ops::AsyncFlameProfileResult>? = null;
+    var bench_rx_opt: mpsc::Receiver<enterprise_ops::AsyncBenchResult>? = null;
+    var binsize_rx_opt: mpsc::Receiver<enterprise_ops::AsyncBinSizeResult>? = null;
+    var blame_rx_opt: mpsc::Receiver<enterprise_ops::AsyncGitBlameResult>? = null;
+    var git_graph_rx_opt: mpsc::Receiver<enterprise_ops::AsyncGitGraphResult>? = null;
+    var git_stash_rx_opt: mpsc::Receiver<enterprise_ops::AsyncGitStashResult>? = null;
+    var git_cp_rx_opt: mpsc::Receiver<enterprise_ops::AsyncGitCherryPickResult>? = null;
+    var semantic_refactor_rx_opt: mpsc::Receiver<enterprise_ops::AsyncSemanticRefactorResult>? = null;
+    var pending_find_refs_override = String::new();
+    var telemetry_tracker = studio_platform::TelemetryTracker::new();
+    var telemetry_history = studio_platform::TelemetryHistory::new();
+    var last_telemetry_ms: u64 = 0;
+    var active_layout_preset: u8 = studio_platform::load_user_settings().active_layout_preset;
+    var prev_preset_before_debug: u8 = active_layout_preset;
+    var last_git_sub_mode: u8 = 0;
+    var active_merge_hunks = ArrayList<studio_workflows::MergeConflictHunk>::new();
+    var active_merge_doc_id: u64 = 0;
+    var pending_semantic_edits = ArrayList<studio_refactor_pkg::SemanticTextEdit>::new();
     var discovered_run_targets = ArrayList<studio_build_test::RunnableTarget>::new();
     var active_lsp_diags = ArrayList<studio_language::IdeDiagnostic>::new();
     var active_lsp_diags_doc_id: u64 = 0;
@@ -2173,6 +2200,68 @@ pub fn run_interactive_desktop_ex(
                     wb.primary_view.inline_pills.clear();
                 }
                 debug_term::sync_debug_ui_from_snapshot(&mut wb, &snap);
+                wb.primary_view.debug_paused = snap.state == async_debug::DebugWorkerState::stopped;
+                if (!snap.threads.is_empty()) {
+                    wb.bottom_tool.thread_rows.clear();
+                    for (thi in 0..snap.threads.len()) {
+                        let th = &snap.threads[thi];
+                        let top_f = if (!th.frames.is_empty()) {
+                            var tf = inspectors::clone_str(th.frames[0].name.view());
+                            tf.push(':');
+                            tf.push_str(
+                                studio_platform::format_u64(th.frames[0].line as u64).view()
+                            );
+                            move tf
+                        } else {
+                            String::from("(no frame)")
+                        };
+                        wb.bottom_tool.thread_rows.push(
+                            studio_workbench::ThreadStackRow {
+                                thread_id: if (th.id > 0) { th.id as u64 } else { 0 },
+                                label: inspectors::clone_str(th.name.view()),
+                                top_frame: move top_f,
+                            }
+                        );
+                    }
+                }
+                if (!snap.registers.is_empty()) {
+                    wb.bottom_tool.reg_rows.clear();
+                    for (rgi in 0..snap.registers.len()) {
+                        let rg = &snap.registers[rgi];
+                        wb.bottom_tool.reg_rows.push(
+                            studio_workbench::CpuRegRow {
+                                name: inspectors::clone_str(rg.name.view()),
+                                value: inspectors::clone_str(rg.value.view()),
+                                changed: rg.changed,
+                            }
+                        );
+                    }
+                }
+                if (!snap.disasm.is_empty()) {
+                    wb.bottom_tool.disasm_rows.clear();
+                    for (dai in 0..snap.disasm.len()) {
+                        let di = &snap.disasm[dai];
+                        let is_ip = !snap.active_ip.view().bytes().is_empty() &&
+                            di.address.view() == snap.active_ip.view();
+                        wb.bottom_tool.disasm_rows.push(
+                            studio_workbench::DisasmInstrRow {
+                                addr: inspectors::clone_str(di.address.view()),
+                                text: inspectors::clone_str(di.instruction.view()),
+                                is_ip: is_ip,
+                            }
+                        );
+                    }
+                }
+                if (!snap.mem_bytes.is_empty()) {
+                    wb.bottom_tool.mem_addr_text = inspectors::clone_str(
+                        snap.mem_base_addr.view()
+                    );
+                    wb.bottom_tool.mem_rows = enterprise_ops::format_memory_hex_rows(
+                        snap.mem_base_addr.view(),
+                        snap.mem_bytes.as_slice(),
+                        snap.mem_changed.as_slice(),
+                    );
+                }
                 var bsi: usize = 0;
                 while (bsi < snap.breakpoints.len()) {
                     let b = &snap.breakpoints[bsi];
@@ -2182,10 +2271,279 @@ pub fn run_interactive_desktop_ex(
                 if (!dbg_active) {
                     wb.shell.status.analysis_progress = String::from("idle");
                 }
-                wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 11);
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 12);
             } else {
                 break;
             }
+        }
+
+        // 0f. Poll Wave 25 Enterprise async workers + 500ms Live Win32 Telemetry.
+        if (now_ms >= last_telemetry_ms + 500) {
+            last_telemetry_ms = now_ms;
+            let sample = telemetry_tracker.sample_process(0);
+            if (sample.valid) {
+                telemetry_history.push(sample);
+                wb.bottom_tool.diag_cpu_samples.clear();
+                wb.bottom_tool.diag_mem_samples.clear();
+                for (si in 0..telemetry_history.len()) {
+                    if let s = telemetry_history.at(si) {
+                        wb.bottom_tool.diag_cpu_samples.push(s.cpu_pct);
+                        wb.bottom_tool.diag_mem_samples.push(
+                            (s.working_set_kb as f32) / 1024.0
+                        );
+                    }
+                }
+                if (
+                    wb.shell.bottom_panel_open &&
+                        (wb.bottom_tool.mode == studio_workbench::BottomToolViewMode::debug ||
+                            wb.bottom_tool.mode == studio_workbench::BottomToolViewMode::profiler)
+                ) {
+                    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+                }
+            }
+        }
+        var clr_asm = false;
+        if let rx = &mut asm_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_asm = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_compiler_asm_result(&mut wb, &res);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_asm) {
+            asm_rx_opt = null;
+        }
+        var clr_ch = false;
+        if let rx = &mut call_hier_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_ch = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_call_hier_result(&mut wb, &res);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_ch) {
+            call_hier_rx_opt = null;
+        }
+        var clr_arch = false;
+        if let rx = &mut arch_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_arch = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_arch_report(&mut wb, &res.report);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_arch) {
+            arch_rx_opt = null;
+        }
+        var clr_sol = false;
+        if let rx = &mut solution_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_sol = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_solution_graph(&mut wb, &res.graph);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_sol) {
+            solution_rx_opt = null;
+        }
+        var clr_tt = false;
+        if let rx = &mut test_tree_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_tt = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_test_tree_result(&mut wb, &res);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_tt) {
+            test_tree_rx_opt = null;
+        }
+        var clr_fl = false;
+        if let rx = &mut flame_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_fl = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_flame_spans(&mut wb, &res.spans);
+                        append_output_line(&mut wb, res.label.view());
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_fl) {
+            flame_rx_opt = null;
+        }
+        var clr_bn = false;
+        if let rx = &mut bench_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_bn = true;
+                    if (res.ws_gen == ws_gen) {
+                        if (res.ok) {
+                            enterprise_ops::apply_bench_result(&mut wb, &res);
+                        } else if (!res.error_msg.view().bytes().is_empty()) {
+                            append_output_line(&mut wb, res.error_msg.view());
+                        }
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_bn) {
+            bench_rx_opt = null;
+        }
+        var clr_bs = false;
+        if let rx = &mut binsize_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_bs = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_bin_sections(&mut wb, &res.sections);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_bs) {
+            binsize_rx_opt = null;
+        }
+        var clr_bl = false;
+        if let rx = &mut blame_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_bl = true;
+                    if (res.ws_gen == ws_gen && res.ok) {
+                        enterprise_ops::apply_git_blame_to_wb(
+                            &mut wb,
+                            res.doc_id,
+                            &res.lines
+                        );
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_bl) {
+            blame_rx_opt = null;
+        }
+        var clr_gg = false;
+        if let rx = &mut git_graph_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_gg = true;
+                    if (res.ws_gen == ws_gen && res.ok) {
+                        enterprise_ops::apply_git_graph_to_wb(&mut wb, &res.commits);
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_gg) {
+            git_graph_rx_opt = null;
+        }
+        var clr_gs = false;
+        if let rx = &mut git_stash_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_gs = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_git_stashes_to_wb(&mut wb, &res.stashes);
+                        if (!res.summary.view().bytes().is_empty()) {
+                            append_output_line(&mut wb, res.summary.view());
+                            git_rx_opt = async_tasks::spawn_async_git_refresh(
+                                active_project.view(),
+                                next_id(&mut next_op_id),
+                                ws_gen,
+                            );
+                        }
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_gs) {
+            git_stash_rx_opt = null;
+        }
+        var clr_cp = false;
+        if let rx = &mut git_cp_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_cp = true;
+                    if (res.ws_gen == ws_gen) {
+                        enterprise_ops::apply_git_graph_to_wb(&mut wb, &res.commits);
+                        if (!res.summary.view().bytes().is_empty()) {
+                            append_output_line(&mut wb, res.summary.view());
+                        }
+                        if (
+                            res.ok &&
+                                trust_allows(&lifecycle, active_project.view(), .run_git)
+                        ) {
+                            git_rx_opt = async_tasks::spawn_async_git_refresh(
+                                active_project.view(),
+                                next_id(&mut next_op_id),
+                                ws_gen,
+                            );
+                        }
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_cp) {
+            git_cp_rx_opt = null;
+        }
+        var clr_sr = false;
+        if let rx = &mut semantic_refactor_rx_opt {
+            match rx.try_recv() {
+                ok(res) => {
+                    clr_sr = true;
+                    if (res.ws_gen == ws_gen) {
+                        pending_semantic_edits = enterprise_ops::populate_semantic_refactor_preview(
+                            &mut wb,
+                            res.ok,
+                            res.error_msg.view(),
+                            move res.edits,
+                        );
+                    }
+                },
+                // Worker still running off-thread.
+                err(_) => {},
+            };
+        }
+        if (clr_sr) {
+            semantic_refactor_rx_opt = null;
         }
 
         // 1. Live Win32 Folder Picker & Recent Projects Dropdown (`W19.5`).
@@ -2256,6 +2614,25 @@ pub fn run_interactive_desktop_ex(
             fmt_rx_opt = null;
             startup_rx_opt = null;
             search_rx_opt = null;
+            asm_rx_opt = null;
+            call_hier_rx_opt = null;
+            arch_rx_opt = null;
+            solution_rx_opt = null;
+            test_tree_rx_opt = null;
+            flame_rx_opt = null;
+            bench_rx_opt = null;
+            binsize_rx_opt = null;
+            blame_rx_opt = null;
+            git_graph_rx_opt = null;
+            git_stash_rx_opt = null;
+            git_cp_rx_opt = null;
+            semantic_refactor_rx_opt = null;
+            active_merge_hunks.clear();
+            active_merge_doc_id = 0;
+            pending_semantic_edits.clear();
+            pending_find_refs_override.clear();
+            doc_lang_overrides.clear();
+            last_git_sub_mode = 0;
             wb.reset_workspace_state();
             diag_store_state.clear_all();
             bp_store.clear();
@@ -2284,6 +2661,7 @@ pub fn run_interactive_desktop_ex(
                 &mut layout_field_lines,
                 &mut probe_cache,
             );
+            enterprise_ops::load_project_props_into_wb(&mut wb, active_project.view());
             controller::restore_workspace_session(
                 &mut wb,
                 &mut lifecycle,
@@ -3683,7 +4061,10 @@ pub fn run_interactive_desktop_ex(
         //     Run-Test-Name, Breadcrumbs, Nav History, Find References, Diff Toolbar (`W22`).
         if (wb.pending_save_settings) {
             wb.pending_save_settings = false;
-            let saved_ok = controller::persist_user_settings(&wb);
+            let saved_ok = controller::persist_user_settings_with_preset(
+                &wb,
+                active_layout_preset,
+            );
             controller::apply_user_settings_to_workbench(
                 &mut wb,
                 &studio_platform::load_user_settings(),
@@ -3926,7 +4307,13 @@ pub fn run_interactive_desktop_ex(
         if (wb.pending_find_references) {
             wb.pending_find_references = false;
             if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                let sym = wb.primary_view.identifier_at_caret(&wb.docs[didx]);
+                let sym = if (!pending_find_refs_override.view().bytes().is_empty()) {
+                    let s = inspectors::clone_str(pending_find_refs_override.view());
+                    pending_find_refs_override.clear();
+                    move s
+                } else {
+                    wb.primary_view.identifier_at_caret(&wb.docs[didx])
+                };
                 if (!sym.is_empty()) {
                     let cur_path = inspectors::clone_str(wb.docs[didx].path.view());
                     let cur_src = wb.docs[didx].buffer.doc.text();
@@ -4023,79 +4410,179 @@ pub fn run_interactive_desktop_ex(
         }
         if (wb.pending_apply_refactor) {
             wb.pending_apply_refactor = false;
-            let old_s = inspectors::clone_str(wb.primary_view.rename_old_sym.view());
-            let new_s = inspectors::clone_str(wb.primary_view.rename_new_sym.view());
-            if (
-                !old_s.view().bytes().is_empty() && !new_s.view().bytes().is_empty()
-            ) {
-                let ws_files = async_tasks::collect_workspace_text_files(
-                    active_project.view(),
-                );
-                var overlays = ArrayList<studio_language::WorkspaceFileText>::new();
-                var odi: usize = 0;
-                while (odi < wb.docs.len()) {
-                    if (wb.docs[odi].dirty && !wb.docs[odi].is_untitled) {
-                        overlays.push(
-                            studio_language::WorkspaceFileText {
-                                rel_path: relative_display_path(
-                                    active_project.view(),
-                                    wb.docs[odi].path.view(),
-                                ),
-                                text: wb.docs[odi].buffer.doc.text(),
-                            }
-                        );
+            if (!pending_semantic_edits.is_empty()) {
+                var grouped_paths = ArrayList<String>::new();
+                var gi: usize = 0;
+                while (gi < pending_semantic_edits.len()) {
+                    let rp = pending_semantic_edits[gi].rel_path.view();
+                    var seen = false;
+                    for (si in 0..grouped_paths.len()) {
+                        if (grouped_paths[si].view() == rp) {
+                            seen = true;
+                            break;
+                        }
                     }
-                    odi += 1;
+                    if (!seen) {
+                        grouped_paths.push(inspectors::clone_str(rp));
+                    }
+                    gi += 1;
                 }
-                var wq = studio_language::WorkspaceSearchQuery::simple(old_s.view(), 500);
-                wq.case_sensitive = true;
-                wq.whole_word = true;
-                let planned = studio_language::plan_workspace_replace(
-                    ws_files.as_slice(),
-                    overlays.as_slice(),
-                    &wq,
-                    new_s.view(),
-                );
-                var pi: usize = 0;
-                while (pi < planned.len()) {
-                    let pr = &planned[pi];
-                    let abs_p = resolve_abs_in_project(
-                        active_project.view(),
-                        pr.rel_path.view(),
-                    );
+                var gpi: usize = 0;
+                while (gpi < grouped_paths.len()) {
+                    let rel_p = grouped_paths[gpi].view();
+                    var file_edits = ArrayList<studio_refactor_pkg::SemanticTextEdit>::new();
+                    var ei: usize = 0;
+                    while (ei < pending_semantic_edits.len()) {
+                        let ed = &pending_semantic_edits[ei];
+                        if (ed.rel_path.view() == rel_p) {
+                            file_edits.push(
+                                studio_refactor_pkg::SemanticTextEdit {
+                                    rel_path: inspectors::clone_str(ed.rel_path.view()),
+                                    start_byte: ed.start_byte,
+                                    end_byte: ed.end_byte,
+                                    replacement: inspectors::clone_str(
+                                        ed.replacement.view()
+                                    ),
+                                    preview_before: inspectors::clone_str(
+                                        ed.preview_before.view()
+                                    ),
+                                    preview_after: inspectors::clone_str(
+                                        ed.preview_after.view()
+                                    ),
+                                    line_1b: ed.line_1b,
+                                }
+                            );
+                        }
+                        ei += 1;
+                    }
+                    let abs_p = resolve_abs_in_project(active_project.view(), rel_p);
                     let pk = studio_platform::canonical_file_key(abs_p.view());
                     if let didx = wb.find_doc_by_canonical_key(pk.view()) {
+                        let cur_txt = wb.docs[didx].buffer.doc.text();
+                        let new_txt = studio_refactor_pkg::apply_edits_to_text(
+                            cur_txt.view(),
+                            file_edits.as_slice(),
+                        );
                         let old_len = wb.docs[didx].byte_len();
                         wb.docs[didx].apply_single_change(
                             0,
                             old_len,
-                            pr.new_text.view(),
+                            new_txt.view(),
                             studio_editor_model::EditOrigin::command,
                             0,
                         );
-                        clamp_open_doc_carets(&mut wb, didx, pr.new_text.view());
+                        clamp_open_doc_carets(&mut wb, didx, new_txt.view());
                     } else {
-                        match fs::write_atomic_durable(
-                            PathView::new(abs_p.view()),
-                            pr.new_text.view().bytes(),
-                        ) {
-                            ok() => {},
+                        match fs::read_to_string(PathView::new(abs_p.view())) {
+                            ok(disk_txt) => {
+                                let new_txt = studio_refactor_pkg::apply_edits_to_text(
+                                    disk_txt.view(),
+                                    file_edits.as_slice(),
+                                );
+                                match fs::write_atomic_durable(
+                                    PathView::new(abs_p.view()),
+                                    new_txt.view().bytes(),
+                                ) {
+                                    ok() => {},
+                                    err(_) => {
+                                        append_output_line(
+                                            &mut wb,
+                                            "Semantic refactor write failed",
+                                        );
+                                    },
+                                };
+                            },
                             err(_) => {
-                                append_output_line(&mut wb, "Refactor write failed");
+                                append_output_line(&mut wb, "Semantic refactor read failed",);
                             },
                         };
                     }
-                    pi += 1;
+                    gpi += 1;
                 }
+                pending_semantic_edits.clear();
                 wb.right_tool.refactor_rows.clear();
                 wb.sync_all_tab_dirty_badges();
+                let saved_ov = analysis_cache.lang_override;
                 analysis_cache = inspectors::CachedDocAnalysis::empty();
-                append_output_line(&mut wb, "Applied workspace rename refactor");
+                analysis_cache.lang_override = saved_ov;
+                append_output_line(&mut wb, "Applied semantic refactoring");
                 wb.dirty_canvases = 0x7FFFF;
+            } else {
+                let old_s = inspectors::clone_str(wb.primary_view.rename_old_sym.view());
+                let new_s = inspectors::clone_str(wb.primary_view.rename_new_sym.view());
+                if (
+                    !old_s.view().bytes().is_empty() && !new_s.view().bytes().is_empty()
+                ) {
+                    let ws_files = async_tasks::collect_workspace_text_files(
+                        active_project.view(),
+                    );
+                    var overlays = ArrayList<studio_language::WorkspaceFileText>::new();
+                    var odi: usize = 0;
+                    while (odi < wb.docs.len()) {
+                        if (wb.docs[odi].dirty && !wb.docs[odi].is_untitled) {
+                            overlays.push(
+                                studio_language::WorkspaceFileText {
+                                    rel_path: relative_display_path(
+                                        active_project.view(),
+                                        wb.docs[odi].path.view(),
+                                    ),
+                                    text: wb.docs[odi].buffer.doc.text(),
+                                }
+                            );
+                        }
+                        odi += 1;
+                    }
+                    var wq = studio_language::WorkspaceSearchQuery::simple(old_s.view(), 500);
+                    wq.case_sensitive = true;
+                    wq.whole_word = true;
+                    let planned = studio_language::plan_workspace_replace(
+                        ws_files.as_slice(),
+                        overlays.as_slice(),
+                        &wq,
+                        new_s.view(),
+                    );
+                    var pi: usize = 0;
+                    while (pi < planned.len()) {
+                        let pr = &planned[pi];
+                        let abs_p = resolve_abs_in_project(
+                            active_project.view(),
+                            pr.rel_path.view(),
+                        );
+                        let pk = studio_platform::canonical_file_key(abs_p.view());
+                        if let didx = wb.find_doc_by_canonical_key(pk.view()) {
+                            let old_len = wb.docs[didx].byte_len();
+                            wb.docs[didx].apply_single_change(
+                                0,
+                                old_len,
+                                pr.new_text.view(),
+                                studio_editor_model::EditOrigin::command,
+                                0,
+                            );
+                            clamp_open_doc_carets(&mut wb, didx, pr.new_text.view());
+                        } else {
+                            match fs::write_atomic_durable(
+                                PathView::new(abs_p.view()),
+                                pr.new_text.view().bytes(),
+                            ) {
+                                ok() => {},
+                                err(_) => {
+                                    append_output_line(&mut wb, "Refactor write failed");
+                                },
+                            };
+                        }
+                        pi += 1;
+                    }
+                    wb.right_tool.refactor_rows.clear();
+                    wb.sync_all_tab_dirty_badges();
+                    analysis_cache = inspectors::CachedDocAnalysis::empty();
+                    append_output_line(&mut wb, "Applied workspace rename refactor");
+                    wb.dirty_canvases = 0x7FFFF;
+                }
             }
         }
         if (wb.pending_cancel_refactor) {
             wb.pending_cancel_refactor = false;
+            pending_semantic_edits.clear();
             wb.right_tool.refactor_rows.clear();
             wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
         }
@@ -4192,6 +4679,30 @@ pub fn run_interactive_desktop_ex(
                 pending_inspector_sync = false;
                 pending_lsp_edit_send = false;
                 wb.a11y_snapshot_primary();
+                let tab_txt = wb.docs[didx].buffer.doc.text();
+                if (
+                    tab_txt.view().contains("<<<<<<<") && tab_txt.view().contains("=======") &&
+                        tab_txt.view().contains(">>>>>>>")
+                ) {
+                    active_merge_hunks = enterprise_ops::load_merge_conflicts_into_wb(
+                        &mut wb,
+                        p_view.view(),
+                        tab_txt.view(),
+                    );
+                    active_merge_doc_id = last_doc_id;
+                }
+                if (wb.primary_view.show_inline_blame && git_allowed) {
+                    let rel_b = relative_display_path(
+                        active_project.view(),
+                        p_view.view()
+                    );
+                    blame_rx_opt = enterprise_ops::spawn_async_git_blame(
+                        active_project.view(),
+                        rel_b.view(),
+                        last_doc_id,
+                        ws_gen,
+                    );
+                }
             } else {
                 // Last tab closed: clear stale underlines/syntax/LSP diagnostics (`W19.2`).
                 wb.primary_view.diag_underlines.clear();
@@ -4308,6 +4819,382 @@ pub fn run_interactive_desktop_ex(
                     wb.pending_save_rev = wb.docs[didx].revision;
                 }
             }
+        }
+
+        // 7c. Wave 25 Enterprise Pending Action Consumers (ALL 6 Pillars, non-blocking).
+        if (wb.left_tool.git_sub_mode != last_git_sub_mode) {
+            last_git_sub_mode = wb.left_tool.git_sub_mode;
+            if (git_allowed) {
+                if (last_git_sub_mode == 1) {
+                    git_graph_rx_opt = enterprise_ops::spawn_async_git_graph(
+                        active_project.view(),
+                        40,
+                        ws_gen,
+                    );
+                } else if (last_git_sub_mode == 2) {
+                    git_stash_rx_opt = enterprise_ops::spawn_async_git_stashes(
+                        active_project.view(),
+                        ws_gen,
+                    );
+                }
+            }
+        }
+        if (!wb.pending_codelens_action.view().bytes().is_empty()) {
+            let cl_act = inspectors::clone_str(wb.pending_codelens_action.view());
+            wb.pending_codelens_action.clear();
+            let cv = cl_act.view();
+            if (cv.starts_with("refs:")) {
+                pending_find_refs_override = String::from(
+                    cv.slice(5, cv.bytes().len())
+                );
+                wb.pending_find_references = true;
+            } else if (cv.starts_with("run_test:")) {
+                wb.pending_run_test_name = String::from(
+                    cv.slice(9, cv.bytes().len())
+                );
+            } else if (cv.starts_with("debug_test:")) {
+                wb.pending_debug_test_name = String::from(
+                    cv.slice(11, cv.bytes().len())
+                );
+            } else if (cv.starts_with("optimize_layout:")) {
+                wb.shell.right_dock_open = true;
+                wb.shell.right_dock_tab = studio_workbench::RightDockTab::layout;
+                wb.right_tool.mode = studio_workbench::RightToolViewMode::layout;
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+            }
+        }
+        if (wb.pending_run_to_line > 0) {
+            let rline = wb.pending_run_to_line;
+            wb.pending_run_to_line = 0;
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let abs_p = inspectors::clone_str(wb.docs[didx].path.view());
+                if let dcli = &async_dbg_opt {
+                    dcli.send(
+                        async_debug::DebugWorkerReq::run_to_line {
+                            abs_path: move abs_p,
+                            line: rline,
+                        }
+                    );
+                }
+            }
+        }
+        if (!wb.pending_debug_sub_action.view().bytes().is_empty()) {
+            let dsub = inspectors::clone_str(wb.pending_debug_sub_action.view());
+            wb.pending_debug_sub_action.clear();
+            if let dcli = &async_dbg_opt {
+                if (dsub.view() == "refresh_mem") {
+                    let addr = inspectors::clone_str(wb.pending_debug_mem_addr.view());
+                    dcli.send(
+                        async_debug::DebugWorkerReq::read_memory {
+                            mem_ref: move addr,
+                            count: 256,
+                        }
+                    );
+                } else if (dsub.view() == "refresh_threads") {
+                    dcli.send(async_debug::DebugWorkerReq::fetch_threads);
+                } else if (dsub.view() == "refresh_regs") {
+                    dcli.send(async_debug::DebugWorkerReq::fetch_registers);
+                    dcli.send(
+                        async_debug::DebugWorkerReq::disassemble {
+                            mem_ref: String::new(),
+                            count: 64,
+                        }
+                    );
+                } else if (dsub.view() == "set_next") {
+                    if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                        let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                        dcli.send(
+                            async_debug::DebugWorkerReq::set_next_statement {
+                                source_path: inspectors::clone_str(
+                                    wb.docs[didx].path.view()
+                                ),
+                                line: (lc[0] + 1) as u32, // doc line fits u32
+                            }
+                        );
+                    }
+                } else if (dsub.view() == "data_bp") {
+                    if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                        let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                        let src_t = wb.docs[didx].buffer.doc.text();
+                        let sym = inspectors::ident_at_line_col(
+                            src_t.view(),
+                            lc[0],
+                            lc[1]
+                        );
+                        if (!sym.view().bytes().is_empty()) {
+                            dcli.send(
+                                async_debug::DebugWorkerReq::set_data_bp {
+                                    name: move sym,
+                                    access_type: String::from("write"),
+                                }
+                            );
+                        }
+                    }
+                } else if (dsub.view() == "exc_panic") {
+                    var flts = ArrayList<String>::new();
+                    flts.push(String::from("panic"));
+                    flts.push(String::from("uncaught"));
+                    dcli.send(
+                        async_debug::DebugWorkerReq::set_exception_bps { filters: move flts, }
+                    );
+                }
+            }
+        }
+        if (!wb.pending_profiler_action.view().bytes().is_empty()) {
+            let pact = inspectors::clone_str(wb.pending_profiler_action.view());
+            wb.pending_profiler_action.clear();
+            if (!trust_allows(&lifecycle, active_project.view(), .run_build)) {
+                deny_untrusted(&mut wb);
+            } else if (pact.view() == "profile_build") {
+                flame_rx_opt = enterprise_ops::spawn_async_profile_build(
+                    agni_bin.view(),
+                    active_project.view(),
+                    false,
+                    ws_gen,
+                );
+                append_output_line(&mut wb, "Profiling package build...");
+            } else if (pact.view() == "profile_tests") {
+                test_tree_rx_opt = enterprise_ops::spawn_async_profile_tests(
+                    agni_bin.view(),
+                    active_project.view(),
+                    "",
+                    false,
+                    false,
+                    ws_gen,
+                );
+                append_output_line(&mut wb, "Profiling test suite...");
+            } else if (pact.view() == "run_bench") {
+                bench_rx_opt = enterprise_ops::spawn_async_run_bench(
+                    agni_bin.view(),
+                    active_project.view(),
+                    ws_gen,
+                );
+                append_output_line(&mut wb, "Running benchmarks vs baseline...");
+            } else if (pact.view() == "refresh_binsize") {
+                binsize_rx_opt = enterprise_ops::spawn_async_bin_sections(
+                    active_project.view(),
+                    ws_gen,
+                );
+            }
+        }
+        if (!wb.pending_test_suite_action.view().bytes().is_empty()) {
+            let tsact = inspectors::clone_str(wb.pending_test_suite_action.view());
+            wb.pending_test_suite_action.clear();
+            if (tsact.view() == "toggle_live") {
+                controller::persist_user_settings_with_preset(&wb, active_layout_preset,);
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+            } else if (!trust_allows(&lifecycle, active_project.view(), .run_build)) {
+                deny_untrusted(&mut wb);
+            } else if (tsact.view() == "refresh") {
+                test_tree_rx_opt = enterprise_ops::spawn_async_test_tree(
+                    agni_bin.view(),
+                    active_project.view(),
+                    controller::folder_basename(active_project.view()).view(),
+                    ws_gen,
+                );
+            } else {
+                let aff = tsact.view() == "affected";
+                let fld = tsact.view() == "failed";
+                test_tree_rx_opt = enterprise_ops::spawn_async_profile_tests(
+                    agni_bin.view(),
+                    active_project.view(),
+                    "",
+                    aff,
+                    fld,
+                    ws_gen,
+                );
+            }
+        }
+        if (!wb.pending_debug_test_name.view().bytes().is_empty()) {
+            let dt_name = inspectors::clone_str(wb.pending_debug_test_name.view());
+            wb.pending_debug_test_name.clear();
+            var dbg_msg = String::from("Launching debugger for test: ");
+            dbg_msg.push_str(dt_name.view());
+            append_output_line(&mut wb, dbg_msg.view());
+            wb.last_action_id = String::from(studio_workbench::CMD_DEBUG_START);
+        }
+        if (wb.pending_compiler_asm_opt >= 0) {
+            let opt_v = wb.pending_compiler_asm_opt as u8; // 0..=3 fits u8
+            wb.pending_compiler_asm_opt = -1;
+            if (!trust_allows(&lifecycle, active_project.view(), .run_build)) {
+                deny_untrusted(&mut wb);
+            } else if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let fpath = inspectors::clone_str(wb.docs[didx].path.view());
+                wb.right_tool.compiler_asm_summary = String::from("Compiling ASM...");
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+                asm_rx_opt = enterprise_ops::spawn_async_compiler_asm(
+                    agni_bin.view(),
+                    fpath.view(),
+                    opt_v,
+                    ws_gen,
+                );
+            }
+        }
+        if (!wb.pending_semantic_refactor.view().bytes().is_empty()) {
+            let rkind = inspectors::clone_str(wb.pending_semantic_refactor.view());
+            wb.pending_semantic_refactor.clear();
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let fpath = inspectors::clone_str(wb.docs[didx].path.view());
+                let rel_p = relative_display_path(active_project.view(), fpath.view());
+                let src_t = wb.docs[didx].buffer.doc.text();
+                let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                let sym = inspectors::ident_at_line_col(src_t.view(), lc[0], lc[1]);
+                let sel_s = wb.primary_view.sel_anchor_byte;
+                let sel_e = wb.primary_view.caret_byte;
+                let lo = if (sel_s < sel_e) { sel_s } else { sel_e };
+                let hi = if (sel_s < sel_e) { sel_e } else { sel_s };
+                if (rkind.view() == "reorder_struct") {
+                    let overlays = enterprise_ops::collect_open_doc_overlays(
+                        active_project.view(),
+                        &wb,
+                    );
+                    semantic_refactor_rx_opt = enterprise_ops::spawn_async_reorder_struct(
+                        active_project.view(),
+                        sym.view(),
+                        move overlays,
+                        ws_gen,
+                    );
+                } else {
+                    let empty_ws = ArrayList<studio_language::WorkspaceSourceFile>::new();
+                    pending_semantic_edits = enterprise_ops::plan_semantic_refactor_into_wb(
+                        &mut wb,
+                        rkind.view(),
+                        rel_p.view(),
+                        src_t.view(),
+                        (lc[0] + 1) as u32, // doc line fits u32
+                        lo,
+                        hi,
+                        sym.view(),
+                        &empty_ws,
+                    );
+                }
+            }
+        }
+        if (wb.pending_refresh_call_hierarchy) {
+            wb.pending_refresh_call_hierarchy = false;
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                let src_t = wb.docs[didx].buffer.doc.text();
+                let sym = inspectors::ident_at_line_col(src_t.view(), lc[0], lc[1]);
+                if (!sym.view().bytes().is_empty()) {
+                    let overlays = enterprise_ops::collect_open_doc_overlays(
+                        active_project.view(),
+                        &wb,
+                    );
+                    call_hier_rx_opt = enterprise_ops::spawn_async_call_hierarchy(
+                        active_project.view(),
+                        sym.view(),
+                        move overlays,
+                        ws_gen,
+                    );
+                }
+            }
+        }
+        if (wb.pending_refresh_architecture) {
+            wb.pending_refresh_architecture = false;
+            let overlays = enterprise_ops::collect_open_doc_overlays(
+                active_project.view(),
+                &wb,
+            );
+            arch_rx_opt = enterprise_ops::spawn_async_architecture(
+                active_project.view(),
+                move overlays,
+                ws_gen,
+            );
+        }
+        if (wb.pending_refresh_uix_tree) {
+            wb.pending_refresh_uix_tree = false;
+            enterprise_ops::sync_uix_live_tree(&mut wb);
+        }
+        if (!wb.pending_git_stash_action.view().bytes().is_empty()) {
+            let sact = inspectors::clone_str(wb.pending_git_stash_action.view());
+            wb.pending_git_stash_action.clear();
+            if (git_allowed) {
+                git_stash_rx_opt = enterprise_ops::spawn_async_git_stash_op(
+                    active_project.view(),
+                    sact.view(),
+                    ws_gen,
+                );
+            } else {
+                deny_untrusted(&mut wb);
+            }
+        }
+        if (!wb.pending_git_cherry_pick.view().bytes().is_empty()) {
+            let cph = inspectors::clone_str(wb.pending_git_cherry_pick.view());
+            wb.pending_git_cherry_pick.clear();
+            if (git_allowed) {
+                git_cp_rx_opt = enterprise_ops::spawn_async_git_cherry_pick(
+                    active_project.view(),
+                    cph.view(),
+                    ws_gen,
+                );
+            } else {
+                deny_untrusted(&mut wb);
+            }
+        }
+        if (wb.pending_toggle_blame) {
+            wb.pending_toggle_blame = false;
+            wb.primary_view.show_inline_blame = wb.left_tool.blame_enabled;
+            if (wb.primary_view.show_inline_blame && git_allowed) {
+                if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                    let rel_b = relative_display_path(
+                        active_project.view(),
+                        wb.docs[didx].path.view(),
+                    );
+                    blame_rx_opt = enterprise_ops::spawn_async_git_blame(
+                        active_project.view(),
+                        rel_b.view(),
+                        wb.docs[didx].doc_id,
+                        ws_gen,
+                    );
+                }
+            } else {
+                wb.primary_view.annotations.blame.clear();
+            }
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 9);
+        }
+        if (!wb.pending_merge_action.view().bytes().is_empty()) {
+            let mact = inspectors::clone_str(wb.pending_merge_action.view());
+            wb.pending_merge_action.clear();
+            enterprise_ops::apply_merge_action_to_wb(
+                &mut wb,
+                &mut active_merge_hunks,
+                mact.view(),
+                active_merge_doc_id,
+                &mut lifecycle,
+            );
+            if (mact.view() == "close" || mact.view() == "save") {
+                active_merge_doc_id = 0;
+            }
+        }
+        if (wb.pending_layout_preset >= 0) {
+            let lp = wb.pending_layout_preset;
+            wb.pending_layout_preset = -1;
+            active_layout_preset = enterprise_ops::apply_layout_preset_to_wb(&mut wb, lp);
+            controller::persist_user_settings_with_preset(&wb, active_layout_preset,);
+        }
+        if (wb.pending_save_project_props) {
+            wb.pending_save_project_props = false;
+            let saved_toml = enterprise_ops::save_project_props_from_wb(
+                &wb,
+                active_project.view(),
+            );
+            controller::persist_user_settings_with_preset(&wb, active_layout_preset,);
+            if (saved_toml) {
+                append_output_line(&mut wb, "Saved project build properties to agni.toml");
+            } else {
+                append_output_line(&mut wb, "Failed to save project build properties");
+            }
+        }
+        if (wb.pending_open_solution) {
+            wb.pending_open_solution = false;
+            wb.shell.left_dock_open = true;
+            wb.left_tool.mode = studio_workbench::LeftToolViewMode::solution;
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
+            solution_rx_opt = enterprise_ops::spawn_async_solution_graph(
+                active_project.view(),
+                ws_gen,
+            );
         }
 
         // 8. Line jumps (Outline, Problems, Advisor, Show in Editor, Debug stop).
@@ -4537,6 +5424,19 @@ pub fn run_interactive_desktop_ex(
                             ws_gen,
                         );
                     }
+                    if (
+                        wb.bottom_tool.live_unit_testing &&
+                            trust_allows(&lifecycle, active_project.view(), .run_build)
+                    ) {
+                        test_tree_rx_opt = enterprise_ops::spawn_async_profile_tests(
+                            agni_bin.view(),
+                            active_project.view(),
+                            "",
+                            true,
+                            false,
+                            ws_gen,
+                        );
+                    }
                 },
                 .conflict => {
                     wb.shell.status.analysis_progress = String::from("save conflict");
@@ -4660,7 +5560,8 @@ pub fn run_interactive_desktop_ex(
                 last_caret_line = lc[0];
                 wb.shell.status.caret_line = lc[0] + 1;
                 wb.shell.status.caret_col = lc[1] + 1;
-                wb.dirty_canvases = wb.dirty_canvases | (1 << 4);
+                wb.right_tool.active_cursor_line_1b = (lc[0] + 1) as u32; // doc line fits u32
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 10);
                 pending_inspector_sync = true;
                 pending_inspector_due_ms = now_ms + INSPECTOR_DEBOUNCE_MS;
             }
@@ -4939,6 +5840,13 @@ pub fn run_interactive_desktop_ex(
                     wb.shell.bottom_panel_open = true;
                     wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
                     wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::debug;
+                    if (wb.auto_switch_debug_layout) {
+                        prev_preset_before_debug = active_layout_preset;
+                        active_layout_preset = enterprise_ops::apply_layout_preset_to_wb(
+                            &mut wb,
+                            1,
+                        );
+                    }
                     wb.bottom_tool.debug_status = String::from("BUILDING --debug=full (async)...");
                     wb.shell.bg_task_label = String::from("debug build");
                     bg_task_start_ms = now_ms;
@@ -4976,9 +5884,16 @@ pub fn run_interactive_desktop_ex(
                     dcli.send(async_debug::DebugWorkerReq::stop_session);
                 }
                 dbg_active = false;
+                wb.primary_view.debug_paused = false;
                 wb.bottom_tool.debug_status = String::from("STOPPED");
                 wb.primary_view.inline_pills.clear();
-                wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 11);
+                if (wb.auto_switch_debug_layout) {
+                    active_layout_preset = enterprise_ops::apply_layout_preset_to_wb(
+                        &mut wb,
+                        prev_preset_before_debug as i32,
+                    );
+                }
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 11) | (1 << 12);
             } else if (act == "studio.wizard.create") {
                 if (has_any_dirty_doc(&mut wb)) {
                     pending_wizard_create = true;
@@ -5021,7 +5936,11 @@ pub fn run_interactive_desktop_ex(
             let has_async = build_rx_opt != null || dbg_active || !pty_tabs.is_empty() ||
                 git_rx_opt != null || diff_rx_opt != null || timeline_rx_opt != null ||
                 fmt_rx_opt != null || search_rx_opt != null || startup_rx_opt != null ||
-                toolchain_rx_opt != null;
+                toolchain_rx_opt != null || asm_rx_opt != null || call_hier_rx_opt != null ||
+                arch_rx_opt != null || solution_rx_opt != null || test_tree_rx_opt != null ||
+                flame_rx_opt != null || bench_rx_opt != null || binsize_rx_opt != null ||
+                blame_rx_opt != null || git_graph_rx_opt != null || git_stash_rx_opt != null ||
+                git_cp_rx_opt != null || semantic_refactor_rx_opt != null;
             let wait_ms: u32 = if (has_async) { 4 } else { 16 };
             wb.app.wait_idle(wait_ms);
         }

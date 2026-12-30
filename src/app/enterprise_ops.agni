@@ -1,0 +1,1897 @@
+/// Wave 25 Enterprise Operations (`app::enterprise_ops`):
+/// Off-thread workers + UI-side pure mappers wiring ALL 6 Enterprise Pillars:
+/// 1. Memory hex dump formatter (`format_memory_hex_rows`)
+/// 2. Live Win32 Telemetry, Flame Profiler, Solution Graph, Benchmarks, Enterprise Test Explorer
+///    & `agni.toml` Project Properties
+/// 3. Live Compiler Explorer (`llvm-objdump`/`llvm-pdbutil`), binary section sizes & Veyl Live Tree
+/// 4. Call Hierarchy, Architecture Code Map & Semantic Refactorings preview builder
+/// 5. 3-Way Visual Merge Conflict Resolver, Git Graph DAG, Stashes, Cherry-Pick & Inline Blame
+/// 6. Saved Layout Presets (`Coding`, `Debugging`, `Profiling`, `Review`)
+module app::enterprise_ops;
+
+import app::controller;
+import app::doc_lifecycle;
+import app::inspectors;
+import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::sync::mpsc;
+import std::thread;
+import studio_build_test;
+import studio_debug_inspect;
+import studio_editor_model;
+import studio_language;
+import studio_platform;
+import studio_refactor_pkg;
+import studio_workbench;
+import studio_workflows;
+import veyl;
+
+// ============================================================================
+// Async Result Types
+// ============================================================================
+
+/// Off-thread result from semantic workspace refactoring (`reorder_struct`).
+pub struct AsyncSemanticRefactorResult {
+    pub ws_gen: u64;
+    pub title: String;
+    pub ok: bool;
+    pub error_msg: String;
+    pub edits: ArrayList<studio_refactor_pkg::SemanticTextEdit>;
+}
+
+/// Off-thread result from Compiler Explorer disassembly and binary section inspection.
+pub struct AsyncCompilerAsmResult {
+    pub ws_gen: u64;
+    pub ok: bool;
+    pub opt_level: u8;
+    pub tool_used: String;
+    pub error_msg: String;
+    pub lines: ArrayList<studio_debug_inspect::CompilerDisasmLine>;
+    pub bin_sections: ArrayList<studio_debug_inspect::BinarySectionSize>;
+}
+
+/// Off-thread result from incoming/outgoing Call Hierarchy computation.
+pub struct AsyncCallHierResult {
+    pub ws_gen: u64;
+    pub symbol: String;
+    pub entries: ArrayList<studio_language::CallHierarchyEntry>;
+}
+
+/// Off-thread result from workspace Architecture Code Map computation.
+pub struct AsyncArchReportResult {
+    pub ws_gen: u64;
+    pub report: studio_language::ArchitectureReport;
+}
+
+/// Off-thread result from multi-package Solution Graph discovery.
+pub struct AsyncSolutionResult {
+    pub ws_gen: u64;
+    pub graph: studio_build_test::SolutionGraph;
+}
+
+/// Off-thread result from test tree discovery or profiled test suite execution.
+pub struct AsyncTestTreeResult {
+    pub ws_gen: u64;
+    pub items: ArrayList<studio_build_test::TestTreeItem>;
+    pub flame_spans: ArrayList<studio_build_test::ProfileFlameSpan>;
+    pub is_profiled: bool;
+}
+
+/// Off-thread result from package build flame-graph profiling.
+pub struct AsyncFlameProfileResult {
+    pub ws_gen: u64;
+    pub label: String;
+    pub spans: ArrayList<studio_build_test::ProfileFlameSpan>;
+}
+
+/// Off-thread result from `agni bench --json` compared against baseline.
+pub struct AsyncBenchResult {
+    pub ws_gen: u64;
+    pub ok: bool;
+    pub error_msg: String;
+    pub rows: ArrayList<studio_build_test::BenchmarkResultRow>;
+}
+
+/// Off-thread result from `llvm-size -A` binary section inspection.
+pub struct AsyncBinSizeResult {
+    pub ws_gen: u64;
+    pub sections: ArrayList<studio_debug_inspect::BinarySectionSize>;
+}
+
+/// Off-thread result from `git blame --line-porcelain` lookup.
+pub struct AsyncGitBlameResult {
+    pub ws_gen: u64;
+    pub doc_id: u64;
+    pub ok: bool;
+    pub lines: ArrayList<studio_workflows::GitBlameLine>;
+}
+
+/// Off-thread result from Git commit DAG graph loading.
+pub struct AsyncGitGraphResult {
+    pub ws_gen: u64;
+    pub ok: bool;
+    pub commits: ArrayList<studio_workflows::GitGraphCommit>;
+}
+
+/// Off-thread result from Git stash list or stash mutation.
+pub struct AsyncGitStashResult {
+    pub ws_gen: u64;
+    pub ok: bool;
+    pub summary: String;
+    pub stashes: ArrayList<studio_workflows::GitStashEntry>;
+}
+
+/// Off-thread result from `git cherry-pick` plus graph refresh.
+pub struct AsyncGitCherryPickResult {
+    pub ws_gen: u64;
+    pub ok: bool;
+    pub summary: String;
+    pub commits: ArrayList<studio_workflows::GitGraphCommit>;
+}
+
+// ============================================================================
+// Pure Formatting Helpers
+// ============================================================================
+
+fn hex_nibble(n: u8): u8 {
+    let v = n & 0x0F;
+    if (v < 10) {
+        return b'0' + v;
+    }
+    return b'a' + (v - 10);
+}
+
+fn push_hex_u8(dst: &mut String, b: u8) {
+    dst.push_byte(hex_nibble(b >> 4));
+    dst.push_byte(hex_nibble(b));
+}
+
+fn format_hex_u64_addr(addr: u64): String {
+    var out = String::from("0x");
+    var started = false;
+    var shift: i32 = 60;
+    while (shift >= 0) {
+        let nib = ((addr >> (shift as u64)) & 0x0F) as u8; // shift in 0..=60 fits u64, nibble <= 15 fits u8
+        if (nib != 0 || started || shift == 0) {
+            started = true;
+            out.push_byte(hex_nibble(nib));
+        }
+        shift -= 4;
+    }
+    return out;
+}
+
+fn parse_hex_addr_or_zero(s: StringView): u64 {
+    return studio_debug_inspect::parse_u64_hex_or_dec(s) ?? 0;
+}
+
+/// Formats raw memory bytes into 16-byte Hex + ASCII rows for Debug `Memory` sub-mode.
+pub fn format_memory_hex_rows(
+    base_addr: StringView,
+    bytes: Slice<u8>,
+    changed_mask: Slice<bool>,
+): ArrayList<studio_workbench::MemoryHexRow> {
+    var out = ArrayList<studio_workbench::MemoryHexRow>::new();
+    let base = parse_hex_addr_or_zero(base_addr);
+    var off: usize = 0;
+    while (off < bytes.len()) {
+        let row_end = if (off + 16 < bytes.len()) { off + 16 } else { bytes.len() };
+        var hex_s = String::new();
+        var ascii_s = String::new();
+        var row_changed = false;
+        var j = off;
+        while (j < off + 16) {
+            if (j > off) {
+                hex_s.push_byte(b' ');
+            }
+            if (j < row_end) {
+                let bv = bytes[j];
+                push_hex_u8(&mut hex_s, bv);
+                if (bv >= 32 && bv <= 126) {
+                    ascii_s.push_byte(bv);
+                } else {
+                    ascii_s.push_byte(b'.');
+                }
+                if (j < changed_mask.len() && changed_mask[j]) {
+                    row_changed = true;
+                }
+            } else {
+                hex_s.push_str("  ");
+                ascii_s.push_byte(b' ');
+            }
+            j += 1;
+        }
+        let addr_s = if (base > 0) {
+            format_hex_u64_addr(base + (off as u64))
+        } else {
+            var fb = inspectors::clone_str(base_addr);
+            if (fb.view().bytes().is_empty()) {
+                fb = format_hex_u64_addr(off as u64);
+            } else if (off > 0) {
+                fb.push_str("+0x");
+                fb.push_str(studio_platform::format_u64(off as u64).view());
+            }
+            move fb
+        };
+        out.push(
+            studio_workbench::MemoryHexRow {
+                addr: move addr_s,
+                hex_bytes: move hex_s,
+                ascii_text: move ascii_s,
+                changed: row_changed,
+            }
+        );
+        off += 16;
+    }
+    return out;
+}
+
+/// Formats `f32` / `usize` concisely for UI metric strings.
+fn fmt_f32_1dp(val: f32): String {
+    let neg = val < 0.0;
+    let abs_v = if (neg) { -val } else { val };
+    let tenths = ((abs_v * 10.0) + 0.5) as u64; // positive bounded UI metric
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    var s = if (neg) { String::from("-") } else { String::new() };
+    s.push_str(studio_platform::format_u64(whole).view());
+    s.push_byte(b'.');
+    s.push_str(studio_platform::format_u64(frac).view());
+    return s;
+}
+
+// ============================================================================
+// Off-Thread Enterprise Workers (zero blocking CLI/git/compile on UI thread)
+// ============================================================================
+
+/// Spawns off-thread Compiler Explorer disassembly (`llvm-objdump`/`llvm-pdbutil`) and section sizing.
+pub fn spawn_async_compiler_asm(
+    agni_bin: StringView,
+    file_abs: StringView,
+    opt_level: u8,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncCompilerAsmResult> {
+    var ch = mpsc::channel<AsyncCompilerAsmResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let bin = inspectors::clone_str(agni_bin);
+    let fpath = inspectors::clone_str(file_abs);
+    let _worker = thread::start_void(
+        fn [move tx, move bin, move fpath, move opt_level, move ws_gen]() {
+            let res = studio_debug_inspect::compile_and_disassemble(
+                bin.view(),
+                fpath.view(),
+                opt_level,
+            );
+            var secs = ArrayList<studio_debug_inspect::BinarySectionSize>::new();
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncCompilerAsmResult {
+                    ws_gen: ws_gen,
+                    ok: res.ok,
+                    opt_level: res.opt_level,
+                    tool_used: move res.tool_used,
+                    error_msg: move res.error_msg,
+                    lines: move res.lines,
+                    bin_sections: move secs,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread incoming/outgoing Call Hierarchy computation for `symbol`, scanning disk off-thread.
+pub fn spawn_async_call_hierarchy(
+    project_dir: StringView,
+    symbol: StringView,
+    overlays: ArrayList<studio_language::WorkspaceSourceFile>,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncCallHierResult> {
+    var ch = mpsc::channel<AsyncCallHierResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let pdir = inspectors::clone_str(project_dir);
+    let sym = inspectors::clone_str(symbol);
+    let _worker = thread::start_void(
+        fn [move tx, move pdir, move sym, move overlays, move ws_gen]() {
+            let ws_files = collect_workspace_source_files_bg(pdir.view(), move overlays);
+            let entries = studio_language::compute_call_hierarchy(
+                sym.view(),
+                ws_files.as_slice(),
+            );
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncCallHierResult {
+                    ws_gen: ws_gen,
+                    symbol: move sym,
+                    entries: move entries,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread workspace Architecture Code Map & unsafe/FFI audit computation, scanning disk off-thread.
+pub fn spawn_async_architecture(
+    project_dir: StringView,
+    overlays: ArrayList<studio_language::WorkspaceSourceFile>,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncArchReportResult> {
+    var ch = mpsc::channel<AsyncArchReportResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let pdir = inspectors::clone_str(project_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move pdir, move overlays, move ws_gen]() {
+            let ws_files = collect_workspace_source_files_bg(pdir.view(), move overlays);
+            let rep = studio_language::compute_architecture_report(ws_files.as_slice());
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(AsyncArchReportResult { ws_gen: ws_gen, report: move rep });
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread safe struct reorder semantic refactoring across workspace files.
+pub fn spawn_async_reorder_struct(
+    project_dir: StringView,
+    symbol_hint: StringView,
+    overlays: ArrayList<studio_language::WorkspaceSourceFile>,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncSemanticRefactorResult> {
+    var ch = mpsc::channel<AsyncSemanticRefactorResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let pdir = inspectors::clone_str(project_dir);
+    let sym = inspectors::clone_str(symbol_hint);
+    let _worker = thread::start_void(
+        fn [move tx, move pdir, move sym, move overlays, move ws_gen]() {
+            let ws_files = collect_workspace_source_files_bg(pdir.view(), move overlays);
+            var pairs = ArrayList<(String, String)>::with_capacity(ws_files.len());
+            for (i in 0..ws_files.len()) {
+                pairs.push(
+                    (
+                        inspectors::clone_str(ws_files[i].rel_path.view()),
+                        inspectors::clone_str(ws_files[i].content.view()),
+                    )
+                );
+            }
+            let plan = studio_refactor_pkg::plan_safe_struct_reorder(
+                pairs.as_slice(),
+                sym.view(),
+            );
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncSemanticRefactorResult {
+                    ws_gen: ws_gen,
+                    title: move plan.title,
+                    ok: plan.ok,
+                    error_msg: move plan.error_msg,
+                    edits: move plan.edits,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread multi-package Solution Graph discovery.
+pub fn spawn_async_solution_graph(
+    root_dir: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncSolutionResult> {
+    var ch = mpsc::channel<AsyncSolutionResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let root = inspectors::clone_str(root_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move root, move ws_gen]() {
+            let g = studio_build_test::discover_solution_graph(root.view());
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(AsyncSolutionResult { ws_gen: ws_gen, graph: move g });
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread Enterprise Test Explorer tree discovery.
+pub fn spawn_async_test_tree(
+    agni_bin: StringView,
+    pkg_dir: StringView,
+    pkg_name: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncTestTreeResult> {
+    var ch = mpsc::channel<AsyncTestTreeResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let bin = inspectors::clone_str(agni_bin);
+    let pdir = inspectors::clone_str(pkg_dir);
+    let pname = inspectors::clone_str(pkg_name);
+    let _worker = thread::start_void(
+        fn [move tx, move bin, move pdir, move pname, move ws_gen]() {
+            let items = studio_build_test::discover_test_tree(
+                bin.view(),
+                pdir.view(),
+                pname.view(),
+            );
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncTestTreeResult {
+                    ws_gen: ws_gen,
+                    items: move items,
+                    flame_spans: ArrayList<studio_build_test::ProfileFlameSpan>::new(),
+                    is_profiled: false,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread package build flame-graph profiling.
+pub fn spawn_async_profile_build(
+    agni_bin: StringView,
+    pkg_dir: StringView,
+    release: bool,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncFlameProfileResult> {
+    var ch = mpsc::channel<AsyncFlameProfileResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let bin = inspectors::clone_str(agni_bin);
+    let pdir = inspectors::clone_str(pkg_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move bin, move pdir, move release, move ws_gen]() {
+            let spans = studio_build_test::profile_package_build(
+                bin.view(),
+                pdir.view(),
+                release,
+            );
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncFlameProfileResult {
+                    ws_gen: ws_gen,
+                    label: if (release) {
+                        String::from("build --release profile")
+                    } else {
+                        String::from("build profile")
+                    },
+                    spans: move spans,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread profiled test suite execution with optional affected/failed filtering.
+pub fn spawn_async_profile_tests(
+    agni_bin: StringView,
+    pkg_dir: StringView,
+    filter: StringView,
+    affected_only: bool,
+    failed_only: bool,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncTestTreeResult> {
+    var ch = mpsc::channel<AsyncTestTreeResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let bin = inspectors::clone_str(agni_bin);
+    let pdir = inspectors::clone_str(pkg_dir);
+    let flt = inspectors::clone_str(filter);
+    let _worker = thread::start_void(
+        fn [move tx, move bin, move pdir, move flt, move affected_only, move failed_only, move ws_gen]() {
+            var timings_path = String::new();
+            match fs::TempDir::new() {
+                ok(td) => {
+                    let tp = td.path().join("alloy_test_timings.json");
+                    timings_path = String::from_utf8_lossy(tp.as_bytes());
+                    let items = studio_build_test::run_test_suite_profiled(
+                        bin.view(),
+                        pdir.view(),
+                        flt.view(),
+                        affected_only,
+                        failed_only,
+                        timings_path.view(),
+                    );
+                    var flames = ArrayList<studio_build_test::ProfileFlameSpan>::new();
+                    match fs::read_to_string(PathView::new(timings_path.view())) {
+                        ok(jtxt) => {
+                            flames = studio_build_test::parse_agni_timings_json(jtxt.view());
+                        },
+                        // No timings file emitted (e.g. compile error); leave flame spans empty.
+                        err(_) => {},
+                    };
+                    // Receiver may be dropped on window close/workspace switch.
+                    discard tx.send(
+                        AsyncTestTreeResult {
+                            ws_gen: ws_gen,
+                            items: move items,
+                            flame_spans: move flames,
+                            is_profiled: true,
+                        }
+                    );
+                },
+                err(_) => {
+                    let items = studio_build_test::run_test_suite_profiled(
+                        bin.view(),
+                        pdir.view(),
+                        flt.view(),
+                        affected_only,
+                        failed_only,
+                        "",
+                    );
+                    // Receiver may be dropped on window close/workspace switch.
+                    discard tx.send(
+                        AsyncTestTreeResult {
+                            ws_gen: ws_gen,
+                            items: move items,
+                            flame_spans: ArrayList<studio_build_test::ProfileFlameSpan>::new(),
+                            is_profiled: true,
+                        }
+                    );
+                },
+            };
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread `agni bench --json` execution compared against persisted baseline.
+pub fn spawn_async_run_bench(
+    agni_bin: StringView,
+    pkg_dir: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncBenchResult> {
+    var ch = mpsc::channel<AsyncBenchResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let bin = inspectors::clone_str(agni_bin);
+    let pdir = inspectors::clone_str(pkg_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move bin, move pdir, move ws_gen]() {
+            let bl = studio_platform::load_bench_baseline(pdir.view());
+            var bnames = ArrayList<String>::with_capacity(bl.len());
+            var bns = ArrayList<f64>::with_capacity(bl.len());
+            for (i in 0..bl.len()) {
+                bnames.push(bl[i].name.clone());
+                bns.push(bl[i].mean_ms * 1000000.0);
+            }
+            match Command::new(
+                bin.view()
+            ).cwd(
+                pdir.view()
+            ).arg("bench").arg("--json").stdout(.piped).stderr(.piped).output() {
+                ok(o) => {
+                    let out_s = String::from_utf8_lossy(o.stdout.as_slice());
+                    if (!o.status.success() && out_s.view().trim().is_empty()) {
+                        let err_s = String::from_utf8_lossy(o.stderr.as_slice());
+                        // Receiver may be dropped on window close/workspace switch.
+                        discard tx.send(
+                            AsyncBenchResult {
+                                ws_gen: ws_gen,
+                                ok: false,
+                                error_msg: if (err_s.view().trim().is_empty()) {
+                                    String::from("agni bench --json failed")
+                                } else {
+                                    move err_s
+                                },
+                                rows: ArrayList<studio_build_test::BenchmarkResultRow>::new(),
+                            }
+                        );
+                        return;
+                    }
+                    let rows = studio_build_test::parse_bench_json_and_compare(
+                        out_s.view(),
+                        bnames.as_slice(),
+                        bns.as_slice(),
+                    );
+                    // Receiver may be dropped on window close/workspace switch.
+                    discard tx.send(
+                        AsyncBenchResult {
+                            ws_gen: ws_gen,
+                            ok: true,
+                            error_msg: String::new(),
+                            rows: move rows,
+                        }
+                    );
+                },
+                err(_) => {
+                    // Receiver may be dropped on window close/workspace switch.
+                    discard tx.send(
+                        AsyncBenchResult {
+                            ws_gen: ws_gen,
+                            ok: false,
+                            error_msg: String::from("Failed to launch agni bench"),
+                            rows: ArrayList<studio_build_test::BenchmarkResultRow>::new(),
+                        }
+                    );
+                },
+            };
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread `llvm-size -A` binary section inspection for the active project binary.
+pub fn spawn_async_bin_sections(
+    project_dir: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncBinSizeResult> {
+    var ch = mpsc::channel<AsyncBinSizeResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let pdir = inspectors::clone_str(project_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move pdir, move ws_gen]() {
+            var exe_path = String::new();
+            let pm = studio_build_test::open_project(pdir.view(), "");
+            var pkg_exe = inspectors::clone_str(pm.manifest.name.view());
+            pkg_exe.push_str(".exe");
+            let agni_rel = PathView::new(pdir.view()).join(".agni/build/release");
+            let agni_dbg = PathView::new(pdir.view()).join(".agni/build/debug");
+            let rel_cand_1 = PathView::new(pdir.view()).join("build/release");
+            let rel_cand_2 = PathView::new(pdir.view()).join("target/release");
+            let dbg_cand = PathView::new(pdir.view()).join("target/debug");
+            var candidates = ArrayList<String>::new();
+            candidates.push(
+                String::from_utf8_lossy(
+                    agni_rel.as_path_view().join(pkg_exe.view()).as_bytes()
+                )
+            );
+            candidates.push(
+                String::from_utf8_lossy(
+                    agni_dbg.as_path_view().join(pkg_exe.view()).as_bytes()
+                )
+            );
+            candidates.push(
+                String::from_utf8_lossy(
+                    rel_cand_1.as_path_view().join(pkg_exe.view()).as_bytes()
+                )
+            );
+            candidates.push(
+                String::from_utf8_lossy(
+                    rel_cand_2.as_path_view().join(pkg_exe.view()).as_bytes()
+                )
+            );
+            candidates.push(
+                String::from_utf8_lossy(
+                    dbg_cand.as_path_view().join(pkg_exe.view()).as_bytes()
+                )
+            );
+            for (ci in 0..candidates.len()) {
+                let exists_ok = match fs::exists(candidates[ci].view()) {
+                    ok(v) => v,
+                    // Missing candidate path is expected while probing build outputs.
+                    err(_) => false,
+                };
+                if (exists_ok) {
+                    exe_path = inspectors::clone_str(candidates[ci].view());
+                    break;
+                }
+            }
+            let secs = if (exe_path.view().bytes().is_empty()) {
+                ArrayList<studio_debug_inspect::BinarySectionSize>::new()
+            } else {
+                studio_debug_inspect::inspect_binary_sections(exe_path.view())
+            };
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(AsyncBinSizeResult { ws_gen: ws_gen, sections: move secs });
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread inline `git blame --line-porcelain` lookup for `rel_path`.
+pub fn spawn_async_git_blame(
+    repo_dir: StringView,
+    rel_path: StringView,
+    doc_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitBlameResult> {
+    var ch = mpsc::channel<AsyncGitBlameResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let rel = inspectors::clone_str(rel_path);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move rel, move doc_id, move ws_gen]() {
+            var ok_b = false;
+            var lines = ArrayList<studio_workflows::GitBlameLine>::new();
+            match studio_workflows::git_blame_file(repo.view(), rel.view()) {
+                ok(ls) => {
+                    ok_b = true;
+                    lines = move ls;
+                },
+                // Non-tracked or non-git file; return empty blame cleanly.
+                err(_) => {},
+            };
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncGitBlameResult {
+                    ws_gen: ws_gen,
+                    doc_id: doc_id,
+                    ok: ok_b,
+                    lines: move lines,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread commit DAG graph loading with swim-lane assignment.
+pub fn spawn_async_git_graph(
+    repo_dir: StringView,
+    limit: usize,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitGraphResult> {
+    var ch = mpsc::channel<AsyncGitGraphResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move limit, move ws_gen]() {
+            var ok_g = false;
+            var commits = ArrayList<studio_workflows::GitGraphCommit>::new();
+            match studio_workflows::git_commit_graph(repo.view(), limit) {
+                ok(cs) => {
+                    ok_g = true;
+                    commits = move cs;
+                },
+                // Repo may have no commits or not be a git directory.
+                err(_) => {},
+            };
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncGitGraphResult { ws_gen: ws_gen, ok: ok_g, commits: move commits, }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread `git stash list` loading.
+pub fn spawn_async_git_stashes(
+    repo_dir: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitStashResult> {
+    var ch = mpsc::channel<AsyncGitStashResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move ws_gen]() {
+            var ok_s = false;
+            var stashes = ArrayList<studio_workflows::GitStashEntry>::new();
+            match studio_workflows::git_stash_list(repo.view()) {
+                ok(ls) => {
+                    ok_s = true;
+                    stashes = move ls;
+                },
+                // Not a git repo or stash unavailable.
+                err(_) => {},
+            };
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncGitStashResult {
+                    ws_gen: ws_gen,
+                    ok: ok_s,
+                    summary: String::new(),
+                    stashes: move stashes,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread non-interactive git stash action (`push`/`pop:`/`apply:`/`drop:`) plus list refresh.
+pub fn spawn_async_git_stash_op(
+    repo_dir: StringView,
+    op_spec: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitStashResult> {
+    var ch = mpsc::channel<AsyncGitStashResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let op = inspectors::clone_str(op_spec);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move op, move ws_gen]() {
+            var ok_op = false;
+            var summary = String::new();
+            let ov = op.view();
+            if (ov == "push" || ov == "create") {
+                match studio_workflows::git_stash_push(repo.view(), "Alloy stash") {
+                    ok(m) => {
+                        ok_op = true;
+                        summary = move m;
+                    },
+                    err(_) => {
+                        summary = String::from("git stash push failed");
+                    },
+                };
+            } else if (ov.starts_with("pop:")) {
+                let raw_ref = ov.slice(4, ov.bytes().len());
+                let norm_ref = normalize_stash_ref(raw_ref);
+                match studio_workflows::git_stash_apply(
+                    repo.view(),
+                    norm_ref.view(),
+                    true,
+                ) {
+                    ok(m) => {
+                        ok_op = true;
+                        summary = move m;
+                    },
+                    err(_) => {
+                        summary = String::from("git stash pop failed");
+                    },
+                };
+            } else if (ov.starts_with("apply:")) {
+                let raw_ref = ov.slice(6, ov.bytes().len());
+                let norm_ref = normalize_stash_ref(raw_ref);
+                match studio_workflows::git_stash_apply(
+                    repo.view(),
+                    norm_ref.view(),
+                    false,
+                ) {
+                    ok(m) => {
+                        ok_op = true;
+                        summary = move m;
+                    },
+                    err(_) => {
+                        summary = String::from("git stash apply failed");
+                    },
+                };
+            } else if (ov.starts_with("drop:")) {
+                let raw_ref = ov.slice(5, ov.bytes().len());
+                let norm_ref = normalize_stash_ref(raw_ref);
+                match studio_workflows::git_stash_drop(repo.view(), norm_ref.view()) {
+                    ok(m) => {
+                        ok_op = true;
+                        summary = move m;
+                    },
+                    err(_) => {
+                        summary = String::from("git stash drop failed");
+                    },
+                };
+            }
+            var stashes = ArrayList<studio_workflows::GitStashEntry>::new();
+            match studio_workflows::git_stash_list(repo.view()) {
+                ok(ls) => {
+                    stashes = move ls;
+                },
+                // Refresh best-effort after stash op.
+                err(_) => {},
+            };
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncGitStashResult {
+                    ws_gen: ws_gen,
+                    ok: ok_op,
+                    summary: move summary,
+                    stashes: move stashes,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread `git cherry-pick` plus commit DAG graph refresh.
+pub fn spawn_async_git_cherry_pick(
+    repo_dir: StringView,
+    commit_hash: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitCherryPickResult> {
+    var ch = mpsc::channel<AsyncGitCherryPickResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let chash = inspectors::clone_str(commit_hash);
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move chash, move ws_gen]() {
+            var ok_cp = false;
+            var summary = String::new();
+            match studio_workflows::git_cherry_pick(repo.view(), chash.view()) {
+                ok(m) => {
+                    ok_cp = true;
+                    summary = move m;
+                },
+                err(_) => {
+                    summary = String::from("git cherry-pick failed");
+                },
+            };
+            var commits = ArrayList<studio_workflows::GitGraphCommit>::new();
+            match studio_workflows::git_commit_graph(repo.view(), 40) {
+                ok(cs) => {
+                    commits = move cs;
+                },
+                // Refresh best-effort after cherry-pick.
+                err(_) => {},
+            };
+            // Receiver may be dropped on window close/workspace switch.
+            discard tx.send(
+                AsyncGitCherryPickResult {
+                    ws_gen: ws_gen,
+                    ok: ok_cp,
+                    summary: move summary,
+                    commits: move commits,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+// ============================================================================
+// UI-Side Pure Converters & Live Scene Introspection (< 1ms)
+// ============================================================================
+
+fn normalize_stash_ref(raw_ref: StringView): String {
+    let rb = raw_ref.bytes();
+    if (rb.is_empty()) {
+        return String::from("stash@{0}");
+    }
+    var all_digits = true;
+    for (i in 0..rb.len()) {
+        if (rb[i] < b'0' || rb[i] > b'9') {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        var s = String::from("stash@{");
+        s.push_str(raw_ref);
+        s.push_byte(b'}');
+        return s;
+    }
+    return inspectors::clone_str(raw_ref);
+}
+
+/// Captures only open editor buffer overlays on the UI thread (zero disk I/O).
+pub fn collect_open_doc_overlays(
+    project_dir: StringView,
+    wb: &studio_workbench::StudioWorkbench,
+): ArrayList<studio_language::WorkspaceSourceFile> {
+    var out = ArrayList<studio_language::WorkspaceSourceFile>::new();
+    let root_pv = PathView::new(project_dir);
+    let root_canon = studio_platform::canonical_file_key(
+        String::from_utf8_lossy(root_pv.as_bytes()).view()
+    );
+    var di: usize = 0;
+    while (di < wb.docs.len()) {
+        if (!wb.docs[di].is_untitled) {
+            let full_s = inspectors::clone_str(wb.docs[di].path.view());
+            let dkey = studio_platform::canonical_file_key(full_s.view());
+            var rel = full_s.clone();
+            if (dkey.view().starts_with(root_canon.view())) {
+                let skip = root_canon.view().bytes().len();
+                let tail = dkey.view().slice(skip, dkey.view().bytes().len());
+                if (tail.starts_with("/") || tail.starts_with("\\")) {
+                    rel = String::from(tail.slice(1, tail.bytes().len()));
+                } else if (!tail.bytes().is_empty()) {
+                    rel = String::from(tail);
+                }
+            }
+            out.push(
+                studio_language::WorkspaceSourceFile {
+                    rel_path: move rel,
+                    content: wb.docs[di].buffer.doc.text(),
+                }
+            );
+        }
+        di += 1;
+    }
+    return out;
+}
+
+/// Scans `.agni` files from disk on a background worker thread, applying open-buffer overlays.
+fn collect_workspace_source_files_bg(
+    project_dir: StringView,
+    overlays: ArrayList<studio_language::WorkspaceSourceFile>,
+): ArrayList<studio_language::WorkspaceSourceFile> {
+    var out = ArrayList<studio_language::WorkspaceSourceFile>::new();
+    let tree = studio_platform::scan_project_tree(PathView::new(project_dir), 400);
+    var ti: usize = 0;
+    while (ti < tree.len() && out.len() < 120) {
+        let e = &tree[ti];
+        if (!e.is_dir && e.rel_path.view().ends_with(".agni")) {
+            let full = PathView::new(project_dir).join(e.rel_path.view());
+            let full_s = String::from_utf8_lossy(full.as_bytes());
+            let key = studio_platform::canonical_file_key(full_s.view());
+            var found_overlay = false;
+            var oi: usize = 0;
+            while (oi < overlays.len()) {
+                let ov_full = PathView::new(project_dir).join(
+                    overlays[oi].rel_path.view()
+                );
+                let ov_key = studio_platform::canonical_file_key(
+                    String::from_utf8_lossy(ov_full.as_bytes()).view()
+                );
+                if (ov_key.view() == key.view()) {
+                    out.push(
+                        studio_language::WorkspaceSourceFile {
+                            rel_path: inspectors::clone_str(e.rel_path.view()),
+                            content: inspectors::clone_str(overlays[oi].content.view()),
+                        }
+                    );
+                    found_overlay = true;
+                    break;
+                }
+                oi += 1;
+            }
+            if (!found_overlay) {
+                match fs::read_to_string(PathView::new(full_s.view())) {
+                    ok(txt) => {
+                        out.push(
+                            studio_language::WorkspaceSourceFile {
+                                rel_path: inspectors::clone_str(e.rel_path.view()),
+                                content: move txt,
+                            }
+                        );
+                    },
+                    // Skip unreadable file cleanly during analysis scan.
+                    err(_) => {},
+                };
+            }
+        }
+        ti += 1;
+    }
+    return out;
+}
+
+/// Collects workspace `.agni` files overlaid with open editor buffers for analysis passes.
+pub fn collect_workspace_source_files(
+    project_dir: StringView,
+    wb: &studio_workbench::StudioWorkbench,
+): ArrayList<studio_language::WorkspaceSourceFile> {
+    var out = ArrayList<studio_language::WorkspaceSourceFile>::new();
+    let tree = studio_platform::scan_project_tree(PathView::new(project_dir), 400);
+    var ti: usize = 0;
+    while (ti < tree.len() && out.len() < 120) {
+        let e = &tree[ti];
+        if (!e.is_dir && e.rel_path.view().ends_with(".agni")) {
+            let full = PathView::new(project_dir).join(e.rel_path.view());
+            let full_s = String::from_utf8_lossy(full.as_bytes());
+            let key = studio_platform::canonical_file_key(full_s.view());
+            var found_overlay = false;
+            var di: usize = 0;
+            while (di < wb.docs.len()) {
+                let dkey = studio_platform::canonical_file_key(wb.docs[di].path.view());
+                if (dkey.view() == key.view()) {
+                    out.push(
+                        studio_language::WorkspaceSourceFile {
+                            rel_path: inspectors::clone_str(e.rel_path.view()),
+                            content: wb.docs[di].buffer.doc.text(),
+                        }
+                    );
+                    found_overlay = true;
+                    break;
+                }
+                di += 1;
+            }
+            if (!found_overlay) {
+                match fs::read_to_string(PathView::new(full_s.view())) {
+                    ok(txt) => {
+                        out.push(
+                            studio_language::WorkspaceSourceFile {
+                                rel_path: inspectors::clone_str(e.rel_path.view()),
+                                content: move txt,
+                            }
+                        );
+                    },
+                    // Skip unreadable file cleanly during analysis scan.
+                    err(_) => {},
+                };
+            }
+        }
+        ti += 1;
+    }
+    return out;
+}
+
+/// Applies off-thread Compiler Explorer disassembly results onto the right tool model.
+pub fn apply_compiler_asm_result(
+    wb: &mut studio_workbench::StudioWorkbench,
+    res: &AsyncCompilerAsmResult,
+) {
+    wb.right_tool.compiler_asm_opt = res.opt_level;
+    wb.right_tool.compiler_asm_rows.clear();
+    if (!res.ok) {
+        var msg = String::from("ASM error: ");
+        msg.push_str(res.error_msg.view());
+        wb.right_tool.compiler_asm_summary = move msg;
+    } else {
+        var sum = inspectors::clone_str(res.tool_used.view());
+        sum.push_str(" -O");
+        sum.push_str(studio_platform::format_u64(res.opt_level as u64).view());
+        sum.push_str(" (");
+        sum.push_str(studio_platform::format_u64(res.lines.len() as u64).view());
+        sum.push_str(" insns)");
+        wb.right_tool.compiler_asm_summary = move sum;
+        var i: usize = 0;
+        while (i < res.lines.len() && i < 400) {
+            let ln = &res.lines[i];
+            var txt = inspectors::clone_str(ln.mnemonic.view());
+            if (!ln.operands.view().bytes().is_empty()) {
+                txt.push_byte(b' ');
+                txt.push_str(ln.operands.view());
+            }
+            wb.right_tool.compiler_asm_rows.push(
+                studio_workbench::CompilerAsmRow {
+                    offset: inspectors::clone_str(ln.addr.view()),
+                    text: move txt,
+                    source_line_1b: ln.source_line_1b,
+                }
+            );
+            i += 1;
+        }
+    }
+    if (!res.bin_sections.is_empty()) {
+        apply_bin_sections(wb, &res.bin_sections);
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+}
+
+/// Applies binary section size entries onto the profiler Binary Size view.
+pub fn apply_bin_sections(
+    wb: &mut studio_workbench::StudioWorkbench,
+    secs: &ArrayList<studio_debug_inspect::BinarySectionSize>,
+) {
+    wb.bottom_tool.bin_size_rows.clear();
+    for (i in 0..secs.len()) {
+        wb.bottom_tool.bin_size_rows.push(
+            studio_workbench::BinSectionRow {
+                section: inspectors::clone_str(secs[i].name.view()),
+                bytes: secs[i].size_bytes,
+                pct: secs[i].pct,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+}
+
+/// Applies Call Hierarchy entries onto the right tool model.
+pub fn apply_call_hier_result(
+    wb: &mut studio_workbench::StudioWorkbench,
+    res: &AsyncCallHierResult,
+) {
+    wb.right_tool.call_hier_rows.clear();
+    for (i in 0..res.entries.len()) {
+        let e = &res.entries[i];
+        var loc = inspectors::clone_str(e.rel_path.view());
+        loc.push_byte(b':');
+        loc.push_str(studio_platform::format_u64(e.line_1b as u64).view());
+        wb.right_tool.call_hier_rows.push(
+            studio_workbench::CallHierRow {
+                is_caller: e.is_incoming,
+                symbol: inspectors::clone_str(e.symbol.view()),
+                location: move loc,
+                line_1b: e.line_1b,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+}
+
+/// Applies Architecture Code Map KPIs, cycle flags, and unsafe audit rows onto the right tool model.
+pub fn apply_arch_report(
+    wb: &mut studio_workbench::StudioWorkbench,
+    rep: &studio_language::ArchitectureReport,
+) {
+    var kpi = String::from("LOC: ");
+    kpi.push_str(studio_platform::format_u64(rep.total_loc as u64).view());
+    kpi.push_str(" | Avg CC: ");
+    kpi.push_str(fmt_f32_1dp(rep.avg_complexity).view());
+    kpi.push_str(" | Cycles: ");
+    kpi.push_str(studio_platform::format_u64(rep.cycles.len() as u64).view());
+    kpi.push_str(" | Unsafe: ");
+    kpi.push_str(studio_platform::format_u64(rep.unsafe_items.len() as u64).view());
+    wb.right_tool.arch_kpi_summary = move kpi;
+    wb.right_tool.arch_has_cycle = !rep.cycles.is_empty();
+    wb.right_tool.arch_nodes.clear();
+    for (i in 0..rep.nodes.len()) {
+        let n = &rep.nodes[i];
+        var m = studio_platform::format_u64(n.loc as u64);
+        m.push_str(" LOC, ");
+        m.push_str(studio_platform::format_u64(n.fn_count as u64).view());
+        m.push_str(" fn, CC<=");
+        m.push_str(studio_platform::format_u64(n.max_complexity as u64).view());
+        wb.right_tool.arch_nodes.push(
+            studio_workbench::ArchNodeRow {
+                name: inspectors::clone_str(n.id.view()),
+                metrics: move m,
+                in_cycle: n.in_cycle,
+            }
+        );
+    }
+    wb.right_tool.unsafe_audit_rows.clear();
+    for (i in 0..rep.unsafe_items.len()) {
+        let u = &rep.unsafe_items[i];
+        var sum = inspectors::clone_str(u.kind.view());
+        sum.push_str(": ");
+        sum.push_str(u.snippet.view());
+        wb.right_tool.unsafe_audit_rows.push(
+            studio_workbench::UnsafeAuditRow {
+                file: inspectors::clone_str(u.rel_path.view()),
+                line_1b: u.line_1b,
+                summary: move sum,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+}
+
+/// Applies multi-package Solution Graph entries onto the left Solution view.
+pub fn apply_solution_graph(
+    wb: &mut studio_workbench::StudioWorkbench,
+    g: &studio_build_test::SolutionGraph,
+) {
+    wb.left_tool.solution_pkgs.clear();
+    for (i in 0..g.packages.len()) {
+        let p = &g.packages[i];
+        var deps = String::new();
+        deps.push_str(studio_platform::format_u64(p.path_deps.len() as u64).view());
+        deps.push_str(" path, ");
+        deps.push_str(
+            studio_platform::format_u64(p.registry_deps.len() as u64).view()
+        );
+        deps.push_str(" reg, ");
+        deps.push_str(studio_platform::format_u64(p.test_count as u64).view());
+        deps.push_str(" tests");
+        wb.left_tool.solution_pkgs.push(
+            studio_workbench::SolutionPkgRow {
+                name: inspectors::clone_str(p.name.view()),
+                path: inspectors::clone_str(p.rel_dir.view()),
+                deps_summary: move deps,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
+}
+
+/// Applies discovered/profiled test rows, flame spans, and suite pass ratio onto bottom tool views.
+pub fn apply_test_tree_result(
+    wb: &mut studio_workbench::StudioWorkbench,
+    res: &AsyncTestTreeResult,
+) {
+    wb.bottom_tool.test_rows.clear();
+    var cov_total: u32 = 0;
+    var cov_passed: u32 = 0;
+    for (i in 0..res.items.len()) {
+        let it = &res.items[i];
+        let st = match it.status {
+            .passed => studio_workbench::TestRowStatus::passed,
+            .failed => studio_workbench::TestRowStatus::failed,
+            .running => studio_workbench::TestRowStatus::running,
+            .skipped => studio_workbench::TestRowStatus::skipped,
+            _ => studio_workbench::TestRowStatus::not_run,
+        };
+        if (it.status == studio_build_test::TestRunStatus::passed) {
+            cov_passed += 1;
+        }
+        cov_total += 1;
+        wb.bottom_tool.test_rows.push(
+            studio_workbench::TestResultRow {
+                name: inspectors::clone_str(it.test_name.view()),
+                status: st,
+                duration_ms: it.duration_ms as u32, // test duration fits u32
+            }
+        );
+    }
+    if (res.is_profiled && !res.flame_spans.is_empty()) {
+        apply_flame_spans(wb, &res.flame_spans);
+    }
+    if (res.is_profiled && cov_total > 0) {
+        wb.bottom_tool.coverage_rows.clear();
+        let pct = ((cov_passed as f32) * 100.0) / (cov_total as f32);
+        wb.bottom_tool.coverage_rows.push(
+            studio_workbench::FileCoverageRow {
+                path: String::from("(suite pass ratio)"),
+                covered_lines: cov_passed,
+                total_lines: cov_total,
+                pct: pct,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+}
+
+/// Applies flame-graph spans onto the Profiler Flame view.
+pub fn apply_flame_spans(
+    wb: &mut studio_workbench::StudioWorkbench,
+    spans: &ArrayList<studio_build_test::ProfileFlameSpan>,
+) {
+    wb.bottom_tool.flame_rows.clear();
+    for (i in 0..spans.len()) {
+        let sp = &spans[i];
+        wb.bottom_tool.flame_rows.push(
+            studio_workbench::ProfileFlameRow {
+                name: inspectors::clone_str(sp.name.view()),
+                ms: sp.duration_ms,
+                pct: sp.pct,
+                depth: sp.depth,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+}
+
+/// Applies benchmark A/B comparison rows onto the Profiler Benchmarks view.
+pub fn apply_bench_result(
+    wb: &mut studio_workbench::StudioWorkbench,
+    res: &AsyncBenchResult,
+) {
+    wb.bottom_tool.bench_rows.clear();
+    for (i in 0..res.rows.len()) {
+        let b = &res.rows[i];
+        wb.bottom_tool.bench_rows.push(
+            studio_workbench::BenchRow {
+                name: inspectors::clone_str(b.name.view()),
+                ns_per_op: b.ns_per_op,
+                baseline_ns: b.baseline_ns,
+                delta_pct: b.delta_pct as f32, // percentage fits f32
+                regressed: b.regressed,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+}
+
+/// Applies inline Git blame annotations onto the active document if `doc_id` still matches.
+pub fn apply_git_blame_to_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    doc_id: u64,
+    lines: &ArrayList<studio_workflows::GitBlameLine>,
+) {
+    if (wb.primary_view.doc_id != doc_id) {
+        return;
+    }
+    wb.primary_view.annotations.blame.clear();
+    for (i in 0..lines.len()) {
+        let bl = &lines[i];
+        let ln0 = if (bl.line_1b > 0) { (bl.line_1b - 1) as usize } else { 0 };
+        wb.primary_view.annotations.blame.push(
+            studio_editor_model::LineBlameInfo {
+                line_0b: ln0,
+                short_hash: inspectors::clone_str(bl.short_hash.view()),
+                author: inspectors::clone_str(bl.author.view()),
+                date: studio_platform::format_u64(
+                    if (bl.date_unix > 0) { bl.date_unix as u64 } else { 0 }
+                ),
+                summary: inspectors::clone_str(bl.summary.view()),
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 5);
+}
+
+/// Applies Git commit DAG rows onto the left Git Graph view.
+pub fn apply_git_graph_to_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    commits: &ArrayList<studio_workflows::GitGraphCommit>,
+) {
+    wb.left_tool.git_graph_rows.clear();
+    for (i in 0..commits.len()) {
+        let c = &commits[i];
+        wb.left_tool.git_graph_rows.push(
+            studio_workbench::GitGraphRow {
+                short_hash: inspectors::clone_str(c.short_hash.view()),
+                refs_label: inspectors::clone_str(c.refs.view()),
+                subject: inspectors::clone_str(c.subject.view()),
+                lane: c.lane as u8, // swim-lane index fits u8
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
+}
+
+/// Applies Git stash entries onto the left Git Stashes view.
+pub fn apply_git_stashes_to_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    stashes: &ArrayList<studio_workflows::GitStashEntry>,
+) {
+    wb.left_tool.git_stash_rows.clear();
+    for (i in 0..stashes.len()) {
+        let st = &stashes[i];
+        wb.left_tool.git_stash_rows.push(
+            studio_workbench::GitStashRow {
+                index_label: inspectors::clone_str(st.ref_name.view()),
+                message: inspectors::clone_str(st.message.view()),
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
+}
+
+fn known_canvas_tag(
+    wb: &studio_workbench::StudioWorkbench,
+    nid: veyl::NodeId
+): StringView {
+    if (nid == wb.chrome_canvas) {
+        return "chrome_canvas";
+    }
+    if (nid == wb.activity_rail_canvas) {
+        return "activity_rail_canvas";
+    }
+    if (nid == wb.tabbar_canvas) {
+        return "tabbar_canvas";
+    }
+    if (nid == wb.breadcrumbs_canvas) {
+        return "breadcrumbs_canvas";
+    }
+    if (nid == wb.statusbar_canvas) {
+        return "statusbar_canvas";
+    }
+    if (nid == wb.primary_canvas) {
+        return "primary_canvas";
+    }
+    if (nid == wb.secondary_canvas) {
+        return "secondary_canvas";
+    }
+    if (nid == wb.diff_canvas) {
+        return "diff_canvas";
+    }
+    if (nid == wb.terminal_canvas) {
+        return "terminal_canvas";
+    }
+    if (nid == wb.left_tool_canvas) {
+        return "left_tool_canvas";
+    }
+    if (nid == wb.right_tool_canvas) {
+        return "right_tool_canvas";
+    }
+    if (nid == wb.bottom_header_canvas) {
+        return "bottom_header_canvas";
+    }
+    if (nid == wb.bottom_tool_canvas) {
+        return "bottom_tool_canvas";
+    }
+    if (nid == wb.wizard_canvas) {
+        return "wizard_canvas";
+    }
+    if (nid == wb.palette_canvas) {
+        return "palette_canvas";
+    }
+    if (nid == wb.dropdown_canvas) {
+        return "dropdown_canvas";
+    }
+    if (nid == wb.toolchain_canvas) {
+        return "toolchain_canvas";
+    }
+    if (nid == wb.settings_canvas) {
+        return "settings_canvas";
+    }
+    if (nid == wb.dialog_canvas) {
+        return "dialog_canvas";
+    }
+    return "container";
+}
+
+fn walk_scene_node(
+    wb: &studio_workbench::StudioWorkbench,
+    nid: veyl::NodeId,
+    depth: u8,
+    rows: &mut ArrayList<studio_workbench::UixTreeRow>,
+) {
+    if (!nid.is_valid() || rows.len() >= 180 || depth > 12) {
+        return;
+    }
+    let sc = wb.app.host.scene();
+    if (!sc.store.is_alive(nid)) {
+        return;
+    }
+    var bounds = String::from("[?]");
+    match sc.store.layout_box(nid) {
+        ok(bx) => {
+            var b = String::from("[");
+            b.push_str(studio_platform::format_u64(bx.x as u64).view()); // non-negative screen coord
+            b.push(',');
+            b.push_str(studio_platform::format_u64(bx.y as u64).view()); // non-negative screen coord
+            b.push(',');
+            b.push_str(studio_platform::format_u64(bx.w as u64).view()); // non-negative width
+            b.push(',');
+            b.push_str(studio_platform::format_u64(bx.h as u64).view()); // non-negative height
+            b.push(']');
+            bounds = move b;
+        },
+        // Node may not have computed layout yet.
+        err(_) => {},
+    };
+    var nid_s = String::from("#");
+    nid_s.push_str(studio_platform::format_u64(nid.repr() as u64).view());
+    let tag_s = known_canvas_tag(wb, nid);
+    rows.push(
+        studio_workbench::UixTreeRow {
+            depth: depth,
+            node_id: move nid_s,
+            tag: String::from(tag_s),
+            bounds: move bounds,
+        }
+    );
+    match sc.store.first_child(nid) {
+        ok(fc) => {
+            var cur = fc;
+            var guard: usize = 0;
+            while (cur.is_valid() && guard < 120 && rows.len() < 180) {
+                walk_scene_node(wb, cur, depth + 1, rows);
+                match sc.store.next_sibling(cur) {
+                    ok(ns) => {
+                        cur = ns;
+                    },
+                    err(_) => {
+                        break;
+                    },
+                };
+                guard += 1;
+            }
+        },
+        // Leaf node has no children.
+        err(_) => {},
+    };
+}
+
+/// Introspects the real live Veyl scene tree & dirty mask into `wb.right_tool.uix_tree_rows`.
+pub fn sync_uix_live_tree(wb: &mut studio_workbench::StudioWorkbench) {
+    var rows = ArrayList<studio_workbench::UixTreeRow>::new();
+    let root = wb.app.host.scene().root;
+    let live_cnt = wb.app.host.scene().store.live_count();
+    walk_scene_node(wb, root, 0, &mut rows);
+    var stats = String::from("Nodes: ");
+    stats.push_str(studio_platform::format_u64(live_cnt as u64).view());
+    stats.push_str(" | Shown: ");
+    stats.push_str(studio_platform::format_u64(rows.len() as u64).view());
+    stats.push_str(" | UIX recompiles: ");
+    stats.push_str(studio_platform::format_u64(wb.uix_recompiles as u64).view());
+    wb.right_tool.uix_tree_stats = move stats;
+    wb.right_tool.uix_tree_rows = move rows;
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+}
+
+/// Loads `agni.toml` build properties into `wb.proj_*` fields.
+pub fn load_project_props_into_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    project_dir: StringView,
+) {
+    let mpv = PathView::new(project_dir).join("agni.toml");
+    let ms = String::from_utf8_lossy(mpv.as_bytes());
+    let props = studio_build_test::read_project_build_properties(ms.view());
+    wb.proj_opt_level = props.opt_level;
+    wb.proj_debug_info = move props.debug_info;
+    wb.proj_lto = props.lto.view() != "off" && !props.lto.view().bytes().is_empty();
+    wb.proj_sanitize = props.sanitize.view() != "none" && !props.sanitize.view().bytes().is_empty();
+}
+
+/// Atomically writes `wb.proj_*` fields into `<project_dir>/agni.toml`.
+pub fn save_project_props_from_wb(
+    wb: &studio_workbench::StudioWorkbench,
+    project_dir: StringView,
+): bool {
+    let mpv = PathView::new(project_dir).join("agni.toml");
+    let ms = String::from_utf8_lossy(mpv.as_bytes());
+    var props = studio_build_test::read_project_build_properties(ms.view());
+    props.opt_level = if (wb.proj_opt_level <= 3) { wb.proj_opt_level } else { 2 };
+    props.debug_info = inspectors::clone_str(wb.proj_debug_info.view());
+    props.lto = if (wb.proj_lto) { String::from("full") } else { String::from("off") };
+    props.sanitize = if (wb.proj_sanitize) {
+        String::from("address")
+    } else {
+        String::from("none")
+    };
+    return match studio_build_test::write_project_build_properties(ms.view(), &props) {
+        ok() => true,
+        err(_) => false,
+    };
+}
+
+/// Applies one of the 4 saved layout presets (`0=Coding`, `1=Debugging`, `2=Profiling`, `3=Review`).
+pub fn apply_layout_preset_to_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    preset_idx: i32,
+): u8 {
+    let profiles = studio_platform::default_layout_profiles();
+    if (preset_idx < 0 || (preset_idx as usize) >= profiles.len()) {
+        return 0;
+    }
+    let idx = preset_idx as usize;
+    let p = &profiles[idx];
+    wb.shell.left_dock_open = p.left_open;
+    wb.shell.right_dock_open = p.right_open;
+    wb.shell.bottom_panel_open = p.bottom_open;
+    wb.shell.resize_left_dock(p.left_w);
+    wb.shell.resize_right_dock(p.right_w);
+    wb.shell.resize_bottom_panel(p.bottom_h);
+    wb.shell.split_open = p.split_open;
+    wb.shell.split_ratio = p.split_ratio;
+    if (p.bottom_tab.view() == "debug") {
+        wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
+        wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::debug;
+    } else if (p.bottom_tab.view() == "profiler" || p.bottom_tab.view() == "perf") {
+        wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::perf;
+        wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::profiler;
+    } else if (p.bottom_tab.view() == "tests") {
+        wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::tests;
+        wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::tests;
+    } else {
+        wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::problems;
+        wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::problems;
+    }
+    if (p.right_tab.view() == "ownership") {
+        wb.shell.right_dock_tab = studio_workbench::RightDockTab::ownership;
+        wb.right_tool.mode = studio_workbench::RightToolViewMode::ownership;
+    } else if (p.right_tab.view() == "docs") {
+        wb.shell.right_dock_tab = studio_workbench::RightDockTab::docs;
+        wb.right_tool.mode = studio_workbench::RightToolViewMode::docs;
+    } else if (p.right_tab.view() == "refactor") {
+        wb.shell.right_dock_tab = studio_workbench::RightDockTab::refactor;
+        wb.right_tool.mode = studio_workbench::RightToolViewMode::refactor;
+    } else {
+        wb.shell.right_dock_tab = studio_workbench::RightDockTab::layout;
+        wb.right_tool.mode = studio_workbench::RightToolViewMode::layout;
+    }
+    wb.shell.sync_to_host(&mut wb.app.host);
+    wb.mark_all_canvases_dirty();
+    return idx as u8; // preset index 0..=3 fits u8
+}
+
+/// Converts parsed `MergeConflictHunk`s into `wb.diff_view` 3-way resolver state.
+pub fn load_merge_conflicts_into_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    file_path: StringView,
+    content: StringView,
+): ArrayList<studio_workflows::MergeConflictHunk> {
+    let hunks = studio_workflows::parse_merge_conflicts(content);
+    if (hunks.is_empty()) {
+        wb.diff_view.merge_mode = false;
+        wb.diff_view.merge_hunks.clear();
+        return hunks;
+    }
+    wb.diff_model.title = inspectors::clone_str(file_path);
+    wb.diff_view.merge_mode = true;
+    wb.diff_view.merge_hunks.clear();
+    for (i in 0..hunks.len()) {
+        let h = &hunks[i];
+        var hdr = String::from("Conflict #");
+        hdr.push_str(studio_platform::format_u64((i + 1) as u64).view());
+        hdr.push_str(" (line ");
+        hdr.push_str(
+            studio_platform::format_u64((h.start_line_0b + 1) as u64).view()
+        );
+        hdr.push(')');
+        wb.diff_view.merge_hunks.push(
+            studio_workbench::MergeHunkViewRow {
+                index: i,
+                header: move hdr,
+                current_text: inspectors::clone_str(h.current_text.view()),
+                incoming_text: inspectors::clone_str(h.incoming_text.view()),
+                merged_text: inspectors::clone_str(h.current_text.view()),
+                resolution: 0,
+            }
+        );
+    }
+    wb.shell.diff_open = true;
+    wb.mark_all_canvases_dirty();
+    return hunks;
+}
+
+/// Handles `wb.pending_merge_action` (`"current:<id>"`, `"incoming:<id>"`, `"both:<id>"`, `"save"`, `"close"`).
+pub fn apply_merge_action_to_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    hunks: &mut ArrayList<studio_workflows::MergeConflictHunk>,
+    action: StringView,
+    doc_id: u64,
+    lifecycle: &mut doc_lifecycle::DocLifecycleManager,
+): bool {
+    if (action == "close") {
+        wb.diff_view.merge_mode = false;
+        wb.diff_view.merge_hunks.clear();
+        hunks.clear();
+        wb.shell.diff_open = false;
+        wb.mark_all_canvases_dirty();
+        return true;
+    }
+    if (action == "save") {
+        if let didx = wb.find_doc_index(doc_id) {
+            let cur_txt = wb.docs[didx].buffer.doc.text();
+            let resolved = studio_workflows::apply_merge_resolutions(
+                cur_txt.view(),
+                hunks.as_slice(),
+            );
+            let old_len = wb.docs[didx].byte_len();
+            wb.docs[didx].apply_single_change(
+                0,
+                old_len,
+                resolved.view(),
+                studio_editor_model::EditOrigin::command,
+                0,
+            );
+            let res_bs = resolved.view().bytes();
+            if (wb.primary_view.doc_id == doc_id) {
+                let cp = controller::snap_caret_utf8_crlf(
+                    res_bs,
+                    wb.primary_view.caret_byte,
+                );
+                wb.primary_view.set_caret(&wb.docs[didx], cp);
+            }
+            if (wb.secondary_view.doc_id == doc_id) {
+                let cs = controller::snap_caret_utf8_crlf(
+                    res_bs,
+                    wb.secondary_view.caret_byte,
+                );
+                wb.secondary_view.set_caret(&wb.docs[didx], cs);
+            }
+            let new_rev = wb.docs[didx].revision;
+            lifecycle.save_document(wb, doc_id, new_rev);
+            wb.diff_view.merge_mode = false;
+            wb.diff_view.merge_hunks.clear();
+            hunks.clear();
+            wb.shell.diff_open = false;
+            wb.sync_all_tab_dirty_badges();
+            wb.mark_all_canvases_dirty();
+            return true;
+        }
+        return false;
+    }
+    var choice_code: u8 = 0;
+    var id_str: StringView = "";
+    if (action.starts_with("current:")) {
+        choice_code = 1;
+        id_str = action.slice(8, action.bytes().len());
+    } else if (action.starts_with("incoming:")) {
+        choice_code = 2;
+        id_str = action.slice(9, action.bytes().len());
+    } else if (action.starts_with("both:")) {
+        choice_code = 3;
+        id_str = action.slice(5, action.bytes().len());
+    } else {
+        return false;
+    }
+    var idx: usize = 0;
+    let ib = id_str.bytes();
+    for (k in 0..ib.len()) {
+        if (ib[k] >= b'0' && ib[k] <= b'9') {
+            idx = idx * 10 + ((ib[k] - b'0') as usize);
+        } else {
+            return false;
+        }
+    }
+    if (idx < hunks.len() && idx < wb.diff_view.merge_hunks.len()) {
+        if (choice_code == 1) {
+            hunks[idx].choice = studio_workflows::ConflictChoice::accept_current;
+            wb.diff_view.merge_hunks[idx].merged_text = inspectors::clone_str(
+                hunks[idx].current_text.view()
+            );
+        } else if (choice_code == 2) {
+            hunks[idx].choice = studio_workflows::ConflictChoice::accept_incoming;
+            wb.diff_view.merge_hunks[idx].merged_text = inspectors::clone_str(
+                hunks[idx].incoming_text.view()
+            );
+        } else {
+            hunks[idx].choice = studio_workflows::ConflictChoice::accept_both;
+            var both = inspectors::clone_str(hunks[idx].current_text.view());
+            both.push_str(hunks[idx].incoming_text.view());
+            wb.diff_view.merge_hunks[idx].merged_text = move both;
+        }
+        wb.diff_view.merge_hunks[idx].resolution = choice_code;
+        wb.dirty_canvases = wb.dirty_canvases | (1 << 7);
+        return true;
+    }
+    return false;
+}
+
+/// Renders a `SemanticRefactorPlan` into `wb.right_tool.refactor_rows`.
+pub fn populate_semantic_refactor_preview(
+    wb: &mut studio_workbench::StudioWorkbench,
+    ok_flag: bool,
+    error_msg: StringView,
+    edits: ArrayList<studio_refactor_pkg::SemanticTextEdit>,
+): ArrayList<studio_refactor_pkg::SemanticTextEdit> {
+    wb.right_tool.refactor_rows.clear();
+    wb.right_tool.mode = studio_workbench::RightToolViewMode::refactor;
+    wb.shell.right_dock_tab = studio_workbench::RightDockTab::refactor;
+    wb.shell.right_dock_open = true;
+    if (!ok_flag || edits.is_empty()) {
+        wb.right_tool.refactor_rows.push(
+            studio_workbench::RefactorDiffRow {
+                prefix: String::from("!"),
+                text: if (error_msg.bytes().is_empty()) {
+                    String::from("No semantic edits produced")
+                } else {
+                    inspectors::clone_str(error_msg)
+                },
+                is_added: false,
+                is_removed: false,
+            }
+        );
+        wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+        return ArrayList<studio_refactor_pkg::SemanticTextEdit>::new();
+    }
+    for (i in 0..edits.len()) {
+        let ed = &edits[i];
+        wb.right_tool.refactor_rows.push(
+            studio_workbench::RefactorDiffRow {
+                prefix: String::from("-"),
+                text: inspectors::clone_str(ed.preview_before.view()),
+                is_added: false,
+                is_removed: true,
+            }
+        );
+        wb.right_tool.refactor_rows.push(
+            studio_workbench::RefactorDiffRow {
+                prefix: String::from("+"),
+                text: inspectors::clone_str(ed.preview_after.view()),
+                is_added: true,
+                is_removed: false,
+            }
+        );
+    }
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 10);
+    return edits;
+}
+
+/// Computes a single-file semantic refactoring plan and populates `wb.right_tool.refactor_rows`.
+pub fn plan_semantic_refactor_into_wb(
+    wb: &mut studio_workbench::StudioWorkbench,
+    kind: StringView,
+    rel_path: StringView,
+    src: StringView,
+    cursor_line_1b: u32,
+    sel_start: usize,
+    sel_end: usize,
+    symbol_hint: StringView,
+    ws_files: &ArrayList<studio_language::WorkspaceSourceFile>,
+): ArrayList<studio_refactor_pkg::SemanticTextEdit> {
+    var plan = studio_refactor_pkg::SemanticRefactorPlan {
+        title: String::from(kind),
+        ok: false,
+        error_msg: String::from("unsupported semantic refactor"),
+        edits: ArrayList<studio_refactor_pkg::SemanticTextEdit>::new(),
+    };
+    if (kind == "extract_fn") {
+        let es = if (sel_end > sel_start) { sel_start } else { 0 };
+        let ee = if (sel_end > sel_start) { sel_end } else { 0 };
+        plan = studio_refactor_pkg::plan_semantic_extract_function(
+            rel_path,
+            src,
+            es,
+            ee,
+            "extracted_helper",
+        );
+    } else if (kind == "inline" || kind == "inline_var") {
+        plan = studio_refactor_pkg::plan_inline_variable(rel_path, src, cursor_line_1b);
+    } else if (kind == "gen_test") {
+        plan = studio_refactor_pkg::plan_generate_unit_test(rel_path, src, cursor_line_1b);
+    } else if (kind == "gen_match") {
+        plan = studio_refactor_pkg::plan_generate_match_arms(
+            rel_path,
+            src,
+            symbol_hint,
+            sel_end,
+        );
+    } else if (kind == "reorder_struct") {
+        var pairs = ArrayList<(String, String)>::with_capacity(ws_files.len());
+        for (i in 0..ws_files.len()) {
+            pairs.push(
+                (
+                    inspectors::clone_str(ws_files[i].rel_path.view()),
+                    inspectors::clone_str(ws_files[i].content.view()),
+                )
+            );
+        }
+        plan = studio_refactor_pkg::plan_safe_struct_reorder(pairs.as_slice(), symbol_hint,);
+    }
+    return populate_semantic_refactor_preview(
+        wb,
+        plan.ok,
+        plan.error_msg.view(),
+        move plan.edits,
+    );
+}
