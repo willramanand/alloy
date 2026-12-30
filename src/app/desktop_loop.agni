@@ -302,6 +302,55 @@ fn build_line_split_diff_rows(
     return rows;
 }
 
+fn bytes_have_utf8_bom(bs: Slice<u8>): bool {
+    return bs.len() >= 3 && bs[0] == 0xEF && bs[1] == 0xBB && bs[2] == 0xBF;
+}
+
+fn sync_doc_encoding_status(wb: &mut studio_workbench::StudioWorkbench, didx: usize) {
+    let txt = wb.docs[didx].buffer.doc.text();
+    wb.shell.status.encoding = if (bytes_have_utf8_bom(txt.view().bytes())) {
+        String::from("UTF-8 BOM")
+    } else {
+        String::from("UTF-8")
+    };
+}
+
+fn lookup_doc_lang_override(
+    overrides: &ArrayList<inspectors::DocLangOverride>,
+    doc_id: u64,
+): studio_language::AlloyLangId? {
+    var i: usize = 0;
+    while (i < overrides.len()) {
+        if (overrides[i].doc_id == doc_id) {
+            return overrides[i].lang_id;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn set_doc_lang_override(
+    overrides: &mut ArrayList<inspectors::DocLangOverride>,
+    doc_id: u64,
+    lang_opt: studio_language::AlloyLangId?,
+) {
+    var i: usize = 0;
+    while (i < overrides.len()) {
+        if (overrides[i].doc_id == doc_id) {
+            if let l = lang_opt {
+                overrides[i].lang_id = l;
+            } else {
+                overrides.remove(i);
+            }
+            return;
+        }
+        i += 1;
+    }
+    if let l = lang_opt {
+        overrides.push(inspectors::DocLangOverride { doc_id: doc_id, lang_id: l });
+    }
+}
+
 fn clamp_open_doc_carets(
     wb: &mut studio_workbench::StudioWorkbench,
     didx: usize,
@@ -503,6 +552,7 @@ fn open_file_via_lifecycle(
     diag_store_ref: &mut diag_store::WorkspaceDiagStore,
     tracked_docs: &mut ArrayList<OpenDocTrack>,
     async_lsp_opt: (&async_lsp::AsyncLspClient)?,
+    doc_lang_overrides: &ArrayList<inspectors::DocLangOverride>,
 ): u64? {
     let abs_check = resolve_abs_in_project(active_project, rel_or_abs);
     let ckey = studio_platform::canonical_file_key(abs_check.view());
@@ -520,6 +570,8 @@ fn open_file_via_lifecycle(
             let fpath = inspectors::clone_str(wb.docs[didx].path.view());
             let rev = wb.docs[didx].revision;
             let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+            sync_doc_encoding_status(wb, didx);
+            analysis_cache.lang_override = lookup_doc_lang_override(doc_lang_overrides, did,);
             inspectors::sync_inspectors_cached(
                 wb,
                 analysis_cache,
@@ -625,7 +677,9 @@ fn apply_one_click_struct_padding_opt(
                     let did = wb.docs[didx].doc_id;
                     let rev = wb.docs[didx].revision;
                     let fpath = inspectors::clone_str(wb.docs[didx].path.view());
+                    let saved_ov = analysis_cache.lang_override;
                     *analysis_cache = inspectors::CachedDocAnalysis::empty();
+                    analysis_cache.lang_override = saved_ov;
                     inspectors::sync_inspectors_cached(
                         wb,
                         analysis_cache,
@@ -1057,6 +1111,9 @@ pub fn run_interactive_desktop_ex(
         &mut diag_store_state,
         no_lsp,
     );
+    if let init_didx = wb.find_doc_index(wb.primary_view.doc_id) {
+        sync_doc_encoding_status(&mut wb, init_didx);
+    }
 
     // Paint the FIRST real frame BEFORE spawning any background worker (`P01`).
     wb.mark_all_canvases_dirty();
@@ -1127,6 +1184,7 @@ pub fn run_interactive_desktop_ex(
     var last_synced_trust_bool = lifecycle.is_trusted;
     var pending_conflict_doc_id: u64 = 0;
     var pending_git_discard_path = String::new();
+    var doc_lang_overrides = ArrayList<inspectors::DocLangOverride>::new();
     var active_project = String::from(project_dir);
     var bg_task_start_ms: u64 = 0;
 
@@ -2099,6 +2157,7 @@ pub fn run_interactive_desktop_ex(
                             &mut diag_store_state,
                             &mut tracked_docs,
                             dbg_lsp_ref,
+                            &doc_lang_overrides,
                         ) {
                             last_doc_id = did;
                         }
@@ -3250,6 +3309,7 @@ pub fn run_interactive_desktop_ex(
                 &mut diag_store_state,
                 &mut tracked_docs,
                 open_lsp_ref,
+                &doc_lang_overrides,
             ) {
                 last_doc_id = did;
                 if let didx = wb.find_doc_index(did) {
@@ -3276,6 +3336,7 @@ pub fn run_interactive_desktop_ex(
                 &mut diag_store_state,
                 &mut tracked_docs,
                 sp_lsp_ref,
+                &doc_lang_overrides,
             );
         }
 
@@ -4096,6 +4157,11 @@ pub fn run_interactive_desktop_ex(
                 let p_view = inspectors::clone_str(wb.docs[didx].path.view());
                 let cur_rev = wb.docs[didx].revision;
                 let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                sync_doc_encoding_status(&mut wb, didx);
+                analysis_cache.lang_override = lookup_doc_lang_override(
+                    &doc_lang_overrides,
+                    last_doc_id,
+                );
                 inspectors::sync_inspectors_cached(
                     &mut wb,
                     &mut analysis_cache,
@@ -4134,6 +4200,113 @@ pub fn run_interactive_desktop_ex(
                 active_lsp_diags_doc_id = 0;
                 analysis_cache = inspectors::CachedDocAnalysis::empty();
                 wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 5) | (1 << 11);
+            }
+        }
+
+        // 7b. Status-bar Language Mode override & Encoding actions (`#508`).
+        if (!wb.pending_language_override.view().bytes().is_empty()) {
+            let lang_key = inspectors::clone_str(wb.pending_language_override.view());
+            wb.pending_language_override.clear();
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let did = wb.docs[didx].doc_id;
+                let cur_rev = wb.docs[didx].revision;
+                let p_view = inspectors::clone_str(wb.docs[didx].path.view());
+                let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
+                let ov = inspectors::parse_lang_override(lang_key.view());
+                set_doc_lang_override(&mut doc_lang_overrides, did, ov);
+                analysis_cache.doc_id = 0;
+                analysis_cache.revision = 0;
+                analysis_cache.lang_override = ov;
+                inspectors::sync_inspectors_cached(
+                    &mut wb,
+                    &mut analysis_cache,
+                    did,
+                    cur_rev,
+                    p_view.view(),
+                    null,
+                    (lc[0] + 1) as u32, // doc line fits u32
+                    (lc[1] + 1) as u32, // doc col fits u32
+                    &mut layout_field_lines,
+                    &mut probe_cache,
+                    &mut diag_store_state,
+                );
+                let empty_ov_diags = ArrayList<studio_language::IdeDiagnostic>::new();
+                let ov_lsp_sq = if (active_lsp_diags_doc_id == did) {
+                    active_lsp_diags.as_slice()
+                } else {
+                    empty_ov_diags.as_slice()
+                };
+                inspectors::sync_editor_squigglies(&mut wb, did, &analysis_cache, ov_lsp_sq);
+                wb.dirty_canvases = wb.dirty_canvases | (1 << 4) | (1 << 5) | (1 << 9) | (1 << 10);
+                wb.shell.sync_to_host(&mut wb.app.host);
+            }
+        }
+        if (!wb.pending_encoding_action.view().bytes().is_empty()) {
+            let eact = inspectors::clone_str(wb.pending_encoding_action.view());
+            wb.pending_encoding_action.clear();
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                let did = wb.docs[didx].doc_id;
+                if (eact.view() == "utf8") {
+                    let cur_txt = wb.docs[didx].buffer.doc.text();
+                    if (bytes_have_utf8_bom(cur_txt.view().bytes())) {
+                        wb.docs[didx].apply_single_change(
+                            0,
+                            3,
+                            "",
+                            studio_editor_model::EditOrigin::command,
+                            0,
+                        );
+                        let new_txt = wb.docs[didx].buffer.doc.text();
+                        clamp_open_doc_carets(&mut wb, didx, new_txt.view());
+                        wb.sync_all_tab_dirty_badges();
+                        analysis_cache.doc_id = 0;
+                        analysis_cache.revision = 0;
+                    }
+                    sync_doc_encoding_status(&mut wb, didx);
+                    wb.dirty_canvases = wb.dirty_canvases | (1 << 2) | (1 << 4) | (1 << 5);
+                    wb.shell.sync_to_host(&mut wb.app.host);
+                } else if (eact.view() == "utf8_bom") {
+                    let cur_txt = wb.docs[didx].buffer.doc.text();
+                    if (!bytes_have_utf8_bom(cur_txt.view().bytes())) {
+                        var bom_bytes = ArrayList<u8>::with_capacity(3);
+                        bom_bytes.push(0xEF);
+                        bom_bytes.push(0xBB);
+                        bom_bytes.push(0xBF);
+                        let bom = String::from_utf8_lossy(bom_bytes.as_slice());
+                        wb.docs[didx].apply_single_change(
+                            0,
+                            0,
+                            bom.view(),
+                            studio_editor_model::EditOrigin::command,
+                            3,
+                        );
+                        let new_txt = wb.docs[didx].buffer.doc.text();
+                        clamp_open_doc_carets(&mut wb, didx, new_txt.view());
+                        wb.sync_all_tab_dirty_badges();
+                        analysis_cache.doc_id = 0;
+                        analysis_cache.revision = 0;
+                    }
+                    sync_doc_encoding_status(&mut wb, didx);
+                    wb.dirty_canvases = wb.dirty_canvases | (1 << 2) | (1 << 4) | (1 << 5);
+                    wb.shell.sync_to_host(&mut wb.app.host);
+                } else if (eact.view() == "reopen_utf8") {
+                    lifecycle.reload_from_disk(&mut wb, did);
+                    if let ridx = wb.find_doc_index(did) {
+                        let reloaded_txt = wb.docs[ridx].buffer.doc.text();
+                        clamp_open_doc_carets(&mut wb, ridx, reloaded_txt.view());
+                        sync_doc_encoding_status(&mut wb, ridx);
+                    }
+                    wb.sync_all_tab_dirty_badges();
+                    analysis_cache.doc_id = 0;
+                    analysis_cache.revision = 0;
+                    wb.dirty_canvases = wb.dirty_canvases | (1 << 2) | (1 << 4) | (1 << 5);
+                    wb.shell.sync_to_host(&mut wb.app.host);
+                } else if (eact.view() == "save_encoding") {
+                    wb.pending_save_doc = true;
+                    wb.pending_save_doc_id = did;
+                    wb.pending_save_pane_id = 1;
+                    wb.pending_save_rev = wb.docs[didx].revision;
+                }
             }
         }
 
@@ -4494,6 +4667,10 @@ pub fn run_interactive_desktop_ex(
             if (pending_inspector_sync && now_ms >= pending_inspector_due_ms) {
                 pending_inspector_sync = false;
                 let fpath = inspectors::clone_str(wb.docs[didx].path.view());
+                analysis_cache.lang_override = lookup_doc_lang_override(
+                    &doc_lang_overrides,
+                    cur_did,
+                );
                 inspectors::sync_inspectors_cached(
                     &mut wb,
                     &mut analysis_cache,
