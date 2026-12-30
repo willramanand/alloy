@@ -1,6 +1,6 @@
 # Alloy — Agni-First Multilingual IDE Roadmap
 
-**Product Name:** **Alloy** (Agni-first, multilingual native GPU IDE built with Agni 0.18.0 + Seam/Veyl 0.11.0)
+**Product Name:** **Alloy** (Agni-first, multilingual native GPU IDE built with Agni 0.19.2 + Seam/Veyl 0.12.1)
 **Brand Mark:** Official 3-tongue Agni Flame (`assets/agni-flame.svg`) + Obsidian/Ember Design System (`#14161B` / `#1B1E24` / `#30343C` / `#FF914D` / `#66D9A3`, `JetBrains Mono` 14px + `Segoe UI Variable` 13px).
 
 ## 1. Language Support Tiers
