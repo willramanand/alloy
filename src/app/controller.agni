@@ -3,7 +3,6 @@
 /// non-blocking background builds/tests/debug launches to `app::async_tasks`.
 module app::controller;
 
-import app::async_tasks;
 import app::debug_term;
 import app::inspectors;
 import seam;
@@ -13,18 +12,14 @@ import std::path::PathView;
 import std::process::Command;
 import std::string::String;
 import std::string::StringView;
-import std::sync::mpsc;
 import std::thread;
 import std::time::Duration;
 import std::time::Instant;
 import studio_build_test;
 import studio_debug_inspect;
-import studio_editor_model;
 import studio_language;
 import studio_platform;
 import studio_workbench;
-import studio_workflows;
-import veyl;
 
 /// Default path to the Agni compiler executable on Windows.
 pub const DEFAULT_AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
@@ -54,7 +49,7 @@ fn detect_live_agni_version_label(agni_bin: StringView): String {
 }
 
 /// Extracts the final folder/file name segment from a Windows or POSIX path.
-fn folder_basename(p: StringView): String {
+pub fn folder_basename(p: StringView): String {
     let trimmed = p.trim();
     let bs = trimmed.bytes();
     var end = bs.len();
@@ -162,6 +157,84 @@ fn populate_workspace_tests(
     }
 }
 
+/// Fast non-blocking workspace loader for interactive desktop startup:
+/// loads Explorer tree (up to 4000 files), packages/tests metadata, and initial entry document
+/// WITHOUT synchronously spawning `agni lsp`, `git status`, or `where.exe` on the UI thread!
+pub fn load_project_workspace_fast(
+    wb: &mut studio_workbench::StudioWorkbench,
+    root_dir: StringView,
+    entry_rel: StringView,
+    layout_field_lines: &mut ArrayList<u32>,
+    probe_cache: &mut studio_language::LanguageServerProbeCache,
+) {
+    inspectors::load_project_explorer(wb, root_dir, false);
+
+    let pm = studio_build_test::open_project(root_dir, DEFAULT_AGNI_BIN);
+    wb.shell.project_name = String::from("Alloy");
+    wb.shell.workspace_label = folder_basename(root_dir);
+    wb.shell.workspace_context = inspectors::clone_str(root_dir);
+    wb.shell.status.trust = studio_workbench::TrustBadge::trusted;
+    let tc_label = detect_live_agni_version_label(DEFAULT_AGNI_BIN);
+    wb.shell.status.compiler_version = inspectors::clone_str(tc_label.view());
+    wb.wizard.toolchain_label = move tc_label;
+    wb.shell.run_config_label = String::from("Debug");
+    wb.shell.lsp_status = String::from("Starting LSP...");
+
+    wb.left_tool.packages.clear();
+    var di: usize = 0;
+    while (di < pm.manifest.dependencies.len()) {
+        let dep = &pm.manifest.dependencies[di];
+        wb.left_tool.packages.push(
+            studio_workbench::PackageEntry {
+                name: inspectors::clone_str(dep.name.view()),
+                version: if (dep.spec.view().bytes().is_empty()) {
+                    String::from("path")
+                } else {
+                    inspectors::clone_str(dep.spec.view())
+                },
+                source_kind: if (dep.path_dep.view().bytes().is_empty()) {
+                    String::from("registry")
+                } else {
+                    String::from("path")
+                },
+            }
+        );
+        di += 1;
+    }
+
+    populate_workspace_tests(wb, root_dir, &pm);
+
+    let chosen_rel = if (entry_rel.bytes().is_empty()) {
+        pick_entry_rel_path(wb, root_dir)
+    } else {
+        inspectors::clone_str(entry_rel)
+    };
+    let full_entry = PathView::new(root_dir).join(PathView::new(chosen_rel.view()));
+    let src_text = match fs::read_to_string(full_entry.view()) {
+        ok(s) => move s,
+        err(_) => String::from(
+            "module main;\n\nfn main(): i32 {\n    let x = 42;\n    return x;\n}\n"
+        ),
+    };
+    let entry_abs_str = String::from_utf8_lossy(full_entry.as_bytes());
+    wb.open_persistent_document(
+        entry_abs_str.view(),
+        chosen_rel.view(),
+        src_text.view()
+    );
+
+    inspectors::sync_dynamic_inspectors_for_active_doc(
+        wb,
+        chosen_rel.view(),
+        src_text.view(),
+        1,
+        1,
+        layout_field_lines,
+        probe_cache,
+    );
+    wb.rebuild_palette_catalog();
+}
+
 /// Populates workspace explorer, packages, test discovery, Git status, live LSP, and dynamic inspectors.
 pub fn load_project_workspace_state(
     wb: &mut studio_workbench::StudioWorkbench,
@@ -226,6 +299,7 @@ pub fn load_project_workspace_state(
         src_text.view()
     );
 
+    var probe_cache = studio_language::LanguageServerProbeCache::new();
     inspectors::sync_dynamic_inspectors_for_active_doc(
         wb,
         chosen_rel.view(),
@@ -233,6 +307,7 @@ pub fn load_project_workspace_state(
         1,
         1,
         layout_field_lines,
+        &mut probe_cache,
     );
 
     var sess = studio_language::IdeLspSession::start_for_workspace(DEFAULT_AGNI_BIN, root_dir);
@@ -306,6 +381,7 @@ pub fn populate_hero_layout(
         wb.shell.active_tab_id = wb.shell.tabs[1].tab_id;
     }
 
+    var hero_probe_cache = studio_language::LanguageServerProbeCache::new();
     inspectors::sync_dynamic_inspectors_for_active_doc(
         wb,
         "src/snapshot.agni",
@@ -313,6 +389,7 @@ pub fn populate_hero_layout(
         6,
         18,
         layout_field_lines,
+        &mut hero_probe_cache,
     );
 
     wb.shell.project_name = String::from("Alloy");
@@ -363,7 +440,7 @@ pub fn populate_hero_layout(
 }
 
 /// Dispatches custom Win32 frameless window drag / minimize / maximize / close actions.
-fn process_window_chrome_actions(
+pub fn process_window_chrome_actions(
     wb: &mut studio_workbench::StudioWorkbench,
     win_title: StringView,
 ) {
@@ -388,7 +465,7 @@ fn process_window_chrome_actions(
 
 /// Syncs user breakpoint toggle (`line` 1-based, `active` new state) into the Breakpoints panel
 /// without double-toggling `gutter_meta`, returning the active document path.
-fn apply_user_breakpoint_ui(
+pub fn apply_user_breakpoint_ui(
     wb: &mut studio_workbench::StudioWorkbench,
     bp_line_1based: u32,
     active: bool,
@@ -428,7 +505,7 @@ fn apply_user_breakpoint_ui(
 }
 
 /// Syncs user breakpoint toggle into an active `IdeDebugController` session.
-fn sync_user_breakpoint_dap(
+pub fn sync_user_breakpoint_dap(
     dbg: &mut studio_debug_inspect::IdeDebugController,
     fpath: StringView,
     bp_line_1based: u32,
@@ -458,7 +535,7 @@ fn sync_user_breakpoint_dap(
 }
 
 /// Parses `"path/to/file.agni:42"` into `(path, line_1based)` (`line == 0` if no line suffix).
-fn parse_problem_location(loc: StringView): (String, u32) {
+pub fn parse_problem_location(loc: StringView): (String, u32) {
     let bs = loc.bytes();
     var colon_idx: usize? = null;
     var i = bs.len();
@@ -492,69 +569,8 @@ fn parse_problem_location(loc: StringView): (String, u32) {
     return (inspectors::clone_str(loc), 0);
 }
 
-/// ASCII case-insensitive substring check for live Command Palette / Quick Open filtering.
-fn contains_ascii_ci(hay: StringView, needle: StringView): bool {
-    let hb = hay.bytes();
-    let nb = needle.bytes();
-    if (nb.is_empty()) {
-        return true;
-    }
-    if (nb.len() > hb.len()) {
-        return false;
-    }
-    var i: usize = 0;
-    while (i + nb.len() <= hb.len()) {
-        var ok_m = true;
-        var j: usize = 0;
-        while (j < nb.len()) {
-            var a = hb[i + j];
-            var b = nb[j];
-            if (a >= b'A' && a <= b'Z') {
-                a += 32;
-            }
-            if (b >= b'A' && b <= b'Z') {
-                b += 32;
-            }
-            if (a != b) {
-                ok_m = false;
-                break;
-            }
-            j += 1;
-        }
-        if (ok_m) {
-            return true;
-        }
-        i += 1;
-    }
-    return false;
-}
-
-/// Ordered Command Palette entries shared identically by preview & execution (WYSIWYG).
-const PALETTE_CMD_LABELS: StringView[8] = [
-    "Build / Check (Ctrl+Shift+B)",
-    "Run Project (Ctrl+F5)",
-    "Run Tests",
-    "Start Debugging (F5)",
-    "Toggle Dark / Light Theme",
-    "Open Workspace Folder",
-    "New Alloy Project Wizard",
-    "Format & Quick Fix (agni fix)",
-];
-
-/// Returns the first matching command index in `PALETTE_CMD_LABELS` (0..8), or null.
-fn first_matching_palette_cmd(q: StringView): usize? {
-    var ci: usize = 0;
-    while (ci < 8) {
-        if (contains_ascii_ci(PALETTE_CMD_LABELS[ci], q)) {
-            return ci;
-        }
-        ci += 1;
-    }
-    return null;
-}
-
 /// Converts a `file:///C:/foo/bar.agni` LSP URI back to a local Windows/POSIX path.
-fn file_uri_to_local_path(uri: StringView): String {
+pub fn file_uri_to_local_path(uri: StringView): String {
     var s = uri;
     if (s.starts_with("file:///")) {
         s = s.slice(8, s.bytes().len());
@@ -587,7 +603,7 @@ fn file_uri_to_local_path(uri: StringView): String {
 }
 
 /// Clamps and snaps a byte offset onto a valid UTF-8 scalar boundary and never mid-CRLF.
-fn snap_caret_utf8_crlf(bytes: Slice<u8>, target: usize): usize {
+pub fn snap_caret_utf8_crlf(bytes: Slice<u8>, target: usize): usize {
     var pos = if (target > bytes.len()) { bytes.len() } else { target };
     while (pos > 0 && pos < bytes.len() && (bytes[pos] & 0xC0) == 0x80) {
         pos -= 1;
@@ -598,56 +614,8 @@ fn snap_caret_utf8_crlf(bytes: Slice<u8>, target: usize): usize {
     return pos;
 }
 
-/// Builds live preview summary text for Command Palette (`>cmd`) or Quick Open (`file`).
-fn update_palette_summary(wb: &mut studio_workbench::StudioWorkbench) {
-    let raw = wb.shell.palette_query.view().trim();
-    if (raw.starts_with(">")) {
-        let q = raw.slice(1, raw.bytes().len()).trim();
-        var out = String::new();
-        var shown: usize = 0;
-        var ci: usize = 0;
-        while (ci < 8 && shown < 5) {
-            if (contains_ascii_ci(PALETTE_CMD_LABELS[ci], q)) {
-                if (shown > 0) {
-                    out.push_str("  |  ");
-                }
-                out.push_str(PALETTE_CMD_LABELS[ci]);
-                shown += 1;
-            }
-            ci += 1;
-        }
-        wb.shell.palette_summary = if (shown > 0) {
-            move out
-        } else {
-            String::from(
-                "No matching command — try >build, >test, >debug, >theme, >open, >new, >fix"
-            )
-        };
-    } else {
-        var out = String::new();
-        var shown: usize = 0;
-        var ei: usize = 0;
-        while (ei < wb.left_tool.explorer.len() && shown < 5) {
-            let e = &wb.left_tool.explorer[ei];
-            if (!e.is_dir && contains_ascii_ci(e.rel_path.view(), raw)) {
-                if (shown > 0) {
-                    out.push_str("  |  ");
-                }
-                out.push_str(e.rel_path.view());
-                shown += 1;
-            }
-            ei += 1;
-        }
-        wb.shell.palette_summary = if (shown > 0) {
-            move out
-        } else {
-            String::from("Type filename to open or prefix '>' for commands")
-        };
-    }
-}
-
 /// Restores saved session UI preferences (theme, docks, breakpoints) from `.agni-studio/session.json`.
-fn restore_workspace_session(
+pub fn restore_workspace_session(
     wb: &mut studio_workbench::StudioWorkbench,
     project_dir: StringView,
 ) {
@@ -680,7 +648,7 @@ fn restore_workspace_session(
 }
 
 /// Persists workspace session state atomically to `.agni-studio/session.json`.
-fn persist_workspace_session(
+pub fn persist_workspace_session(
     wb: &studio_workbench::StudioWorkbench,
     project_dir: StringView,
 ) {
@@ -863,7 +831,7 @@ pub fn run_capture_screenshot(
 }
 
 /// Returns starter source content when creating a new file in Explorer.
-fn starter_content_for_new_file(rel_path: StringView): String {
+pub fn starter_content_for_new_file(rel_path: StringView): String {
     let lang = studio_language::detect_alloy_language(rel_path);
     if (lang == studio_language::AlloyLangId::agni) {
         return String::from("module untitled;\n\npub fn hello(): i32 {\n    return 0;\n}\n");
@@ -881,7 +849,7 @@ fn starter_content_for_new_file(rel_path: StringView): String {
 
 /// Closes any open document/tab matching `rel_path` (relative to `active_project`) so
 /// `Ctrl+S` cannot resurrect renamed or deleted workspace files.
-fn close_open_doc_for_rel_path(
+pub fn close_open_doc_for_rel_path(
     wb: &mut studio_workbench::StudioWorkbench,
     active_project: StringView,
     rel_path: StringView,
@@ -927,1297 +895,4 @@ fn close_open_doc_for_rel_path(
             wb.primary_view.doc_id = 0;
         }
     }
-}
-
-/// Ensures an external P1-P3 LSP session is lazily started when opening a non-Agni file,
-/// shutting down any previous language server when switching languages.
-fn sync_external_lsp_for_doc(
-    wb: &mut studio_workbench::StudioWorkbench,
-    ext_lsp_in: studio_language::ExternalLspSession?,
-    active_project: StringView,
-    abs_path: StringView,
-    text: StringView,
-): studio_language::ExternalLspSession? {
-    var cur_opt = move ext_lsp_in;
-    let lang = studio_language::detect_alloy_language(abs_path);
-    if (lang == studio_language::AlloyLangId::agni) {
-        return cur_opt;
-    }
-    let spec = studio_language::alloy_language_spec(lang);
-    if (spec.lsp_executable.view().bytes().is_empty()) {
-        return cur_opt;
-    }
-    var already_matches = false;
-    if let ex = &mut cur_opt {
-        if (ex.lang == lang) {
-            already_matches = true;
-            if (ex.is_live()) {
-                ex.did_open(abs_path, text);
-            }
-        }
-    }
-    if (already_matches) {
-        return cur_opt;
-    }
-    if let old_ex = &mut cur_opt {
-        old_ex.shutdown();
-    }
-    var fresh = studio_language::ExternalLspSession::try_start(lang, active_project);
-    if (fresh.is_live()) {
-        fresh.did_open(abs_path, text);
-        var st = inspectors::clone_str(fresh.server_name.view());
-        st.push_str(" ready");
-        wb.shell.lsp_status = move st;
-    } else {
-        var st = String::from("Syntax-only (");
-        st.push_str(spec.lsp_executable.view());
-        st.push_str(")");
-        wb.shell.lsp_status = move st;
-    }
-    return fresh;
-}
-
-/// Runs the real interactive frameless native Alloy desktop IDE loop (`agni_studio.exe [project_dir]`).
-/// Every build/test/debug task runs on non-blocking background threads so the UI never freezes.
-pub fn run_interactive_desktop(project_dir: StringView) fails seam::SeamError {
-    let win_title: StringView = "Alloy";
-    var wb = try studio_workbench::build_studio_app(
-        win_title,
-        1440,
-        900,
-        false,
-        seam::BackendPreference::d3d12,
-    );
-    var layout_field_lines = ArrayList<u32>::new();
-    var lsp_opt: studio_language::IdeLspSession? = load_project_workspace_state(
-        &mut wb,
-        project_dir,
-        "",
-        &mut layout_field_lines,
-    );
-    restore_workspace_session(&mut wb, project_dir);
-    var ext_lsp_opt: studio_language::ExternalLspSession? = null;
-    var dbg_opt: studio_debug_inspect::IdeDebugController? = null;
-    var pty_opt: studio_platform::PtySession? = null;
-    var term_emu = studio_workflows::TerminalEmu::new(110, 14, 500);
-    var active_project = String::from(project_dir);
-    var build_rx_opt: mpsc::Receiver<async_tasks::AsyncBuildResult>? = null;
-    var dbg_rx_opt: mpsc::Receiver<async_tasks::AsyncDebugResult>? = null;
-
-    try wb.paint_and_step(veyl::monotonic_ms());
-    studio_platform::apply_frameless_chrome_by_title(win_title);
-
-    var last_doc_id: u64 = wb.primary_view.doc_id;
-    var last_doc_rev: u64 = 0;
-    var last_caret_line: usize = 0;
-    var last_disk_poll_ms: u64 = veyl::monotonic_ms();
-    var last_action_handled = String::new();
-
-    while (!wb.app.close_requested()) {
-        wb.caps_lock_active = studio_platform::is_caps_lock_on();
-        let now_ms = veyl::monotonic_ms();
-        try wb.paint_and_step(now_ms);
-        process_window_chrome_actions(&mut wb, win_title);
-
-        // 0. Poll non-blocking background Build/Run/Test & Debug workers (0ms UI stall!)
-        var clear_build_rx = false;
-        if let brx = &mut build_rx_opt {
-            match brx.try_recv() {
-                ok(res) => {
-                    clear_build_rx = true;
-                    wb.bottom_tool.build_duration_ms = res.duration_ms;
-                    wb.bottom_tool.build_lines.clear();
-                    var cmd_line = String::from("$ ");
-                    cmd_line.push_str(res.command_summary.view());
-                    wb.bottom_tool.build_lines.push(move cmd_line);
-                    if (!res.stdout.view().bytes().is_empty()) {
-                        wb.bottom_tool.build_lines.push(move res.stdout);
-                    }
-                    if (!res.stderr.view().bytes().is_empty()) {
-                        wb.bottom_tool.build_lines.push(move res.stderr);
-                    }
-                    if (res.is_test) {
-                        let row_status = if (res.exit_code == 0) {
-                            studio_workbench::TestRowStatus::passed
-                        } else {
-                            studio_workbench::TestRowStatus::failed
-                        };
-                        var tri: usize = 0;
-                        while (tri < wb.bottom_tool.test_rows.len()) {
-                            wb.bottom_tool.test_rows[tri].status = row_status;
-                            wb.bottom_tool.test_rows[tri].duration_ms = res.duration_ms;
-                            tri += 1;
-                        }
-                        wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::tests;
-                        wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::tests;
-                    }
-                    if (res.is_fix) {
-                        // Reload any clean open documents whose disk contents were updated by `agni fix`.
-                        var di: usize = 0;
-                        while (di < wb.docs.len()) {
-                            if (!wb.docs[di].dirty) {
-                                let fp = inspectors::clone_str(wb.docs[di].path.view());
-                                match fs::read_to_string(PathView::new(fp.view())) {
-                                    ok(disk_txt) => {
-                                        let cur_txt = wb.docs[di].slice_utf8(
-                                            0,
-                                            wb.docs[di].byte_len()
-                                        );
-                                        if (disk_txt.view() != cur_txt.view()) {
-                                            let old_len = wb.docs[di].byte_len();
-                                            let new_c = snap_caret_utf8_crlf(
-                                                disk_txt.view().bytes(),
-                                                wb.primary_view.caret_byte
-                                            );
-                                            wb.docs[di].apply_single_change(
-                                                0,
-                                                old_len,
-                                                disk_txt.view(),
-                                                studio_editor_model::EditOrigin::external_reload,
-                                                new_c,
-                                            );
-                                            wb.docs[di].dirty = false;
-                                            if (wb.docs[di].doc_id == wb.primary_view.doc_id) {
-                                                wb.primary_view.set_caret(
-                                                    &wb.docs[di],
-                                                    new_c
-                                                );
-                                            }
-                                        }
-                                    },
-                                    err(_) => {
-                                        // Unreadable/virtual doc path skipped during post-fix reload.
-                                    },
-                                };
-                            }
-                            di += 1;
-                        }
-                    }
-                    if (res.exit_code == 0) {
-                        wb.bottom_tool.build_lines.push(String::from("Build succeeded"));
-                    }
-                    wb.shell.status.analysis_progress = String::from("idle");
-                },
-                err(_) => {
-                    // Worker still running; check again next frame without blocking UI.
-                },
-            };
-        }
-        if (clear_build_rx) {
-            build_rx_opt = null;
-        }
-
-        var clear_dbg_rx = false;
-        if let drx = &mut dbg_rx_opt {
-            match drx.try_recv() {
-                ok(dres) => {
-                    clear_dbg_rx = true;
-                    if (!dres.build_log.view().bytes().is_empty()) {
-                        wb.bottom_tool.build_lines.clear();
-                        wb.bottom_tool.build_lines.push(
-                            String::from("$ agni build --debug=full")
-                        );
-                        wb.bottom_tool.build_lines.push(move dres.build_log);
-                    }
-                    debug_term::sync_debug_ui_from_controller(
-                        &mut wb,
-                        &dres.ctrl,
-                        dres.status_label.view(),
-                        dres.eval_line.view(),
-                    );
-                    dbg_opt = move dres.ctrl;
-                    wb.shell.status.analysis_progress = String::from("idle");
-                },
-                err(_) => {
-                    // Debug build/launch still running off-thread; keep UI smooth.
-                },
-            };
-        }
-        if (clear_dbg_rx) {
-            dbg_rx_opt = null;
-        }
-
-        // 1. Live Win32 Folder Picker (`[folder] workspace v` click)
-        if (wb.pending_open_folder) {
-            wb.pending_open_folder = false;
-            if let chosen_dir = studio_platform::pick_folder_dialog(
-                "Open Workspace Folder in Alloy"
-            ) {
-                if (!chosen_dir.view().bytes().is_empty()) {
-                    persist_workspace_session(&wb, active_project.view());
-                    if let p = &mut pty_opt {
-                        p.close();
-                    }
-                    pty_opt = null;
-                    if let d = &mut dbg_opt {
-                        d.stop_session(1500);
-                    }
-                    dbg_opt = null;
-                    // Cancel pending background tasks so they cannot resurrect stopped state in new folder.
-                    dbg_rx_opt = null;
-                    build_rx_opt = null;
-                    if let sess = &mut lsp_opt {
-                        sess.shutdown();
-                    }
-                    if let ex = &mut ext_lsp_opt {
-                        ex.shutdown();
-                    }
-                    ext_lsp_opt = null;
-                    wb.docs.clear();
-                    wb.shell.tabs.clear();
-                    wb.shell.active_tab_id = 0;
-                    wb.shell.diff_open = false;
-                    active_project = move chosen_dir;
-                    lsp_opt = load_project_workspace_state(
-                        &mut wb,
-                        active_project.view(),
-                        "",
-                        &mut layout_field_lines,
-                    );
-                    last_doc_id = wb.primary_view.doc_id;
-                    last_doc_rev = 0;
-                    last_caret_line = 0;
-                }
-            }
-        }
-
-        // 2. Live Win32 Clipboard (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`)
-        if (!wb.pending_clipboard_copy.view().bytes().is_empty()) {
-            let clip_s = inspectors::clone_str(wb.pending_clipboard_copy.view());
-            wb.pending_clipboard_copy.clear();
-            studio_platform::clipboard_set_text(clip_s.view());
-        }
-        if (wb.pending_clipboard_paste) {
-            wb.pending_clipboard_paste = false;
-            if let clip_txt = studio_platform::clipboard_get_text() {
-                if (!clip_txt.view().bytes().is_empty()) {
-                    wb.type_into_primary(clip_txt.view());
-                }
-            }
-        }
-
-        // 3. Live Autocomplete Trigger (`Ctrl+Space`)
-        if (wb.pending_request_completions) {
-            wb.pending_request_completions = false;
-            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                let full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
-                let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
-                let comps = studio_language::extract_local_completions(
-                    full_src.view(),
-                    "",
-                    8
-                );
-                wb.primary_view.completion_popup.items.clear();
-                var ci: usize = 0;
-                while (ci < comps.len()) {
-                    wb.primary_view.completion_popup.items.push(
-                        studio_workbench::PopupItem {
-                            label: inspectors::clone_str(comps[ci].label.view()),
-                            detail: inspectors::clone_str(comps[ci].detail.view()),
-                            kind_badge: inspectors::clone_str(
-                                comps[ci].kind_badge.view()
-                            ),
-                        }
-                    );
-                    ci += 1;
-                }
-                if (!wb.primary_view.completion_popup.items.is_empty()) {
-                    wb.primary_view.completion_popup.visible = true;
-                    wb.primary_view.completion_popup.anchor_line = lc[0];
-                    wb.primary_view.completion_popup.anchor_col = lc[1];
-                    wb.primary_view.completion_popup.selected_idx = 0;
-                }
-            }
-        }
-
-        // 3b. Live Command Palette / Quick Open typing & execution (`Ctrl+K`)
-        if (wb.pending_palette_query_changed) {
-            wb.pending_palette_query_changed = false;
-            update_palette_summary(&mut wb);
-        }
-        if (!wb.pending_palette_execute.view().bytes().is_empty()) {
-            let pcmd = inspectors::clone_str(wb.pending_palette_execute.view());
-            wb.pending_palette_execute.clear();
-            let trimmed_p = pcmd.view().trim();
-            if (trimmed_p.starts_with(">")) {
-                let q = trimmed_p.slice(1, trimmed_p.bytes().len()).trim();
-                let cmd_idx = first_matching_palette_cmd(q) ?? 0;
-                if (cmd_idx == 0) {
-                    wb.last_action_id = String::from("studio.build.check");
-                } else if (cmd_idx == 1) {
-                    wb.last_action_id = String::from("studio.build.run");
-                } else if (cmd_idx == 2) {
-                    wb.last_action_id = String::from("studio.test.runAll");
-                } else if (cmd_idx == 3) {
-                    wb.last_action_id = String::from("studio.debug.start");
-                } else if (cmd_idx == 4) {
-                    wb.execute_action("studio.theme.toggle");
-                } else if (cmd_idx == 5) {
-                    wb.pending_open_folder = true;
-                } else if (cmd_idx == 6) {
-                    wb.execute_action("studio.project.new");
-                } else {
-                    wb.pending_quick_fix = true;
-                }
-            } else {
-                var ei: usize = 0;
-                while (ei < wb.left_tool.explorer.len()) {
-                    let e = &wb.left_tool.explorer[ei];
-                    if (
-                        !e.is_dir && contains_ascii_ci(e.rel_path.view(), trimmed_p)
-                    ) {
-                        wb.pending_open_explorer_path = inspectors::clone_str(
-                            e.rel_path.view()
-                        );
-                        break;
-                    }
-                    ei += 1;
-                }
-            }
-        }
-
-        // 3c. Live Clickable Problems Row (`file:line` jump)
-        if (!wb.pending_open_problem_location.view().bytes().is_empty()) {
-            let ploc = inspectors::clone_str(wb.pending_open_problem_location.view());
-            wb.pending_open_problem_location.clear();
-            let parsed = parse_problem_location(ploc.view());
-            if (!parsed.0.view().bytes().is_empty()) {
-                wb.pending_open_explorer_path = move parsed.0;
-            }
-            if (parsed.1 > 0) {
-                wb.pending_jump_line = parsed.1;
-            }
-        }
-
-        // 3d. Live `F12` / `Ctrl+Click` Go-to-Definition via live `agni lsp` (same-file + cross-file!)
-        if (wb.pending_goto_def) {
-            wb.pending_goto_def = false;
-            if let sess = &mut lsp_opt {
-                if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                    let fpath = inspectors::clone_str(wb.docs[didx].path.view());
-                    let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
-                    if let loc = sess.query_definition(
-                        fpath.view(),
-                        lc[0] as u32,
-                        lc[1] as u32
-                    ) {
-                        if (!loc.uri.view().bytes().is_empty()) {
-                            let target_path = file_uri_to_local_path(loc.uri.view());
-                            if (
-                                !target_path.view().bytes().is_empty() &&
-                                    target_path.view() != fpath.view()
-                            ) {
-                                wb.pending_open_explorer_path = move target_path;
-                            }
-                            wb.pending_jump_line = loc.line + 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3e. Live `Alt+Enter` Quick-Fix (`agni fix` off-thread so UI stays 60fps!)
-        if (wb.pending_quick_fix) {
-            wb.pending_quick_fix = false;
-            wb.shell.bottom_panel_open = true;
-            wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::build;
-            wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::build;
-            wb.bottom_tool.build_duration_ms = 0;
-            wb.bottom_tool.build_lines.clear();
-            wb.bottom_tool.build_lines.push(
-                String::from("$ agni fix (running in background...)")
-            );
-            wb.shell.status.analysis_progress = String::from("fixing...");
-            build_rx_opt = async_tasks::spawn_async_fix_task(
-                active_project.view(),
-                DEFAULT_AGNI_BIN
-            );
-        }
-
-        // 3f. Live Editor Hover Tooltip (`>= 350ms` pointer dwell -> live LSP + instant 0ms symbol card)
-        if (wb.pending_hover_query) {
-            wb.pending_hover_query = false;
-            let hline = wb.pending_hover_line;
-            let hcol = wb.pending_hover_col;
-            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                let fpath = inspectors::clone_str(wb.docs[didx].path.view());
-                let full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
-                let lang = studio_language::detect_alloy_language(fpath.view());
-                var got_hover = false;
-
-                if (lang == studio_language::AlloyLangId::agni) {
-                    if let sess = &mut lsp_opt {
-                        if let hinfo = sess.query_hover(fpath.view(), hline, hcol) {
-                            if (!hinfo.signature.view().bytes().is_empty()) {
-                                wb.primary_view.hover_tooltip_state.title = move hinfo.signature;
-                                wb.primary_view.hover_tooltip_state.body = move hinfo.docs;
-                                wb.primary_view.hover_tooltip_state.visible = true;
-                                got_hover = true;
-                            }
-                        }
-                    }
-                } else if let ex = &mut ext_lsp_opt {
-                    if (ex.lang == lang && ex.is_live()) {
-                        if let htxt = ex.hover(fpath.view(), hline, hcol, 350) {
-                            if (!htxt.view().bytes().is_empty()) {
-                                wb.primary_view.hover_tooltip_state.title = inspectors::clone_str(
-                                    ex.server_name.view()
-                                );
-                                wb.primary_view.hover_tooltip_state.body = move htxt;
-                                wb.primary_view.hover_tooltip_state.visible = true;
-                                got_hover = true;
-                            }
-                        }
-                    }
-                }
-
-                if (!got_hover) {
-                    if let card = studio_language::extract_hover_card_at_pos(
-                        full_src.view(),
-                        lang,
-                        hline as usize,
-                        hcol as usize,
-                    ) {
-                        wb.primary_view.hover_tooltip_state.title = move card.title;
-                        wb.primary_view.hover_tooltip_state.body = move card.body;
-                        wb.primary_view.hover_tooltip_state.visible = true;
-                    } else {
-                        wb.primary_view.hover_tooltip_state.visible = false;
-                    }
-                }
-            }
-        }
-
-        // 3g. Live Interactive Debug Console Evaluation & `watch <expr>`
-        if (!wb.pending_debug_eval.view().bytes().is_empty()) {
-            let expr_raw = inspectors::clone_str(wb.pending_debug_eval.view());
-            wb.pending_debug_eval.clear();
-            let expr = expr_raw.view().trim();
-            if (!expr.bytes().is_empty()) {
-                if let dbg = &mut dbg_opt {
-                    if (expr.starts_with("watch ") && expr.bytes().len() > 6) {
-                        let wexpr = expr.slice(6, expr.bytes().len()).trim();
-                        if (!wexpr.bytes().is_empty()) {
-                            let _wid = dbg.watches.add(wexpr);
-                            // Re-evaluate all watches in the active frame so the new WatchEntry is populated.
-                            discard dbg.select_frame(dbg.active_frame_idx, 3000);
-                            let ev = dbg.eval_console(wexpr, 3000);
-                            var out_ln = String::from("> watch ");
-                            out_ln.push_str(wexpr);
-                            out_ln.push_str(" => ");
-                            out_ln.push_str(ev.output_text.view());
-                            debug_term::sync_debug_ui_from_controller(
-                                &mut wb,
-                                dbg,
-                                "PAUSED (watch added)",
-                                out_ln.view(),
-                            );
-                        }
-                    } else {
-                        let ev = dbg.eval_console(expr, 3000);
-                        var out_ln = String::from("> ");
-                        out_ln.push_str(expr);
-                        out_ln.push_str(" => ");
-                        out_ln.push_str(ev.output_text.view());
-                        wb.bottom_tool.eval_console_line = move out_ln;
-                    }
-                } else {
-                    wb.bottom_tool.eval_console_line = String::from(
-                        "> Start Debug (F5) first to evaluate expressions"
-                    );
-                }
-            }
-        }
-
-        // 3h. Live Workspace Search Input (`Ctrl+Shift+F`)
-        if (!wb.pending_workspace_search.view().bytes().is_empty()) {
-            let sq = inspectors::clone_str(wb.pending_workspace_search.view());
-            wb.pending_workspace_search.clear();
-            inspectors::populate_workspace_search(
-                &mut wb,
-                active_project.view(),
-                sq.view()
-            );
-        }
-
-        // 3i. Live Explorer File CRUD (`[new-file]`, `F2` Rename, `Delete`)
-        if (!wb.pending_create_file_path.view().bytes().is_empty()) {
-            let new_rel = inspectors::clone_str(wb.pending_create_file_path.view());
-            wb.pending_create_file_path.clear();
-            let starter = starter_content_for_new_file(new_rel.view());
-            if (studio_platform::create_workspace_file_atomic(
-                active_project.view(),
-                new_rel.view(),
-                starter.view(),
-            )) {
-                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
-                wb.pending_open_explorer_path = move new_rel;
-            }
-        }
-        if (
-            !wb.pending_rename_from_path.view().bytes().is_empty() &&
-                !wb.pending_rename_to_path.view().bytes().is_empty()
-        ) {
-            let old_rel = inspectors::clone_str(wb.pending_rename_from_path.view());
-            let new_rel = inspectors::clone_str(wb.pending_rename_to_path.view());
-            wb.pending_rename_from_path.clear();
-            wb.pending_rename_to_path.clear();
-            if (studio_platform::rename_workspace_entry(
-                active_project.view(),
-                old_rel.view(),
-                new_rel.view(),
-            )) {
-                close_open_doc_for_rel_path(
-                    &mut wb,
-                    active_project.view(),
-                    old_rel.view()
-                );
-                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
-                wb.pending_open_explorer_path = move new_rel;
-            }
-        }
-        if (!wb.pending_delete_explorer_path.view().bytes().is_empty()) {
-            let del_rel = inspectors::clone_str(wb.pending_delete_explorer_path.view());
-            wb.pending_delete_explorer_path.clear();
-            if (studio_platform::delete_workspace_file_safe(
-                active_project.view(),
-                del_rel.view(),
-            )) {
-                close_open_doc_for_rel_path(
-                    &mut wb,
-                    active_project.view(),
-                    del_rel.view()
-                );
-                inspectors::load_project_explorer(&mut wb, active_project.view(), false);
-            }
-        }
-
-        // 3j. Lightweight External Disk Change Watcher (polls clean open docs every 1200ms)
-        if (now_ms >= last_disk_poll_ms + 1200) {
-            last_disk_poll_ms = now_ms;
-            var di: usize = 0;
-            while (di < wb.docs.len()) {
-                if (!wb.docs[di].dirty) {
-                    let fp = inspectors::clone_str(wb.docs[di].path.view());
-                    let cur_txt = wb.docs[di].slice_utf8(0, wb.docs[di].byte_len());
-                    if let disk_txt = studio_platform::read_if_disk_differs(
-                        fp.view(),
-                        cur_txt.view()
-                    ) {
-                        let old_len = wb.docs[di].byte_len();
-                        let new_c = snap_caret_utf8_crlf(
-                            disk_txt.view().bytes(),
-                            wb.primary_view.caret_byte,
-                        );
-                        wb.docs[di].apply_single_change(
-                            0,
-                            old_len,
-                            disk_txt.view(),
-                            studio_editor_model::EditOrigin::external_reload,
-                            new_c,
-                        );
-                        wb.docs[di].dirty = false;
-                        if (wb.docs[di].doc_id == wb.primary_view.doc_id) {
-                            wb.primary_view.set_caret(&wb.docs[di], new_c);
-                        }
-                    }
-                }
-                di += 1;
-            }
-        }
-
-        // 4. Live ConPTY terminal output pump + live keyboard stdin forwarding!
-        if (
-            wb.shell.bottom_panel_open &&
-                wb.shell.bottom_panel_tab == studio_workbench::BottomPanelTab::terminal
-        ) {
-            var needs_spawn = true;
-            if let _p = &pty_opt {
-                needs_spawn = false;
-            }
-            if (needs_spawn) {
-                var pspec = studio_platform::PtySpec::new("cmd.exe", 110, 14);
-                pspec.set_cwd(active_project.view());
-                match studio_platform::PtySession::spawn(&pspec) {
-                    ok(ps_in) => {
-                        var ps = move ps_in;
-                        // Prime interactive ConPTY session with initial command; non-fatal if pipe closes.
-                        discard ps.write_input("echo Alloy ConPTY ready\r\n".bytes());
-                        pty_opt = move ps;
-                    },
-                    err(_) => {
-                        // Best-effort non-fatal ConPTY spawn; UI stays responsive.
-                    },
-                };
-            }
-            if let pty = &mut pty_opt {
-                if (!wb.pending_terminal_input.is_empty()) {
-                    // Forward typed keyboard bytes directly into ConPTY stdin.
-                    discard pty.write_input(wb.pending_terminal_input.as_slice());
-                    wb.pending_terminal_input.clear();
-                }
-                match pty.read_nonblocking(8192) {
-                    ok(bytes) => {
-                        if (!bytes.is_empty()) {
-                            term_emu.feed(bytes.as_slice());
-                            debug_term::sync_terminal_surface(&mut wb, &term_emu);
-                        }
-                    },
-                    err(_) => {
-                        // Non-fatal ConPTY poll; UI stays responsive.
-                    },
-                };
-            }
-        }
-
-        // 5. Live Explorer / Search / F12 / Problems file open (supports both relative & absolute paths)
-        if (!wb.pending_open_explorer_path.view().bytes().is_empty()) {
-            let rel_open = inspectors::clone_str(wb.pending_open_explorer_path.view());
-            wb.pending_open_explorer_path.clear();
-            let rb = rel_open.view().bytes();
-            let is_abs = (rb.len() >= 2 && rb[1] == b':') ||
-                (rb.len() >= 1 && (rb[0] == b'/' || rb[0] == b'\\'));
-            let abs_s = if (is_abs) {
-                inspectors::clone_str(rel_open.view())
-            } else {
-                let joined = PathView::new(
-                    active_project.view()
-                ).join(PathView::new(rel_open.view()));
-                String::from_utf8_lossy(joined.as_bytes())
-            };
-            let tab_label = if (is_abs) {
-                folder_basename(rel_open.view())
-            } else {
-                inspectors::clone_str(rel_open.view())
-            };
-            match fs::read_to_string(PathView::new(abs_s.view())) {
-                ok(content) => {
-                    wb.shell.diff_open = false;
-                    wb.open_persistent_document(
-                        abs_s.view(),
-                        tab_label.view(),
-                        content.view()
-                    );
-                    inspectors::sync_dynamic_inspectors_for_active_doc(
-                        &mut wb,
-                        tab_label.view(),
-                        content.view(),
-                        1,
-                        1,
-                        &mut layout_field_lines,
-                    );
-                    if let sess = &mut lsp_opt {
-                        if (studio_language::detect_alloy_language(
-                            tab_label.view()
-                        ) == studio_language::AlloyLangId::agni) {
-                            let o = sess.open_file(abs_s.view(), content.view());
-                            if (!o.tokens.is_empty()) {
-                                inspectors::apply_highlight_tokens(&mut wb, &o.tokens);
-                            }
-                            if (!o.outline.is_empty()) {
-                                inspectors::load_outline_from_items(&mut wb, &o.outline);
-                            }
-                        }
-                    }
-                    let prev_ext = move ext_lsp_opt;
-                    ext_lsp_opt = sync_external_lsp_for_doc(
-                        &mut wb,
-                        move prev_ext,
-                        active_project.view(),
-                        abs_s.view(),
-                        content.view(),
-                    );
-                    last_doc_id = wb.primary_view.doc_id;
-                    if let didx = wb.find_doc_index(last_doc_id) {
-                        last_doc_rev = wb.docs[didx].revision;
-                    }
-                },
-                err(_) => {
-                    // Best-effort read of selected explorer path; unreadable binary/dir skipped cleanly.
-                },
-            };
-        }
-
-        // 6. Live Git Changes click -> real `git diff`
-        if (!wb.pending_open_git_diff_path.view().bytes().is_empty()) {
-            let gpath = inspectors::clone_str(wb.pending_open_git_diff_path.view());
-            wb.pending_open_git_diff_path.clear();
-            inspectors::open_real_git_diff(
-                &mut wb,
-                active_project.view(),
-                gpath.view()
-            );
-        }
-
-        // 6b. Live Git Stage / Unstage (`[+]`/`[-]`) & Commit Message (`Enter`)
-        if (!wb.pending_git_toggle_stage_path.view().bytes().is_empty()) {
-            let spath = inspectors::clone_str(wb.pending_git_toggle_stage_path.view());
-            wb.pending_git_toggle_stage_path.clear();
-            var is_staged = false;
-            var gi: usize = 0;
-            while (gi < wb.left_tool.git_items.len()) {
-                if (wb.left_tool.git_items[gi].path.view() == spath.view()) {
-                    is_staged = wb.left_tool.git_items[gi].staged;
-                    break;
-                }
-                gi += 1;
-            }
-            let _ok_stg = if (is_staged) {
-                studio_workflows::git_unstage_path(active_project.view(), spath.view())
-            } else {
-                studio_workflows::git_stage_path(active_project.view(), spath.view())
-            };
-            inspectors::refresh_git_panel(&mut wb, active_project.view());
-        }
-        if (!wb.pending_git_commit_msg.view().bytes().is_empty()) {
-            let cmsg = inspectors::clone_str(wb.pending_git_commit_msg.view());
-            wb.pending_git_commit_msg.clear();
-            let (
-                cok,
-                csum
-            ) = studio_workflows::git_commit_staged(active_project.view(), cmsg.view(),);
-            wb.shell.bottom_panel_open = true;
-            wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::build;
-            wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::build;
-            wb.bottom_tool.build_lines.clear();
-            wb.bottom_tool.build_lines.push(String::from("$ git commit"));
-            if (!csum.view().bytes().is_empty()) {
-                wb.bottom_tool.build_lines.push(move csum);
-            }
-            wb.shell.status.analysis_progress = if (cok) {
-                String::from("committed")
-            } else {
-                String::from("commit failed")
-            };
-            inspectors::refresh_git_panel(&mut wb, active_project.view());
-        }
-
-        // 7. Live Tab switch -> refresh all inspectors for active doc
-        if (wb.pending_tab_switched || wb.primary_view.doc_id != last_doc_id) {
-            wb.pending_tab_switched = false;
-            wb.shell.diff_open = false;
-            last_doc_id = wb.primary_view.doc_id;
-            if let didx = wb.find_doc_index(last_doc_id) {
-                let p_view = inspectors::clone_str(wb.docs[didx].path.view());
-                let full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
-                let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
-                inspectors::sync_dynamic_inspectors_for_active_doc(
-                    &mut wb,
-                    p_view.view(),
-                    full_src.view(),
-                    (lc[0] + 1) as u32,
-                    (lc[1] + 1) as u32,
-                    &mut layout_field_lines,
-                );
-                let prev_ext_tab = move ext_lsp_opt;
-                ext_lsp_opt = sync_external_lsp_for_doc(
-                    &mut wb,
-                    move prev_ext_tab,
-                    active_project.view(),
-                    p_view.view(),
-                    full_src.view(),
-                );
-                last_doc_rev = wb.docs[didx].revision;
-                last_caret_line = lc[0];
-            }
-        }
-
-        // 8. Line jumps (Outline, Problems, Show in Editor)
-        if (wb.pending_jump_line > 0) {
-            let target_line = (wb.pending_jump_line - 1) as usize;
-            wb.pending_jump_line = 0;
-            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                let off = wb.docs[didx].line_start_byte(target_line);
-                wb.primary_view.set_caret(&wb.docs[didx], off);
-                wb.primary_view.scroll_line = if (target_line > 3) { target_line - 3 } else { 0 };
-            }
-        }
-        if (wb.pending_show_layout_in_editor) {
-            wb.pending_show_layout_in_editor = false;
-            let sel = wb.right_tool.selected_layout_field_idx;
-            let target_1b: u32 = if (sel < layout_field_lines.len() && layout_field_lines[sel] > 0) {
-                layout_field_lines[sel]
-            } else {
-                1
-            };
-            let target_0b = (target_1b - 1) as usize;
-            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                let off = wb.docs[didx].line_start_byte(target_0b);
-                wb.primary_view.set_caret(&wb.docs[didx], off);
-                wb.primary_view.scroll_line = if (target_0b > 3) { target_0b - 3 } else { 0 };
-            }
-        }
-
-        // 9. Live Single-Toggle Gutter / F9 Breakpoint Sync (ZERO double-toggle!)
-        if (wb.pending_toggle_bp_line > 0) {
-            let bp_line = wb.pending_toggle_bp_line;
-            let bp_active = wb.pending_toggle_bp_active;
-            wb.pending_toggle_bp_line = 0;
-            let bp_fpath = apply_user_breakpoint_ui(&mut wb, bp_line, bp_active);
-            if let dbg = &mut dbg_opt {
-                sync_user_breakpoint_dap(dbg, bp_fpath.view(), bp_line, bp_active);
-            }
-        }
-
-        // 10. Live Debug Controls (`continue`, `next`, `stepIn`, `stepOut`, `stop`) + Call Stack Frame Switching
-        if (!wb.pending_debug_cmd.view().bytes().is_empty()) {
-            let dcmd = inspectors::clone_str(wb.pending_debug_cmd.view());
-            wb.pending_debug_cmd.clear();
-            if let dbg = &mut dbg_opt {
-                if (dcmd.view() == "stop") {
-                    dbg.stop_session(2000);
-                    wb.bottom_tool.debug_status = String::from("STOPPED");
-                    wb.primary_view.inline_pills.clear();
-                } else {
-                    if (dcmd.view() == "continue") {
-                        // Adapter step errors are surfaced cleanly by wait_for_pause below.
-                        discard dbg.continue_exec(5000);
-                    } else if (dcmd.view() == "next") {
-                        discard dbg.step_over(5000);
-                    } else if (dcmd.view() == "stepIn") {
-                        discard dbg.step_into(5000);
-                    } else if (dcmd.view() == "stepOut") {
-                        discard dbg.step_out(5000);
-                    }
-                    match dbg.wait_for_pause(5000) {
-                        ok(_) => {
-                            debug_term::sync_debug_ui_from_controller(
-                                &mut wb,
-                                dbg,
-                                "PAUSED (stepped)",
-                                "> ",
-                            );
-                        },
-                        err(_) => {
-                            wb.bottom_tool.debug_status = String::from("EXITED");
-                        },
-                    };
-                }
-            }
-        }
-        if (wb.pending_select_frame >= 0) {
-            let fidx = wb.pending_select_frame as usize;
-            wb.pending_select_frame = -1;
-            if let dbg = &mut dbg_opt {
-                match dbg.select_frame(fidx, 3000) {
-                    ok(loc) => {
-                        debug_term::sync_debug_ui_from_controller(
-                            &mut wb,
-                            dbg,
-                            "PAUSED (frame switched)",
-                            "> ",
-                        );
-                        if (loc.1 > 0) {
-                            wb.pending_jump_line = loc.1 as u32;
-                        }
-                    },
-                    err(_) => {
-                        // Frame switch failure leaves existing debug view intact safely.
-                    },
-                };
-            }
-        }
-
-        // 11. Live Atomic Disk Save (`Ctrl+S`) + Format-on-Save (`agni fmt --stdin`) for `.agni`!
-        if (wb.pending_save_doc) {
-            wb.pending_save_doc = false;
-            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                let fpath = inspectors::clone_str(wb.docs[didx].path.view());
-                var full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
-                if (studio_language::detect_alloy_language(
-                    fpath.view()
-                ) == studio_language::AlloyLangId::agni) {
-                    let fmt_res = studio_build_test::format_agni_source_via_stdin(
-                        DEFAULT_AGNI_BIN,
-                        fpath.view(),
-                        full_src.view(),
-                    );
-                    if (fmt_res.ok && fmt_res.changed) {
-                        let old_len = wb.docs[didx].byte_len();
-                        let new_caret = snap_caret_utf8_crlf(
-                            fmt_res.formatted.view().bytes(),
-                            wb.primary_view.caret_byte,
-                        );
-                        wb.docs[didx].apply_single_change(
-                            0,
-                            old_len,
-                            fmt_res.formatted.view(),
-                            studio_editor_model::EditOrigin::format,
-                            new_caret,
-                        );
-                        wb.primary_view.set_caret(&wb.docs[didx], new_caret);
-                        full_src = move fmt_res.formatted;
-                    }
-                }
-                match fs::write_atomic_durable(
-                    PathView::new(fpath.view()),
-                    full_src.view().bytes(),
-                ) {
-                    ok() => {
-                        wb.docs[didx].dirty = false;
-                        if let tidx = wb.shell.find_tab_index(wb.shell.active_tab_id) {
-                            wb.shell.tabs[tidx].dirty = false;
-                        }
-                        wb.shell.status.analysis_progress = String::from("saved");
-                        if let sess = &mut lsp_opt {
-                            let ed = sess.edit_file(fpath.view(), full_src.view());
-                            if (!ed.tokens.is_empty()) {
-                                inspectors::apply_highlight_tokens(&mut wb, &ed.tokens);
-                            }
-                            let diags = sess.poll_diagnostics(fpath.view(), 300);
-                            wb.bottom_tool.problems.clear();
-                            var k: usize = 0;
-                            while (k < diags.len()) {
-                                let d = &diags[k];
-                                var loc = inspectors::clone_str(fpath.view());
-                                loc.push(':');
-                                loc.push_str(
-                                    studio_platform::format_u64((d.line + 1) as u64).view(),
-                                );
-                                wb.bottom_tool.problems.push(
-                                    studio_workbench::ProblemRow {
-                                        is_error: d.severity <= 1,
-                                        code: inspectors::clone_str(d.code.view()),
-                                        message: inspectors::clone_str(d.message.view()),
-                                        location: move loc,
-                                    }
-                                );
-                                k += 1;
-                            }
-                        }
-                        inspectors::refresh_git_panel(&mut wb, active_project.view());
-                    },
-                    err(_) => {
-                        wb.shell.status.analysis_progress = String::from("save failed");
-                        wb.bottom_tool.problems.push(
-                            studio_workbench::ProblemRow {
-                                is_error: true,
-                                code: String::from("IO_SAVE"),
-                                message: String::from(
-                                    "Failed to save document atomically to disk"
-                                ),
-                                location: inspectors::clone_str(fpath.view()),
-                            }
-                        );
-                    },
-                };
-            }
-        }
-
-        // 11b. Live Save All Dirty Documents (`Ctrl+Shift+S`)
-        if (wb.pending_save_all_docs) {
-            wb.pending_save_all_docs = false;
-            var saved_cnt: usize = 0;
-            var fail_cnt: usize = 0;
-            var sdi: usize = 0;
-            while (sdi < wb.docs.len()) {
-                if (wb.docs[sdi].dirty) {
-                    let fp_all = inspectors::clone_str(wb.docs[sdi].path.view());
-                    var src_all = wb.docs[sdi].slice_utf8(0, wb.docs[sdi].byte_len());
-                    if (studio_language::detect_alloy_language(
-                        fp_all.view()
-                    ) == studio_language::AlloyLangId::agni) {
-                        let fr = studio_build_test::format_agni_source_via_stdin(
-                            DEFAULT_AGNI_BIN,
-                            fp_all.view(),
-                            src_all.view(),
-                        );
-                        if (fr.ok && fr.changed) {
-                            let olen = wb.docs[sdi].byte_len();
-                            let nc = snap_caret_utf8_crlf(
-                                fr.formatted.view().bytes(),
-                                wb.primary_view.caret_byte,
-                            );
-                            wb.docs[sdi].apply_single_change(
-                                0,
-                                olen,
-                                fr.formatted.view(),
-                                studio_editor_model::EditOrigin::format,
-                                nc,
-                            );
-                            if (wb.docs[sdi].doc_id == wb.primary_view.doc_id) {
-                                wb.primary_view.set_caret(&wb.docs[sdi], nc);
-                            }
-                            src_all = move fr.formatted;
-                        }
-                    }
-                    match fs::write_atomic_durable(
-                        PathView::new(fp_all.view()),
-                        src_all.view().bytes(),
-                    ) {
-                        ok() => {
-                            wb.docs[sdi].dirty = false;
-                            var sti: usize = 0;
-                            while (sti < wb.shell.tabs.len()) {
-                                if (wb.shell.tabs[sti].doc_id == wb.docs[sdi].doc_id) {
-                                    wb.shell.tabs[sti].dirty = false;
-                                }
-                                sti += 1;
-                            }
-                            let slang = studio_language::detect_alloy_language(fp_all.view());
-                            if (slang == studio_language::AlloyLangId::agni) {
-                                if let sess = &mut lsp_opt {
-                                    let ed = sess.edit_file(
-                                        fp_all.view(),
-                                        src_all.view()
-                                    );
-                                    if (
-                                        wb.docs[sdi].doc_id == wb.primary_view.doc_id &&
-                                            !ed.tokens.is_empty()
-                                    ) {
-                                        inspectors::apply_highlight_tokens(
-                                            &mut wb,
-                                            &ed.tokens
-                                        );
-                                    }
-                                }
-                            } else if let ex = &mut ext_lsp_opt {
-                                if (ex.lang == slang && ex.is_live()) {
-                                    ex.did_change(
-                                        fp_all.view(),
-                                        wb.docs[sdi].revision as i64, // monotonic doc revision fits positive i64
-                                        src_all.view()
-                                    );
-                                }
-                            }
-                            saved_cnt += 1;
-                        },
-                        err(_) => {
-                            fail_cnt += 1;
-                            wb.bottom_tool.problems.push(
-                                studio_workbench::ProblemRow {
-                                    is_error: true,
-                                    code: String::from("IO_SAVE"),
-                                    message: String::from(
-                                        "Failed to save document atomically to disk"
-                                    ),
-                                    location: inspectors::clone_str(fp_all.view()),
-                                }
-                            );
-                        },
-                    };
-                }
-                sdi += 1;
-            }
-            if (saved_cnt > 0) {
-                inspectors::refresh_git_panel(&mut wb, active_project.view());
-            }
-            if (fail_cnt > 0) {
-                wb.shell.status.analysis_progress = String::from("save all partial fail");
-            } else if (saved_cnt > 0) {
-                wb.shell.status.analysis_progress = String::from("saved all");
-            }
-        }
-
-        // 12. Live incremental re-highlight & dynamic inspector update on edit or caret line change
-        if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-            let cur_rev = wb.docs[didx].revision;
-            let lc = wb.docs[didx].byte_to_line_col(wb.primary_view.caret_byte);
-            if (cur_rev != last_doc_rev || lc[0] != last_caret_line) {
-                let was_edit = cur_rev != last_doc_rev;
-                last_doc_rev = cur_rev;
-                last_caret_line = lc[0];
-                wb.shell.status.caret_line = lc[0] + 1;
-                wb.shell.status.caret_col = lc[1] + 1;
-                let fpath = inspectors::clone_str(wb.docs[didx].path.view());
-                let full_src = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
-                inspectors::sync_dynamic_inspectors_for_active_doc(
-                    &mut wb,
-                    fpath.view(),
-                    full_src.view(),
-                    (lc[0] + 1) as u32,
-                    (lc[1] + 1) as u32,
-                    &mut layout_field_lines,
-                );
-                if (was_edit) {
-                    let edit_lang = studio_language::detect_alloy_language(fpath.view());
-                    if (edit_lang == studio_language::AlloyLangId::agni) {
-                        if let sess = &mut lsp_opt {
-                            let ed = sess.edit_file(fpath.view(), full_src.view());
-                            if (!ed.tokens.is_empty()) {
-                                inspectors::apply_highlight_tokens(&mut wb, &ed.tokens);
-                            }
-                            if (!ed.outline.is_empty()) {
-                                inspectors::load_outline_from_items(&mut wb, &ed.outline);
-                            }
-                        }
-                    } else if let ex = &mut ext_lsp_opt {
-                        if (ex.lang == edit_lang && ex.is_live()) {
-                            ex.did_change(
-                                fpath.view(),
-                                cur_rev as i64, // monotonic doc revision fits positive i64
-                                full_src.view()
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 13. Non-Blocking Toolbar Actions (Run, Check/Build, Test, Debug, Stop, New Project Wizard)
-        if (
-            !wb.last_action_id.view().bytes().is_empty() &&
-                wb.last_action_id.view() != last_action_handled.view()
-        ) {
-            last_action_handled = inspectors::clone_str(wb.last_action_id.view());
-            let act = last_action_handled.view();
-            if (
-                act == "studio.build.run" || act == "studio.build.check" ||
-                    act == "studio.build.build" || act == "studio.test.runAtCursor" ||
-                    act == "studio.test.runAll"
-            ) {
-                let is_test = act == "studio.test.runAtCursor" || act == "studio.test.runAll" ||
-                    (act == "studio.build.run" && wb.shell.run_config_label.view() == "Test");
-                let cfg_id: StringView = if (is_test) {
-                    "cfg-test"
-                } else if (act == "studio.build.check") {
-                    "cfg-check"
-                } else if (wb.shell.run_config_label.view() == "Release") {
-                    "cfg-build-rel"
-                } else if (wb.shell.run_config_label.view() == "Check") {
-                    "cfg-check"
-                } else if (act == "studio.build.build") {
-                    "cfg-build-dev"
-                } else {
-                    "cfg-run"
-                };
-                wb.shell.bottom_panel_open = true;
-                wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::build;
-                wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::build;
-                wb.bottom_tool.build_duration_ms = 0;
-                wb.bottom_tool.build_lines.clear();
-                wb.bottom_tool.build_lines.push(
-                    String::from("$ Running command in background...")
-                );
-                wb.shell.status.analysis_progress = String::from("running...");
-                build_rx_opt = async_tasks::spawn_async_build_task(
-                    active_project.view(),
-                    DEFAULT_AGNI_BIN,
-                    cfg_id,
-                    is_test,
-                );
-            } else if (act == "studio.debug.start") {
-                if let old_dbg = &mut dbg_opt {
-                    old_dbg.stop_session(1500);
-                }
-                dbg_opt = null;
-                wb.shell.bottom_panel_open = true;
-                wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::debug;
-                wb.bottom_tool.mode = studio_workbench::BottomToolViewMode::debug;
-                wb.bottom_tool.debug_status = String::from("BUILDING --debug=full (async)...");
-                wb.shell.status.analysis_progress = String::from("debugging...");
-
-                var src_path = String::new();
-                var src_text = String::new();
-                if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
-                    src_path = inspectors::clone_str(wb.docs[didx].path.view());
-                    src_text = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
-                }
-                var bp_lines = ArrayList<i64>::new();
-                var gi: usize = 0;
-                while (gi < wb.primary_view.gutter_meta.len()) {
-                    if (wb.primary_view.gutter_meta[gi].bp != studio_workbench::BreakpointMarkerKind::none) {
-                        bp_lines.push(
-                            (wb.primary_view.gutter_meta[gi].line + 1) as i64
-                        );
-                    }
-                    gi += 1;
-                }
-                if (bp_lines.is_empty()) {
-                    let ln = if (wb.shell.status.caret_line > 0) {
-                        wb.shell.status.caret_line
-                    } else {
-                        1
-                    };
-                    bp_lines.push(ln as i64);
-                }
-                dbg_rx_opt = async_tasks::spawn_async_project_debug(
-                    active_project.view(),
-                    DEFAULT_AGNI_BIN,
-                    src_path.view(),
-                    src_text.view(),
-                    bp_lines.as_slice(),
-                );
-            } else if (act == "studio.debug.stop") {
-                if let old_dbg = &mut dbg_opt {
-                    old_dbg.stop_session(1500);
-                }
-                dbg_opt = null;
-                dbg_rx_opt = null;
-                wb.bottom_tool.debug_status = String::from("STOPPED");
-                wb.primary_view.inline_pills.clear();
-            } else if (act == "studio.wizard.create") {
-                let idx = wb.wizard.selected_idx;
-                if (idx < wb.wizard.templates.len()) {
-                    let tpl_id = inspectors::clone_str(
-                        wb.wizard.templates[idx].id.view()
-                    );
-                    let created = studio_build_test::create_project_from_template(
-                        tpl_id.view(),
-                        wb.wizard.project_name.view(),
-                        wb.wizard.project_path.view(),
-                        DEFAULT_AGNI_BIN,
-                    );
-                    if (created.ok) {
-                        wb.shell.wizard_open = false;
-                        persist_workspace_session(&wb, active_project.view());
-                        if let p = &mut pty_opt {
-                            p.close();
-                        }
-                        pty_opt = null;
-                        if let d = &mut dbg_opt {
-                            d.stop_session(1500);
-                        }
-                        dbg_opt = null;
-                        dbg_rx_opt = null;
-                        build_rx_opt = null;
-                        if let ex = &mut ext_lsp_opt {
-                            ex.shutdown();
-                        }
-                        ext_lsp_opt = null;
-                        if let sess = &mut lsp_opt {
-                            sess.shutdown();
-                        }
-                        wb.docs.clear();
-                        wb.shell.tabs.clear();
-                        wb.shell.active_tab_id = 0;
-                        wb.shell.diff_open = false;
-                        active_project = inspectors::clone_str(created.root_dir.view());
-                        lsp_opt = load_project_workspace_state(
-                            &mut wb,
-                            active_project.view(),
-                            "",
-                            &mut layout_field_lines,
-                        );
-                        last_doc_id = wb.primary_view.doc_id;
-                        last_doc_rev = 0;
-                        last_caret_line = 0;
-                    }
-                }
-            }
-            wb.last_action_id.clear();
-            last_action_handled.clear();
-        }
-
-        if (wb.app.close_requested()) {
-            break;
-        }
-        wb.app.host.wait_idle(16);
-    }
-
-    persist_workspace_session(&wb, active_project.view());
-    if let p = &mut pty_opt {
-        p.close();
-    }
-    if let d = &mut dbg_opt {
-        d.stop_session(1500);
-    }
-    if let ex = &mut ext_lsp_opt {
-        ex.shutdown();
-    }
-    if let sess = &mut lsp_opt {
-        sess.shutdown();
-    }
-    try (move wb).shutdown();
-    return ok();
 }

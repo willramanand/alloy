@@ -15,6 +15,8 @@ import studio_editor_model::DocumentKey;
 import studio_editor_model::EditOrigin;
 import studio_editor_model::StudioDocument;
 import studio_editor_model::TextChange;
+import text_input::SingleLineInput;
+import text_input::paint_single_line_input;
 import theme_tokens::FONT_CODE;
 import theme_tokens::FONT_UI;
 import theme_tokens::StudioPalette;
@@ -201,6 +203,8 @@ pub struct FindBarState {
     pub active_match_idx: usize;
     pub match_doc_id: u64;
     pub match_revision: u64;
+    pub find_input: SingleLineInput;
+    pub replace_input: SingleLineInput;
 }
 
 /// Creates a hidden empty `FindBarState`.
@@ -215,6 +219,8 @@ pub fn FindBarState::empty(): FindBarState {
         active_match_idx: 0,
         match_doc_id: 0,
         match_revision: 0,
+        find_input: SingleLineInput::new(),
+        replace_input: SingleLineInput::new(),
     };
 }
 
@@ -225,6 +231,8 @@ pub struct HoverTooltipState {
     pub y: f32;
     pub title: String;
     pub body: String;
+    pub header_lines: ArrayList<String>;
+    pub body_lines: ArrayList<String>;
 }
 
 /// Creates a hidden empty `HoverTooltipState`.
@@ -235,7 +243,228 @@ pub fn HoverTooltipState::empty(): HoverTooltipState {
         y: 0.0,
         title: String::new(),
         body: String::new(),
+        header_lines: ArrayList<String>::new(),
+        body_lines: ArrayList<String>::new(),
     };
+}
+
+fn wrap_hover_text_lines(
+    raw: StringView,
+    max_chars: usize,
+    max_lines: usize,
+    out: &mut ArrayList<String>,
+) {
+    let b = raw.bytes();
+    var i: usize = 0;
+    while (i < b.len() && out.len() < max_lines) {
+        while (i < b.len() && (b[i] == b'\r' || b[i] == b'\n')) {
+            i += 1;
+        }
+        if (i >= b.len()) {
+            break;
+        }
+        // Skip markdown fence lines (``` / ```agni) and horizontal rules (---)
+        if (
+            (i + 2 < b.len() && b[i] == b'`' && b[i + 1] == b'`' && b[i + 2] == b'`') ||
+                (i + 2 < b.len() && b[i] == b'-' && b[i + 1] == b'-' && b[i + 2] == b'-')
+        ) {
+            while (i < b.len() && b[i] != b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        var line_end = i;
+        while (line_end < b.len() && b[line_end] != b'\r' && b[line_end] != b'\n') {
+            line_end += 1;
+        }
+        var seg = raw.slice(i, line_end).trim();
+        i = line_end;
+        if (seg.bytes().is_empty()) {
+            continue;
+        }
+        var clean = String::with_capacity(seg.bytes().len());
+        let sb = seg.bytes();
+        var k: usize = 0;
+        while (k < sb.len()) {
+            if (
+                k + 1 < sb.len() &&
+                    ((sb[k] == b'*' && sb[k + 1] == b'*') ||
+                        (sb[k] == b'_' && sb[k + 1] == b'_'))
+            ) {
+                k += 2;
+                continue;
+            }
+            var nk = k + 1;
+            while (nk < sb.len() && (sb[nk] & 0xC0) == 0x80) {
+                nk += 1;
+            }
+            clean.push_str(seg.slice(k, nk));
+            k = nk;
+        }
+        let cb = clean.view().bytes();
+        var start: usize = 0;
+        while (start < cb.len() && out.len() < max_lines) {
+            var chars: usize = 0;
+            var pos = start;
+            var last_space: usize = start;
+            while (pos < cb.len() && chars < max_chars) {
+                if (cb[pos] == b' ') {
+                    last_space = pos;
+                }
+                pos += 1;
+                while (pos < cb.len() && (cb[pos] & 0xC0) == 0x80) {
+                    pos += 1;
+                }
+                chars += 1;
+            }
+            if (pos < cb.len() && last_space > start) {
+                pos = last_space;
+            }
+            var ln = String::from(clean.view().slice(start, pos).trim());
+            if (out.len() + 1 == max_lines && pos < cb.len()) {
+                ln.push_str("...");
+            }
+            if (!ln.is_empty()) {
+                out.push(move ln);
+            }
+            start = pos;
+            while (start < cb.len() && cb[start] == b' ') {
+                start += 1;
+            }
+        }
+    }
+}
+
+/// Hit-tests the 8-item `Run v` split dropdown menu anchored at top-right of `primary_canvas`.
+pub fn hit_test_run_dropdown(local_x: f32, local_y: f32, viewport_w: f32): i32? {
+    let mw: f32 = 200.0;
+    let mx = if (viewport_w > mw + 16.0) { viewport_w - mw - 12.0 } else { 8.0 };
+    let my: f32 = 4.0;
+    let mh: f32 = 8.0 * 26.0 + 8.0;
+    if (local_x < mx || local_x > mx + mw || local_y < my || local_y > my + mh) {
+        return null;
+    }
+    let idx = ((local_y - my - 4.0) / 26.0) as i32;
+    if (idx < 0 || idx >= 8) {
+        return null;
+    }
+    return idx;
+}
+
+/// Paints the 8-item `Run v` split dropdown menu floating at top-right of the editor canvas.
+pub fn paint_run_dropdown(
+    dl: &mut CanvasDrawList,
+    viewport_w: f32,
+    hover_idx: i32,
+    pal: &StudioPalette,
+) {
+    let mw: f32 = 200.0;
+    let mx = if (viewport_w > mw + 16.0) { viewport_w - mw - 12.0 } else { 8.0 };
+    let my: f32 = 4.0;
+    let mh: f32 = 8.0 * 26.0 + 8.0;
+    dl.rounded_rect(
+        [mx, my, mw, mh],
+        6.0,
+        CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0x3034_3CFF, stroke_w: 1.0 }
+    );
+    let labels: StringView[8] = [
+        "Run Project",
+        "Build Dev",
+        "Build Release",
+        "Run Tests",
+        "Agni Check",
+        "Agni Lint",
+        "Format Document",
+        "Start Debugging (F5)",
+    ];
+    for (ri in 0..8) {
+        let ry = my + 4.0 + (ri as f32) * 26.0;
+        if ((ri as i32) == hover_idx) {
+            dl.rounded_rect(
+                [mx + 4.0, ry, mw - 8.0, 24.0],
+                4.0,
+                CanvasShapeStyle { fill_rgba: pal.accent_soft, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+        }
+        dl.text_ex(
+            [mx + 12.0, ry + 5.5],
+            labels[ri],
+            11.5,
+            pal.text_primary,
+            CanvasTextOptions { family: FONT_UI, .. }
+        );
+    }
+}
+
+/// Hit-tests the 4-item Tab Bar right-click context menu rendered on `primary_canvas`.
+/// Returns `0=Close Tab, 1=Close Others, 2=Split Editor, 3=Copy Path`.
+pub fn hit_test_tab_ctx_menu(
+    local_x: f32,
+    local_y: f32,
+    anchor_x: f32,
+    viewport_w: f32,
+): i32? {
+    let mw: f32 = 152.0;
+    let mh: f32 = 4.0 * 24.0 + 8.0;
+    var mx = anchor_x;
+    if (mx + mw > viewport_w - 8.0) {
+        mx = if (viewport_w > mw + 12.0) { viewport_w - mw - 8.0 } else { 8.0 };
+    }
+    if (mx < 4.0) {
+        mx = 4.0;
+    }
+    let my: f32 = 4.0;
+    if (local_x < mx || local_x > mx + mw || local_y < my || local_y > my + mh) {
+        return null;
+    }
+    let idx = ((local_y - my - 4.0) / 24.0) as i32;
+    if (idx < 0 || idx >= 4) {
+        return null;
+    }
+    return idx;
+}
+
+/// Paints the 4-item Tab Bar right-click context menu at top of `primary_canvas`.
+pub fn paint_tab_ctx_menu(
+    dl: &mut CanvasDrawList,
+    anchor_x: f32,
+    viewport_w: f32,
+    hover_idx: i32,
+    pal: &StudioPalette,
+) {
+    let mw: f32 = 152.0;
+    let mh: f32 = 4.0 * 24.0 + 8.0;
+    var mx = anchor_x;
+    if (mx + mw > viewport_w - 8.0) {
+        mx = if (viewport_w > mw + 12.0) { viewport_w - mw - 8.0 } else { 8.0 };
+    }
+    if (mx < 4.0) {
+        mx = 4.0;
+    }
+    let my: f32 = 4.0;
+    dl.rounded_rect(
+        [mx, my, mw, mh],
+        6.0,
+        CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0x3034_3CFF, stroke_w: 1.0 }
+    );
+    let labels: StringView[4] = ["Close Tab", "Close Others", "Split Editor", "Copy Path"];
+    for (ci in 0..4) {
+        let cy = my + 4.0 + (ci as f32) * 24.0;
+        if ((ci as i32) == hover_idx) {
+            dl.rounded_rect(
+                [mx + 4.0, cy, mw - 8.0, 22.0],
+                4.0,
+                CanvasShapeStyle { fill_rgba: pal.accent_soft, stroke_rgba: 0, stroke_w: 0.0 }
+            );
+        }
+        dl.text_ex(
+            [mx + 12.0, cy + 4.5],
+            labels[ci],
+            11.5,
+            pal.text_primary,
+            CanvasTextOptions { family: FONT_UI, .. }
+        );
+    }
 }
 
 /// Right-click context menu state inside the editor canvas (6 standard IDE actions).
@@ -1059,10 +1288,17 @@ pub struct EditorViewport {
     /// Interactive Go-To-Line overlay (`Ctrl+G`).
     pub goto_line_open: bool;
     pub goto_line_query: String;
+    pub goto_line_input: SingleLineInput;
     /// Interactive Rename Symbol overlay (`F2`).
     pub rename_open: bool;
     pub rename_old_sym: String;
     pub rename_new_sym: String;
+    pub rename_input: SingleLineInput;
+    /// `Ctrl+Hover` Go-To-Definition link underline span.
+    pub ctrl_hover_active: bool;
+    pub ctrl_hover_line: usize;
+    pub ctrl_hover_start_byte: usize;
+    pub ctrl_hover_end_byte: usize;
     /// Live floating hover tooltip card (`>= 350ms` dwell).
     pub hover_tooltip_state: HoverTooltipState;
     /// Live right-click context menu (6 actions).
@@ -1129,9 +1365,15 @@ pub fn EditorViewport::new(
         find_bar: FindBarState::empty(),
         goto_line_open: false,
         goto_line_query: String::new(),
+        goto_line_input: SingleLineInput::new(),
         rename_open: false,
         rename_old_sym: String::new(),
         rename_new_sym: String::new(),
+        rename_input: SingleLineInput::new(),
+        ctrl_hover_active: false,
+        ctrl_hover_line: 0,
+        ctrl_hover_start_byte: 0,
+        ctrl_hover_end_byte: 0,
         hover_tooltip_state: HoverTooltipState::empty(),
         context_menu: ContextMenuState::empty(),
         hover_line: 0,
@@ -2911,13 +3153,13 @@ pub fn EditorViewport.hit_test_find_bar(local_x: f32, local_y: f32): u8 {
         return 0;
     }
     let fw: f32 = 280.0;
-    let fh: f32 = if (self.find_bar.replace_mode) { 68.0 } else { 32.0 };
+    let fh: f32 = if (self.find_bar.replace_mode) { 72.0 } else { 36.0 };
     let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
     let fy: f32 = 10.0;
     if (local_x < fx || local_x > fx + fw || local_y < fy || local_y > fy + fh) {
         return 0;
     }
-    if (local_y < fy + 34.0) {
+    if (local_y < fy + 36.0) {
         return 1;
     }
     if (local_x >= fx + fw - 84.0 && local_x < fx + fw - 44.0) {
@@ -3688,6 +3930,38 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             }
         }
 
+        // `Ctrl+Hover` Go-To-Definition blue link underline under hovered identifier.
+        if (
+            self.ctrl_hover_active && self.ctrl_hover_line == line &&
+                self.ctrl_hover_end_byte > self.ctrl_hover_start_byte && code_clip_w > 0.0
+        ) {
+            if (
+                self.ctrl_hover_end_byte > win.window_start_byte &&
+                    self.ctrl_hover_start_byte < win.window_end_byte
+            ) {
+                let u0 = if (self.ctrl_hover_start_byte > win.window_start_byte) {
+                    self.ctrl_hover_start_byte - win.window_start_byte
+                } else {
+                    0
+                };
+                let u1 = if (self.ctrl_hover_end_byte < win.window_end_byte) {
+                    self.ctrl_hover_end_byte - win.window_start_byte
+                } else {
+                    wbytes.len()
+                };
+                let uc0 = count_utf8_chars(wbytes, 0, u0);
+                let uc1 = count_utf8_chars(wbytes, 0, u1);
+                dl.push_clip([self.gutter_width + 1.0, cur_y, code_clip_w, para_h]);
+                dl.line(
+                    [text_origin_x + (uc0 as f32) * mono_adv, cur_y + lh - 2.0],
+                    [text_origin_x + (uc1 as f32) * mono_adv, cur_y + lh - 2.0],
+                    CanvasStroke { width: 1.5, color_rgba: 0x58A6_FFFF }
+                );
+                dl.pop_clip();
+                self.counters.draw_calls += 1;
+            }
+        }
+
         // Inline debug value pills & borrow/type inlay hints at end-of-line (aligned strictly past line char count).
         let line_end_chars = count_utf8_chars(wbytes, 0, wbytes.len());
         var pill_x = text_origin_x + ((line_end_chars as f32) + 2.0) * mono_adv;
@@ -3914,10 +4188,10 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.counters.draw_calls += 4;
     }
 
-    // Live in-editor Find / Replace Bar Pill (top-right, 280x32 or 280x68, #1B1E24, #FF914D border)
+    // Live in-editor Find / Replace Bar Pill (top-right, 280x36 or 280x72, #1B1E24, #FF914D border)
     if (self.find_bar.visible) {
         let fw: f32 = 280.0;
-        let fh: f32 = if (self.find_bar.replace_mode) { 68.0 } else { 32.0 };
+        let fh: f32 = if (self.find_bar.replace_mode) { 72.0 } else { 36.0 };
         let fx = if (self.viewport_w > fw + 18.0) { self.viewport_w - fw - 16.0 } else { 8.0 };
         let fy: f32 = 10.0;
         dl.rounded_rect(
@@ -3925,22 +4199,31 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
         );
-        let q_disp = if (self.find_bar.query.is_empty()) {
-            "Find..."
+        var q_inp = SingleLineInput::from_str(
+            if (!self.find_bar.find_input.text.is_empty()) {
+                self.find_bar.find_input.text.view()
+            } else {
+                self.find_bar.query.view()
+            }
+        );
+        q_inp.caret = if (!self.find_bar.find_input.text.is_empty()) {
+            self.find_bar.find_input.caret
         } else {
-            self.find_bar.query.view()
+            self.find_bar.query.view().bytes().len()
         };
-        let q_col = if (self.find_bar.query.is_empty()) {
-            pal.text_muted
-        } else {
-            pal.text_primary
-        };
-        dl.text_ex(
-            [fx + 10.0, fy + 8.0],
-            q_disp,
-            12.0,
-            q_col,
-            CanvasTextOptions { family: FONT_CODE, max_width: 186.0, ellipsis: true, .. }
+        q_inp.sel_anchor = self.find_bar.find_input.sel_anchor;
+        q_inp.focused = !self.find_bar.focus_replace;
+        paint_single_line_input(
+            dl,
+            fx + 6.0,
+            fy + 6.0,
+            fw - 82.0,
+            24.0,
+            &q_inp,
+            "Find...",
+            self.caret_visible,
+            11.5,
+            pal
         );
         var cnt_buf = String::with_capacity(20);
         if (self.find_bar.match_offsets.is_empty()) {
@@ -3951,7 +4234,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             append_usize_dec(&mut cnt_buf, self.find_bar.match_offsets.len());
         }
         dl.text_ex(
-            [fx + fw - 72.0, fy + 8.5],
+            [fx + fw - 70.0, fy + 10.5],
             cnt_buf.view(),
             11.0,
             pal.text_secondary,
@@ -3960,48 +4243,38 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         self.counters.draw_calls += 3;
         if (self.find_bar.replace_mode) {
             dl.line(
-                [fx + 6.0, fy + 34.0],
-                [fx + fw - 6.0, fy + 34.0],
+                [fx + 6.0, fy + 36.0],
+                [fx + fw - 6.0, fy + 36.0],
                 CanvasStroke { width: 1.0, color_rgba: pal.border }
             );
-            let r_disp = if (self.find_bar.replace_query.is_empty()) {
-                "Replace..."
-            } else {
-                self.find_bar.replace_query.view()
-            };
-            let r_col = if (self.find_bar.replace_query.is_empty()) {
-                pal.text_muted
-            } else {
-                pal.text_primary
-            };
-            let r_bdr = if (self.find_bar.focus_replace) {
-                0xFF91_4DFF
-            } else {
-                pal.border_subtle
-            };
-            dl.rounded_rect(
-                [fx + 6.0, fy + 39.0, fw - 96.0, 23.0],
-                4.0,
-                CanvasShapeStyle {
-                    fill_rgba: pal.bg_input,
-                    stroke_rgba: r_bdr,
-                    stroke_w: 1.0
+            var r_inp = SingleLineInput::from_str(
+                if (!self.find_bar.replace_input.text.is_empty()) {
+                    self.find_bar.replace_input.text.view()
+                } else {
+                    self.find_bar.replace_query.view()
                 }
             );
-            dl.text_ex(
-                [fx + 12.0, fy + 44.0],
-                r_disp,
+            r_inp.caret = if (!self.find_bar.replace_input.text.is_empty()) {
+                self.find_bar.replace_input.caret
+            } else {
+                self.find_bar.replace_query.view().bytes().len()
+            };
+            r_inp.sel_anchor = self.find_bar.replace_input.sel_anchor;
+            r_inp.focused = self.find_bar.focus_replace;
+            paint_single_line_input(
+                dl,
+                fx + 6.0,
+                fy + 42.0,
+                fw - 96.0,
+                24.0,
+                &r_inp,
+                "Replace...",
+                self.caret_visible,
                 11.5,
-                r_col,
-                CanvasTextOptions {
-                    family: FONT_CODE,
-                    max_width: fw - 108.0,
-                    ellipsis: true,
-                    ..
-                }
+                pal
             );
             dl.rounded_rect(
-                [fx + fw - 84.0, fy + 39.0, 38.0, 23.0],
+                [fx + fw - 84.0, fy + 42.0, 38.0, 24.0],
                 4.0,
                 CanvasShapeStyle {
                     fill_rgba: pal.elevated,
@@ -4010,14 +4283,14 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 }
             );
             dl.text_ex(
-                [fx + fw - 77.0, fy + 44.5],
+                [fx + fw - 77.0, fy + 47.5],
                 "Rep",
                 10.5,
                 pal.text_primary,
                 CanvasTextOptions { family: FONT_UI, weight: 600, .. }
             );
             dl.rounded_rect(
-                [fx + fw - 42.0, fy + 39.0, 36.0, 23.0],
+                [fx + fw - 42.0, fy + 42.0, 36.0, 24.0],
                 4.0,
                 CanvasShapeStyle {
                     fill_rgba: pal.accent_soft,
@@ -4026,7 +4299,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 }
             );
             dl.text_ex(
-                [fx + fw - 33.0, fy + 44.5],
+                [fx + fw - 33.0, fy + 47.5],
                 "All",
                 10.5,
                 pal.accent,
@@ -4036,46 +4309,115 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
         }
     }
 
-    // Live floating hover tooltip card (dwell >= 350ms)
+    // Live floating multi-line hover tooltip card (dwell >= 350ms)
     if (
-        self.hover_tooltip_state.visible && !self.hover_tooltip_state.title.is_empty()
+        self.hover_tooltip_state.visible &&
+            (!self.hover_tooltip_state.title.is_empty() ||
+                !self.hover_tooltip_state.header_lines.is_empty())
     ) {
-        let hw: f32 = 340.0;
-        let hh: f32 = 58.0;
+        var hdr = ArrayList<String>::new();
+        var bdy = ArrayList<String>::new();
+        if (!self.hover_tooltip_state.header_lines.is_empty()) {
+            for (hi in 0..self.hover_tooltip_state.header_lines.len()) {
+                if (hdr.len() < 4) {
+                    hdr.push(
+                        String::from(self.hover_tooltip_state.header_lines[hi].view())
+                    );
+                }
+            }
+        } else {
+            wrap_hover_text_lines(
+                self.hover_tooltip_state.title.view(),
+                58,
+                4,
+                &mut hdr
+            );
+        }
+        if (!self.hover_tooltip_state.body_lines.is_empty()) {
+            for (bi in 0..self.hover_tooltip_state.body_lines.len()) {
+                if (bdy.len() < 8) {
+                    bdy.push(
+                        String::from(self.hover_tooltip_state.body_lines[bi].view())
+                    );
+                }
+            }
+        } else if (!self.hover_tooltip_state.body.is_empty()) {
+            wrap_hover_text_lines(
+                self.hover_tooltip_state.body.view(),
+                62,
+                8,
+                &mut bdy
+            );
+        }
+        let hw: f32 = if (self.viewport_w > 480.0) { 460.0 } else { self.viewport_w - 20.0 };
+        let hdr_h: f32 = 12.0 + (hdr.len() as f32) * 18.0;
+        let bdy_h: f32 = if (bdy.is_empty()) { 0.0 } else { 14.0 + (bdy.len() as f32) * 17.0 };
+        let hh: f32 = hdr_h + bdy_h + 4.0;
         var hx = self.hover_tooltip_state.x;
         if (hx + hw > self.viewport_w - 8.0) {
             hx = if (self.viewport_w > hw + 16.0) { self.viewport_w - hw - 16.0 } else { 8.0 };
         }
+        if (hx < 8.0) {
+            hx = 8.0;
+        }
         var hy = self.hover_tooltip_state.y - hh - 8.0;
         if (hy < 6.0) {
             hy = self.hover_tooltip_state.y + 22.0;
+        }
+        if (hy + hh > self.viewport_h - 6.0 && self.viewport_h > hh + 12.0) {
+            hy = self.viewport_h - hh - 6.0;
         }
         dl.rounded_rect(
             [hx, hy, hw, hh],
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0x3034_3CFF, stroke_w: 1.0 }
         );
-        dl.text_ex(
-            [hx + 10.0, hy + 7.0],
-            self.hover_tooltip_state.title.view(),
-            11.5,
-            0xFF91_4DFF,
-            CanvasTextOptions {
-                family: FONT_CODE,
-                weight: 600,
-                max_width: hw - 20.0,
-                ellipsis: true,
-                ..
+        dl.rounded_rect(
+            [hx + 1.0, hy + 1.0, hw - 2.0, hdr_h],
+            5.0,
+            CanvasShapeStyle { fill_rgba: 0x1416_1BFF, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+        var cy = hy + 7.0;
+        for (hi in 0..hdr.len()) {
+            dl.text_ex(
+                [hx + 10.0, cy],
+                hdr[hi].view(),
+                11.5,
+                0xFF91_4DFF,
+                CanvasTextOptions {
+                    family: FONT_CODE,
+                    weight: 600,
+                    max_width: hw - 20.0,
+                    ellipsis: true,
+                    ..
+                }
+            );
+            cy += 18.0;
+        }
+        if (!bdy.is_empty()) {
+            dl.line(
+                [hx + 1.0, hy + hdr_h],
+                [hx + hw - 1.0, hy + hdr_h],
+                CanvasStroke { width: 1.0, color_rgba: 0x3034_3CFF }
+            );
+            var by = hy + hdr_h + 7.0;
+            for (bi in 0..bdy.len()) {
+                dl.text_ex(
+                    [hx + 10.0, by],
+                    bdy[bi].view(),
+                    11.0,
+                    0xD0D6_E0FF,
+                    CanvasTextOptions {
+                        family: FONT_UI,
+                        max_width: hw - 20.0,
+                        ellipsis: true,
+                        ..
+                    }
+                );
+                by += 17.0;
             }
-        );
-        dl.text_ex(
-            [hx + 10.0, hy + 29.0],
-            self.hover_tooltip_state.body.view(),
-            11.0,
-            pal.text_secondary,
-            CanvasTextOptions { family: FONT_UI, max_width: hw - 20.0, ellipsis: true, .. }
-        );
-        self.counters.draw_calls += 3;
+        }
+        self.counters.draw_calls += 3 + (hdr.len() as u64) + (bdy.len() as u64);
     }
 
     // Right-click 6-item Context Menu
@@ -4127,19 +4469,36 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     if (self.goto_line_open) {
         let gw: f32 = 240.0;
         let gx = if (self.viewport_w > gw + 18.0) { self.viewport_w - gw - 16.0 } else { 8.0 };
-        var gl_lbl = String::from("Go to Line: ");
-        gl_lbl.push_str(self.goto_line_query.view());
+        var gl_inp = SingleLineInput::from_str(
+            if (!self.goto_line_input.text.is_empty()) {
+                self.goto_line_input.text.view()
+            } else {
+                self.goto_line_query.view()
+            }
+        );
+        gl_inp.caret = if (!self.goto_line_input.text.is_empty()) {
+            self.goto_line_input.caret
+        } else {
+            self.goto_line_query.view().bytes().len()
+        };
+        gl_inp.sel_anchor = self.goto_line_input.sel_anchor;
+        gl_inp.focused = true;
         dl.rounded_rect(
-            [gx, 10.0, gw, 30.0],
+            [gx, 10.0, gw, 34.0],
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
         );
-        dl.text_ex(
-            [gx + 10.0, 18.0],
-            gl_lbl.view(),
-            12.0,
-            pal.text_primary,
-            CanvasTextOptions { family: FONT_CODE, max_width: gw - 20.0, ellipsis: true, .. }
+        paint_single_line_input(
+            dl,
+            gx + 5.0,
+            15.0,
+            gw - 10.0,
+            24.0,
+            &gl_inp,
+            "Go to line number...",
+            self.caret_visible,
+            11.5,
+            pal
         );
         self.counters.draw_calls += 2;
     }
@@ -4148,23 +4507,48 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     if (self.rename_open) {
         let rw: f32 = 280.0;
         let rx = if (self.viewport_w > rw + 18.0) { self.viewport_w - rw - 16.0 } else { 8.0 };
-        var rn_lbl = String::from("Rename '");
-        rn_lbl.push_str(self.rename_old_sym.view());
-        rn_lbl.push_str("' -> ");
-        rn_lbl.push_str(self.rename_new_sym.view());
+        var rn_inp = SingleLineInput::from_str(
+            if (!self.rename_input.text.is_empty()) {
+                self.rename_input.text.view()
+            } else {
+                self.rename_new_sym.view()
+            }
+        );
+        rn_inp.caret = if (!self.rename_input.text.is_empty()) {
+            self.rename_input.caret
+        } else {
+            self.rename_new_sym.view().bytes().len()
+        };
+        rn_inp.sel_anchor = self.rename_input.sel_anchor;
+        rn_inp.focused = true;
         dl.rounded_rect(
-            [rx, 10.0, rw, 30.0],
+            [rx, 10.0, rw, 52.0],
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
         );
+        var rn_hdr = String::from("Rename '");
+        rn_hdr.push_str(self.rename_old_sym.view());
+        rn_hdr.push('\'');
         dl.text_ex(
-            [rx + 10.0, 18.0],
-            rn_lbl.view(),
-            11.5,
-            pal.text_primary,
-            CanvasTextOptions { family: FONT_CODE, max_width: rw - 20.0, ellipsis: true, .. }
+            [rx + 10.0, 14.0],
+            rn_hdr.view(),
+            10.5,
+            pal.text_secondary,
+            CanvasTextOptions { family: FONT_UI, max_width: rw - 20.0, ellipsis: true, .. }
         );
-        self.counters.draw_calls += 2;
+        paint_single_line_input(
+            dl,
+            rx + 6.0,
+            32.0,
+            rw - 12.0,
+            24.0,
+            &rn_inp,
+            "New symbol name...",
+            self.caret_visible,
+            11.5,
+            pal
+        );
+        self.counters.draw_calls += 3;
     }
 
     self.counters.frames_painted += 1;

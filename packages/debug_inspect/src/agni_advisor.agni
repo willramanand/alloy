@@ -1,0 +1,1603 @@
+/// Wave 16 Alloy Agni-First Smart Advisor Engine (`agni_advisor`).
+/// Provides:
+/// - Struct padding optimization (`compute_struct_padding_optimization`)
+/// - Layout padding (`AGNI_PAD`), ownership/perf (`AGNI_OWN`), naming (`AGNI_NAME`),
+///   and duplicate-block (`AGNI_DUP`) advisories (`analyze_agni_file_advisories`).
+module agni_advisor;
+
+import layout;
+
+import std::collection::array_list::ArrayList;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+
+const DUP_WINDOW_LINES: usize = 5;
+const MIN_PADDING_SAVE_BYTES: u64 = 4;
+
+/// Category of smart advisory produced for an Agni source file.
+pub enum AdvisorKind: Copy, Eq {
+    layout_padding,
+    ownership_hint,
+    naming_convention,
+    duplicate_code,
+}
+
+fn advisor_kind_code(k: AdvisorKind): u8 {
+    return match k {
+        .layout_padding => 0,
+        .ownership_hint => 1,
+        .naming_convention => 2,
+        .duplicate_code => 3,
+    };
+}
+
+/// Equality implementation for `AdvisorKind`.
+pub fn AdvisorKind::Eq.eq(other: &Self): bool {
+    return advisor_kind_code(*self) == advisor_kind_code(*other);
+}
+
+/// Human-readable label for an `AdvisorKind`.
+pub fn advisor_kind_label(k: AdvisorKind): StringView {
+    return match k {
+        .layout_padding => "layout_padding",
+        .ownership_hint => "ownership_hint",
+        .naming_convention => "naming_convention",
+        .duplicate_code => "duplicate_code",
+    };
+}
+
+/// Result of computing a padding-reducing field reordering for one struct.
+pub struct StructOptimizeResult {
+    /// Name of the struct analyzed.
+    pub struct_name: String;
+    /// Original byte size on `windows-x64`.
+    pub original_size: u64;
+    /// Optimized byte size after descending-alignment field reordering.
+    pub optimized_size: u64;
+    /// Bytes saved (`original_size - optimized_size`, always > 0 when returned).
+    pub saved_bytes: u64;
+    /// 1-based starting line of the struct declaration.
+    pub struct_start_line: u32;
+    /// 1-based closing line of the struct declaration.
+    pub struct_end_line: u32;
+    /// Reconstructed cleanly indented struct source block with reordered fields.
+    pub optimized_source: String;
+    /// Compact comma-separated summary of the reordered field names.
+    pub field_order_summary: String;
+}
+
+/// One actionable Agni-first advisory emitted by `analyze_agni_file_advisories`.
+pub struct AdvisorSuggestion {
+    /// Advisory category.
+    pub kind: AdvisorKind;
+    /// True for warning-level advisories (e.g. duplicate blocks), false for hints.
+    pub severity_is_warn: bool;
+    /// Stable advisory code (`AGNI_PAD`, `AGNI_OWN`, `AGNI_NAME`, `AGNI_DUP`).
+    pub code: String;
+    /// 1-based source line where the advisory originates.
+    pub line: u32;
+    /// Short summary title.
+    pub title: String;
+    /// Detailed explanation including measured byte savings or line spans.
+    pub detail: String;
+    /// Concise remediation hint.
+    pub fix_hint: String;
+}
+
+struct AdvField {
+    orig_index: usize;
+    name: String;
+    type_name: String;
+    raw_decl: String;
+    trailing_comment: String;
+    size: usize;
+    align: usize;
+    sep: u8;
+}
+
+struct AdvStruct {
+    name: String;
+    header_line: String;
+    indent: String;
+    is_c_struct: bool;
+    is_single_line: bool;
+    start_line: u32;
+    end_line: u32;
+    fields: ArrayList<AdvField>;
+}
+
+struct KnownSizeEntry {
+    name: String;
+    size: usize;
+    align: usize;
+}
+
+struct NormLine {
+    line_no: u32;
+    text: String;
+}
+
+struct VarDeclEntry {
+    name: String;
+    line: u32;
+    fn_start_line: u32;
+    fn_end_line: u32;
+}
+
+fn is_ident_start(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+}
+
+fn is_ident_char(b: u8): bool {
+    return is_ident_start(b) || (b >= b'0' && b <= b'9');
+}
+
+fn is_ascii_upper(b: u8): bool {
+    return b >= b'A' && b <= b'Z';
+}
+
+fn align_up(value: usize, align: usize): usize {
+    if (align <= 1) {
+        return value;
+    }
+    let rem = value % align;
+    if (rem == 0) {
+        return value;
+    }
+    return value + (align - rem);
+}
+
+fn leading_ws_slice(raw: StringView): StringView {
+    let bs = raw.bytes();
+    var end: usize = 0;
+    while (end < bs.len() && (bs[end] == b' ' || bs[end] == b'\t')) {
+        end += 1;
+    }
+    return raw.slice(0, end);
+}
+
+fn split_code_and_line_comment(line: StringView): (StringView, StringView) {
+    var in_str = false;
+    var in_char = false;
+    var escaped = false;
+    let bs = line.bytes();
+    var i: usize = 0;
+    while (i < bs.len()) {
+        let b = bs[i];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_char) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'\'') {
+                in_char = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == b'"') {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if (b == b'\'') {
+            in_char = true;
+            i += 1;
+            continue;
+        }
+        if (b == b'/' && i + 1 < bs.len() && bs[i + 1] == b'/') {
+            return (line.slice(0, i), line.slice(i, bs.len()));
+        }
+        i += 1;
+    }
+    return (line, line.slice(bs.len(), bs.len()));
+}
+
+fn mask_literals(line: StringView): String {
+    var out = String::new();
+    let bs = line.bytes();
+    var i: usize = 0;
+    var in_str = false;
+    var in_char = false;
+    var escaped = false;
+    while (i < bs.len()) {
+        let b = bs[i];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_str = false;
+            }
+            if (b < 0x80) {
+                out.push_byte(b' ');
+                i += 1;
+            } else {
+                var end = i + 1;
+                while (end < bs.len() && (bs[end] & 0xC0) == 0x80) {
+                    end += 1;
+                }
+                for (_k in i..end) {
+                    out.push_byte(b' ');
+                }
+                i = end;
+            }
+            continue;
+        }
+        if (in_char) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'\'') {
+                in_char = false;
+            }
+            out.push_byte(b' ');
+            i += 1;
+            continue;
+        }
+        if (b == b'"') {
+            in_str = true;
+            out.push_byte(b' ');
+            i += 1;
+            continue;
+        }
+        if (b == b'\'') {
+            in_char = true;
+            out.push_byte(b' ');
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            out.push_byte(b);
+            i += 1;
+        } else {
+            var end = i + 1;
+            while (end < bs.len() && (bs[end] & 0xC0) == 0x80) {
+                end += 1;
+            }
+            out.push_str(line.slice(i, end));
+            i = end;
+        }
+    }
+    return out;
+}
+
+fn strip_type_wrappers(raw: StringView): StringView {
+    let trimmed = raw.trim();
+    var start: usize = 0;
+    var end: usize = trimmed.byte_len();
+    if (trimmed.starts_with("const ")) {
+        start = 6;
+    } else if (trimmed.starts_with("mut ")) {
+        start = 4;
+    }
+    while (
+        start < end && (trimmed.byte(start) == b' ' || trimmed.byte(start) == b'\t')
+    ) {
+        start += 1;
+    }
+    while (
+        end > start && (trimmed.byte(end - 1) == b' ' || trimmed.byte(end - 1) == b'\t')
+    ) {
+        end -= 1;
+    }
+    while (
+        end - start >= 2 && trimmed.byte(start) == b'(' && trimmed.byte(end - 1) == b')'
+    ) {
+        var depth: i32 = 0;
+        var wraps_all = true;
+        for (i in start..end) {
+            let ch = trimmed.byte(i);
+            if (ch == b'(') {
+                depth += 1;
+            } else if (ch == b')') {
+                depth -= 1;
+                if (depth == 0 && i + 1 < end) {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if (wraps_all) {
+            start += 1;
+            end -= 1;
+            while (
+                start < end &&
+                    (trimmed.byte(start) == b' ' || trimmed.byte(start) == b'\t')
+            ) {
+                start += 1;
+            }
+            while (
+                end > start &&
+                    (trimmed.byte(end - 1) == b' ' || trimmed.byte(end - 1) == b'\t')
+            ) {
+                end -= 1;
+            }
+        } else {
+            break;
+        }
+    }
+    return trimmed.slice(start, end);
+}
+
+fn base_type_ident(raw: StringView): StringView {
+    var t = raw.trim();
+    if let col = t.rfind("::") {
+        t = t.slice(col + 2, t.byte_len()).trim();
+    }
+    if let gen = t.find("<") {
+        t = t.slice(0, gen).trim();
+    }
+    return t;
+}
+
+fn lookup_known(known: Slice<KnownSizeEntry>, name: StringView): (usize, usize)? {
+    let base = base_type_ident(name);
+    for (i in 0..known.len()) {
+        if (known[i].name.view() == name || known[i].name.view() == base) {
+            return (known[i].size, known[i].align);
+        }
+    }
+    return null;
+}
+
+fn resolve_abi(
+    raw_type: StringView,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownSizeEntry>,
+    depth: u32
+): (usize, usize) {
+    let ptr_sz = target.pointer_bytes;
+    let ptr_al = target.pointer_bytes;
+    if (depth > 8) {
+        return (ptr_sz, ptr_al);
+    }
+    let t = strip_type_wrappers(raw_type);
+    if (t.is_empty()) {
+        return (ptr_sz, ptr_al);
+    }
+    if (t.ends_with("?")) {
+        let inner = strip_type_wrappers(t.slice(0, t.byte_len() - 1));
+        if (
+            inner.starts_with("&") || inner.starts_with("*") || inner.ends_with("*")
+        ) {
+            return (ptr_sz, ptr_al);
+        }
+        let iv = resolve_abi(inner, target, known, depth + 1);
+        return (align_up(iv.0 + 1, iv.1), iv.1);
+    }
+    if (t.starts_with("&") || t.starts_with("*") || t.ends_with("*")) {
+        return (ptr_sz, ptr_al);
+    }
+    if (t.ends_with("]") && !t.starts_with("[")) {
+        if let br = t.rfind("[") {
+            let elem_s = t.slice(0, br).trim();
+            let count_s = t.slice(br + 1, t.byte_len() - 1).trim();
+            var cnt: usize = 0;
+            var ok_c = false;
+            match count_s.parse<usize>() {
+                ok(v) => {
+                    cnt = v;
+                    ok_c = true;
+                },
+                // allow(W0928): non-literal array length (const/generic expr); fall back to default ABI.
+                err(_e) => {}
+            }
+            if (ok_c) {
+                let ev = resolve_abi(elem_s, target, known, depth + 1);
+                return (ev.0 * cnt, ev.1);
+            }
+        }
+    }
+    if (t.starts_with("[") && t.ends_with("]")) {
+        let inside = t.slice(1, t.byte_len() - 1);
+        if let semi = inside.find(";") {
+            let elem_s = inside.slice(0, semi).trim();
+            let count_s = inside.slice(semi + 1, inside.byte_len()).trim();
+            var cnt: usize = 0;
+            var ok_c = false;
+            match count_s.parse<usize>() {
+                ok(v) => {
+                    cnt = v;
+                    ok_c = true;
+                },
+                // allow(W0928): non-literal array length (const/generic expr); fall back to default ABI.
+                err(_e) => {}
+            }
+            if (ok_c) {
+                let ev = resolve_abi(elem_s, target, known, depth + 1);
+                return (ev.0 * cnt, ev.1);
+            }
+        }
+    }
+    if (t == "void" || t == "()") {
+        return (0, 1);
+    }
+    if (t == "bool" || t == "u8" || t == "i8") {
+        return (1, 1);
+    }
+    if (t == "u16" || t == "i16") {
+        return (2, 2);
+    }
+    if (t == "u32" || t == "i32" || t == "f32" || t == "char") {
+        return (4, 4);
+    }
+    if (
+        t == "u64" || t == "i64" || t == "f64" || t == "usize" || t == "isize" || t == "c_size" ||
+            t == "NodeId" || t == "FontId"
+    ) {
+        var al = ptr_al;
+        if (t == "u64" || t == "i64" || t == "f64") {
+            al = target.max_scalar_align;
+        }
+        return (8, al);
+    }
+    if (t == "u128" || t == "i128") {
+        return (16, 16);
+    }
+    let base = base_type_ident(t);
+    if (base == "StringView" || base == "Slice" || base == "SliceMut" || base == "PathView") {
+        return (ptr_sz * 2, ptr_al);
+    }
+    if (base == "String" || base == "ArrayList" || base == "PathBuf") {
+        return (40, ptr_al);
+    }
+    if let ks = lookup_known(known, t) {
+        return ks;
+    }
+    return (ptr_sz, ptr_al);
+}
+
+fn parse_struct_header_info(trimmed: StringView): (StringView, bool, bool)? {
+    var rest = trimmed;
+    if (rest.starts_with("pub(pkg) ")) {
+        rest = rest.slice(9, rest.byte_len()).trim();
+    } else if (rest.starts_with("pub ")) {
+        rest = rest.slice(4, rest.byte_len()).trim();
+    }
+    if (rest.starts_with("ref ")) {
+        rest = rest.slice(4, rest.byte_len()).trim();
+    }
+    if (rest.starts_with("linear ")) {
+        rest = rest.slice(7, rest.byte_len()).trim();
+    }
+    var is_c = false;
+    if (rest.starts_with("c ")) {
+        is_c = true;
+        rest = rest.slice(2, rest.byte_len()).trim();
+    }
+    if (!rest.starts_with("struct ")) {
+        return null;
+    }
+    rest = rest.slice(7, rest.byte_len()).trim();
+    let bs = rest.bytes();
+    if (bs.len() == 0 || !is_ident_start(bs[0])) {
+        return null;
+    }
+    var n_end: usize = 1;
+    while (n_end < bs.len() && is_ident_char(bs[n_end])) {
+        n_end += 1;
+    }
+    let name = rest.slice(0, n_end);
+    let after = rest.slice(n_end, bs.len()).trim();
+    if (!after.contains("{")) {
+        return null;
+    }
+    let has_close = after.contains("}");
+    return (name, is_c, has_close);
+}
+
+fn parse_one_field(
+    raw_decl: StringView,
+    trailing_comment: StringView,
+    sep: u8,
+    orig_index: usize
+): AdvField? {
+    let trimmed = raw_decl.trim();
+    if (trimmed.is_empty()) {
+        return null;
+    }
+    var s = trimmed;
+    if (s.starts_with("pub(pkg) ")) {
+        s = s.slice(9, s.byte_len()).trim();
+    } else if (s.starts_with("pub ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    if (s.starts_with("var ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    let bs = s.bytes();
+    if (bs.len() == 0 || !is_ident_start(bs[0])) {
+        return null;
+    }
+    var n_end: usize = 1;
+    while (n_end < bs.len() && is_ident_char(bs[n_end])) {
+        n_end += 1;
+    }
+    let fname = s.slice(0, n_end);
+    let after = s.slice(n_end, bs.len()).trim();
+    if (!after.starts_with(":") || after.starts_with("::")) {
+        return null;
+    }
+    var tpart = after.slice(1, after.byte_len()).trim();
+    var da: i32 = 0;
+    var dp: i32 = 0;
+    var db: i32 = 0;
+    let tb = tpart.bytes();
+    for (i in 0..tb.len()) {
+        let ch = tb[i];
+        if (ch == b'<') {
+            da += 1;
+        } else if (ch == b'>' && da > 0) {
+            da -= 1;
+        } else if (ch == b'(') {
+            dp += 1;
+        } else if (ch == b')' && dp > 0) {
+            dp -= 1;
+        } else if (ch == b'[') {
+            db += 1;
+        } else if (ch == b']' && db > 0) {
+            db -= 1;
+        } else if (ch == b'=' && da == 0 && dp == 0 && db == 0) {
+            tpart = tpart.slice(0, i).trim();
+            break;
+        }
+    }
+    if (tpart.is_empty()) {
+        return null;
+    }
+    return AdvField {
+        orig_index: orig_index,
+        name: String::from(fname),
+        type_name: String::from(tpart),
+        raw_decl: String::from(trimmed),
+        trailing_comment: String::from(trailing_comment.trim()),
+        size: 0,
+        align: 1,
+        sep: sep,
+    };
+}
+
+fn append_adv_fields(
+    seg: StringView,
+    trailing_comment: StringView,
+    fields: &mut ArrayList<AdvField>
+) {
+    let s = seg.trim();
+    if (s.is_empty()) {
+        return;
+    }
+    let bs = s.bytes();
+    var start: usize = 0;
+    var da: i32 = 0;
+    var dp: i32 = 0;
+    var db: i32 = 0;
+    var seg_count: usize = 0;
+    for (i in 0..bs.len()) {
+        let ch = bs[i];
+        if (ch == b'<') {
+            da += 1;
+        } else if (ch == b'>' && da > 0) {
+            da -= 1;
+        } else if (ch == b'(') {
+            dp += 1;
+        } else if (ch == b')' && dp > 0) {
+            dp -= 1;
+        } else if (ch == b'[') {
+            db += 1;
+        } else if (ch == b']' && db > 0) {
+            db -= 1;
+        } else if ((ch == b',' || ch == b';') && da == 0 && dp == 0 && db == 0) {
+            let piece = s.slice(start, i);
+            let idx = fields.len();
+            if let f = parse_one_field(piece, "", ch, idx) {
+                fields.push(move f);
+                seg_count += 1;
+            }
+            start = i + 1;
+        }
+    }
+    if (start < bs.len()) {
+        let piece = s.slice(start, bs.len());
+        let idx = fields.len();
+        if let f = parse_one_field(piece, trailing_comment, b';', idx) {
+            fields.push(move f);
+            seg_count += 1;
+        }
+    } else if (seg_count > 0 && !trailing_comment.trim().is_empty()) {
+        let last_i = fields.len() - 1;
+        fields[last_i].trailing_comment = String::from(trailing_comment.trim());
+    }
+}
+
+fn parse_structs_for_advisor(source: StringView): ArrayList<AdvStruct> {
+    var out = ArrayList<AdvStruct>::new();
+    var in_struct = false;
+    var brace_depth: i32 = 0;
+    var cur_name = String::new();
+    var cur_header = String::new();
+    var cur_indent = String::new();
+    var cur_is_c = false;
+    var cur_start: u32 = 0;
+    var cur_fields = ArrayList<AdvField>::new();
+
+    var pos: usize = 0;
+    let total = source.byte_len();
+    var line_no: u32 = 1;
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && source.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = source.slice(pos, line_end).trim_end();
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+
+        let parts = split_code_and_line_comment(raw_line);
+        let code = parts.0.trim();
+        let comment = parts.1;
+
+        if (!in_struct) {
+            if let hdr = parse_struct_header_info(code) {
+                cur_name = String::from(hdr.0);
+                cur_is_c = hdr.1;
+                cur_indent = String::from(leading_ws_slice(raw_line));
+                cur_start = line_no;
+                cur_fields = ArrayList<AdvField>::new();
+                if let ob = code.find("{") {
+                    cur_header = String::from(code.slice(0, ob + 1).trim());
+                    let after_open = code.slice(ob + 1, code.byte_len());
+                    if let cb = after_open.find("}") {
+                        append_adv_fields(
+                            after_open.slice(0, cb),
+                            comment,
+                            &mut cur_fields
+                        );
+                        out.push(
+                            AdvStruct {
+                                name: move cur_name,
+                                header_line: move cur_header,
+                                indent: move cur_indent,
+                                is_c_struct: cur_is_c,
+                                is_single_line: true,
+                                start_line: cur_start,
+                                end_line: line_no,
+                                fields: move cur_fields,
+                            }
+                        );
+                        cur_name = String::new();
+                        cur_header = String::new();
+                        cur_indent = String::new();
+                        cur_fields = ArrayList<AdvField>::new();
+                    } else {
+                        in_struct = true;
+                        brace_depth = 1;
+                        append_adv_fields(after_open, comment, &mut cur_fields);
+                    }
+                }
+            }
+        } else {
+            if (!code.is_empty()) {
+                if (brace_depth == 1) {
+                    if let cb = code.find("}") {
+                        append_adv_fields(code.slice(0, cb), comment, &mut cur_fields);
+                        out.push(
+                            AdvStruct {
+                                name: move cur_name,
+                                header_line: move cur_header,
+                                indent: move cur_indent,
+                                is_c_struct: cur_is_c,
+                                is_single_line: false,
+                                start_line: cur_start,
+                                end_line: line_no,
+                                fields: move cur_fields,
+                            }
+                        );
+                        cur_name = String::new();
+                        cur_header = String::new();
+                        cur_indent = String::new();
+                        cur_fields = ArrayList<AdvField>::new();
+                        in_struct = false;
+                        brace_depth = 0;
+                    } else {
+                        append_adv_fields(code, comment, &mut cur_fields);
+                    }
+                } else {
+                    let cb = code.bytes();
+                    for (ci in 0..cb.len()) {
+                        if (cb[ci] == b'{') {
+                            brace_depth += 1;
+                        } else if (cb[ci] == b'}') {
+                            brace_depth -= 1;
+                        }
+                    }
+                    if (brace_depth <= 0) {
+                        out.push(
+                            AdvStruct {
+                                name: move cur_name,
+                                header_line: move cur_header,
+                                indent: move cur_indent,
+                                is_c_struct: cur_is_c,
+                                is_single_line: false,
+                                start_line: cur_start,
+                                end_line: line_no,
+                                fields: move cur_fields,
+                            }
+                        );
+                        cur_name = String::new();
+                        cur_header = String::new();
+                        cur_indent = String::new();
+                        cur_fields = ArrayList<AdvField>::new();
+                        in_struct = false;
+                        brace_depth = 0;
+                    }
+                }
+            }
+        }
+        line_no += 1;
+    }
+    return out;
+}
+
+fn compute_order_size(
+    fields: Slice<AdvField>,
+    order: Slice<usize>,
+    target: &layout::LayoutTarget
+): u64 {
+    var specs = ArrayList<layout::FieldSpec>::new();
+    for (i in 0..order.len()) {
+        let f = &fields[order[i]];
+        specs.push(
+            layout::FieldSpec::concrete(
+                f.name.view(),
+                f.type_name.view(),
+                f.size,
+                f.align
+            )
+        );
+    }
+    let lay = layout::compute_struct_layout(
+        "opt",
+        target,
+        specs.as_slice(),
+        "natural",
+        false
+    );
+    return lay.size as u64;
+}
+
+fn optimize_one_struct(
+    st: &AdvStruct,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownSizeEntry>
+): StructOptimizeResult? {
+    if (st.is_c_struct || st.fields.len() < 2) {
+        return null;
+    }
+    var resolved = ArrayList<AdvField>::new();
+    for (i in 0..st.fields.len()) {
+        let f = &st.fields[i];
+        let abi = resolve_abi(f.type_name.view(), target, known, 0);
+        resolved.push(
+            AdvField {
+                orig_index: f.orig_index,
+                name: f.name.clone(),
+                type_name: f.type_name.clone(),
+                raw_decl: f.raw_decl.clone(),
+                trailing_comment: f.trailing_comment.clone(),
+                size: abi.0,
+                align: abi.1,
+                sep: f.sep,
+            }
+        );
+    }
+
+    var orig_order = ArrayList<usize>::new();
+    var opt_order = ArrayList<usize>::new();
+    for (i in 0..resolved.len()) {
+        orig_order.push(i);
+        opt_order.push(i);
+    }
+
+    let orig_size = compute_order_size(
+        resolved.as_slice(),
+        orig_order.as_slice(),
+        target
+    );
+
+    // Stable sort descending by alignment, tie-break descending size, then original index.
+    let n = opt_order.len();
+    for (i in 0..n) {
+        for (j in i + 1..n) {
+            let a = &resolved[opt_order[i]];
+            let b = &resolved[opt_order[j]];
+            var swap_needed = false;
+            if (b.align > a.align) {
+                swap_needed = true;
+            } else if (b.align == a.align && b.size > a.size) {
+                swap_needed = true;
+            } else if (
+                b.align == a.align && b.size == a.size && b.orig_index < a.orig_index
+            ) {
+                swap_needed = true;
+            }
+            if (swap_needed) {
+                let tmp = opt_order[i];
+                opt_order[i] = opt_order[j];
+                opt_order[j] = tmp;
+            }
+        }
+    }
+
+    let opt_size = compute_order_size(resolved.as_slice(), opt_order.as_slice(), target);
+    if (opt_size >= orig_size) {
+        return null;
+    }
+
+    var summary = String::new();
+    var rebuilt = String::new();
+    rebuilt.push_str(st.indent.view());
+    rebuilt.push_str(st.header_line.view());
+    rebuilt.push_str("\n");
+    for (i in 0..opt_order.len()) {
+        let f = &resolved[opt_order[i]];
+        if (i > 0) {
+            summary.push_str(", ");
+        }
+        summary.push_str(f.name.view());
+        rebuilt.push_str(st.indent.view());
+        rebuilt.push_str("    ");
+        rebuilt.push_str(f.raw_decl.view());
+        if (f.sep == b',') {
+            rebuilt.push_str(",");
+        } else {
+            rebuilt.push_str(";");
+        }
+        if (!f.trailing_comment.is_empty()) {
+            rebuilt.push_str(" ");
+            rebuilt.push_str(f.trailing_comment.view());
+        }
+        rebuilt.push_str("\n");
+    }
+    rebuilt.push_str(st.indent.view());
+    rebuilt.push_str("}");
+
+    return StructOptimizeResult {
+        struct_name: st.name.clone(),
+        original_size: orig_size,
+        optimized_size: opt_size,
+        saved_bytes: orig_size - opt_size,
+        struct_start_line: st.start_line,
+        struct_end_line: st.end_line,
+        optimized_source: move rebuilt,
+        field_order_summary: move summary,
+    };
+}
+
+fn build_known_table(
+    structs: Slice<AdvStruct>,
+    target: &layout::LayoutTarget
+): ArrayList<KnownSizeEntry> {
+    var known = ArrayList<KnownSizeEntry>::new();
+    for (i in 0..structs.len()) {
+        var specs = ArrayList<layout::FieldSpec>::new();
+        for (j in 0..structs[i].fields.len()) {
+            let f = &structs[i].fields[j];
+            let abi = resolve_abi(f.type_name.view(), target, known.as_slice(), 0);
+            specs.push(
+                layout::FieldSpec::concrete(
+                    f.name.view(),
+                    f.type_name.view(),
+                    abi.0,
+                    abi.1
+                )
+            );
+        }
+        let lay = layout::compute_struct_layout(
+            structs[i].name.view(),
+            target,
+            specs.as_slice(),
+            "natural",
+            false
+        );
+        known.push(
+            KnownSizeEntry {
+                name: structs[i].name.clone(),
+                size: lay.size,
+                align: lay.align,
+            }
+        );
+    }
+    return known;
+}
+
+/// Computes a field reordering for `struct_name` in `source` that minimizes padding bytes.
+/// Returns `null` when the struct is missing, is a C ABI struct, or cannot save any bytes.
+pub fn compute_struct_padding_optimization(
+    source: StringView,
+    struct_name: StringView
+): StructOptimizeResult? {
+    let target = layout::target_windows_x64();
+    let structs = parse_structs_for_advisor(source);
+    let known = build_known_table(structs.as_slice(), &target);
+    for (i in 0..structs.len()) {
+        if (structs[i].name.view() == struct_name) {
+            return optimize_one_struct(&structs[i], &target, known.as_slice());
+        }
+    }
+    return null;
+}
+
+fn parse_enum_decl_name(code: StringView): StringView? {
+    var s = code.trim();
+    if (s.starts_with("pub(pkg) ")) {
+        s = s.slice(9, s.byte_len()).trim();
+    } else if (s.starts_with("pub ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    if (s.starts_with("linear ")) {
+        s = s.slice(7, s.byte_len()).trim();
+    }
+    if (!s.starts_with("enum ")) {
+        return null;
+    }
+    s = s.slice(5, s.byte_len()).trim();
+    let bs = s.bytes();
+    if (bs.len() == 0 || !is_ident_start(bs[0])) {
+        return null;
+    }
+    var end: usize = 1;
+    while (end < bs.len() && is_ident_char(bs[end])) {
+        end += 1;
+    }
+    return s.slice(0, end);
+}
+
+fn parse_free_fn_decl_name(code: StringView): StringView? {
+    var s = code.trim();
+    if (s.starts_with("extern ")) {
+        return null;
+    }
+    if (s.starts_with("pub(pkg) ")) {
+        s = s.slice(9, s.byte_len()).trim();
+    } else if (s.starts_with("pub ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    if (s.starts_with("mut ")) {
+        s = s.slice(4, s.byte_len()).trim();
+    }
+    if (s.starts_with("move ")) {
+        s = s.slice(5, s.byte_len()).trim();
+    }
+    if (s.starts_with("async ")) {
+        s = s.slice(6, s.byte_len()).trim();
+    }
+    if (s.starts_with("unsafe ")) {
+        s = s.slice(7, s.byte_len()).trim();
+    }
+    if (s.starts_with("const ")) {
+        s = s.slice(6, s.byte_len()).trim();
+    }
+    if (!s.starts_with("fn ")) {
+        return null;
+    }
+    s = s.slice(3, s.byte_len()).trim();
+    let bs = s.bytes();
+    if (bs.len() == 0 || !is_ident_start(bs[0])) {
+        return null;
+    }
+    var end: usize = 1;
+    while (end < bs.len()) {
+        let ch = bs[end];
+        if (is_ident_char(ch) || ch == b'.' || ch == b':') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let full = s.slice(0, end);
+    // Exclude methods (`Struct.method` or `Type::Trait.method`).
+    if (full.contains(".") || full.contains("::")) {
+        return null;
+    }
+    return full;
+}
+
+fn has_any_ascii_upper(name: StringView): bool {
+    let bs = name.bytes();
+    for (i in 0..bs.len()) {
+        if (is_ascii_upper(bs[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_mutating_method_name(name: StringView): bool {
+    return name.starts_with("push") || name.starts_with("pop") || name.starts_with("clear") ||
+        name.starts_with("insert") || name.starts_with("remove") || name.starts_with("truncate") ||
+        name.starts_with("resize") || name.starts_with("reserve") || name.starts_with("extend") ||
+        name.starts_with("append") || name.starts_with("write") || name.starts_with("set_") ||
+        name.starts_with("sort") || name.starts_with("swap") || name.starts_with("retain") ||
+        name.starts_with("dedup") || name.starts_with("make_") || name.starts_with("shrink") ||
+        name.starts_with("mark_") || name.starts_with("reset") || name.starts_with("update") ||
+        name.starts_with("apply") || name.starts_with("add_") || name.starts_with("toggle") ||
+        name.starts_with("invalidate") || name.starts_with("flush") || name.starts_with("close") ||
+        name.starts_with("stop") || name.starts_with("kill") || name.starts_with("read") ||
+        name.starts_with("fmt_") || name.starts_with("take_") || name.starts_with("sync_") ||
+        name.starts_with("record_") || name.starts_with("drain") || name.starts_with("next");
+}
+
+fn line_mutates_var(masked: StringView, var_name: StringView, is_decl_line: bool): bool {
+    let vb = var_name.bytes();
+    let lb = masked.bytes();
+    if (vb.len() == 0 || vb.len() > lb.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + vb.len() <= lb.len()) {
+        var matched = true;
+        for (j in 0..vb.len()) {
+            if (lb[i + j] != vb[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            var left_ok = true;
+            if (i > 0 && (is_ident_char(lb[i - 1]) || lb[i - 1] == b'.')) {
+                left_ok = false;
+            }
+            var right_ok = true;
+            let after_i = i + vb.len();
+            if (after_i < lb.len() && is_ident_char(lb[after_i])) {
+                right_ok = false;
+            }
+            if (left_ok && right_ok) {
+                // Check `&mut var_name` preceding the identifier.
+                let prefix = masked.slice(0, i).trim_end();
+                if (prefix.ends_with("&mut")) {
+                    return true;
+                }
+                let rest = masked.slice(after_i, lb.len()).trim_start();
+                // Skip the initializer `var x = ...` on its own declaration line.
+                if (!is_decl_line) {
+                    if (rest.starts_with("=") && !rest.starts_with("==")) {
+                        return true;
+                    }
+                    if (
+                        rest.starts_with("+=") || rest.starts_with("-=") ||
+                            rest.starts_with("*=") || rest.starts_with("/=") ||
+                            rest.starts_with("%=") || rest.starts_with("&=") ||
+                            rest.starts_with("|=") || rest.starts_with("^=") ||
+                            rest.starts_with("<<=") || rest.starts_with(">>=")
+                    ) {
+                        return true;
+                    }
+                    // Field or index mutation: `x.field = ...` or `x[...] = ...`.
+                    if (rest.starts_with(".")) {
+                        let aft_dot = rest.slice(1, rest.byte_len());
+                        let ab = aft_dot.bytes();
+                        var me: usize = 0;
+                        while (me < ab.len() && is_ident_char(ab[me])) {
+                            me += 1;
+                        }
+                        let member = aft_dot.slice(0, me);
+                        let aft_mem = aft_dot.slice(me, ab.len()).trim_start();
+                        if (aft_mem.starts_with("=") && !aft_mem.starts_with("==")) {
+                            return true;
+                        }
+                        if (
+                            aft_mem.starts_with("+=") || aft_mem.starts_with("-=") ||
+                                aft_mem.starts_with("*=") || aft_mem.starts_with("/=")
+                        ) {
+                            return true;
+                        }
+                        if (aft_mem.starts_with("(") && is_mutating_method_name(member)) {
+                            return true;
+                        }
+                    }
+                    if (rest.starts_with("[")) {
+                        if let cl = rest.find("]") {
+                            let aft_idx = rest.slice(cl + 1, rest.byte_len()).trim_start();
+                            if (
+                                aft_idx.starts_with("=") && !aft_idx.starts_with("==")
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn normalize_ws(s: StringView): String {
+    var out = String::new();
+    let bs = s.bytes();
+    var i: usize = 0;
+    var prev_ws = false;
+    while (i < bs.len()) {
+        let b = bs[i];
+        if (b == b' ' || b == b'\t' || b == b'\r') {
+            if (!out.is_empty() && !prev_ws) {
+                out.push_byte(b' ');
+                prev_ws = true;
+            }
+            i += 1;
+        } else if (b < 0x80) {
+            out.push_byte(b);
+            prev_ws = false;
+            i += 1;
+        } else {
+            var end = i + 1;
+            while (end < bs.len() && (bs[end] & 0xC0) == 0x80) {
+                end += 1;
+            }
+            out.push_str(s.slice(i, end));
+            prev_ws = false;
+            i = end;
+        }
+    }
+    let trimmed = out.view().trim_end();
+    if (trimmed.byte_len() == out.len()) {
+        return out;
+    }
+    return String::from(trimmed);
+}
+
+fn hash_window(lines: Slice<NormLine>, start: usize): u64 {
+    var h: u64 = 1469598103934665603;
+    for (k in 0..DUP_WINDOW_LINES) {
+        let bs = lines[start + k].text.as_bytes();
+        for (i in 0..bs.len()) {
+            h = (h ^ (bs[i] as u64)) *% 1099511628211;
+        }
+        h = (h ^ 0xFF) *% 1099511628211;
+    }
+    return h;
+}
+
+fn windows_equal(lines: Slice<NormLine>, a: usize, b: usize): bool {
+    for (k in 0..DUP_WINDOW_LINES) {
+        if (lines[a + k].text.view() != lines[b + k].text.view()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn push_u32_dec(out: &mut String, v: u32) {
+    out.fmt_unsigned(v, 0, b'D', 0);
+}
+
+fn push_u64_dec(out: &mut String, v: u64) {
+    out.fmt_unsigned(v, 0, b'D', 0);
+}
+
+/// Runs all Wave 16 Agni-first smart advisories (`AGNI_PAD`, `AGNI_OWN`, `AGNI_NAME`, `AGNI_DUP`)
+/// against real `.agni` source text, capping emitted suggestions at `max_items`.
+pub fn analyze_agni_file_advisories(
+    source: StringView,
+    max_items: usize
+): ArrayList<AdvisorSuggestion> {
+    var out = ArrayList<AdvisorSuggestion>::new();
+    if (max_items == 0 || source.is_empty()) {
+        return out;
+    }
+
+    let target = layout::target_windows_x64();
+    let structs = parse_structs_for_advisor(source);
+    let known = build_known_table(structs.as_slice(), &target);
+
+    // 1. AGNI_PAD: Struct padding optimization advisories (>= 4 bytes saved).
+    for (i in 0..structs.len()) {
+        if (out.len() >= max_items) {
+            return out;
+        }
+        if let opt = optimize_one_struct(&structs[i], &target, known.as_slice()) {
+            if (opt.saved_bytes >= MIN_PADDING_SAVE_BYTES) {
+                var title = String::from("Struct '");
+                title.push_str(opt.struct_name.view());
+                title.push_str("' wastes ");
+                push_u64_dec(&mut title, opt.saved_bytes);
+                title.push_str(" B in padding");
+
+                var detail = String::from(opt.struct_name.view());
+                detail.push_str(": ");
+                push_u64_dec(&mut detail, opt.original_size);
+                detail.push_str(" B -> ");
+                push_u64_dec(&mut detail, opt.optimized_size);
+                detail.push_str(" B, save ");
+                push_u64_dec(&mut detail, opt.saved_bytes);
+                detail.push_str(" B");
+
+                var hint = String::from("Reorder fields: ");
+                hint.push_str(opt.field_order_summary.view());
+
+                out.push(
+                    AdvisorSuggestion {
+                        kind: .layout_padding,
+                        severity_is_warn: false,
+                        code: String::from("AGNI_PAD"),
+                        line: opt.struct_start_line,
+                        title: move title,
+                        detail: move detail,
+                        fix_hint: move hint,
+                    }
+                );
+            }
+        }
+    }
+
+    // Split lines once for naming, ownership/perf, and duplicate-block passes.
+    var masked_lines = ArrayList<String>::new();
+    var norm_lines = ArrayList<NormLine>::new();
+    var pos: usize = 0;
+    let total = source.byte_len();
+    var line_no: u32 = 1;
+    var var_decls = ArrayList<VarDeclEntry>::new();
+    var in_fn = false;
+    var pending_fn_brace = false;
+    var pending_fn_start: u32 = 0;
+    var fn_start: u32 = 0;
+    var fn_exit_depth: i32 = -1;
+    var brace_depth: i32 = 0;
+
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && source.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = source.slice(pos, line_end);
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+        let parts = split_code_and_line_comment(raw_line);
+        let code = parts.0.trim();
+        let masked_owned = mask_literals(code);
+        let masked = masked_owned.view();
+        masked_lines.push(masked_owned.clone());
+
+        if (!code.is_empty()) {
+            let norm = normalize_ws(code);
+            if (!norm.is_empty()) {
+                norm_lines.push(NormLine { line_no: line_no, text: move norm });
+            }
+
+            // Track function spans (including multi-line headers) for AGNI_OWN `var` checks.
+            if (!in_fn) {
+                if (pending_fn_brace) {
+                    if (masked.contains("{")) {
+                        in_fn = true;
+                        fn_start = pending_fn_start;
+                        fn_exit_depth = brace_depth;
+                        pending_fn_brace = false;
+                    } else if (masked.contains(";")) {
+                        pending_fn_brace = false;
+                    }
+                } else {
+                    var s_fn = masked;
+                    var is_extern = s_fn.starts_with("extern ");
+                    if (!is_extern) {
+                        if (s_fn.starts_with("pub(pkg) ")) {
+                            s_fn = s_fn.slice(9, s_fn.byte_len()).trim();
+                        } else if (s_fn.starts_with("pub ")) {
+                            s_fn = s_fn.slice(4, s_fn.byte_len()).trim();
+                        }
+                        if (s_fn.starts_with("mut ")) {
+                            s_fn = s_fn.slice(4, s_fn.byte_len()).trim();
+                        }
+                        if (s_fn.starts_with("move ")) {
+                            s_fn = s_fn.slice(5, s_fn.byte_len()).trim();
+                        }
+                        if (s_fn.starts_with("async ")) {
+                            s_fn = s_fn.slice(6, s_fn.byte_len()).trim();
+                        }
+                        if (s_fn.starts_with("unsafe ")) {
+                            s_fn = s_fn.slice(7, s_fn.byte_len()).trim();
+                        }
+                        if (s_fn.starts_with("const ")) {
+                            s_fn = s_fn.slice(6, s_fn.byte_len()).trim();
+                        }
+                        if (s_fn.starts_with("fn ")) {
+                            if (masked.contains("{")) {
+                                in_fn = true;
+                                fn_start = line_no;
+                                fn_exit_depth = brace_depth;
+                            } else if (!masked.contains(";")) {
+                                pending_fn_brace = true;
+                                pending_fn_start = line_no;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. AGNI_OWN: redundant `.clone()` on `return` lines.
+            if (
+                out.len() < max_items && masked.starts_with("return ") &&
+                    masked.contains(".clone()")
+            ) {
+                out.push(
+                    AdvisorSuggestion {
+                        kind: .ownership_hint,
+                        severity_is_warn: false,
+                        code: String::from("AGNI_OWN"),
+                        line: line_no,
+                        title: String::from("Redundant .clone() before return"),
+                        detail: String::from(
+                            "Returning a cloned local allocates unnecessarily; transfer ownership directly"
+                        ),
+                        fix_hint: String::from("prefer 'move' instead of '.clone()'"),
+                    }
+                );
+            }
+
+            // Record `var <ident>` declarations inside a function body.
+            if (in_fn && masked.starts_with("var ")) {
+                let after = masked.slice(4, masked.byte_len()).trim();
+                let ab = after.bytes();
+                if (ab.len() > 0 && is_ident_start(ab[0])) {
+                    var ne: usize = 1;
+                    while (ne < ab.len() && is_ident_char(ab[ne])) {
+                        ne += 1;
+                    }
+                    let vname = after.slice(0, ne);
+                    var_decls.push(
+                        VarDeclEntry {
+                            name: String::from(vname),
+                            line: line_no,
+                            fn_start_line: fn_start,
+                            fn_end_line: 0,
+                        }
+                    );
+                }
+            }
+
+            // 3. AGNI_NAME: PascalCase structs/enums and snake_case free functions.
+            if (out.len() < max_items) {
+                if let st_hdr = parse_struct_header_info(masked) {
+                    let sname = st_hdr.0;
+                    if (!sname.is_empty() && !is_ascii_upper(sname.byte(0))) {
+                        var title = String::from("Struct '");
+                        title.push_str(sname);
+                        title.push_str("' should use PascalCase");
+                        out.push(
+                            AdvisorSuggestion {
+                                kind: .naming_convention,
+                                severity_is_warn: false,
+                                code: String::from("AGNI_NAME"),
+                                line: line_no,
+                                title: move title,
+                                detail: String::from(
+                                    "Agni convention requires struct names to start with an uppercase ASCII letter"
+                                ),
+                                fix_hint: String::from("Rename struct to PascalCase"),
+                            }
+                        );
+                    }
+                } else if let ename = parse_enum_decl_name(masked) {
+                    if (!ename.is_empty() && !is_ascii_upper(ename.byte(0))) {
+                        var title = String::from("Enum '");
+                        title.push_str(ename);
+                        title.push_str("' should use PascalCase");
+                        out.push(
+                            AdvisorSuggestion {
+                                kind: .naming_convention,
+                                severity_is_warn: false,
+                                code: String::from("AGNI_NAME"),
+                                line: line_no,
+                                title: move title,
+                                detail: String::from(
+                                    "Agni convention requires enum names to start with an uppercase ASCII letter"
+                                ),
+                                fix_hint: String::from("Rename enum to PascalCase"),
+                            }
+                        );
+                    }
+                } else if let fname = parse_free_fn_decl_name(masked) {
+                    if (has_any_ascii_upper(fname)) {
+                        var title = String::from("Function '");
+                        title.push_str(fname);
+                        title.push_str("' should use snake_case");
+                        out.push(
+                            AdvisorSuggestion {
+                                kind: .naming_convention,
+                                severity_is_warn: false,
+                                code: String::from("AGNI_NAME"),
+                                line: line_no,
+                                title: move title,
+                                detail: String::from(
+                                    "Agni convention requires free function names to use lowercase snake_case"
+                                ),
+                                fix_hint: String::from("Rename function to snake_case"),
+                            }
+                        );
+                    }
+                }
+            }
+
+            // Update brace depth and finalize enclosing function span.
+            let cb = masked.bytes();
+            for (ci in 0..cb.len()) {
+                if (cb[ci] == b'{') {
+                    brace_depth += 1;
+                } else if (cb[ci] == b'}') {
+                    brace_depth -= 1;
+                    if (in_fn && brace_depth == fn_exit_depth) {
+                        for (vi in 0..var_decls.len()) {
+                            if (
+                                var_decls[vi].fn_start_line == fn_start &&
+                                    var_decls[vi].fn_end_line == 0
+                            ) {
+                                var_decls[vi].fn_end_line = line_no;
+                            }
+                        }
+                        in_fn = false;
+                        fn_exit_depth = -1;
+                    }
+                }
+            }
+        }
+        line_no += 1;
+    }
+
+    // Finalize any unclosed function span.
+    let last_line = line_no;
+    for (vi in 0..var_decls.len()) {
+        if (var_decls[vi].fn_end_line == 0) {
+            var_decls[vi].fn_end_line = last_line;
+        }
+    }
+
+    // 2b. AGNI_OWN: immutable `var` declarations never reassigned in enclosing function.
+    for (vi in 0..var_decls.len()) {
+        if (out.len() >= max_items) {
+            return out;
+        }
+        let vd = &var_decls[vi];
+        var mutated = false;
+        let scan_from = vd.line;
+        var scan_to = vd.fn_end_line;
+        // Bounded: source files have strictly fewer than u32::MAX lines.
+        let line_count = masked_lines.len() as u32;
+        if (scan_to > line_count) {
+            scan_to = line_count;
+        }
+        var ln = scan_from;
+        while (ln <= scan_to) {
+            if (ln >= 1 && ((ln - 1) as usize) < masked_lines.len()) {
+                let is_decl = ln == vd.line;
+                if (line_mutates_var(
+                    masked_lines[(ln - 1) as usize].view(),
+                    vd.name.view(),
+                    is_decl
+                )) {
+                    mutated = true;
+                    break;
+                }
+            }
+            ln += 1;
+        }
+        if (!mutated) {
+            var title = String::from("Variable '");
+            title.push_str(vd.name.view());
+            title.push_str("' is never mutated");
+            var detail = String::from("Binding 'var ");
+            detail.push_str(vd.name.view());
+            detail.push_str("' is not reassigned or borrowed mutably in enclosing function");
+            out.push(
+                AdvisorSuggestion {
+                    kind: .ownership_hint,
+                    severity_is_warn: false,
+                    code: String::from("AGNI_OWN"),
+                    line: vd.line,
+                    title: move title,
+                    detail: move detail,
+                    fix_hint: String::from("prefer immutable 'let'"),
+                }
+            );
+        }
+    }
+
+    // 4. AGNI_DUP: Duplicate 5+ normalized-line code blocks (overlapping windows deduplicated).
+    let n_norm = norm_lines.len();
+    if (n_norm >= DUP_WINDOW_LINES * 2) {
+        let win_count = n_norm - DUP_WINDOW_LINES + 1;
+        var hashes = ArrayList<u64>::with_capacity(win_count);
+        for (i in 0..win_count) {
+            hashes.push(hash_window(norm_lines.as_slice(), i));
+        }
+        var covered = ArrayList<u8>::new();
+        covered.resize(win_count, 0);
+
+        for (i in 0..win_count) {
+            if (out.len() >= max_items) {
+                return out;
+            }
+            if (covered[i] != 0) {
+                continue;
+            }
+            var j = i + DUP_WINDOW_LINES;
+            while (j < win_count) {
+                if (
+                    covered[j] == 0 && hashes[i] == hashes[j] &&
+                        windows_equal(norm_lines.as_slice(), i, j)
+                ) {
+                    // Extend match greedily across contiguous duplicate lines.
+                    var match_len = DUP_WINDOW_LINES;
+                    while (
+                        i + match_len < j && j + match_len < n_norm &&
+                            norm_lines[i + match_len].text.view() == norm_lines[j + match_len].text.view()
+                    ) {
+                        match_len += 1;
+                    }
+                    let a_start = norm_lines[i].line_no;
+                    let a_end = norm_lines[i + match_len - 1].line_no;
+                    let b_start = norm_lines[j].line_no;
+                    let b_end = norm_lines[j + match_len - 1].line_no;
+                    var detail = String::from("Lines ");
+                    push_u32_dec(&mut detail, a_start);
+                    detail.push_str("..");
+                    push_u32_dec(&mut detail, a_end);
+                    detail.push_str(" duplicate lines ");
+                    push_u32_dec(&mut detail, b_start);
+                    detail.push_str("..");
+                    push_u32_dec(&mut detail, b_end);
+                    detail.push_str(" — extract helper fn");
+
+                    out.push(
+                        AdvisorSuggestion {
+                            kind: .duplicate_code,
+                            severity_is_warn: true,
+                            code: String::from("AGNI_DUP"),
+                            line: b_start,
+                            title: String::from("Duplicate code block detected"),
+                            detail: move detail,
+                            fix_hint: String::from("Extract shared helper function"),
+                        }
+                    );
+
+                    // Mark overlapping windows covered to avoid noisy duplicate hits.
+                    var k: usize = 0;
+                    while (k < match_len) {
+                        if (i + k < win_count) {
+                            covered[i + k] = 1;
+                        }
+                        if (j + k < win_count) {
+                            covered[j + k] = 1;
+                        }
+                        k += 1;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+    }
+
+    return out;
+}

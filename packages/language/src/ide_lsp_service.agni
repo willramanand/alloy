@@ -1069,3 +1069,288 @@ drop fn IdeLspSession(self: &mut IdeLspSession) {
         self.shutdown();
     }
 }
+
+// ------------------------------------------------------------------ Wave 16: readable hover markdown formatter
+
+/// Clean, wrapped, fence-stripped hover card ready for direct UI painting.
+pub struct FormattedHoverCard {
+    pub header_lines: ArrayList<String>;
+    pub body_lines: ArrayList<String>;
+}
+
+fn normalize_lf_bytes(text: StringView): ArrayList<u8> {
+    let src = text.bytes();
+    var out = ArrayList<u8>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        if (src[i] == b'\r') {
+            if (i + 1 < src.len() && src[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            out.push(b'\n');
+        } else {
+            out.push(src[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn strip_md_emphasis(bytes: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*') {
+            i += 2;
+            continue;
+        }
+        if (i + 1 < bytes.len() && bytes[i] == b'_' && bytes[i + 1] == b'_') {
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn trim_hws_slice(bytes: Slice<u8>): Slice<u8> {
+    var s: usize = 0;
+    var e = bytes.len();
+    while (s < e && (bytes[s] == b' ' || bytes[s] == b'\t')) {
+        s += 1;
+    }
+    while (e > s && (bytes[e - 1] == b' ' || bytes[e - 1] == b'\t')) {
+        e -= 1;
+    }
+    return bytes[s..e];
+}
+
+fn is_hr_line(line: Slice<u8>): bool {
+    if (line.len() < 3) {
+        return false;
+    }
+    for (i in 0..line.len()) {
+        if (line[i] != b'-' && line[i] != b'*' && line[i] != b'_' && line[i] != b' ') {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_fence_line(line: Slice<u8>): bool {
+    return line.len() >= 3 && line[0] == b'`' && line[1] == b'`' && line[2] == b'`';
+}
+
+fn utf8_char_step(bytes: Slice<u8>, at: usize): usize {
+    if (at >= bytes.len()) {
+        return 0;
+    }
+    let b = bytes[at];
+    var step: usize = 1;
+    if (b >= 0xF0) {
+        step = 4;
+    } else if (b >= 0xE0) {
+        step = 3;
+    } else if (b >= 0xC0) {
+        step = 2;
+    }
+    if (at + step > bytes.len()) {
+        return bytes.len() - at;
+    }
+    return step;
+}
+
+fn append_wrapped_line(
+    out: &mut ArrayList<String>,
+    line: Slice<u8>,
+    max_chars: usize,
+    max_lines: usize,
+    word_wrap: bool
+): bool {
+    var truncated = false;
+    let limit = if (max_chars == 0) { 1 } else { max_chars };
+    var pos: usize = 0;
+    while (pos < line.len()) {
+        if (out.len() >= max_lines) {
+            truncated = true;
+            break;
+        }
+        while (
+            word_wrap && pos < line.len() && (line[pos] == b' ' || line[pos] == b'\t')
+        ) {
+            pos += 1;
+        }
+        if (pos >= line.len()) {
+            break;
+        }
+        var cur = pos;
+        var chars: usize = 0;
+        var last_space: usize? = null;
+        while (cur < line.len() && chars < limit) {
+            let step = utf8_char_step(line, cur);
+            if (step == 0) {
+                break;
+            }
+            if (word_wrap && (line[cur] == b' ' || line[cur] == b'\t')) {
+                last_space = cur;
+            }
+            cur += step;
+            chars += 1;
+        }
+        var end = cur;
+        if (cur < line.len() && word_wrap) {
+            if (line[cur] == b' ' || line[cur] == b'\t') {
+                end = cur;
+            } else if let sp = last_space {
+                if (sp > pos) {
+                    end = sp;
+                }
+            }
+        }
+        let seg = trim_hws_slice(line[pos..end]);
+        if (seg.len() > 0) {
+            out.push(String::from_utf8_lossy(seg));
+        }
+        pos = end;
+    }
+    return truncated;
+}
+
+fn append_ellipsis_to_last(lines: &mut ArrayList<String>) {
+    if (lines.len() == 0) {
+        return;
+    }
+    let last_i = lines.len() - 1;
+    let cur = lines[last_i].as_bytes();
+    if (
+        cur.len() >= 3 && cur[cur.len() - 3] == b'.' && cur[cur.len() - 2] == b'.' &&
+            cur[cur.len() - 1] == b'.'
+    ) {
+        return;
+    }
+    var next = lines[last_i].clone();
+    next.push_str("...");
+    lines[last_i] = move next;
+}
+
+fn parse_raw_into_sections(
+    text: StringView,
+    default_to_header: bool,
+    header_raw: &mut ArrayList<String>,
+    body_raw: &mut ArrayList<String>
+) {
+    let norm = normalize_lf_bytes(text);
+    let bytes = norm.as_slice();
+    var i: usize = 0;
+    var in_fence = false;
+    var leading_fence_done = false;
+    var saw_prose_before_fence = false;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n') {
+            i += 1;
+        }
+        let raw_line = trim_hws_slice(bytes[ls..i]);
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        if (is_fence_line(raw_line)) {
+            if (!in_fence) {
+                in_fence = true;
+            } else {
+                in_fence = false;
+                leading_fence_done = true;
+            }
+            continue;
+        }
+        if (raw_line.len() == 0) {
+            continue;
+        }
+        if (!in_fence && is_hr_line(raw_line)) {
+            continue;
+        }
+        if (in_fence) {
+            if (default_to_header || (!leading_fence_done && !saw_prose_before_fence)) {
+                header_raw.push(String::from_utf8_lossy(raw_line));
+            } else {
+                body_raw.push(String::from_utf8_lossy(raw_line));
+            }
+        } else {
+            saw_prose_before_fence = true;
+            let cleaned = strip_md_emphasis(raw_line);
+            let trimmed = trim_hws_slice(cleaned.as_slice());
+            if (trimmed.len() > 0) {
+                if (default_to_header) {
+                    header_raw.push(String::from_utf8_lossy(trimmed));
+                } else {
+                    body_raw.push(String::from_utf8_lossy(trimmed));
+                }
+            }
+        }
+    }
+}
+
+/// Formats raw LSP or local hover text into clean, fence-stripped, word-wrapped
+/// `header_lines` (max 4) and `body_lines` (max 8) with zero embedded newlines.
+pub fn format_hover_card(
+    raw_title: StringView,
+    raw_body: StringView,
+    max_chars_per_line: usize
+): FormattedHoverCard {
+    let limit = if (max_chars_per_line == 0) { 64 } else { max_chars_per_line };
+    var header_raw = ArrayList<String>::new();
+    var body_raw = ArrayList<String>::new();
+    parse_raw_into_sections(raw_title, true, &mut header_raw, &mut body_raw);
+    parse_raw_into_sections(raw_body, false, &mut header_raw, &mut body_raw);
+
+    var header_lines = ArrayList<String>::new();
+    var header_truncated = false;
+    for (i in 0..header_raw.len()) {
+        if (header_lines.len() >= 4) {
+            header_truncated = true;
+            break;
+        }
+        let trunc = append_wrapped_line(
+            &mut header_lines,
+            header_raw[i].as_bytes(),
+            limit,
+            4,
+            false
+        );
+        if (trunc) {
+            header_truncated = true;
+            break;
+        }
+    }
+    if (header_truncated) {
+        append_ellipsis_to_last(&mut header_lines);
+    }
+
+    var body_lines = ArrayList<String>::new();
+    var body_truncated = false;
+    for (i in 0..body_raw.len()) {
+        if (body_lines.len() >= 8) {
+            body_truncated = true;
+            break;
+        }
+        let trunc = append_wrapped_line(
+            &mut body_lines,
+            body_raw[i].as_bytes(),
+            limit,
+            8,
+            true
+        );
+        if (trunc) {
+            body_truncated = true;
+            break;
+        }
+    }
+    if (body_truncated) {
+        append_ellipsis_to_last(&mut body_lines);
+    }
+
+    return FormattedHoverCard { header_lines: move header_lines, body_lines: move body_lines, };
+}

@@ -15,16 +15,19 @@ import std::thread;
 import std::time::Instant;
 import studio_build_test;
 import studio_debug_inspect;
+import studio_platform;
+import studio_workbench;
+import studio_workflows;
 
 /// Completed result from an asynchronous build, check, run, test, or fix command.
 pub struct AsyncBuildResult {
-    pub is_test: bool;
-    pub is_fix: bool;
     pub command_summary: String;
     pub stdout: String;
     pub stderr: String;
     pub exit_code: i32;
     pub duration_ms: u32;
+    pub is_test: bool;
+    pub is_fix: bool;
 }
 
 /// Completed result from an asynchronous `--debug=full` build + `lldb-dap.exe` launch.
@@ -35,7 +38,27 @@ pub struct AsyncDebugResult {
     pub build_log: String;
 }
 
-/// Spawns a non-blocking background thread executing a project build/check/run/test config.
+/// Result from asynchronous `agni fmt --stdin` format-on-save.
+pub struct AsyncFmtResult {
+    pub doc_id: u64;
+    pub rev: u64;
+    pub path: String;
+    pub formatted: String;
+    pub ok: bool;
+    pub changed: bool;
+}
+
+/// Result from asynchronous Git refresh / stage / unstage / commit off the UI thread.
+pub struct AsyncGitResult {
+    pub branch: String;
+    pub items: ArrayList<studio_workbench::GitEntry>;
+    pub action_summary: String;
+    pub action_ok: bool;
+    pub has_action_summary: bool;
+}
+
+/// Spawns a non-blocking background thread executing a project build/check/run/test/lint/fmt config.
+/// Uses direct `Command` spawn for standard commands to eliminate manifest-scan startup delay!
 pub fn spawn_async_build_task(
     project_dir: StringView,
     agni_bin: StringView,
@@ -56,6 +79,98 @@ pub fn spawn_async_build_task(
     let _worker = thread::start_void(
         fn [move tx, move proj, move bin, move cfg, move is_test_flag]() {
             let t0 = Instant::now();
+            let c = cfg.view();
+
+            // Fast direct path for check / build / build-rel / test / lint / fmt (0ms manifest overhead!)
+            if (
+                c == "cfg-check" || c == "cfg-build-dev" || c == "cfg-build-rel" ||
+                    c == "cfg-test" || c == "cfg-lint" || c == "cfg-fmt"
+            ) {
+                let summary: StringView = if (c == "cfg-check") {
+                    "agni check"
+                } else if (c == "cfg-build-dev") {
+                    "agni build"
+                } else if (c == "cfg-build-rel") {
+                    "agni build --release"
+                } else if (c == "cfg-test") {
+                    "agni test --release"
+                } else if (c == "cfg-lint") {
+                    "agni lint --test"
+                } else {
+                    "agni fmt src tests"
+                };
+                let out_res = if (c == "cfg-check") {
+                    Command::new(
+                        bin.view()
+                    ).arg("check").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+                } else if (c == "cfg-build-dev") {
+                    Command::new(
+                        bin.view()
+                    ).arg("build").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+                } else if (c == "cfg-build-rel") {
+                    Command::new(
+                        bin.view()
+                    ).arg(
+                        "build"
+                    ).arg("--release").cwd(
+                        proj.view()
+                    ).stdout(.piped).stderr(.piped).output()
+                } else if (c == "cfg-test") {
+                    Command::new(
+                        bin.view()
+                    ).arg(
+                        "test"
+                    ).arg("--release").cwd(
+                        proj.view()
+                    ).stdout(.piped).stderr(.piped).output()
+                } else if (c == "cfg-lint") {
+                    Command::new(
+                        bin.view()
+                    ).arg(
+                        "lint"
+                    ).arg("--test").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+                } else {
+                    Command::new(
+                        bin.view()
+                    ).arg(
+                        "fmt"
+                    ).arg(
+                        "src"
+                    ).arg("tests").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+                };
+                let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
+                var out_s = String::new();
+                var err_s = String::new();
+                var code: i32 = -1;
+                match move out_res {
+                    ok(o) => {
+                        code = if (o.status.success()) { 0 } else { 1 };
+                        if (!o.stdout.is_empty()) {
+                            out_s = String::from_utf8_lossy(o.stdout.as_slice());
+                        }
+                        if (!o.stderr.is_empty()) {
+                            err_s = String::from_utf8_lossy(o.stderr.as_slice());
+                        }
+                    },
+                    err(_) => {
+                        err_s = String::from("Failed to spawn agni CLI");
+                    },
+                };
+                // Receiver may have been dropped on window close; ignore send error safely.
+                discard tx.send(
+                    AsyncBuildResult {
+                        is_test: is_test_flag,
+                        is_fix: false,
+                        command_summary: String::from(summary),
+                        stdout: move out_s,
+                        stderr: move err_s,
+                        exit_code: code,
+                        duration_ms: if (dur > 0) { dur } else { 1 },
+                    }
+                );
+                return;
+            }
+
             let pm = studio_build_test::open_project(proj.view(), bin.view());
 
             // Guard against spawning a recursive desktop IDE window when clicking Run on Alloy itself.
@@ -292,6 +407,414 @@ pub fn spawn_async_project_debug(
                     u.value.ctrl.stop_session(1500);
                 },
             };
+        }
+    );
+    return rx;
+}
+
+/// Result from asynchronous Git diff load off the UI thread.
+pub struct AsyncGitDiffResult {
+    pub rel_path: String;
+    pub rows: ArrayList<studio_workbench::DiffRow>;
+}
+
+/// Spawns a non-blocking background `agni fmt --stdin` format-on-save worker.
+/// Never writes disk off-thread — UI thread checks `doc.revision == fres.rev` before writing atomically!
+pub fn spawn_async_fmt_on_save(
+    agni_bin: StringView,
+    doc_id: u64,
+    rev: u64,
+    path: StringView,
+    source: StringView,
+): mpsc::Receiver<AsyncFmtResult> {
+    var ch = mpsc::channel<AsyncFmtResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let bin = inspectors::clone_str(agni_bin);
+    let fpath = inspectors::clone_str(path);
+    let src = inspectors::clone_str(source);
+    let did = doc_id;
+    let r = rev;
+
+    // Detached worker reports result over `rx` without stalling UI save.
+    let _worker = thread::start_void(
+        fn [move tx, move bin, move fpath, move src, move did, move r]() {
+            let res = studio_build_test::format_agni_source_via_stdin(
+                bin.view(),
+                fpath.view(),
+                src.view(),
+            );
+            // Receiver may drop on window close; ignore send failure safely.
+            discard tx.send(
+                AsyncFmtResult {
+                    doc_id: did,
+                    rev: r,
+                    path: move fpath,
+                    formatted: move res.formatted,
+                    ok: res.ok,
+                    changed: res.changed,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+fn collect_git_status_bg(repo_dir: StringView): (String, ArrayList<studio_workbench::GitEntry>) {
+    var branch = String::from("main");
+    var items = ArrayList<studio_workbench::GitEntry>::new();
+    match studio_workflows::GitPanelModel::open(PathView::new(repo_dir)) {
+        ok(git_panel) => {
+            if (!git_panel.branch_name.view().bytes().is_empty()) {
+                branch = inspectors::clone_str(git_panel.branch_name.view());
+            }
+            var gi: usize = 0;
+            while (gi < git_panel.staged.len() && gi < 60) {
+                items.push(
+                    studio_workbench::GitEntry {
+                        path: inspectors::clone_str(
+                            git_panel.staged[gi].path_display.view()
+                        ),
+                        status_code: String::from("A"),
+                        staged: true,
+                    }
+                );
+                gi += 1;
+            }
+            var ui: usize = 0;
+            while (ui < git_panel.unstaged.len() && ui < 60) {
+                items.push(
+                    studio_workbench::GitEntry {
+                        path: inspectors::clone_str(
+                            git_panel.unstaged[ui].path_display.view()
+                        ),
+                        status_code: String::from("M"),
+                        staged: false,
+                    }
+                );
+                ui += 1;
+            }
+            var uti: usize = 0;
+            while (uti < git_panel.untracked.len() && uti < 60) {
+                items.push(
+                    studio_workbench::GitEntry {
+                        path: inspectors::clone_str(
+                            git_panel.untracked[uti].path_display.view()
+                        ),
+                        status_code: String::from("??"),
+                        staged: false,
+                    }
+                );
+                uti += 1;
+            }
+        },
+        err(_) => {
+            // Non-git workspace returns default branch and empty list safely.
+        },
+    };
+    return (move branch, move items);
+}
+
+/// Spawns a non-blocking Git status/branch refresh off the UI thread.
+pub fn spawn_async_git_refresh(repo_dir: StringView): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let _worker = thread::start_void(
+        fn [move tx, move repo]() {
+            let (br, its) = collect_git_status_bg(repo.view());
+            // Receiver may drop on exit; ignore send failure safely.
+            discard tx.send(
+                AsyncGitResult {
+                    branch: move br,
+                    items: move its,
+                    action_summary: String::new(),
+                    action_ok: true,
+                    has_action_summary: false,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git stage/unstage toggle (`mode`: 0=toggle, 1=stage_all, 2=unstage_all)
+/// followed by a fresh Git status refresh.
+pub fn spawn_async_git_stage_op(
+    repo_dir: StringView,
+    rel_path: StringView,
+    is_currently_staged: bool,
+    mode: u8,
+): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let path = inspectors::clone_str(rel_path);
+    let staged_flag = is_currently_staged;
+    let op_mode = mode;
+
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move path, move staged_flag, move op_mode]() {
+            var ok_op = false;
+            var summary = String::new();
+            if (op_mode == 1) {
+                let args: StringView[2] = ["add", "-A"];
+                ok_op = match studio_workflows::run_git(
+                    PathView::new(repo.view()),
+                    (&args)[0..2],
+                ) {
+                    ok(_) => true,
+                    err(_) => false,
+                };
+                summary = if (ok_op) {
+                    String::from("Staged all changes")
+                } else {
+                    String::from("Failed to stage all changes")
+                };
+            } else if (op_mode == 2) {
+                let args: StringView[2] = ["reset", "HEAD"];
+                ok_op = match studio_workflows::run_git(
+                    PathView::new(repo.view()),
+                    (&args)[0..2],
+                ) {
+                    ok(_) => true,
+                    err(_) => false,
+                };
+                summary = if (ok_op) {
+                    String::from("Unstaged all changes")
+                } else {
+                    String::from("Failed to unstage all changes")
+                };
+            } else {
+                ok_op = if (staged_flag) {
+                    studio_workflows::git_unstage_path(repo.view(), path.view())
+                } else {
+                    studio_workflows::git_stage_path(repo.view(), path.view())
+                };
+                summary = if (staged_flag) {
+                    String::from("Unstaged file")
+                } else {
+                    String::from("Staged file")
+                };
+            }
+            let (br, its) = collect_git_status_bg(repo.view());
+            // Receiver may drop on exit; ignore send failure safely.
+            discard tx.send(
+                AsyncGitResult {
+                    branch: move br,
+                    items: move its,
+                    action_summary: move summary,
+                    action_ok: ok_op,
+                    has_action_summary: true,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git commit + refresh off the UI thread.
+pub fn spawn_async_git_commit(
+    repo_dir: StringView,
+    message: StringView,
+): mpsc::Receiver<AsyncGitResult> {
+    var ch = mpsc::channel<AsyncGitResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let repo = inspectors::clone_str(repo_dir);
+    let msg = inspectors::clone_str(message);
+
+    let _worker = thread::start_void(
+        fn [move tx, move repo, move msg]() {
+            let (cok, csum) = studio_workflows::git_commit_staged(
+                repo.view(),
+                msg.view()
+            );
+            let (br, its) = collect_git_status_bg(repo.view());
+            // Receiver may drop on exit; ignore send failure safely.
+            discard tx.send(
+                AsyncGitResult {
+                    branch: move br,
+                    items: move its,
+                    action_summary: move csum,
+                    action_ok: cok,
+                    has_action_summary: true,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git diff computation off the UI thread.
+pub fn spawn_async_git_diff(
+    project_dir: StringView,
+    rel_path: StringView,
+): mpsc::Receiver<AsyncGitDiffResult> {
+    var ch = mpsc::channel<AsyncGitDiffResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let proj = inspectors::clone_str(project_dir);
+    let rpath = inspectors::clone_str(rel_path);
+
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move rpath]() {
+            var rows = ArrayList<studio_workbench::DiffRow>::new();
+            var fd_opt: studio_workflows::FileDiff? = null;
+            match studio_workflows::diff_index_worktree(
+                PathView::new(proj.view()),
+                rpath.view(),
+            ) {
+                ok(fd) => {
+                    if (!fd.hunks.is_empty()) {
+                        fd_opt = move fd;
+                    }
+                },
+                err(_) => {
+                    // Worktree diff unavailable; fall back to HEAD-vs-index below.
+                },
+            };
+            if (fd_opt == null) {
+                match studio_workflows::diff_base_index(
+                    PathView::new(proj.view()),
+                    rpath.view(),
+                ) {
+                    ok(fd) => {
+                        fd_opt = move fd;
+                    },
+                    err(_) => {
+                        // Non-git or untracked file falls back to showing added lines below.
+                    },
+                };
+            }
+            if let fd = &fd_opt {
+                var hi: usize = 0;
+                while (hi < fd.hunks.len()) {
+                    let h = &fd.hunks[hi];
+                    var hdr = String::from("@@ -");
+                    hdr.push_str(
+                        studio_platform::format_u64(h.old_start as u64).view()
+                    );
+                    hdr.push(',');
+                    hdr.push_str(
+                        studio_platform::format_u64(h.old_count as u64).view()
+                    );
+                    hdr.push_str(" +");
+                    hdr.push_str(
+                        studio_platform::format_u64(h.new_start as u64).view()
+                    );
+                    hdr.push(',');
+                    hdr.push_str(
+                        studio_platform::format_u64(h.new_count as u64).view()
+                    );
+                    hdr.push_str(" @@");
+                    rows.push(
+                        studio_workbench::DiffRow {
+                            old_line: 0,
+                            new_line: 0,
+                            kind: studio_workbench::DiffRowKind::header,
+                            left_text: move hdr,
+                            right_text: inspectors::clone_str(rpath.view()),
+                        }
+                    );
+                    var old_ln = h.old_start as u32;
+                    var new_ln = h.new_start as u32;
+                    var li: usize = 0;
+                    while (li < h.lines.len()) {
+                        let hl = &h.lines[li];
+                        let txt = String::from_utf8_lossy(hl.bytes.as_slice());
+                        match hl.kind {
+                            .context => {
+                                rows.push(
+                                    studio_workbench::DiffRow {
+                                        old_line: old_ln,
+                                        new_line: new_ln,
+                                        kind: studio_workbench::DiffRowKind::equal,
+                                        left_text: inspectors::clone_str(txt.view()),
+                                        right_text: move txt,
+                                    }
+                                );
+                                old_ln += 1;
+                                new_ln += 1;
+                            },
+                            .removed => {
+                                rows.push(
+                                    studio_workbench::DiffRow {
+                                        old_line: old_ln,
+                                        new_line: 0,
+                                        kind: studio_workbench::DiffRowKind::removed,
+                                        left_text: move txt,
+                                        right_text: String::new(),
+                                    }
+                                );
+                                old_ln += 1;
+                            },
+                            .added => {
+                                rows.push(
+                                    studio_workbench::DiffRow {
+                                        old_line: 0,
+                                        new_line: new_ln,
+                                        kind: studio_workbench::DiffRowKind::added,
+                                        left_text: String::new(),
+                                        right_text: move txt,
+                                    }
+                                );
+                                new_ln += 1;
+                            },
+                            .no_newline_marker => {},
+                        };
+                        li += 1;
+                    }
+                    hi += 1;
+                }
+            }
+            if (rows.is_empty()) {
+                let full = PathView::new(proj.view()).join(PathView::new(rpath.view()));
+                match fs::read_to_string(full.view()) {
+                    ok(src) => {
+                        rows.push(
+                            studio_workbench::DiffRow {
+                                old_line: 0,
+                                new_line: 0,
+                                kind: studio_workbench::DiffRowKind::header,
+                                left_text: String::from("@@ -0,0 +1 @@ (new / untracked file)"),
+                                right_text: inspectors::clone_str(rpath.view()),
+                            }
+                        );
+                        let bs = src.view().bytes();
+                        var ls: usize = 0;
+                        var idx: usize = 0;
+                        var ln: u32 = 1;
+                        while (idx <= bs.len() && ln <= 120) {
+                            if (idx == bs.len() || bs[idx] == b'\n') {
+                                var le = idx;
+                                if (le > ls && bs[le - 1] == b'\r') {
+                                    le -= 1;
+                                }
+                                rows.push(
+                                    studio_workbench::DiffRow {
+                                        old_line: 0,
+                                        new_line: ln,
+                                        kind: studio_workbench::DiffRowKind::added,
+                                        left_text: String::new(),
+                                        right_text: String::from_utf8_lossy(bs[ls..le]),
+                                    }
+                                );
+                                ls = idx + 1;
+                                ln += 1;
+                            }
+                            idx += 1;
+                        }
+                    },
+                    err(_) => {
+                        // Unreadable file returns empty diff rows cleanly.
+                    },
+                };
+            }
+            // Receiver may drop on exit; ignore send failure safely.
+            discard tx.send(AsyncGitDiffResult { rel_path: move rpath, rows: move rows, });
         }
     );
     return rx;

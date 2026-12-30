@@ -67,13 +67,19 @@ pub fn build_breadcrumbs_for_path(rel_path: StringView, active_symbol: StringVie
 }
 
 /// Populates the Left Tool Window Explorer from real filesystem scan (`scan_project_tree`)
-/// with a collapsible root `"workspace"` node.
+/// with a collapsible root `"workspace"` node, preserving expanded folders across reloads.
 pub fn load_project_explorer(
     wb: &mut studio_workbench::StudioWorkbench,
     root_dir: StringView,
     expand_docs_and_src_only: bool,
 ) {
-    let entries = studio_platform::scan_project_tree(PathView::new(root_dir), 260);
+    let had_prior = !wb.left_tool.explorer.is_empty();
+    let prev_expanded = if (had_prior && !expand_docs_and_src_only) {
+        wb.left_tool.capture_expanded_dirs()
+    } else {
+        ArrayList<String>::new()
+    };
+    let entries = studio_platform::scan_project_tree(PathView::new(root_dir), 4000);
     wb.left_tool.explorer.clear();
     wb.left_tool.explorer.push(
         studio_workbench::ExplorerEntry {
@@ -110,6 +116,12 @@ pub fn load_project_explorer(
         );
         i += 1;
     }
+    if (!prev_expanded.is_empty()) {
+        wb.left_tool.restore_expanded_dirs(&prev_expanded);
+    }
+    wb.left_tool.clamp_scroll(24);
+    wb.rebuild_palette_catalog();
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 9);
 }
 
 /// Populates Outline entries from `AgniSyntaxEngine` symbols.
@@ -168,7 +180,9 @@ pub fn load_outline_from_items(
 }
 
 /// Dynamically synchronizes language mode, P0–P3 syntax highlighting, Outline, Type Layout,
-/// Ownership events, Symbol Docs, and live Markdown Preview for the active file & cursor.
+/// Ownership events, Agni Smart Advisor (padding/ownership/naming/duplicates), Symbol Docs,
+/// and live Markdown Preview for the active file & cursor.
+/// Uses `probe_cache` so external LSP probing NEVER spawns `where.exe` repeatedly on UI thread!
 pub fn sync_dynamic_inspectors_for_active_doc(
     wb: &mut studio_workbench::StudioWorkbench,
     rel_or_abs_path: StringView,
@@ -176,6 +190,7 @@ pub fn sync_dynamic_inspectors_for_active_doc(
     caret_line_1based: u32,
     caret_col_1based: u32,
     layout_field_lines_out: &mut ArrayList<u32>,
+    probe_cache: &mut studio_language::LanguageServerProbeCache,
 ) {
     let lang_id = studio_language::detect_alloy_language(rel_or_abs_path);
     let spec = studio_language::alloy_language_spec(lang_id);
@@ -186,6 +201,9 @@ pub fn sync_dynamic_inspectors_for_active_doc(
 
     var active_symbol = String::new();
     layout_field_lines_out.clear();
+    wb.right_tool.savable_padding_bytes = 0;
+    wb.right_tool.optimized_size_bytes = 0;
+    wb.right_tool.advisor_rows.clear();
 
     if (lang_id == studio_language::AlloyLangId::agni) {
         let tree = studio_language::AgniSyntaxEngine::full_parse(source_text);
@@ -201,6 +219,13 @@ pub fn sync_dynamic_inspectors_for_active_doc(
             wb.right_tool.type_name = clone_str(analyzed.layout.type_name.view());
             wb.right_tool.type_size_bytes = analyzed.layout.size as u32;
             wb.right_tool.type_align_bytes = analyzed.layout.align as u32;
+            if let opt_lay = studio_debug_inspect::compute_struct_padding_optimization(
+                source_text,
+                analyzed.layout.type_name.view(),
+            ) {
+                wb.right_tool.savable_padding_bytes = opt_lay.saved_bytes;
+                wb.right_tool.optimized_size_bytes = opt_lay.optimized_size;
+            }
             wb.right_tool.layout_fields.clear();
             var i: usize = 0;
             while (i < analyzed.bars.len()) {
@@ -267,6 +292,23 @@ pub fn sync_dynamic_inspectors_for_active_doc(
                 }
             );
             oi += 1;
+        }
+
+        // Populate Agni-First Smart Advisor (padding, ownership/move, naming, duplicate blocks)
+        let advisories = studio_debug_inspect::analyze_agni_file_advisories(source_text, 16);
+        var ai: usize = 0;
+        while (ai < advisories.len()) {
+            let adv = &advisories[ai];
+            wb.right_tool.advisor_rows.push(
+                studio_workbench::AdvisorRow {
+                    code: clone_str(adv.code.view()),
+                    title: clone_str(adv.title.view()),
+                    detail: clone_str(adv.detail.view()),
+                    line: adv.line,
+                    is_warn: adv.severity_is_warn,
+                }
+            );
+            ai += 1;
         }
 
         wb.right_tool.md_preview_rows.clear();
@@ -417,7 +459,7 @@ pub fn sync_dynamic_inspectors_for_active_doc(
         wb.right_tool.ownership_events.clear();
         wb.left_tool.outline.clear();
         wb.right_tool.md_preview_rows.clear();
-        let probe = studio_language::probe_language_server(lang_id);
+        let probe = probe_cache.probe(lang_id);
         var sig = clone_str(spec.display_name.view());
         sig.push_str(" (");
         sig.push_str(studio_language::alloy_tier_name(spec.tier));
@@ -443,6 +485,7 @@ pub fn sync_dynamic_inspectors_for_active_doc(
     }
 
     wb.shell.breadcrumbs = build_breadcrumbs_for_path(rel_or_abs_path, active_symbol.view());
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 9) | (1 << 10);
 }
 
 /// Refreshes live Git branch & changed files from the real repository on disk.

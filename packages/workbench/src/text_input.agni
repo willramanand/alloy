@@ -1,0 +1,511 @@
+/// Reusable cursor-capable single-line text input widget with UTF-8-safe navigation,
+/// selection, word jumps, click-to-place caret, horizontal scrolling, and blinking cursor rendering.
+module text_input;
+
+import std::string::String;
+import std::string::StringView;
+import theme_tokens::FONT_CODE;
+import theme_tokens::StudioPalette;
+import veyl::CanvasDrawList;
+import veyl::CanvasShapeStyle;
+import veyl::CanvasTextOptions;
+
+fn is_word_byte(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+        b == b'_';
+}
+
+fn clamp_bwd(bytes: Slice<u8>, pos: usize): usize {
+    var p = if (pos > bytes.len()) { bytes.len() } else { pos };
+    while (p > 0 && p < bytes.len() && (bytes[p] & 0xC0) == 0x80) {
+        p -= 1;
+    }
+    return p;
+}
+
+fn step_bwd(bytes: Slice<u8>, pos: usize): usize {
+    if (pos == 0) {
+        return 0;
+    }
+    var p = if (pos > bytes.len()) { bytes.len() } else { pos };
+    p -= 1;
+    while (p > 0 && (bytes[p] & 0xC0) == 0x80) {
+        p -= 1;
+    }
+    return p;
+}
+
+fn step_fwd(bytes: Slice<u8>, pos: usize): usize {
+    let n = bytes.len();
+    if (pos >= n) {
+        return n;
+    }
+    var p = pos + 1;
+    while (p < n && (bytes[p] & 0xC0) == 0x80) {
+        p += 1;
+    }
+    return p;
+}
+
+fn count_chars(bytes: Slice<u8>, start: usize, end: usize): usize {
+    let lo = if (start > bytes.len()) { bytes.len() } else { start };
+    let hi = if (end > bytes.len()) { bytes.len() } else { end };
+    var c: usize = 0;
+    var i = lo;
+    while (i < hi) {
+        if ((bytes[i] & 0xC0) != 0x80) {
+            c += 1;
+        }
+        i += 1;
+    }
+    return c;
+}
+
+/// Maps Windows virtual key + modifier mask (`1=shift, 2=ctrl, 4=alt`) to typed ASCII text.
+pub fn input_vk_to_text(vk: u32, mods: u8, caps_lock: bool): String {
+    let shift = (mods & 1) != 0;
+    let ctrl = (mods & 2) != 0;
+    let alt = (mods & 4) != 0;
+    if (ctrl || alt) {
+        return String::new();
+    }
+    var out = String::with_capacity(2);
+    if (vk >= 0x41 && vk <= 0x5A) {
+        let upper = shift != caps_lock;
+        let ch = if (upper) { (vk as u8) } else { (vk + 32) as u8 };
+        out.push_byte(ch);
+        return out;
+    }
+    if (vk >= 0x30 && vk <= 0x39) {
+        if (shift) {
+            let sym: u8[10] = [
+                b')',
+                b'!',
+                b'@',
+                b'#',
+                b'$',
+                b'%',
+                b'^',
+                b'&',
+                b'*',
+                b'('
+            ];
+            out.push_byte(sym[(vk - 0x30) as usize]);
+        } else {
+            out.push_byte(vk as u8);
+        }
+        return out;
+    }
+    if (vk == 0x20) {
+        out.push_byte(b' ');
+        return out;
+    }
+    if (vk == 0xBD) {
+        out.push_byte(if (shift) { b'_' } else { b'-' });
+    } else if (vk == 0xBB) {
+        out.push_byte(if (shift) { b'+' } else { b'=' });
+    } else if (vk == 0xDB) {
+        out.push_byte(if (shift) { b'{' } else { b'[' });
+    } else if (vk == 0xDD) {
+        out.push_byte(if (shift) { b'}' } else { b']' });
+    } else if (vk == 0xDC) {
+        out.push_byte(if (shift) { b'|' } else { b'\\' });
+    } else if (vk == 0xBA) {
+        out.push_byte(if (shift) { b':' } else { b';' });
+    } else if (vk == 0xDE) {
+        out.push_byte(if (shift) { b'"' } else { b'\'' });
+    } else if (vk == 0xBC) {
+        out.push_byte(if (shift) { b'<' } else { b',' });
+    } else if (vk == 0xBE) {
+        out.push_byte(if (shift) { b'>' } else { b'.' });
+    } else if (vk == 0xBF) {
+        out.push_byte(if (shift) { b'?' } else { b'/' });
+    } else if (vk == 0xC0) {
+        out.push_byte(if (shift) { b'~' } else { b'`' });
+    }
+    return out;
+}
+
+/// Reusable single-line text input state with byte-indexed UTF-8-safe cursor and selection.
+pub struct SingleLineInput {
+    pub text: String;
+    pub caret: usize;
+    pub sel_anchor: usize?;
+    pub focused: bool;
+}
+
+/// Creates an empty unfocused `SingleLineInput`.
+pub fn SingleLineInput::new(): SingleLineInput {
+    return SingleLineInput {
+        text: String::new(),
+        caret: 0,
+        sel_anchor: null,
+        focused: false,
+    };
+}
+
+/// Creates a `SingleLineInput` pre-populated with `s` and caret placed at end.
+pub fn SingleLineInput::from_str(s: StringView): SingleLineInput {
+    return SingleLineInput {
+        text: String::from(s),
+        caret: s.bytes().len(),
+        sel_anchor: null,
+        focused: false,
+    };
+}
+
+/// Replaces text content, clears selection, and places caret at end.
+pub mut fn SingleLineInput.set_text(s: StringView) {
+    self.text = String::from(s);
+    self.caret = s.bytes().len();
+    self.sel_anchor = null;
+}
+
+/// Clears text content and resets caret and selection.
+pub mut fn SingleLineInput.clear() {
+    self.text = String::new();
+    self.caret = 0;
+    self.sel_anchor = null;
+}
+
+/// Returns normalized half-open selection range `[lo, hi]`.
+pub fn SingleLineInput.selected_range(): usize[2] {
+    if let a = self.sel_anchor {
+        if (a <= self.caret) {
+            return [a, self.caret];
+        }
+        return [self.caret, a];
+    }
+    return [self.caret, self.caret];
+}
+
+/// Reports whether a non-empty selection is active.
+pub fn SingleLineInput.has_selection(): bool {
+    let r = self.selected_range();
+    return r[0] < r[1];
+}
+
+/// Returns the currently selected substring (empty when no selection is active).
+pub fn SingleLineInput.selected_text(): String {
+    let r = self.selected_range();
+    if (r[0] >= r[1]) {
+        return String::new();
+    }
+    return String::from(self.text.view().slice(r[0], r[1]));
+}
+
+/// Replaces the current selection with nothing, returning `true` if text changed.
+pub mut fn SingleLineInput.delete_selection(): bool {
+    let r = self.selected_range();
+    if (r[0] >= r[1]) {
+        self.sel_anchor = null;
+        return false;
+    }
+    let v = self.text.view();
+    var next = String::with_capacity(v.bytes().len() - (r[1] - r[0]));
+    next.push_str(v.slice(0, r[0]));
+    next.push_str(v.slice(r[1], v.bytes().len()));
+    self.text = move next;
+    self.caret = r[0];
+    self.sel_anchor = null;
+    return true;
+}
+
+/// Inserts `s` at caret (replacing any active selection) and moves caret after `s`.
+pub mut fn SingleLineInput.insert_str(s: StringView) {
+    if (s.bytes().is_empty()) {
+        return;
+    }
+    let r = self.selected_range();
+    let v = self.text.view();
+    let n = v.bytes().len();
+    let c0 = clamp_bwd(v.bytes(), r[0]);
+    let c1 = clamp_bwd(v.bytes(), r[1]);
+    var next = String::with_capacity(n + s.bytes().len());
+    next.push_str(v.slice(0, c0));
+    next.push_str(s);
+    next.push_str(v.slice(c1, n));
+    self.text = move next;
+    self.caret = c0 + s.bytes().len();
+    self.sel_anchor = null;
+}
+
+mut fn SingleLineInput.apply_move(target: usize, extend_sel: bool) {
+    if (extend_sel) {
+        if (self.sel_anchor == null) {
+            self.sel_anchor = self.caret;
+        }
+    } else {
+        self.sel_anchor = null;
+    }
+    self.caret = target;
+}
+
+/// Moves caret left by one UTF-8 scalar (collapsing selection unless `extend_sel`).
+pub mut fn SingleLineInput.move_left(extend_sel: bool) {
+    if (!extend_sel && self.has_selection()) {
+        let r = self.selected_range();
+        self.caret = r[0];
+        self.sel_anchor = null;
+        return;
+    }
+    let next = step_bwd(self.text.view().bytes(), self.caret);
+    self.apply_move(next, extend_sel);
+}
+
+/// Moves caret right by one UTF-8 scalar (collapsing selection unless `extend_sel`).
+pub mut fn SingleLineInput.move_right(extend_sel: bool) {
+    if (!extend_sel && self.has_selection()) {
+        let r = self.selected_range();
+        self.caret = r[1];
+        self.sel_anchor = null;
+        return;
+    }
+    let next = step_fwd(self.text.view().bytes(), self.caret);
+    self.apply_move(next, extend_sel);
+}
+
+/// Moves caret left by one word boundary.
+pub mut fn SingleLineInput.move_word_left(extend_sel: bool) {
+    let b = self.text.view().bytes();
+    var p = clamp_bwd(b, self.caret);
+    while (p > 0 && !is_word_byte(b[p - 1])) {
+        p = step_bwd(b, p);
+    }
+    while (p > 0 && is_word_byte(b[p - 1])) {
+        p = step_bwd(b, p);
+    }
+    self.apply_move(p, extend_sel);
+}
+
+/// Moves caret right by one word boundary.
+pub mut fn SingleLineInput.move_word_right(extend_sel: bool) {
+    let b = self.text.view().bytes();
+    var p = clamp_bwd(b, self.caret);
+    while (p < b.len() && is_word_byte(b[p])) {
+        p = step_fwd(b, p);
+    }
+    while (p < b.len() && !is_word_byte(b[p])) {
+        p = step_fwd(b, p);
+    }
+    self.apply_move(p, extend_sel);
+}
+
+/// Moves caret to byte 0.
+pub mut fn SingleLineInput.move_home(extend_sel: bool) {
+    self.apply_move(0, extend_sel);
+}
+
+/// Moves caret to end of text.
+pub mut fn SingleLineInput.move_end(extend_sel: bool) {
+    self.apply_move(self.text.view().bytes().len(), extend_sel);
+}
+
+/// Selects the entire input text.
+pub mut fn SingleLineInput.select_all() {
+    self.sel_anchor = 0;
+    self.caret = self.text.view().bytes().len();
+}
+
+/// Deletes selection or one UTF-8 scalar before caret.
+pub mut fn SingleLineInput.backspace(): bool {
+    if (self.delete_selection()) {
+        return true;
+    }
+    let b = self.text.view().bytes();
+    if (self.caret == 0 || b.is_empty()) {
+        return false;
+    }
+    let prev = step_bwd(b, self.caret);
+    let v = self.text.view();
+    var next = String::with_capacity(b.len());
+    next.push_str(v.slice(0, prev));
+    next.push_str(v.slice(self.caret, b.len()));
+    self.text = move next;
+    self.caret = prev;
+    return true;
+}
+
+/// Deletes selection or one UTF-8 scalar after caret.
+pub mut fn SingleLineInput.delete_forward(): bool {
+    if (self.delete_selection()) {
+        return true;
+    }
+    let b = self.text.view().bytes();
+    if (self.caret >= b.len()) {
+        return false;
+    }
+    let nxt = step_fwd(b, self.caret);
+    let v = self.text.view();
+    var next = String::with_capacity(b.len());
+    next.push_str(v.slice(0, self.caret));
+    next.push_str(v.slice(nxt, b.len()));
+    self.text = move next;
+    return true;
+}
+
+/// Deletes selection or one word backward from caret.
+pub mut fn SingleLineInput.delete_word_backward(): bool {
+    if (self.delete_selection()) {
+        return true;
+    }
+    if (self.caret == 0) {
+        return false;
+    }
+    let end = self.caret;
+    self.move_word_left(false);
+    self.sel_anchor = self.caret;
+    self.caret = end;
+    return self.delete_selection();
+}
+
+/// Places caret at the closest UTF-8 scalar boundary for a click at `local_x`.
+pub mut fn SingleLineInput.click_at(local_x: f32, text_origin_x: f32, char_w: f32,) {
+    let b = self.text.view().bytes();
+    let cw = if (char_w > 1.0) { char_w } else { 7.0 };
+    if (local_x <= text_origin_x) {
+        self.caret = 0;
+        self.sel_anchor = null;
+        return;
+    }
+    let target_col = (((local_x - text_origin_x) / cw) + 0.5) as usize;
+    var col: usize = 0;
+    var p: usize = 0;
+    while (p < b.len() && col < target_col) {
+        p = step_fwd(b, p);
+        col += 1;
+    }
+    self.caret = p;
+    self.sel_anchor = null;
+}
+
+/// Handles a keyboard event for this input.
+/// Returns: `0=ignored, 1=handled (edited/moved), 2=Enter, 3=Escape`.
+pub mut fn SingleLineInput.handle_key(vk: u32, mods: u8, caps_lock: bool): u8 {
+    let shift = (mods & 1) != 0;
+    let ctrl = (mods & 2) != 0;
+    let alt = (mods & 4) != 0;
+    if (vk == 0x1B) {
+        return 3;
+    }
+    if (vk == 0x0D) {
+        return 2;
+    }
+    if (ctrl && !alt) {
+        if (vk == 0x41) {
+            self.select_all();
+            return 1;
+        } else if (vk == 0x25) {
+            self.move_word_left(shift);
+            return 1;
+        } else if (vk == 0x27) {
+            self.move_word_right(shift);
+            return 1;
+        } else if (vk == 0x08) {
+            discard self.delete_word_backward();
+            return 1;
+        }
+        return 0;
+    }
+    if (alt) {
+        return 0;
+    }
+    if (vk == 0x25) {
+        self.move_left(shift);
+        return 1;
+    } else if (vk == 0x27) {
+        self.move_right(shift);
+        return 1;
+    } else if (vk == 0x24) {
+        self.move_home(shift);
+        return 1;
+    } else if (vk == 0x23) {
+        self.move_end(shift);
+        return 1;
+    } else if (vk == 0x08) {
+        discard self.backspace();
+        return 1;
+    } else if (vk == 0x2E) {
+        discard self.delete_forward();
+        return 1;
+    }
+    let typed = input_vk_to_text(vk, mods, caps_lock);
+    if (!typed.is_empty()) {
+        self.insert_str(typed.view());
+        return 1;
+    }
+    return 0;
+}
+
+/// Paints a crisp rounded single-line input box with focus ring, selection highlight,
+/// horizontal scroll so caret stays visible, clipped monospace text, and blinking cursor (`|`).
+pub fn paint_single_line_input(
+    dl: &mut CanvasDrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    inp: &SingleLineInput,
+    placeholder: StringView,
+    caret_visible: bool,
+    font_size: f32,
+    pal: &StudioPalette,
+) {
+    let bdr = if (inp.focused) { 0xFF91_4DFF } else { pal.border_subtle };
+    dl.rounded_rect(
+        [x, y, w, h],
+        4.0,
+        CanvasShapeStyle { fill_rgba: pal.bg_input, stroke_rgba: bdr, stroke_w: 1.0 }
+    );
+    let pad_x: f32 = 7.0;
+    let inner_w = if (w > pad_x * 2.0) { w - pad_x * 2.0 } else { 8.0 };
+    let text_y = y + (h - font_size - 2.0) * 0.5;
+    let char_w = font_size * 0.6;
+    dl.push_clip([x + 3.0, y + 1.0, if (w > 6.0) { w - 6.0 } else { 2.0 }, h - 2.0]);
+
+    let bytes = inp.text.view().bytes();
+    let caret_clamped = clamp_bwd(bytes, inp.caret);
+    let caret_col = count_chars(bytes, 0, caret_clamped);
+    let caret_px = (caret_col as f32) * char_w;
+    let scroll_x: f32 = if (caret_px > inner_w - 4.0) { caret_px - inner_w + 4.0 } else { 0.0 };
+    let origin_x = x + pad_x - scroll_x;
+
+    if (inp.has_selection()) {
+        let r = inp.selected_range();
+        let sc0 = count_chars(bytes, 0, r[0]);
+        let sc1 = count_chars(bytes, 0, r[1]);
+        let sx = origin_x + (sc0 as f32) * char_w;
+        let sw = ((sc1 - sc0) as f32) * char_w;
+        dl.rect(
+            [sx, y + 3.0, if (sw > 2.0) { sw } else { 2.0 }, h - 6.0],
+            CanvasShapeStyle { fill_rgba: pal.selection, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+    }
+
+    if (bytes.is_empty()) {
+        dl.text_ex(
+            [x + pad_x, text_y],
+            placeholder,
+            font_size,
+            pal.text_muted,
+            CanvasTextOptions { family: FONT_CODE, max_width: inner_w, ellipsis: true, .. }
+        );
+    } else {
+        dl.text_ex(
+            [origin_x, text_y],
+            inp.text.view(),
+            font_size,
+            pal.text_primary,
+            CanvasTextOptions { family: FONT_CODE, .. }
+        );
+    }
+
+    if (inp.focused && caret_visible) {
+        let cx = origin_x + caret_px;
+        dl.rect(
+            [cx, y + 4.0, 1.5, h - 8.0],
+            CanvasShapeStyle { fill_rgba: 0xFF91_4DFF, stroke_rgba: 0, stroke_w: 0.0 }
+        );
+    }
+    dl.pop_clip();
+}

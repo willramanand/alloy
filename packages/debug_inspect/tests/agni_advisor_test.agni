@@ -1,0 +1,164 @@
+/// Wave 16 tests for Alloy's Agni-First Smart Advisor Engine (`agni_advisor`).
+module agni_advisor_test;
+
+import studio_debug_inspect::AdvisorKind;
+import studio_debug_inspect::analyze_agni_file_advisories;
+import studio_debug_inspect::compute_struct_padding_optimization;
+
+import std::string::StringView;
+
+fn test_document_snapshot_padding_opt(): i32 {
+    let src: StringView = "module snap;\npub struct DocumentSnapshot {\n    pub tag: u8,\n    pub revision: u64,\n    pub byte_len: u64,\n    pub flags: u16,\n}\n";
+    if let opt = compute_struct_padding_optimization(src, "DocumentSnapshot") {
+        if (opt.struct_name.view() != "DocumentSnapshot") {
+            return 1;
+        }
+        if (opt.original_size != 32 || opt.optimized_size != 24 || opt.saved_bytes != 8) {
+            return 2;
+        }
+        if (opt.struct_start_line != 2 || opt.struct_end_line != 7) {
+            return 3;
+        }
+        if (opt.field_order_summary.view() != "revision, byte_len, flags, tag") {
+            return 4;
+        }
+        if (!opt.optimized_source.view().contains("pub revision: u64,")) {
+            return 5;
+        }
+        if (!opt.optimized_source.view().contains("pub struct DocumentSnapshot {")) {
+            return 6;
+        }
+    } else {
+        return 7;
+    }
+
+    // Already-optimal struct must return null.
+    let tight: StringView = "module tight;\nstruct Tight {\n    a: u64;\n    b: u16;\n    c: u8;\n}\n";
+    if (compute_struct_padding_optimization(tight, "Tight") != null) {
+        return 8;
+    }
+
+    // C ABI struct must never be reordered.
+    let c_st: StringView = "module cmod;\nc struct RawAbi {\n    a: u8;\n    b: u64;\n}\n";
+    if (compute_struct_padding_optimization(c_st, "RawAbi") != null) {
+        return 9;
+    }
+
+    // Missing struct returns null.
+    if (compute_struct_padding_optimization(tight, "DoesNotExist") != null) {
+        return 10;
+    }
+    return 0;
+}
+
+fn test_advisories_pad_own_name_dup(): i32 {
+    let src: StringView = "module adv_sample;\n" + "import std::string::String;\n" + "pub struct DocumentSnapshot {\n" + "    pub tag: u8,\n" + "    pub revision: u64,\n" + "    pub byte_len: u64,\n" + "    pub flags: u16,\n" + "}\n" + "struct badStructName {\n" + "    x: u32;\n" + "}\n" + "enum badEnum {\n" + "    one,\n" + "    two,\n" + "}\n" + "fn BadFuncName(s: String): String {\n" + "    var unused_mut: i32 = 10;\n" + "    var used_mut: i32 = 1;\n" + "    used_mut += unused_mut;\n" + "    var grown = String::new();\n" + "    grown.push_str(s.view());\n" + "    let _g = grown.len();\n" + "    let _u = used_mut;\n" + "    return s.clone();\n" + "}\n" + "fn dup_one(): i32 {\n" + "    let a: i32 = 1;\n" + "    let b: i32 = a + 2;\n" + "    let c: i32 = b * 3;\n" + "    let d: i32 = c - 4;\n" + "    return d + a + b;\n" + "}\n" + "fn dup_two(): i32 {\n" + "    let a: i32 = 1;\n" + "    let b: i32 = a + 2;\n" + "    let c: i32 = b * 3;\n" + "    let d: i32 = c - 4;\n" + "    return d + a + b;\n" + "}\n" + "fn Point.GetOk(): i32 {\n" + "    return 0;\n" + "}\n";
+
+    let advs = analyze_agni_file_advisories(src, 32);
+    var saw_pad = false;
+    var saw_imm_var = false;
+    var false_flag_used_mut = false;
+    var false_flag_grown = false;
+    var saw_clone_ret = false;
+    var saw_bad_struct = false;
+    var saw_bad_enum = false;
+    var saw_bad_fn = false;
+    var false_flag_method = false;
+    var dup_count: usize = 0;
+
+    for (i in 0..advs.len()) {
+        let a = &advs[i];
+        if (
+            a.kind == AdvisorKind::layout_padding && a.code.view() == "AGNI_PAD" &&
+                a.detail.view().contains("32 B -> 24 B")
+        ) {
+            saw_pad = true;
+        }
+        if (a.kind == AdvisorKind::ownership_hint && a.code.view() == "AGNI_OWN") {
+            if (a.title.view().contains("'unused_mut'")) {
+                saw_imm_var = true;
+            }
+            if (a.title.view().contains("'used_mut'")) {
+                false_flag_used_mut = true;
+            }
+            if (a.title.view().contains("'grown'")) {
+                false_flag_grown = true;
+            }
+            if (
+                a.title.view().contains(".clone()") && a.fix_hint.view().contains("move")
+            ) {
+                saw_clone_ret = true;
+            }
+        }
+        if (a.kind == AdvisorKind::naming_convention && a.code.view() == "AGNI_NAME") {
+            if (a.title.view().contains("badStructName")) {
+                saw_bad_struct = true;
+            }
+            if (a.title.view().contains("badEnum")) {
+                saw_bad_enum = true;
+            }
+            if (a.title.view().contains("BadFuncName")) {
+                saw_bad_fn = true;
+            }
+            if (a.title.view().contains("GetOk")) {
+                false_flag_method = true;
+            }
+        }
+        if (
+            a.kind == AdvisorKind::duplicate_code && a.code.view() == "AGNI_DUP" &&
+                a.severity_is_warn
+        ) {
+            dup_count += 1;
+        }
+    }
+
+    if (!saw_pad) {
+        return 20;
+    }
+    if (!saw_imm_var) {
+        return 21;
+    }
+    if (false_flag_used_mut) {
+        return 22;
+    }
+    if (false_flag_grown) {
+        return 23;
+    }
+    if (!saw_clone_ret) {
+        return 24;
+    }
+    if (!saw_bad_struct) {
+        return 25;
+    }
+    if (!saw_bad_enum) {
+        return 26;
+    }
+    if (!saw_bad_fn) {
+        return 27;
+    }
+    if (false_flag_method) {
+        return 28;
+    }
+    if (dup_count != 1) {
+        return 29;
+    }
+
+    // Respect max_items cap.
+    let capped = analyze_agni_file_advisories(src, 2);
+    if (capped.len() != 2) {
+        return 30;
+    }
+    return 0;
+}
+
+fn main(): i32 {
+    let r1 = test_document_snapshot_padding_opt();
+    if (r1 != 0) {
+        return r1;
+    }
+    let r2 = test_advisories_pad_own_name_dup();
+    if (r2 != 0) {
+        return r2;
+    }
+    return 0;
+}

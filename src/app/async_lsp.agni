@@ -1,0 +1,513 @@
+/// 100% Non-Blocking Background LSP Worker (`app::async_lsp`):
+/// Owns both `IdeLspSession` (native Agni LSP) and `ExternalLspSession` (P1-P3 external LSPs)
+/// exclusively on a dedicated background thread so the Win32 UI message pump NEVER blocks on
+/// LSP startup, `didOpen`/`didChange`, `hover`, `definition`, `completion`, or `diagnostics`.
+/// Coalesces rapid bursts of edits and hover dwells automatically and cleanly shuts down
+/// all language server child processes on `shutdown` or UI drop.
+module app::async_lsp;
+
+import app::inspectors;
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import std::sync::mpsc;
+import std::thread;
+import studio_language;
+
+/// Request dispatched from the UI thread to the background LSP worker.
+pub enum LspWorkerReq {
+    switch_workspace { pub root_dir: String },
+    open_doc { pub doc_id: u64, pub rev: u64, pub path: String, pub text: String },
+    edit_doc { pub doc_id: u64, pub rev: u64, pub path: String, pub text: String },
+    hover {
+        pub doc_id: u64,
+        pub rev: u64,
+        pub path: String,
+        pub text: String,
+        pub line: u32,
+        pub col: u32
+    },
+    definition {
+        pub doc_id: u64,
+        pub rev: u64,
+        pub path: String,
+        pub line: u32,
+        pub col: u32
+    },
+    completions {
+        pub doc_id: u64,
+        pub rev: u64,
+        pub path: String,
+        pub text: String,
+        pub line: u32,
+        pub col: u32
+    },
+    shutdown,
+}
+
+/// Response polled non-blockingly (`try_recv`) on the UI thread every frame.
+pub enum LspWorkerResp {
+    status_changed { pub label: String },
+    doc_analyzed {
+        pub doc_id: u64,
+        pub rev: u64,
+        pub tokens: ArrayList<studio_language::IdeHighlightToken>,
+        pub outline: ArrayList<studio_language::IdeOutlineItem>,
+        pub diags: ArrayList<studio_language::IdeDiagnostic>,
+    },
+    hover_ready {
+        pub doc_id: u64,
+        pub rev: u64,
+        pub header_lines: ArrayList<String>,
+        pub body_lines: ArrayList<String>,
+        pub has_content: bool,
+    },
+    def_ready { pub doc_id: u64, pub rev: u64, pub uri: String, pub line: u32 },
+    completions_ready {
+        pub doc_id: u64,
+        pub rev: u64,
+        pub items: ArrayList<studio_language::IdeCompletionItem>,
+    },
+}
+
+/// Non-blocking handle held by the desktop UI controller.
+pub struct AsyncLspClient {
+    req_tx: mpsc::Sender<LspWorkerReq>;
+    resp_rx: mpsc::Receiver<LspWorkerResp>;
+    done_rx: mpsc::Receiver<bool>;
+}
+
+/// Spawns the background LSP worker thread for `initial_workspace` without stalling UI startup.
+pub fn spawn_async_lsp_worker(
+    agni_bin: StringView,
+    initial_workspace: StringView,
+): AsyncLspClient {
+    var req_ch = mpsc::channel<LspWorkerReq>(64);
+    var resp_ch = mpsc::channel<LspWorkerResp>(64);
+    var done_ch = mpsc::channel<bool>(1);
+    let req_tx = move req_ch.sender;
+    let req_rx = move req_ch.receiver;
+    let resp_tx = move resp_ch.sender;
+    let resp_rx = move resp_ch.receiver;
+    let done_tx = move done_ch.sender;
+    let done_rx = move done_ch.receiver;
+
+    let bin = inspectors::clone_str(agni_bin);
+    let ws = inspectors::clone_str(initial_workspace);
+
+    // Worker thread runs until `shutdown` or `req_tx` drops on exit.
+    let _worker = thread::start_void(
+        fn [move req_rx, move resp_tx, move done_tx, move bin, move ws]() {
+            run_lsp_worker_loop(
+                move req_rx,
+                move resp_tx,
+                move done_tx,
+                bin.view(),
+                ws.view(),
+            );
+        }
+    );
+
+    return AsyncLspClient {
+        req_tx: move req_tx,
+        resp_rx: move resp_rx,
+        done_rx: move done_rx,
+    };
+}
+
+/// Enqueues a request to the background LSP worker without blocking UI (drops cleanly if full).
+pub fn AsyncLspClient.send(req: LspWorkerReq) {
+    // Non-blocking try_send keeps UI frame latency at 0ms even if worker is starting up.
+    discard self.req_tx.try_send(move req);
+}
+
+/// Polls one ready LSP response without blocking.
+pub fn AsyncLspClient.try_recv(): LspWorkerResp? {
+    return match self.resp_rx.try_recv() {
+        ok(r) => r,
+        err(_) => {
+            // Empty or disconnected channel means no LSP response ready on this frame.
+            return null;
+        },
+    };
+}
+
+/// Signals the background LSP worker to shut down all language server processes and waits for exit.
+pub fn AsyncLspClient.shutdown_and_wait() {
+    // Blocking send guarantees shutdown delivery even if queue is full; then wait for child cleanup.
+    discard self.req_tx.send(LspWorkerReq::shutdown);
+    let _done = self.done_rx.recv();
+}
+
+fn send_resp(tx: &mpsc::Sender<LspWorkerResp>, resp: LspWorkerResp) {
+    // Receiver drops on window close; ignore send failure safely.
+    discard tx.send(move resp);
+}
+
+fn sync_ext_lsp_bg(
+    ext_in: studio_language::ExternalLspSession?,
+    probe_cache: &mut studio_language::LanguageServerProbeCache,
+    resp_tx: &mpsc::Sender<LspWorkerResp>,
+    active_ws: StringView,
+    path: StringView,
+    text: StringView,
+): studio_language::ExternalLspSession? {
+    var cur = move ext_in;
+    let lang = studio_language::detect_alloy_language(path);
+    if (lang == studio_language::AlloyLangId::agni) {
+        return cur;
+    }
+    let spec = studio_language::alloy_language_spec(lang);
+    if (spec.lsp_executable.view().bytes().is_empty()) {
+        return cur;
+    }
+    var matched = false;
+    if let ex = &mut cur {
+        if (ex.lang == lang) {
+            matched = true;
+            if (ex.is_live()) {
+                ex.did_open(path, text);
+            }
+        }
+    }
+    if (matched) {
+        return cur;
+    }
+    if let old_ex = &mut cur {
+        old_ex.shutdown();
+    }
+    let probe = probe_cache.probe(lang);
+    if (probe.status.view() != "available") {
+        var st = String::from("Syntax-only (");
+        st.push_str(spec.lsp_executable.view());
+        st.push_str(")");
+        send_resp(resp_tx, LspWorkerResp::status_changed { label: move st });
+        return null;
+    }
+    var fresh = studio_language::ExternalLspSession::try_start(lang, active_ws);
+    if (fresh.is_live()) {
+        fresh.did_open(path, text);
+        var st = inspectors::clone_str(fresh.server_name.view());
+        st.push_str(" ready");
+        send_resp(resp_tx, LspWorkerResp::status_changed { label: move st });
+    } else {
+        var st = String::from("Syntax-only (");
+        st.push_str(spec.lsp_executable.view());
+        st.push_str(")");
+        send_resp(resp_tx, LspWorkerResp::status_changed { label: move st });
+    }
+    return fresh;
+}
+
+fn has_later_hover(queue: &ArrayList<LspWorkerReq>, start_idx: usize): bool {
+    var i = start_idx + 1;
+    while (i < queue.len()) {
+        let is_h = match &queue[i] {
+            .hover { .. } => true,
+            _ => false,
+        };
+        if (is_h) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn has_later_edit_for_doc(
+    queue: &ArrayList<LspWorkerReq>,
+    start_idx: usize,
+    target_doc_id: u64,
+): bool {
+    var i = start_idx + 1;
+    while (i < queue.len()) {
+        let matched = match &queue[i] {
+            .edit_doc { doc_id, .. } => *doc_id == target_doc_id,
+            _ => false,
+        };
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn run_lsp_worker_loop(
+    req_rx: mpsc::Receiver<LspWorkerReq>,
+    resp_tx: mpsc::Sender<LspWorkerResp>,
+    done_tx: mpsc::Sender<bool>,
+    agni_bin: StringView,
+    initial_ws: StringView,
+) {
+    var active_ws = String::from(initial_ws);
+    var probe_cache = studio_language::LanguageServerProbeCache::new();
+    var agni_lsp = studio_language::IdeLspSession::start_for_workspace(
+        agni_bin,
+        active_ws.view()
+    );
+    var ext_lsp: studio_language::ExternalLspSession? = null;
+    if (agni_lsp.is_lsp_live()) {
+        send_resp(
+            &resp_tx,
+            LspWorkerResp::status_changed { label: String::from("Agni LSP ready") },
+        );
+    } else {
+        send_resp(
+            &resp_tx,
+            LspWorkerResp::status_changed { label: String::from("Syntax-only") },
+        );
+    }
+
+    var pending_queue = ArrayList<LspWorkerReq>::new();
+    while (true) {
+        if (pending_queue.is_empty()) {
+            if let first = req_rx.recv() {
+                pending_queue.push(move first);
+            } else {
+                break;
+            }
+        }
+        // Drain any burst of queued requests so rapid edits/hovers coalesce immediately!
+        while (pending_queue.len() < 64) {
+            match req_rx.try_recv() {
+                ok(more) => {
+                    pending_queue.push(move more);
+                },
+                err(_) => {
+                    // No additional queued requests ready; process current batch now.
+                    break;
+                },
+            };
+        }
+
+        // Fast-path exit if shutdown is anywhere in the current burst.
+        var stop_now = false;
+        var si: usize = 0;
+        while (si < pending_queue.len()) {
+            let is_shut = match &pending_queue[si] {
+                .shutdown => true,
+                _ => false,
+            };
+            if (is_shut) {
+                stop_now = true;
+                break;
+            }
+            si += 1;
+        }
+        if (stop_now) {
+            break;
+        }
+
+        // Coalesce burst: skip superseded `hover` and superseded `edit_doc` per `doc_id`.
+        while (!pending_queue.is_empty()) {
+            let skip_front = match &pending_queue[0] {
+                .hover { .. } => has_later_hover(&pending_queue, 0),
+                .edit_doc { doc_id, .. } => has_later_edit_for_doc(
+                    &pending_queue,
+                    0,
+                    *doc_id,
+                ),
+                _ => false,
+            };
+            let req = pending_queue.remove(0);
+            if (skip_front) {
+                continue;
+            }
+
+            match move req {
+                .shutdown => {
+                    stop_now = true;
+                    break;
+                },
+                .switch_workspace { root_dir } => {
+                    if let ex = &mut ext_lsp {
+                        ex.shutdown();
+                    }
+                    ext_lsp = null;
+                    agni_lsp.shutdown();
+                    active_ws = move root_dir;
+                    agni_lsp = studio_language::IdeLspSession::start_for_workspace(
+                        agni_bin,
+                        active_ws.view()
+                    );
+                    if (agni_lsp.is_lsp_live()) {
+                        send_resp(
+                            &resp_tx,
+                            LspWorkerResp::status_changed {
+                                label: String::from("Agni LSP ready"),
+                            },
+                        );
+                    } else {
+                        send_resp(
+                            &resp_tx,
+                            LspWorkerResp::status_changed {
+                                label: String::from("Syntax-only"),
+                            },
+                        );
+                    }
+                },
+                .open_doc { doc_id, rev, path, text } => {
+                    let lang = studio_language::detect_alloy_language(path.view());
+                    if (lang == studio_language::AlloyLangId::agni) {
+                        let o = agni_lsp.open_file(path.view(), text.view());
+                        let diags = agni_lsp.poll_diagnostics(path.view(), 180);
+                        send_resp(
+                            &resp_tx,
+                            LspWorkerResp::doc_analyzed {
+                                doc_id: doc_id,
+                                rev: rev,
+                                tokens: move o.tokens,
+                                outline: move o.outline,
+                                diags: move diags,
+                            },
+                        );
+                    } else {
+                        let prev_ext = move ext_lsp;
+                        ext_lsp = sync_ext_lsp_bg(
+                            move prev_ext,
+                            &mut probe_cache,
+                            &resp_tx,
+                            active_ws.view(),
+                            path.view(),
+                            text.view(),
+                        );
+                    }
+                },
+                .edit_doc { doc_id, rev, path, text } => {
+                    let lang = studio_language::detect_alloy_language(path.view());
+                    if (lang == studio_language::AlloyLangId::agni) {
+                        let ed = agni_lsp.edit_file(path.view(), text.view());
+                        let diags = agni_lsp.poll_diagnostics(path.view(), 150);
+                        send_resp(
+                            &resp_tx,
+                            LspWorkerResp::doc_analyzed {
+                                doc_id: doc_id,
+                                rev: rev,
+                                tokens: move ed.tokens,
+                                outline: move ed.outline,
+                                diags: move diags,
+                            },
+                        );
+                    } else if let ex = &mut ext_lsp {
+                        if (ex.lang == lang && ex.is_live()) {
+                            ex.did_change(
+                                path.view(),
+                                rev as i64, // monotonic doc revision fits positive i64
+                                text.view()
+                            );
+                        }
+                    }
+                },
+                .hover { doc_id, rev, path, text, line, col } => {
+                    let lang = studio_language::detect_alloy_language(path.view());
+                    var raw_title = String::new();
+                    var raw_body = String::new();
+                    if (lang == studio_language::AlloyLangId::agni) {
+                        if let hinfo = agni_lsp.query_hover(path.view(), line, col) {
+                            raw_title = move hinfo.signature;
+                            raw_body = move hinfo.docs;
+                        }
+                    } else if let ex = &mut ext_lsp {
+                        if (ex.lang == lang && ex.is_live()) {
+                            if let htxt = ex.hover(path.view(), line, col, 350) {
+                                raw_title = inspectors::clone_str(ex.server_name.view());
+                                raw_body = move htxt;
+                            }
+                        }
+                    }
+                    if (
+                        raw_title.view().bytes().is_empty() && raw_body.view().bytes().is_empty()
+                    ) {
+                        if let card = studio_language::extract_hover_card_at_pos(
+                            text.view(),
+                            lang,
+                            line as usize,
+                            col as usize,
+                        ) {
+                            raw_title = move card.title;
+                            raw_body = move card.body;
+                        }
+                    }
+                    let formatted = studio_language::format_hover_card(
+                        raw_title.view(),
+                        raw_body.view(),
+                        56
+                    );
+                    let has_c = !formatted.header_lines.is_empty() ||
+                        !formatted.body_lines.is_empty();
+                    send_resp(
+                        &resp_tx,
+                        LspWorkerResp::hover_ready {
+                            doc_id: doc_id,
+                            rev: rev,
+                            header_lines: move formatted.header_lines,
+                            body_lines: move formatted.body_lines,
+                            has_content: has_c,
+                        },
+                    );
+                },
+                .definition { doc_id, rev, path, line, col } => {
+                    if let loc = agni_lsp.query_definition(path.view(), line, col) {
+                        if (!loc.uri.view().bytes().is_empty()) {
+                            send_resp(
+                                &resp_tx,
+                                LspWorkerResp::def_ready {
+                                    doc_id: doc_id,
+                                    rev: rev,
+                                    uri: move loc.uri,
+                                    line: loc.line,
+                                },
+                            );
+                        }
+                    }
+                },
+                .completions { doc_id, rev, path, text, line, col } => {
+                    var items = agni_lsp.query_completions(path.view(), line, col);
+                    if (items.is_empty()) {
+                        let local = studio_language::extract_local_completions(
+                            text.view(),
+                            "",
+                            10
+                        );
+                        var li: usize = 0;
+                        while (li < local.len()) {
+                            items.push(
+                                studio_language::IdeCompletionItem {
+                                    label: inspectors::clone_str(local[li].label.view()),
+                                    detail: inspectors::clone_str(
+                                        local[li].detail.view()
+                                    ),
+                                    kind: 0,
+                                    insert_text: inspectors::clone_str(
+                                        local[li].label.view()
+                                    ),
+                                    score: 50,
+                                }
+                            );
+                            li += 1;
+                        }
+                    }
+                    send_resp(
+                        &resp_tx,
+                        LspWorkerResp::completions_ready {
+                            doc_id: doc_id,
+                            rev: rev,
+                            items: move items,
+                        },
+                    );
+                },
+            };
+        }
+        if (stop_now) {
+            break;
+        }
+    }
+
+    if let ex = &mut ext_lsp {
+        ex.shutdown();
+    }
+    agni_lsp.shutdown();
+    // Notify caller waiting in `shutdown_and_wait()` that all LSP child processes exited cleanly.
+    discard done_tx.send(true);
+}
