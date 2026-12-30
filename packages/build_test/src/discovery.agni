@@ -8,6 +8,7 @@ import std::collection::array_list::ArrayList;
 import std::collection::hash_map::Map;
 import std::crypto::blake3;
 import std::encoding::hex;
+import std::env;
 import std::fs;
 import std::json;
 import std::path::Path;
@@ -1202,4 +1203,472 @@ pub fn run_cli_test_list(
     };
     let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
     return parse_cli_test_list(stdout_s.view());
+}
+
+/// Resolves the Agni toolchain binary without hardcoding a developer username:
+/// checks `AGNI_BIN`, then `%LOCALAPPDATA%\agni\bin\agni.exe` (when present), else `"agni"`.
+pub fn resolve_agni_bin(): String {
+    match env::var_str("AGNI_BIN") {
+        ok(opt) => {
+            if let v = move opt {
+                if (v.view().trim().bytes().len() > 0) {
+                    return move v;
+                }
+            }
+        },
+        err(_) => {},
+    }
+    match env::var_str("LOCALAPPDATA") {
+        ok(opt) => {
+            if let base = move opt {
+                if (base.view().trim().bytes().len() > 0) {
+                    var candidate = PathView::new(
+                        base.view()
+                    ).join("agni").as_path_view().join("bin").as_path_view().join("agni.exe");
+                    let exists_ok = match fs::exists(&candidate) {
+                        ok(b) => b,
+                        err(_) => false,
+                    };
+                    if (exists_ok) {
+                        return candidate.as_path_view().to_string_lossy();
+                    }
+                }
+            }
+        },
+        err(_) => {},
+    }
+    return String::from("agni");
+}
+
+/// Result of discovering tests across a workspace root and all local member/path-dep packages.
+pub struct WorkspaceDiscovery {
+    pub schema: String;
+    pub context_id: String;
+    pub root_dir: String;
+    pub packages_discovered: usize;
+    pub complete: bool;
+    pub discovery_error: String;
+    pub total_discovered: usize;
+    pub tests: ArrayList<DiscoveredTest>;
+    pub package_roots: ArrayList<String>;
+}
+
+fn extract_path_dep_value(val: StringView): String {
+    let bytes = val.bytes();
+    var i: usize = 0;
+    while (i + 4 < bytes.len()) {
+        if (
+            (i == 0 || !is_ident_char(bytes[i - 1])) && bytes[i] == b'p' && bytes[i + 1] == b'a' &&
+                bytes[i + 2] == b't' && bytes[i + 3] == b'h'
+        ) {
+            var p = i + 4;
+            while (p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t')) {
+                p += 1;
+            }
+            if (p < bytes.len() && bytes[p] == b'=') {
+                p += 1;
+                while (p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t')) {
+                    p += 1;
+                }
+                if (p < bytes.len() && bytes[p] == b'"') {
+                    let (_, text, ok_q) = skip_string_literal(bytes, p);
+                    if (ok_q) {
+                        return move text;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return String::new();
+}
+
+fn parse_manifest_path_deps(text: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let bytes = text.bytes();
+    var in_deps = false;
+    var in_workspace = false;
+    var in_members_array = false;
+    var pos: usize = 0;
+    while (pos <= bytes.len()) {
+        var end = pos;
+        while (end < bytes.len() && bytes[end] != b'\n') {
+            end += 1;
+        }
+        let line_s = slice_to_string_lossy(bytes[pos..end]);
+        let trimmed = line_s.view().trim();
+        if (trimmed.bytes().len() > 0 && !trimmed.starts_with("#")) {
+            if (in_members_array) {
+                let mb = trimmed.bytes();
+                var k: usize = 0;
+                while (k < mb.len()) {
+                    if (mb[k] == b'#') {
+                        break;
+                    }
+                    if (mb[k] == b'"') {
+                        let (next_k, entry, ok_q) = skip_string_literal(mb, k);
+                        if (ok_q && entry.len() > 0) {
+                            out.push(move entry);
+                        }
+                        k = next_k;
+                    } else if (mb[k] == b']') {
+                        in_members_array = false;
+                        break;
+                    } else {
+                        k += 1;
+                    }
+                }
+            } else if (trimmed.starts_with("[")) {
+                in_deps = trimmed.starts_with("[dependencies]") ||
+                    trimmed.starts_with("[dependencies.");
+                in_workspace = trimmed.starts_with("[workspace]");
+            } else if (in_deps) {
+                let p = extract_path_dep_value(trimmed);
+                if (p.len() > 0) {
+                    out.push(move p);
+                }
+            } else if (in_workspace && trimmed.starts_with("members")) {
+                let mb = trimmed.bytes();
+                var k: usize = 0;
+                var saw_open_bracket = false;
+                var saw_close_bracket = false;
+                while (k < mb.len()) {
+                    if (mb[k] == b'#') {
+                        break;
+                    }
+                    if (mb[k] == b'[') {
+                        saw_open_bracket = true;
+                        k += 1;
+                    } else if (mb[k] == b']') {
+                        saw_close_bracket = true;
+                        break;
+                    } else if (mb[k] == b'"') {
+                        let (next_k, entry, ok_q) = skip_string_literal(mb, k);
+                        if (ok_q && entry.len() > 0) {
+                            out.push(move entry);
+                        }
+                        k = next_k;
+                    } else {
+                        k += 1;
+                    }
+                }
+                if (saw_open_bracket && !saw_close_bracket) {
+                    in_members_array = true;
+                }
+            }
+        }
+        if (end >= bytes.len()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    return move out;
+}
+
+fn canonical_dir_key(path: StringView): String {
+    let raw = match fs::canonical(path) {
+        ok(p) => p.as_path_view().to_string_lossy(),
+        err(_) => String::from(path),
+    };
+    return normalize_rel_path(raw.view());
+}
+
+/// Discovers tests across `root_dir` AND all local path-dependency / workspace member packages
+/// declared in `agni.toml` or found under `packages/*/agni.toml` (no hardcoded package lists).
+pub fn discover_workspace(root_dir: StringView, context_id: StringView): WorkspaceDiscovery {
+    var queue = ArrayList<String>::new();
+    var visited = Map<String, bool>::new();
+    var tests = ArrayList<DiscoveredTest>::new();
+    var pkg_roots = ArrayList<String>::new();
+    var error_buf = String::new();
+    var complete = true;
+
+    let root_canon = canonical_dir_key(root_dir);
+    discard visited.insert(root_canon.clone(), true);
+    queue.push(root_canon.clone());
+
+    // Also scan direct `<root_dir>/packages/*/agni.toml` workspace member directories if present.
+    let ws_pkgs_dir = PathView::new(root_canon.view()).join("packages");
+    let has_ws_pkgs = match fs::exists(&ws_pkgs_dir) {
+        ok(b) => b,
+        err(_) => false,
+    };
+    if (has_ws_pkgs) {
+        var child_dirs = ArrayList<String>::new();
+        match fs::read_dir(&ws_pkgs_dir) {
+            ok(entries) => {
+                let es = entries.as_slice();
+                var i: usize = 0;
+                while (i < es.len()) {
+                    let is_dir = match es[i].kind {
+                        .directory => true,
+                        _ => false,
+                    };
+                    if (is_dir) {
+                        let dname = es[i].name.to_string_lossy();
+                        let candidate = ws_pkgs_dir.as_path_view().join(dname.view());
+                        let mpath = candidate.as_path_view().join("agni.toml");
+                        let has_m = match fs::exists(&mpath) {
+                            ok(b) => b,
+                            err(_) => false,
+                        };
+                        if (has_m) {
+                            child_dirs.push(
+                                canonical_dir_key(
+                                    candidate.as_path_view().to_string_lossy().view()
+                                )
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+            },
+            err(_) => {
+                complete = false;
+                if (error_buf.len() > 0) {
+                    error_buf.push_str("; ");
+                }
+                error_buf.push_str("failed to read packages directory");
+            },
+        }
+        sort_strings(&mut child_dirs);
+        var ci: usize = 0;
+        while (ci < child_dirs.len()) {
+            let ck = child_dirs.as_slice()[ci].view();
+            if (!visited.contains_str(ck)) {
+                discard visited.insert(String::from(ck), true);
+                queue.push(String::from(ck));
+            }
+            ci += 1;
+        }
+    }
+
+    var qi: usize = 0;
+    while (qi < queue.len()) {
+        let cur_root = queue.as_slice()[qi].clone();
+        qi += 1;
+        let cur_manifest = PathView::new(cur_root.view()).join("agni.toml");
+        let cur_m_exists = match fs::exists(&cur_manifest) {
+            ok(b) => b,
+            err(_) => false,
+        };
+        if (!cur_m_exists) {
+            complete = false;
+            if (error_buf.len() > 0) {
+                error_buf.push_str("; ");
+            }
+            error_buf.push_str("missing member agni.toml: ");
+            error_buf.push_str(cur_root.view());
+            continue;
+        }
+
+        // Enqueue local path dependencies & workspace members declared in this manifest.
+        match fs::read_file(&cur_manifest) {
+            ok(bytes) => {
+                let mtext = slice_to_string_lossy(bytes.as_slice());
+                let pdeps = parse_manifest_path_deps(mtext.view());
+                let ps = pdeps.as_slice();
+                var pi: usize = 0;
+                while (pi < ps.len()) {
+                    let dep_rel = ps[pi].view();
+                    let dep_path = PathView::new(cur_root.view()).join(dep_rel);
+                    let dep_str = dep_path.as_path_view().to_string_lossy();
+                    let dep_key = canonical_dir_key(dep_str.view());
+                    if (!visited.contains_str(dep_key.view())) {
+                        discard visited.insert(dep_key.clone(), true);
+                        queue.push(move dep_key);
+                    }
+                    pi += 1;
+                }
+            },
+            err(_) => {
+                complete = false;
+                if (error_buf.len() > 0) {
+                    error_buf.push_str("; ");
+                }
+                error_buf.push_str("failed to read manifest: ");
+                error_buf.push_str(cur_root.view());
+            },
+        }
+
+        let disc = discover_package(cur_root.view(), context_id);
+        if (!disc.complete) {
+            complete = false;
+            let errs = disc.errors.as_slice();
+            var ei: usize = 0;
+            while (ei < errs.len()) {
+                if (error_buf.len() > 0) {
+                    error_buf.push_str("; ");
+                }
+                error_buf.push_str(errs[ei].view());
+                ei += 1;
+            }
+        }
+        pkg_roots.push(move cur_root);
+        let ts = disc.tests.as_slice();
+        var ti: usize = 0;
+        while (ti < ts.len()) {
+            var tag_copy = ArrayList<String>::with_capacity(ts[ti].tags.len());
+            let tgs = ts[ti].tags.as_slice();
+            var tk: usize = 0;
+            while (tk < tgs.len()) {
+                tag_copy.push(tgs[tk].clone());
+                tk += 1;
+            }
+            tests.push(
+                DiscoveredTest {
+                    id: ts[ti].id.clone(),
+                    kind: ts[ti].kind,
+                    package_name: ts[ti].package_name.clone(),
+                    module_name: ts[ti].module_name.clone(),
+                    name: ts[ti].name.clone(),
+                    qualified_name: ts[ti].qualified_name.clone(),
+                    rel_path: ts[ti].rel_path.clone(),
+                    uri: ts[ti].uri.clone(),
+                    range: ts[ti].range,
+                    serial: ts[ti].serial,
+                    expected_panic: ts[ti].expected_panic.clone(),
+                    tags: move tag_copy,
+                }
+            );
+            ti += 1;
+        }
+    }
+
+    let total = tests.len();
+    return WorkspaceDiscovery {
+        schema: String::from("studio.test-discovery/1"),
+        context_id: String::from(context_id),
+        root_dir: move root_canon,
+        packages_discovered: pkg_roots.len(),
+        complete: complete,
+        discovery_error: move error_buf,
+        total_discovered: total,
+        tests: move tests,
+        package_roots: move pkg_roots,
+    };
+}
+
+fn line_of_byte_1b(bytes: Slice<u8>, target_byte: usize): usize {
+    var line: usize = 1;
+    let lim = if (target_byte < bytes.len()) { target_byte } else { bytes.len() };
+    var i: usize = 0;
+    while (i < lim) {
+        if (bytes[i] == b'\n') {
+            line += 1;
+        }
+        i += 1;
+    }
+    return line;
+}
+
+fn find_test_body_end_byte(source: Slice<u8>, after_header: usize): usize {
+    var i = skip_comments_and_ws(source, after_header);
+    while (i < source.len() && source[i] != b'{' && source[i] != b';') {
+        i = skip_comments_and_ws(source, i);
+        if (i >= source.len()) {
+            return source.len();
+        }
+        if (source[i] == b'"') {
+            let (end_s, _, _) = skip_string_literal(source, i);
+            i = end_s;
+        } else if (source[i] != b'{' && source[i] != b';') {
+            i += 1;
+        }
+    }
+    if (i >= source.len() || source[i] == b';') {
+        return i;
+    }
+    var depth: usize = 0;
+    while (i < source.len()) {
+        let next_i = skip_comments_and_ws(source, i);
+        if (next_i != i) {
+            i = next_i;
+            continue;
+        }
+        let ch = source[i];
+        if (ch == b'"') {
+            let (end_s, _, _) = skip_string_literal(source, i);
+            i = end_s;
+            continue;
+        }
+        if (ch == b'\'') {
+            i += 1;
+            while (i < source.len()) {
+                if (source[i] == b'\\' && i + 1 < source.len()) {
+                    i += 2;
+                    continue;
+                }
+                if (source[i] == b'\'') {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (ch == b'{') {
+            depth += 1;
+        } else if (ch == b'}') {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            if (depth == 0) {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return source.len();
+}
+
+/// Resolves the exact test function (`mod::name`) or standalone test program stem at `cursor_line_1b`.
+/// Returns `null` when the cursor is not inside any test declaration or test program.
+pub fn resolve_test_at_cursor(
+    file_path: StringView,
+    source_text: StringView,
+    cursor_line_1b: usize
+): String? {
+    if (cursor_line_1b == 0) {
+        return null;
+    }
+    let norm = normalize_rel_path(file_path);
+    let pv = PathView::new(norm.view());
+    let fallback_stem = if let fn_v = pv.file_name() {
+        String::from(strip_agni_ext(fn_v.to_string_lossy().view()))
+    } else {
+        String::from("test")
+    };
+
+    var inline_tests = ArrayList<DiscoveredTest>::new();
+    let src_bytes = source_text.bytes();
+    scan_inline_tests(
+        src_bytes,
+        "pkg",
+        norm.view(),
+        "",
+        fallback_stem.view(),
+        &mut inline_tests
+    );
+
+    let ts = inline_tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        let start_line_1b = ts[i].range.line + 1;
+        let body_end_byte = find_test_body_end_byte(src_bytes, ts[i].range.end_byte);
+        let end_line_1b = line_of_byte_1b(src_bytes, body_end_byte);
+        if (cursor_line_1b >= start_line_1b && cursor_line_1b <= end_line_1b) {
+            return ts[i].qualified_name.clone();
+        }
+        i += 1;
+    }
+
+    // Standalone test program under tests/*.agni
+    let nv = norm.view();
+    if (nv.starts_with("tests/") || nv.contains("/tests/")) {
+        if (ends_with_agni(nv) && source_text.contains("fn main")) {
+            return move fallback_stem;
+        }
+    }
+    return null;
 }

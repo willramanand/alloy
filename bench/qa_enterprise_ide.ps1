@@ -5,7 +5,18 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$agniExe = "C:\Users\willr\AppData\Local\agni\bin\agni.exe"
+function Resolve-AgniExe {
+    if ($env:AGNI_BIN -and (Test-Path $env:AGNI_BIN)) { return $env:AGNI_BIN }
+    if ($env:LOCALAPPDATA) {
+        $local = Join-Path $env:LOCALAPPDATA "agni\bin\agni.exe"
+        if (Test-Path $local) { return $local }
+    }
+    $cmd = Get-Command agni -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Could not locate agni executable. Set AGNI_BIN or add agni to PATH."
+}
+
+$agniExe = Resolve-AgniExe
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $mainSrc = Join-Path $repoRoot "src/main.agni"
 $checkerPy = Join-Path $PSScriptRoot "check_screenshot.py"
@@ -41,7 +52,7 @@ function Run-Mode([string[]]$modeArgs, [string]$expectedToken) {
 $checks = @(
     (Run-Mode @("--smoke") "AGNI_STUDIO_SMOKE: OK"),
     (Run-Mode @("--native-probe") "AGNI_STUDIO_NATIVE_D3D12_PROBE: OK"),
-    (Run-Mode @("--safe-mode") "AGNI_STUDIO_SAFE_MODE: OK"),
+    (Run-Mode @("--safe-mode-probe") "AGNI_STUDIO_SAFE_MODE: OK"),
     (Run-Mode @("--import-audit") "IMPORT_AUDIT: OK")
 )
 

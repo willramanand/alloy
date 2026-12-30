@@ -4,6 +4,7 @@ module file_io;
 
 import std::collection::array_list::ArrayList;
 import std::crypto::sha2;
+import std::env;
 import std::fs;
 import std::fs::OpenOptions;
 import std::io::error as io_error;
@@ -551,13 +552,426 @@ fn norm_path_byte(b: u8, win: bool): u8 {
     return b;
 }
 
-/// Strips Windows `\\?\` verbatim prefix for display/containment comparison.
+/// Strips Windows `\\?\` verbatim prefix (and converts `\\?\UNC\server\share` to `\\server\share`).
 pub fn strip_verbatim_prefix(path_text: StringView): String {
     let b = path_text.bytes();
     if (b.len() >= 4 && b[0] == 92 && b[1] == 92 && b[2] == 63 && b[3] == 92) {
+        if (
+            b.len() >= 8 && norm_path_byte(b[4], true) == 117 &&
+                norm_path_byte(b[5], true) == 110 && norm_path_byte(b[6], true) == 99 && b[7] == 92
+        ) {
+            var unc = ArrayList<u8>::new();
+            unc.push(92);
+            unc.push(92);
+            unc.extend_from_slice(b[8..b.len()]);
+            return String::from_utf8_lossy(unc.as_slice());
+        }
         return String::from_utf8_lossy(b[4..b.len()]);
     }
     return String::from(path_text);
+}
+
+fn is_ascii_alpha(b: u8): bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn is_path_sep(b: u8): bool {
+    return b == 47 || b == 92;
+}
+
+fn is_absolute_path_bytes(bytes: Slice<u8>, win: bool): bool {
+    if (bytes.len() == 0) {
+        return false;
+    }
+    if (win) {
+        if (
+            bytes.len() >= 3 && is_ascii_alpha(bytes[0]) && bytes[1] == 58 &&
+                is_path_sep(bytes[2])
+        ) {
+            return true;
+        }
+        if (bytes.len() >= 2 && is_path_sep(bytes[0]) && is_path_sep(bytes[1])) {
+            return true;
+        }
+        return is_path_sep(bytes[0]);
+    }
+    return bytes[0] == 47;
+}
+
+fn has_nul_byte(bytes: Slice<u8>): bool {
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lexical_normalize_path(path_text: StringView, win: bool): String {
+    let clean = strip_verbatim_prefix(path_text);
+    let b = clean.as_bytes();
+    if (b.len() == 0) {
+        return String::new();
+    }
+    let sep: u8 = if (win) { 92 } else { 47 };
+    var prefix = ArrayList<u8>::new();
+    var idx: usize = 0;
+    var rooted = false;
+    if (win) {
+        if (b.len() >= 2 && is_ascii_alpha(b[0]) && b[1] == 58) {
+            prefix.push(norm_path_byte(b[0], true));
+            prefix.push(58);
+            idx = 2;
+            if (idx < b.len() && is_path_sep(b[idx])) {
+                prefix.push(92);
+                rooted = true;
+                while (idx < b.len() && is_path_sep(b[idx])) {
+                    idx += 1;
+                }
+            }
+        } else if (b.len() >= 2 && is_path_sep(b[0]) && is_path_sep(b[1])) {
+            prefix.push(92);
+            prefix.push(92);
+            rooted = true;
+            idx = 2;
+            while (idx < b.len() && is_path_sep(b[idx])) {
+                idx += 1;
+            }
+        } else if (is_path_sep(b[0])) {
+            prefix.push(92);
+            rooted = true;
+            while (idx < b.len() && is_path_sep(b[idx])) {
+                idx += 1;
+            }
+        }
+    } else if (b[0] == 47) {
+        prefix.push(47);
+        rooted = true;
+        while (idx < b.len() && b[idx] == 47) {
+            idx += 1;
+        }
+    }
+
+    var segs = ArrayList<ArrayList<u8>>::new();
+    var i = idx;
+    let n = b.len();
+    while (i < n) {
+        let sep_here = if (win) { is_path_sep(b[i]) } else { b[i] == 47 };
+        if (sep_here) {
+            i += 1;
+            continue;
+        }
+        let seg_start = i;
+        while (i < n && !(if (win) { is_path_sep(b[i]) } else { b[i] == 47 })) {
+            i += 1;
+        }
+        let seg = b[seg_start..i];
+        if (seg.len() == 1 && seg[0] == 46) {
+            continue;
+        }
+        if (seg.len() == 2 && seg[0] == 46 && seg[1] == 46) {
+            if (segs.len() > 0) {
+                let last = segs[segs.len() - 1].as_slice();
+                if (!(last.len() == 2 && last[0] == 46 && last[1] == 46)) {
+                    discard segs.pop();
+                    continue;
+                }
+            }
+            if (!rooted) {
+                var up = ArrayList<u8>::new();
+                up.push(46);
+                up.push(46);
+                segs.push(move up);
+            }
+            continue;
+        }
+        var normed = ArrayList<u8>::new();
+        for (k in 0..seg.len()) {
+            normed.push(norm_path_byte(seg[k], win));
+        }
+        segs.push(move normed);
+    }
+
+    var out = ArrayList<u8>::new();
+    out.extend_from_slice(prefix.as_slice());
+    for (s in 0..segs.len()) {
+        if (s > 0) {
+            out.push(sep);
+        }
+        out.extend_from_slice(segs[s].as_slice());
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+/// Produces a single canonical identity key for `path` (D02).
+/// Resolves existing paths (or the deepest existing ancestor for nonexistent paths)
+/// via `fs::canonical`, anchors relative paths against `env::current_dir()`, strips
+/// `\\?\` verbatim prefixes, normalizes separators, resolves `.`/`..`, and normalizes
+/// Windows drive/ASCII case consistently so `src/foo.agni`, `src\foo.agni`, and
+/// `SRC\FOO.AGNI` map to ONE key.
+pub fn canonical_file_key(path: StringView): String {
+    let raw = path.bytes();
+    if (raw.len() == 0) {
+        return String::new();
+    }
+    let win = is_win_platform();
+    if (has_nul_byte(raw)) {
+        return lexical_normalize_path(path, win);
+    }
+
+    // 1. Anchor relative paths against current working directory first.
+    var abs_candidate = String::new();
+    if (is_absolute_path_bytes(raw, win)) {
+        abs_candidate = String::from(path);
+    } else {
+        match env::current_dir() {
+            ok(cwd) => {
+                let joined = PathView::from_bytes(cwd.as_bytes()).join(PathView::new(path));
+                abs_candidate = String::from_utf8_lossy(joined.as_bytes());
+            },
+            err(_e) => {
+                abs_candidate = String::from(path);
+            },
+        }
+    }
+
+    // 2. Try direct canonicalization for existing targets.
+    match fs::canonical(PathView::new(&abs_candidate)) {
+        ok(cp) => {
+            let cs = String::from_utf8_lossy(cp.as_bytes());
+            return lexical_normalize_path(&cs, win);
+        },
+        err(_e) => {},
+    }
+
+    // 3. Walk up to deepest existing ancestor so nonexistent paths under existing
+    //    directories/symlinks still resolve to canonical parent casing and real path.
+    let pre_norm = lexical_normalize_path(&abs_candidate, win);
+    var cur = Path::from(&pre_norm);
+    var tail_segs = ArrayList<String>::new();
+    var steps: usize = 0;
+    while (steps < 64) {
+        steps += 1;
+        var leaf_opt: String? = null;
+        var parent_opt: Path? = null;
+        {
+            let cv = cur.view();
+            if let lf = cv.file_name() {
+                leaf_opt = String::from_utf8_lossy(lf.as_bytes());
+            }
+            if let par = cv.parent() {
+                let pp = par.to_path();
+                if (!bytes_eq(pp.as_bytes(), cv.as_bytes())) {
+                    parent_opt = move pp;
+                }
+            }
+        }
+        if let lf = move leaf_opt {
+            tail_segs.push(move lf);
+        } else {
+            break;
+        }
+        if let par_p = move parent_opt {
+            match fs::canonical(par_p.view()) {
+                ok(cp) => {
+                    var rebuilt = cp.view().to_path();
+                    var ti = tail_segs.len();
+                    while (ti > 0) {
+                        ti -= 1;
+                        rebuilt = rebuilt.view().join(PathView::new(&tail_segs[ti]));
+                    }
+                    let rs = String::from_utf8_lossy(rebuilt.as_bytes());
+                    return lexical_normalize_path(&rs, win);
+                },
+                err(_e) => {},
+            }
+            cur = move par_p;
+        } else {
+            break;
+        }
+    }
+    return move pre_norm;
+}
+
+/// Status returned by metadata-first disk change detection (P04).
+pub enum FileChangeKind: Copy {
+    unchanged,
+    modified,
+    deleted,
+    unreadable,
+}
+
+/// Human-readable label for `FileChangeKind`.
+pub fn FileChangeKind.label(): StringView {
+    return match self {
+        .unchanged => "unchanged",
+        .modified => "modified",
+        .deleted => "deleted",
+        .unreadable => "unreadable",
+    };
+}
+
+/// Result of `has_disk_file_changed_meta`.
+/// When `kind == .unchanged` and OS metadata + identity match `expected`,
+/// `did_read_content` is `false` (zero whole-file read or hashing).
+pub struct FileChangeProbe {
+    pub kind: FileChangeKind;
+    pub did_read_content: bool;
+    pub current_identity: FileIdentity?;
+    pub current_digest: ContentDigest?;
+    pub detail: String;
+}
+
+/// Metadata-first external disk change check (P04).
+/// Probes OS `FileIdentity` (mtime, size, existence, volume/file ID) first and only
+/// reads/hashes the file when metadata changed or OS identity is unavailable.
+pub fn has_disk_file_changed_meta(path: StringView, expected: &FileBaseline): FileChangeProbe {
+    let raw = path.bytes();
+    if (raw.len() == 0 || has_nul_byte(raw)) {
+        return FileChangeProbe {
+            kind: .unreadable,
+            did_read_content: false,
+            current_identity: null,
+            current_digest: null,
+            detail: String::from("empty path or contains NUL byte"),
+        };
+    }
+    let pv = PathView::new(path);
+    var id_opt: FileIdentity? = null;
+    var probe_err: PlatformError? = null;
+    match probe_file_identity(pv) {
+        ok(i) => {
+            id_opt = i;
+        },
+        err(e) => {
+            probe_err = move e;
+        },
+    }
+    if let e = move probe_err {
+        let is_missing = e.code == 2 || e.code == 3 || e.code == 20 || (
+            match fs::exists(pv) {
+                ok(b) => !b,
+                err(_ex) => false,
+            }
+        );
+        if (is_missing) {
+            return FileChangeProbe {
+                kind: .deleted,
+                did_read_content: false,
+                current_identity: null,
+                current_digest: null,
+                detail: String::from("file no longer exists on disk"),
+            };
+        }
+        return FileChangeProbe {
+            kind: .unreadable,
+            did_read_content: false,
+            current_identity: null,
+            current_digest: null,
+            detail: move e.message,
+        };
+    }
+    let id = id_opt ?? return FileChangeProbe {
+        kind: .unreadable,
+        did_read_content: false,
+        current_identity: null,
+        current_digest: null,
+        detail: String::from("probe returned no identity"),
+    };
+    if (id.is_dir) {
+        return FileChangeProbe {
+            kind: .unreadable,
+            did_read_content: false,
+            current_identity: id,
+            current_digest: null,
+            detail: String::from("path is a directory"),
+        };
+    }
+    // Fast path: OS identity + size + mtime all match -> zero content read.
+    let exp_has_id = expected.identity.volume_id != 0 || expected.identity.file_id != 0;
+    let cur_has_id = id.volume_id != 0 || id.file_id != 0;
+    let has_both_ids = exp_has_id && cur_has_id;
+    let same_id = has_both_ids && id.volume_id == expected.identity.volume_id &&
+        id.file_id == expected.identity.file_id;
+    let same_meta = id.size == expected.identity.size &&
+        id.modified_sec == expected.identity.modified_sec &&
+        id.modified_nsec == expected.identity.modified_nsec;
+    if (same_id && same_meta) {
+        return FileChangeProbe {
+            kind: .unchanged,
+            did_read_content: false,
+            current_identity: id,
+            current_digest: null,
+            detail: String::new(),
+        };
+    }
+    // Size changed -> definitely modified without reading whole file.
+    if (id.size != expected.identity.size) {
+        return FileChangeProbe {
+            kind: .modified,
+            did_read_content: false,
+            current_identity: id,
+            current_digest: null,
+            detail: String::from("file size changed"),
+        };
+    }
+    // Metadata changed (same size) or OS identity missing -> read & SHA-256 hash.
+    var bytes_opt: ArrayList<u8>? = null;
+    var read_err_msg: String? = null;
+    match fs::read_file(pv) {
+        ok(b) => {
+            bytes_opt = move b;
+        },
+        err(e) => {
+            read_err_msg = String::from(e.description());
+        },
+    }
+    if let rmsg = move read_err_msg {
+        let is_missing = match fs::exists(pv) {
+            ok(b) => !b,
+            err(_ex) => false,
+        };
+        if (is_missing) {
+            return FileChangeProbe {
+                kind: .deleted,
+                did_read_content: false,
+                current_identity: null,
+                current_digest: null,
+                detail: String::from("file deleted before content read"),
+            };
+        }
+        return FileChangeProbe {
+            kind: .unreadable,
+            did_read_content: false,
+            current_identity: id,
+            current_digest: null,
+            detail: move rmsg,
+        };
+    }
+    let bytes = move bytes_opt ?? return FileChangeProbe {
+        kind: .unreadable,
+        did_read_content: false,
+        current_identity: id,
+        current_digest: null,
+        detail: String::from("read returned no bytes"),
+    };
+    let dig = sha256_bytes(bytes.as_slice());
+    if (dig.eq(&expected.digest)) {
+        return FileChangeProbe {
+            kind: .unchanged,
+            did_read_content: true,
+            current_identity: id,
+            current_digest: dig,
+            detail: String::new(),
+        };
+    }
+    return FileChangeProbe {
+        kind: .modified,
+        did_read_content: true,
+        current_identity: id,
+        current_digest: dig,
+        detail: String::from("content digest changed"),
+    };
 }
 
 /// Checks whether `target` is inside `root` at a clean path-component boundary.

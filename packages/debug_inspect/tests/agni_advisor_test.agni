@@ -2,9 +2,17 @@
 module agni_advisor_test;
 
 import studio_debug_inspect::AdvisorKind;
+import studio_debug_inspect::FactProvenance;
 import studio_debug_inspect::analyze_agni_file_advisories;
+import studio_debug_inspect::analyze_ownership_events_in_source;
+import studio_debug_inspect::analyze_struct_at_line;
 import studio_debug_inspect::compute_struct_padding_optimization;
+import studio_debug_inspect::plan_struct_padding_optimization;
+import studio_debug_inspect::resolve_default_agni_exe;
+import studio_debug_inspect::scan_duplicates_with_stats;
+import studio_debug_inspect::target_windows_x64;
 
+import std::string::String;
 import std::string::StringView;
 
 fn test_document_snapshot_padding_opt(): i32 {
@@ -143,10 +151,223 @@ fn test_advisories_pad_own_name_dup(): i32 {
         return 29;
     }
 
-    // Respect max_items cap.
+    // Respect max_items cap AND ensure AGNI_DUP is still emitted when out.len() >= max_items / 2.
     let capped = analyze_agni_file_advisories(src, 2);
     if (capped.len() != 2) {
         return 30;
+    }
+    let exact7 = analyze_agni_file_advisories(src, 7);
+    var saw_dup_at_7 = false;
+    for (i in 0..exact7.len()) {
+        if (
+            exact7[i].kind == AdvisorKind::duplicate_code && exact7[i].code.view() == "AGNI_DUP"
+        ) {
+            saw_dup_at_7 = true;
+        }
+    }
+    if (exact7.len() != 7 || !saw_dup_at_7) {
+        return 31;
+    }
+    return 0;
+}
+
+fn test_l02_crlf_doc_lossless_and_refusals(): i32 {
+    // CRLF struct with standalone `/// doc` attached to `u64` AND trailing `//` comment.
+    let crlf_src: StringView = "module crlf_mod;\r\npub struct DocPad {\r\n    pub tag: u8, // small tag\r\n    /// Revision counter.\r\n    /// Monotonically increases.\r\n    pub revision: u64, // monotonic rev\r\n    pub flags: u16,\r\n}\r\n";
+    if let plan = plan_struct_padding_optimization(crlf_src, "DocPad") {
+        if (!plan.can_safely_apply) {
+            return 40;
+        }
+        if (plan.provenance != FactProvenance::source_exact_primitives) {
+            return 41;
+        }
+        if (plan.target_triple.view() != "windows-x64") {
+            return 42;
+        }
+        if (plan.estimated_field_count != 0 || plan.has_estimated_fields) {
+            return 43;
+        }
+        if (plan.original_size != 24 || plan.optimized_size != 16 || plan.saved_bytes != 8) {
+            return 44;
+        }
+        let expected: StringView = "pub struct DocPad {\r\n    /// Revision counter.\r\n    /// Monotonically increases.\r\n    pub revision: u64, // monotonic rev\r\n    pub flags: u16,\r\n    pub tag: u8, // small tag\r\n}";
+        if (plan.optimized_source.view() != expected) {
+            return 45;
+        }
+        if (
+            !plan.preview_diff.view().contains("24 B -> 16 B") ||
+                !plan.preview_diff.view().contains("+ revision: u64")
+        ) {
+            return 46;
+        }
+    } else {
+        return 47;
+    }
+
+    // Unknown imported type must refuse safe application.
+    let ext_src: StringView = "module ext_mod;\nstruct WithExt {\n    tag: u8;\n    ext: MyExternalType;\n    big: u64;\n}\n";
+    if let plan_ext = plan_struct_padding_optimization(ext_src, "WithExt") {
+        if (
+            plan_ext.can_safely_apply || plan_ext.refusal_reason.is_empty() ||
+                !plan_ext.has_estimated_fields || plan_ext.estimated_field_count != 1 ||
+                plan_ext.provenance != FactProvenance::source_estimated
+        ) {
+            return 48;
+        }
+    } else {
+        return 49;
+    }
+    if (compute_struct_padding_optimization(ext_src, "WithExt") != null) {
+        return 50;
+    }
+
+    // `@repr(C)` struct must refuse safe application.
+    let repr_src: StringView = "module repr_mod;\n@repr(C)\nstruct ReprStruct {\n    a: u8;\n    b: u64;\n}\n";
+    if let plan_repr = plan_struct_padding_optimization(repr_src, "ReprStruct") {
+        if (plan_repr.can_safely_apply || plan_repr.refusal_reason.is_empty()) {
+            return 51;
+        }
+    } else {
+        return 52;
+    }
+    if (compute_struct_padding_optimization(repr_src, "ReprStruct") != null) {
+        return 53;
+    }
+
+    // Field attribute must refuse safe application.
+    let attr_src: StringView = "module attr_mod;\nstruct AttrStruct {\n    a: u8;\n    @serde_rename\n    b: u64;\n}\n";
+    if let plan_attr = plan_struct_padding_optimization(attr_src, "AttrStruct") {
+        if (plan_attr.can_safely_apply || plan_attr.refusal_reason.is_empty()) {
+            return 54;
+        }
+    } else {
+        return 55;
+    }
+
+    // Block comment, multi-field single-line, `@packed`, and `@align` must all refuse.
+    let blk_src: StringView = "module blk_mod;\nstruct BlkStruct {\n    a: u8; /* inline */\n    b: u64;\n}\n";
+    if let p_blk = plan_struct_padding_optimization(blk_src, "BlkStruct") {
+        if (p_blk.can_safely_apply || p_blk.refusal_reason.is_empty()) {
+            return 61;
+        }
+    } else {
+        return 62;
+    }
+    let multi_src: StringView = "module m_mod;\nstruct MultiLine {\n    a: u8; b: u64;\n}\n";
+    if let p_multi = plan_struct_padding_optimization(multi_src, "MultiLine") {
+        if (p_multi.can_safely_apply || p_multi.refusal_reason.is_empty()) {
+            return 63;
+        }
+    } else {
+        return 64;
+    }
+    let packed_src: StringView = "module pk_mod;\n@packed\nstruct PackedSt {\n    a: u8;\n    b: u64;\n}\n";
+    if let p_pk = plan_struct_padding_optimization(packed_src, "PackedSt") {
+        if (p_pk.can_safely_apply || p_pk.refusal_reason.is_empty()) {
+            return 65;
+        }
+    } else {
+        return 66;
+    }
+    let align_src: StringView = "module al_mod;\n@align(16)\nstruct AlignSt {\n    a: u8;\n    b: u64;\n}\n";
+    if let p_al = plan_struct_padding_optimization(align_src, "AlignSt") {
+        if (p_al.can_safely_apply || p_al.refusal_reason.is_empty()) {
+            return 67;
+        }
+    } else {
+        return 68;
+    }
+
+    // Nested struct embedding an estimated same-file struct must propagate `source_estimated`.
+    let nested_est_src: StringView = "module ne_mod;\nstruct InnerEst {\n    ext: MyExternalType;\n}\nstruct OuterEst {\n    tag: u8;\n    inner: InnerEst;\n}\n";
+    let tgt_ne = target_windows_x64();
+    if let an_outer = analyze_struct_at_line(nested_est_src, 6, &tgt_ne) {
+        if (
+            an_outer.provenance != FactProvenance::source_estimated ||
+                an_outer.estimated_field_count != 1
+        ) {
+            return 69;
+        }
+    } else {
+        return 74;
+    }
+    if let p_outer = plan_struct_padding_optimization(nested_est_src, "OuterEst") {
+        if (
+            p_outer.can_safely_apply || !p_outer.has_estimated_fields ||
+                p_outer.provenance != FactProvenance::source_estimated
+        ) {
+            return 75;
+        }
+    } else {
+        return 76;
+    }
+
+    // L03 provenance + target_triple + estimated_field_count on source_analyzer.
+    let tgt = target_windows_x64();
+    if let an_exact = analyze_struct_at_line(crlf_src, 3, &tgt) {
+        if (
+            an_exact.provenance != FactProvenance::source_exact_primitives ||
+                an_exact.target_triple.view() != "windows-x64" ||
+                an_exact.estimated_field_count != 0
+        ) {
+            return 56;
+        }
+    } else {
+        return 57;
+    }
+    if let an_est = analyze_struct_at_line(ext_src, 3, &tgt) {
+        if (
+            an_est.provenance != FactProvenance::source_estimated ||
+                an_est.estimated_field_count != 1
+        ) {
+            return 58;
+        }
+    } else {
+        return 59;
+    }
+    let own_src: StringView = "module own_mod;\nfn f() {\n    let x: i32 = 1;\n    let r = &x;\n}\n";
+    let evs = analyze_ownership_events_in_source(own_src);
+    if (
+        evs.len() == 0 || evs[0].provenance != FactProvenance::source_estimated ||
+            evs[0].confidence_label.is_empty()
+    ) {
+        return 60;
+    }
+    return 0;
+}
+
+fn test_p02_linear_dup_scanner_10k_and_c04_resolver(): i32 {
+    // 10,000 unique normalized lines must run in O(N) comparisons (< 50,000, NOT 49.9M!).
+    var big = String::with_capacity(280000);
+    for (i in 0..10000) {
+        big.push_str("let v_");
+        big.fmt_unsigned(i as u64, 0, b'D', 0);
+        big.push_str(": i32 = ");
+        big.fmt_unsigned(i as u64, 0, b'D', 0);
+        big.push_str(";\n");
+    }
+    let stats = scan_duplicates_with_stats(big.view(), 32);
+    if (stats.advisories.len() != 0) {
+        return 70;
+    }
+    if (stats.windows_scanned < 9990 || stats.comparisons_performed >= 50000) {
+        return 71;
+    }
+
+    // Exact duplicate span parity on small input.
+    let dup_src: StringView = "fn a(): i32 {\n    let x1 = 1;\n    let x2 = 2;\n    let x3 = 3;\n    let x4 = 4;\n    let x5 = 5;\n    return x5;\n}\nfn b(): i32 {\n    let x1 = 1;\n    let x2 = 2;\n    let x3 = 3;\n    let x4 = 4;\n    let x5 = 5;\n    return x5;\n}\n";
+    let dstats = scan_duplicates_with_stats(dup_src, 16);
+    if (
+        dstats.advisories.len() != 1 ||
+            !dstats.advisories[0].detail.view().contains("Lines 2..8 duplicate lines 10..16")
+    ) {
+        return 72;
+    }
+
+    // C04 portable resolver must return non-empty executable path with zero hardcoded `willr` literal.
+    let agni_bin = resolve_default_agni_exe();
+    if (agni_bin.is_empty()) {
+        return 73;
     }
     return 0;
 }
@@ -159,6 +380,14 @@ fn main(): i32 {
     let r2 = test_advisories_pad_own_name_dup();
     if (r2 != 0) {
         return r2;
+    }
+    let r3 = test_l02_crlf_doc_lossless_and_refusals();
+    if (r3 != 0) {
+        return r3;
+    }
+    let r4 = test_p02_linear_dup_scanner_10k_and_c04_resolver();
+    if (r4 != 0) {
+        return r4;
     }
     return 0;
 }

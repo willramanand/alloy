@@ -1,0 +1,337 @@
+/// Gate 2 Audit Remediation tests (C07 + C08 + git_file_history):
+/// - C07 `MM` partially staged file (`base` -> stage `indexed` -> edit `working`) with exact
+///   side-aware diffs (`diff_for_side`), staging unstaged, and unstaging staged
+/// - C08 non-repo (never defaults branch to `"main"`), detached HEAD, renamed/deleted/added
+///   paths preserving native status codes (`R`, `D`, `A`, `M`, `??`), rename pairs, and 65+
+///   untracked files preserving exact unbounded `total_*` counts
+/// - `git_file_history` (newest-first, `max_commits`, safe path rejection)
+module test_git_audit_remediation;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_workflows::DiffLineKind;
+import studio_workflows::DiffScope;
+import studio_workflows::FileDiff;
+import studio_workflows::GitEntrySide;
+import studio_workflows::GitPanelEntry;
+import studio_workflows::GitPanelModel;
+import studio_workflows::diff_for_side;
+import studio_workflows::git_file_history;
+import studio_workflows::git_stage_path;
+import studio_workflows::git_unstage_path;
+import studio_workflows::run_git;
+
+fn git_ok(repo: PathView, args: Slice<StringView>) {
+    match run_git(repo, args) {
+        ok(_b) => {},
+        err(_e) => {
+            assert(false, "git command failed in audit remediation test");
+        },
+    }
+}
+
+fn write_text(repo: PathView, rel: StringView, content: StringView) {
+    let full = repo.join(rel);
+    match fs::write_file(full.as_path_view(), content.bytes()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "write_text failed");
+        },
+    }
+}
+
+fn diff_contains_line(diff: &FileDiff, kind: DiffLineKind, needle: StringView): bool {
+    var hi: usize = 0;
+    while (hi < diff.hunks.len()) {
+        let h = &diff.hunks[hi];
+        var li: usize = 0;
+        while (li < h.lines.len()) {
+            let ln = &h.lines[li];
+            if (ln.kind == kind) {
+                let s = String::from_utf8_lossy(ln.bytes.as_slice());
+                if (s.view() == needle) {
+                    return true;
+                }
+            }
+            li += 1;
+        }
+        hi += 1;
+    }
+    return false;
+}
+
+fn find_entry(list: &ArrayList<GitPanelEntry>, path: StringView): usize? {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i].path_display.view() == path) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn format_u(n: usize): String {
+    if (n == 0) {
+        return String::from("0");
+    }
+    var buf: u8[20] = [0; 20];
+    var v = n;
+    var i: usize = 20;
+    while (v > 0) {
+        i -= 1;
+        buf[i] = (48 + (v % 10)) as u8;
+        v = v / 10;
+    }
+    return String::from_utf8_lossy((&buf)[i..20]);
+}
+
+fn init_repo(dir: PathView) {
+    let init_a: StringView[1] = ["init"];
+    git_ok(dir, init_a[0..1]);
+    let cfg_n: StringView[3] = ["config", "user.name", "Alloy Test"];
+    git_ok(dir, cfg_n[0..3]);
+    let cfg_e: StringView[3] = ["config", "user.email", "alloy@example.com"];
+    git_ok(dir, cfg_e[0..3]);
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let root = tmp.path();
+
+    // --- 1. Non-repo honest status (never defaults branch to "main"!) ---
+    let non_repo_p = root.join("not_a_repo");
+    match fs::create_dir_all(non_repo_p.as_path_view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "mkdir non_repo failed");
+        },
+    }
+    let nr_model = GitPanelModel::open_safe(non_repo_p.as_path_view());
+    assert(!nr_model.is_git_repo, "non-repo must set is_git_repo=false");
+    assert(!nr_model.refresh_ok, "non-repo must set refresh_ok=false");
+    assert(nr_model.refresh_error.len() > 0, "non-repo must provide refresh_error");
+    assert(nr_model.branch_name.view() == "", "non-repo must NEVER fake branch='main'");
+
+    // --- 2. Real repo setup for C07 MM partially staged + C08 status codes/history ---
+    let repo_p = root.join("repo_mm");
+    match fs::create_dir_all(repo_p.as_path_view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "mkdir repo_mm failed");
+        },
+    }
+    let repo = repo_p.as_path_view();
+    let repo_s = repo.to_string_lossy();
+    init_repo(repo);
+
+    write_text(repo, "app.txt", "base\n");
+    write_text(repo, "old_name.txt", "rename payload\n");
+    write_text(repo, "to_delete.txt", "bye\n");
+    let add_init: StringView[2] = ["add", "."];
+    git_ok(repo, add_init[0..2]);
+    let c1: StringView[3] = ["commit", "-m", "commit 1: base"];
+    git_ok(repo, c1[0..3]);
+
+    // Commit 2 & 3 on app.txt so history has 3 commits
+    write_text(repo, "app.txt", "base_v2\n");
+    let add_app: StringView[3] = ["add", "--", "app.txt"];
+    git_ok(repo, add_app[0..3]);
+    let c2: StringView[3] = ["commit", "-m", "commit 2: v2"];
+    git_ok(repo, c2[0..3]);
+
+    write_text(repo, "app.txt", "base_v3\n");
+    git_ok(repo, add_app[0..3]);
+    let c3: StringView[3] = ["commit", "-m", "commit 3: v3"];
+    git_ok(repo, c3[0..3]);
+
+    // Verify git_file_history newest-first + max_commits + safe path rejection
+    match git_file_history(repo, "app.txt", 2) {
+        ok(hist) => {
+            assert(hist.len() == 2, "max_commits=2 must cap history to 2");
+            assert(hist[0].subject.view() == "commit 3: v3", "newest commit first");
+            assert(hist[1].subject.view() == "commit 2: v2", "second commit next");
+            assert(hist[0].author.view() == "Alloy Test", "author preserved");
+            assert(
+                hist[0].hash.len() >= 40 && hist[0].short_hash.len() >= 7,
+                "hashes populated"
+            );
+        },
+        err(_e) => {
+            assert(false, "git_file_history failed on valid repo");
+        },
+    }
+    match git_file_history(repo, "../escape.txt", 5) {
+        ok(_h) => {
+            assert(false, "git_file_history must reject traversal path");
+        },
+        err(_e) => {},
+    }
+
+    // --- C07: Create MM partially staged file (`base_v3` -> stage `indexed` -> edit `working`) ---
+    write_text(repo, "app.txt", "indexed\n");
+    assert(git_stage_path(repo_s.view(), "app.txt"), "stage indexed failed");
+    write_text(repo, "app.txt", "working\n");
+
+    // Also create A (added), R (renamed), D (deleted), and 65 untracked files for C08!
+    write_text(repo, "added.txt", "new file\n");
+    assert(git_stage_path(repo_s.view(), "added.txt"), "stage added.txt failed");
+
+    let mv_args: StringView[3] = ["mv", "old_name.txt", "new_name.txt"];
+    git_ok(repo, mv_args[0..3]);
+
+    let rm_args: StringView[2] = ["rm", "to_delete.txt"];
+    git_ok(repo, rm_args[0..2]);
+
+    var ui: usize = 0;
+    while (ui < 65) {
+        var ufn = String::from("untracked_");
+        ufn.push_str(format_u(ui).view());
+        ufn.push_str(".txt");
+        write_text(repo, ufn.view(), "u\n");
+        ui += 1;
+    }
+
+    var model = GitPanelModel::open_safe(repo);
+    assert(model.is_git_repo && model.refresh_ok, "repo refresh_safe ok");
+    assert(model.total_untracked == 65, "exact unbounded total_untracked == 65");
+    assert(model.total_staged == 4, "exact total_staged == 4 (app, added, rename, delete)");
+    assert(model.total_unstaged == 1, "exact total_unstaged == 1 (app)");
+
+    // Paginated snapshot keeps true unbounded totals!
+    let snap = model.snapshot(10);
+    assert(snap.untracked.len() == 10, "snapshot caps displayed untracked to 10");
+    assert(snap.total_untracked == 65, "snapshot keeps true total_untracked == 65");
+    assert(snap.untracked[0].side == GitEntrySide::untracked, "untracked side exact");
+    assert(
+        snap.untracked[0].native_status_code.view() == "??",
+        "untracked code == ??"
+    );
+
+    // Verify exact native status codes & rename pair
+    if let i_app_s = find_entry(&model.staged, "app.txt") {
+        assert(model.staged[i_app_s].side == GitEntrySide::staged, "app staged side");
+        assert(
+            model.staged[i_app_s].native_status_code.view() == "M",
+            "app staged code M"
+        );
+    } else {
+        assert(false, "app.txt missing from staged");
+    }
+    if let i_app_u = find_entry(&model.unstaged, "app.txt") {
+        assert(
+            model.unstaged[i_app_u].side == GitEntrySide::unstaged,
+            "app unstaged side"
+        );
+        assert(
+            model.unstaged[i_app_u].native_status_code.view() == "M",
+            "app unstaged code M"
+        );
+    } else {
+        assert(false, "app.txt missing from unstaged");
+    }
+    if let i_add = find_entry(&model.staged, "added.txt") {
+        assert(model.staged[i_add].native_status_code.view() == "A", "added code A");
+    } else {
+        assert(false, "added.txt missing from staged");
+    }
+    if let i_ren = find_entry(&model.staged, "new_name.txt") {
+        assert(model.staged[i_ren].native_status_code.view() == "R", "rename code R");
+        assert(
+            model.staged[i_ren].orig_path_display.view() == "old_name.txt",
+            "rename orig_path preserved"
+        );
+    } else {
+        assert(false, "new_name.txt missing from staged");
+    }
+    if let i_del = find_entry(&model.staged, "to_delete.txt") {
+        assert(model.staged[i_del].native_status_code.view() == "D", "delete code D");
+    } else {
+        assert(false, "to_delete.txt missing from staged");
+    }
+
+    // Side-aware diffs on MM file:
+    // staged MUST show base_v3 -> indexed (NOT working)
+    match diff_for_side(repo, "app.txt", .staged) {
+        ok(ds) => {
+            assert(ds.scope == DiffScope::base_index, "staged diff scope == base_index");
+            assert(
+                diff_contains_line(&ds, .removed, "base_v3"),
+                "staged diff removes base_v3"
+            );
+            assert(diff_contains_line(&ds, .added, "indexed"), "staged diff adds indexed");
+            assert(
+                !diff_contains_line(&ds, .added, "working"),
+                "staged diff MUST NOT show working"
+            );
+        },
+        err(_e) => {
+            assert(false, "diff_for_side staged failed");
+        },
+    }
+    // unstaged MUST show indexed -> working (NOT base_v3)
+    match diff_for_side(repo, "app.txt", .unstaged) {
+        ok(du) => {
+            assert(
+                du.scope == DiffScope::index_worktree,
+                "unstaged diff scope == index_worktree"
+            );
+            assert(
+                diff_contains_line(&du, .removed, "indexed"),
+                "unstaged diff removes indexed"
+            );
+            assert(
+                diff_contains_line(&du, .added, "working"),
+                "unstaged diff adds working"
+            );
+            assert(
+                !diff_contains_line(&du, .removed, "base_v3"),
+                "unstaged diff MUST NOT show base_v3"
+            );
+        },
+        err(_e) => {
+            assert(false, "diff_for_side unstaged failed");
+        },
+    }
+
+    // Stage unstaged -> index becomes `working`, unstaged empty
+    assert(git_stage_path(repo_s.view(), "app.txt"), "stage working failed");
+    model.refresh_safe(repo);
+    assert(find_entry(&model.unstaged, "app.txt") == null, "app.txt no longer unstaged");
+    match diff_for_side(repo, "app.txt", .staged) {
+        ok(ds2) => {
+            assert(
+                diff_contains_line(&ds2, .removed, "base_v3"),
+                "staged2 removes base_v3"
+            );
+            assert(diff_contains_line(&ds2, .added, "working"), "staged2 adds working");
+        },
+        err(_e) => {
+            assert(false, "diff_for_side staged2 failed");
+        },
+    }
+
+    // Unstage staged -> index resets to HEAD, staged empty for app.txt, unstaged shows base_v3 -> working
+    assert(git_unstage_path(repo_s.view(), "app.txt"), "unstage app.txt failed");
+    model.refresh_safe(repo);
+    assert(find_entry(&model.staged, "app.txt") == null, "app.txt no longer staged");
+    assert(find_entry(&model.unstaged, "app.txt") != null, "app.txt back in unstaged");
+
+    // --- Detached HEAD check ---
+    let det_args: StringView[2] = ["checkout", "--detach"];
+    git_ok(repo, det_args[0..2]);
+    model.refresh_safe(repo);
+    assert(model.is_detached, "detached HEAD flag set");
+    assert(model.branch_name.view() == "(detached)", "detached HEAD branch name exact");
+    let snap_det = model.snapshot(0);
+    assert(snap_det.is_detached_head, "snapshot is_detached_head == true");
+}

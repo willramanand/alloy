@@ -1,0 +1,974 @@
+/// Non-blocking background debugger worker (`P07`, `C05`, `C09`).
+/// Owns `studio_debug_inspect::IdeDebugController` exclusively on a dedicated thread so the Win32
+/// UI thread never stalls on `--debug=full` builds, DAP handshakes, stepping, or pause waits.
+module app::async_debug;
+
+import std::collection::ArrayList;
+import std::env;
+import std::fs;
+import std::memory::core as mem_core;
+import std::ops::Eq;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::sync::mpsc;
+import std::thread;
+import std::time::Duration;
+import std::time::Instant;
+import studio_debug_inspect;
+
+const DEBUG_DAP_TIMEOUT_MS: u64 = 12000;
+const DEBUG_OP_TIMEOUT_MS: u64 = 5000;
+const DEBUG_STOP_TIMEOUT_MS: u64 = 1500;
+const DEBUG_SHUTDOWN_WAIT_MS: u64 = 4000;
+
+/// Explicit lifecycle state reported by the background debugger worker.
+/// Never conflates a pause wait timeout with process termination or exit.
+pub enum DebugWorkerState: Copy, Eq {
+    idle,
+    launching,
+    running,
+    stopped,
+    terminated,
+    disconnected,
+    timed_out,
+}
+
+fn debug_worker_state_code(s: DebugWorkerState): u8 {
+    return match s {
+        .idle => 0,
+        .launching => 1,
+        .running => 2,
+        .stopped => 3,
+        .terminated => 4,
+        .disconnected => 5,
+        .timed_out => 6,
+    };
+}
+
+/// Equality implementation for `DebugWorkerState`.
+pub fn DebugWorkerState::Eq.eq(other: &Self): bool {
+    return debug_worker_state_code(*self) == debug_worker_state_code(*other);
+}
+
+/// Stable human-readable label for a `DebugWorkerState`.
+pub fn debug_worker_state_label(s: DebugWorkerState): StringView {
+    return match s {
+        .idle => "idle",
+        .launching => "launching",
+        .running => "running",
+        .stopped => "stopped",
+        .terminated => "terminated",
+        .disconnected => "disconnected",
+        .timed_out => "timed_out",
+    };
+}
+
+/// Per-file breakpoint set passed across the UI -> debugger worker boundary.
+pub struct DebugBreakpointGroup {
+    pub abs_path: String;
+    pub lines: ArrayList<u32>;
+}
+
+/// Commands sent asynchronously from the UI thread to the debugger worker thread.
+pub enum DebugWorkerReq {
+    launch {
+        pub project_dir: String,
+        pub target_file: String,
+        pub target_is_single_file: bool,
+        pub agni_bin: String,
+        pub bp_groups: ArrayList<DebugBreakpointGroup>,
+    },
+    continue_exec,
+    step_over,
+    step_in,
+    step_out,
+    select_frame { pub frame_idx: usize, },
+    eval_expr { pub expr: String, pub add_watch: bool, },
+    sync_file_bps { pub abs_path: String, pub lines: ArrayList<u32>, },
+    stop_session,
+    shutdown,
+}
+
+/// Plain owned stack frame snapshot safe to transfer across threads.
+pub struct DebugFrameSnap {
+    pub depth: usize;
+    pub name: String;
+    pub source_path: String;
+    pub line: u32;
+}
+
+/// Plain owned local variable snapshot safe to transfer across threads.
+pub struct DebugLocalSnap {
+    pub name: String;
+    pub type_name: String;
+    pub value_text: String;
+    pub optimized_out: bool;
+    pub expandable: bool;
+}
+
+/// Plain owned watch expression snapshot safe to transfer across threads.
+pub struct DebugWatchSnap {
+    pub expression: String;
+    pub type_name: String;
+    pub value_text: String;
+    pub is_error: bool;
+}
+
+/// Plain owned breakpoint verification snapshot safe to transfer across threads.
+pub struct DebugBreakpointSnap {
+    pub abs_path: String;
+    pub line: u32;
+    pub verified: bool;
+    pub verified_line: u32;
+    pub enabled: bool;
+    pub hit_count: u64;
+    pub status_message: String;
+}
+
+/// Complete owned debugger UI snapshot emitted by the worker thread.
+pub struct DebugSnapshotPayload {
+    pub state: DebugWorkerState;
+    pub status_label: String;
+    pub build_log: String;
+    pub eval_line: String;
+    pub stop_file: String;
+    pub stop_line: u32;
+    pub active_frame_idx: usize;
+    pub frames: ArrayList<DebugFrameSnap>;
+    pub locals: ArrayList<DebugLocalSnap>;
+    pub watches: ArrayList<DebugWatchSnap>;
+    pub breakpoints: ArrayList<DebugBreakpointSnap>;
+}
+
+fn empty_snapshot(
+    state: DebugWorkerState,
+    status_label: StringView,
+    build_log: StringView,
+    eval_line: StringView,
+): DebugSnapshotPayload {
+    return DebugSnapshotPayload {
+        state: state,
+        status_label: String::from(status_label),
+        build_log: String::from(build_log),
+        eval_line: String::from(eval_line),
+        stop_file: String::new(),
+        stop_line: 0,
+        active_frame_idx: 0,
+        frames: ArrayList<DebugFrameSnap>::new(),
+        locals: ArrayList<DebugLocalSnap>::new(),
+        watches: ArrayList<DebugWatchSnap>::new(),
+        breakpoints: ArrayList<DebugBreakpointSnap>::new(),
+    };
+}
+
+fn build_snapshot_from_controller(
+    ctrl: &studio_debug_inspect::IdeDebugController,
+    state: DebugWorkerState,
+    status_label: StringView,
+    build_log: StringView,
+    eval_line: StringView,
+): DebugSnapshotPayload {
+    var snap = empty_snapshot(state, status_label, build_log, eval_line);
+    snap.active_frame_idx = ctrl.active_frame_idx;
+    if (ctrl.active_frame_idx < ctrl.frames.len()) {
+        let af = &ctrl.frames[ctrl.active_frame_idx];
+        snap.stop_file = af.source_path.clone();
+        // Bounded: source line numbers fit in u32; clamp negatives to 0.
+        snap.stop_line = if (af.line > 0) { af.line as u32 } else { 0 };
+    } else if (ctrl.active_line > 0) {
+        snap.stop_file = ctrl.active_file.clone();
+        // Bounded: source line numbers fit in u32; clamp negatives to 0.
+        snap.stop_line = ctrl.active_line as u32;
+    }
+
+    for (fi in 0..ctrl.frames.len()) {
+        let f = &ctrl.frames[fi];
+        // Bounded: source line numbers fit in u32; clamp negatives to 0.
+        let fline: u32 = if (f.line > 0) { f.line as u32 } else { 0 };
+        snap.frames.push(
+            DebugFrameSnap {
+                depth: fi,
+                name: f.name.clone(),
+                source_path: f.source_path.clone(),
+                line: fline,
+            }
+        );
+    }
+    for (vi in 0..ctrl.active_locals.len()) {
+        let v = &ctrl.active_locals[vi];
+        let is_exp = v.kind == studio_debug_inspect::DecodedKind::struct_val ||
+            v.kind == studio_debug_inspect::DecodedKind::slice ||
+            v.kind == studio_debug_inspect::DecodedKind::collection ||
+            v.kind == studio_debug_inspect::DecodedKind::array_list;
+        snap.locals.push(
+            DebugLocalSnap {
+                name: v.name.clone(),
+                type_name: v.type_name.clone(),
+                value_text: v.display_value.clone(),
+                optimized_out: v.state == studio_debug_inspect::ValueState::optimized_out,
+                expandable: is_exp,
+            }
+        );
+    }
+    for (wi in 0..ctrl.watches.items.len()) {
+        let w = &ctrl.watches.items[wi];
+        snap.watches.push(
+            DebugWatchSnap {
+                expression: w.expression.clone(),
+                type_name: w.type_name.clone(),
+                value_text: w.value_text.clone(),
+                is_error: w.is_error,
+            }
+        );
+    }
+    for (bi in 0..ctrl.breakpoints.items.len()) {
+        let bp = &ctrl.breakpoints.items[bi];
+        // Bounded: source line numbers fit in u32; clamp negatives to 0.
+        let bline: u32 = if (bp.line > 0) { bp.line as u32 } else { 0 };
+        let vline: u32 = if (bp.verified_line > 0) { bp.verified_line as u32 } else { 0 };
+        snap.breakpoints.push(
+            DebugBreakpointSnap {
+                abs_path: bp.file_path.clone(),
+                line: bline,
+                verified: bp.verified,
+                verified_line: vline,
+                enabled: bp.enabled,
+                hit_count: bp.hit_count,
+                status_message: bp.status_message.clone(),
+            }
+        );
+    }
+    return snap;
+}
+
+fn emit_snapshot(tx: &mpsc::Sender<DebugSnapshotPayload>, snap: DebugSnapshotPayload) {
+    // Non-blocking send: if the UI receiver is dropped on close/teardown, ignore cleanly.
+    discard tx.try_send(move snap);
+}
+
+fn map_dap_error_state(e: &studio_debug_inspect::DapError): DebugWorkerState {
+    return match e.kind {
+        .timeout => .timed_out,
+        .adapter_exited => .disconnected,
+        _ => .disconnected,
+    };
+}
+
+fn format_pause_status(ctrl: &studio_debug_inspect::IdeDebugController): String {
+    var out = String::from("PAUSED");
+    if (!ctrl.stop_reason.is_empty()) {
+        out.push_str(" (");
+        out.push_str(ctrl.stop_reason.view());
+        out.push_str(")");
+    }
+    if (ctrl.active_frame_idx < ctrl.frames.len()) {
+        let f = &ctrl.frames[ctrl.active_frame_idx];
+        if (!f.source_path.is_empty() && f.line > 0) {
+            out.push_str(" @ ");
+            out.push_str(f.source_path.view());
+            out.push_str(":");
+            out.fmt_unsigned(f.line as u64, 0, b'D', 0);
+        }
+    }
+    return out;
+}
+
+fn path_eq_ci(a: StringView, b: StringView): bool {
+    return a.eq_ignore_ascii_case(b);
+}
+
+fn replace_file_breakpoints(
+    ctrl: &mut studio_debug_inspect::IdeDebugController,
+    abs_path: StringView,
+    lines: Slice<u32>,
+) {
+    var i: usize = 0;
+    while (i < ctrl.breakpoints.items.len()) {
+        if (path_eq_ci(ctrl.breakpoints.items[i].file_path.view(), abs_path)) {
+            let id = ctrl.breakpoints.items[i].id;
+            ctrl.breakpoints.remove(id);
+        } else {
+            i += 1;
+        }
+    }
+    for (li in 0..lines.len()) {
+        if (lines[li] > 0) {
+            ctrl.breakpoints.add_line(abs_path, lines[li] as i64);
+        }
+    }
+}
+
+fn handle_wait_for_pause(
+    ctrl: &mut studio_debug_inspect::IdeDebugController,
+    resp_tx: &mpsc::Sender<DebugSnapshotPayload>,
+    build_log: StringView,
+    last_eval: StringView,
+) {
+    match ctrl.wait_for_pause(DEBUG_DAP_TIMEOUT_MS) {
+        ok(_ev) => {
+            let label = format_pause_status(ctrl);
+            emit_snapshot(
+                resp_tx,
+                build_snapshot_from_controller(
+                    ctrl,
+                    .stopped,
+                    label.view(),
+                    build_log,
+                    last_eval,
+                ),
+            );
+        },
+        err(e) => {
+            let st = map_dap_error_state(&e);
+            var msg = if (st == .timed_out) {
+                String::from("TIMED OUT waiting for pause (target may still be running)")
+            } else {
+                String::from("DEBUG DISCONNECTED: ")
+            };
+            if (st != .timed_out) {
+                msg.push_str(e.message.view());
+            }
+            emit_snapshot(
+                resp_tx,
+                build_snapshot_from_controller(ctrl, st, msg.view(), build_log, last_eval),
+            );
+        },
+    }
+}
+
+fn build_debug_binary(
+    agni_bin: StringView,
+    project_dir: StringView,
+    target_file: StringView,
+    target_is_single_file: bool,
+): (bool, String, String) {
+    let temp_root = match env::temp_dir() {
+        ok(t) => String::from_utf8_lossy(t.as_bytes()),
+        // Fall back to current directory if OS temp dir cannot be queried.
+        err(_e) => String::from("."),
+    };
+    let out_dir = PathView::new(temp_root.view()).join(PathView::new("alloy_async_dbg"));
+    // Best-effort creation of scratch output directory; compiler error surfaces below if missing.
+    discard fs::create_dir_all(out_dir.view());
+    let exe_path = out_dir.view().join(PathView::new("alloy_dbg_target.exe"));
+    let exe_str = String::from_utf8_lossy(exe_path.as_bytes());
+
+    let use_single = target_is_single_file && !target_file.is_empty() &&
+        target_file.ends_with(".agni");
+    let out_res = if (use_single) {
+        Command::new(
+            agni_bin
+        ).arg(
+            "build"
+        ).arg(
+            target_file
+        ).arg(
+            "--debug=full"
+        ).arg("-o").arg(
+            exe_str.view()
+        ).cwd(project_dir).stdout(.piped).stderr(.piped).output()
+    } else {
+        Command::new(
+            agni_bin
+        ).arg(
+            "build"
+        ).arg(
+            "--debug=full"
+        ).arg("-o").arg(
+            exe_str.view()
+        ).cwd(project_dir).stdout(.piped).stderr(.piped).output()
+    };
+
+    var build_ok = false;
+    var build_log = String::new();
+    match move out_res {
+        ok(o) => {
+            build_ok = o.status.success();
+            if (!o.stdout.is_empty()) {
+                build_log.push_str(
+                    String::from_utf8_lossy(o.stdout.as_slice()).view()
+                );
+            }
+            if (!o.stderr.is_empty()) {
+                build_log.push_str(
+                    String::from_utf8_lossy(o.stderr.as_slice()).view()
+                );
+            }
+        },
+        // Compiler spawn failed; surface explicit message without swallowing failure.
+        err(_e) => {
+            build_log = String::from("Failed to spawn agni compiler for --debug=full build");
+        },
+    }
+    return (build_ok, move exe_str, move build_log);
+}
+
+fn stop_controller_opt(
+    ctrl_opt: studio_debug_inspect::IdeDebugController?
+): studio_debug_inspect::IdeDebugController? {
+    if let c = move ctrl_opt {
+        var mut_c = move c;
+        mut_c.stop_session(DEBUG_STOP_TIMEOUT_MS);
+    }
+    return null;
+}
+
+fn run_debug_worker_loop(
+    req_rx: mpsc::Receiver<DebugWorkerReq>,
+    resp_tx: mpsc::Sender<DebugSnapshotPayload>,
+    done_tx: mpsc::Sender<bool>,
+) {
+    var ctrl_opt: studio_debug_inspect::IdeDebugController? = null;
+    var last_build_log = String::new();
+    var last_eval_line = String::from("> ");
+
+    var running_loop = true;
+    while (running_loop) {
+        var req_opt: DebugWorkerReq? = null;
+        if let r = req_rx.recv() {
+            req_opt = move r;
+        } else {
+            // UI command channel closed; terminate cleanly with zero orphaned debuggee.
+            running_loop = false;
+        }
+        if (!running_loop) {
+            break;
+        }
+        if let req_val = move req_opt {
+            match move req_val {
+                .launch {
+                    project_dir,
+                    target_file,
+                    target_is_single_file,
+                    agni_bin,
+                    bp_groups,
+                } => {
+                    let prev_ctrl = move ctrl_opt;
+                    ctrl_opt = stop_controller_opt(move prev_ctrl);
+                    last_eval_line = String::from("> ");
+                    emit_snapshot(
+                        &resp_tx,
+                        empty_snapshot(
+                            .launching,
+                            "BUILDING --debug=full...",
+                            "",
+                            last_eval_line.view()
+                        ),
+                    );
+
+                    let resolved_agni = if (agni_bin.is_empty()) {
+                        studio_debug_inspect::resolve_default_agni_exe()
+                    } else {
+                        move agni_bin
+                    };
+                    let dap_path = studio_debug_inspect::resolve_default_lldb_dap_path();
+
+                    let built = build_debug_binary(
+                        resolved_agni.view(),
+                        project_dir.view(),
+                        target_file.view(),
+                        target_is_single_file,
+                    );
+                    let build_ok = built.0;
+                    let exe_str = move built.1;
+                    last_build_log = move built.2;
+
+                    var ctrl = studio_debug_inspect::IdeDebugController::new();
+                    // Populate ONLY real caller-supplied breakpoints (never invent a fake caret BP).
+                    for (gi in 0..bp_groups.len()) {
+                        let g = &bp_groups[gi];
+                        for (li in 0..g.lines.len()) {
+                            if (g.lines[li] > 0) {
+                                ctrl.breakpoints.add_line(
+                                    g.abs_path.view(),
+                                    g.lines[li] as i64
+                                );
+                            }
+                        }
+                    }
+
+                    if (!build_ok) {
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                .terminated,
+                                "BUILD --debug=full FAILED",
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        continue;
+                    }
+
+                    let launch_src = if (!target_file.is_empty()) {
+                        target_file.clone()
+                    } else if (bp_groups.len() > 0) {
+                        bp_groups[0].abs_path.clone()
+                    } else {
+                        String::new()
+                    };
+                    let launch_src_text = if (!launch_src.is_empty()) {
+                        match fs::read_to_string(launch_src.view()) {
+                            ok(s) => move s,
+                            // Source file preview unavailable; debugger continues using PDB/DWARF paths.
+                            err(_e) => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
+
+                    match ctrl.start_debug(
+                        dap_path.view(),
+                        exe_str.view(),
+                        project_dir.view(),
+                        launch_src.view(),
+                        launch_src_text.view(),
+                        false,
+                        DEBUG_DAP_TIMEOUT_MS,
+                    ) {
+                        ok() => {
+                            // Sync breakpoints for every additional source file beyond `launch_src`.
+                            for (gi in 0..bp_groups.len()) {
+                                let gp = bp_groups[gi].abs_path.view();
+                                if (
+                                    !gp.is_empty() && !path_eq_ci(gp, launch_src.view())
+                                ) {
+                                    // Best-effort secondary-file BP sync; adapter records reflect outcome.
+                                    discard ctrl.sync_breakpoints(gp, DEBUG_OP_TIMEOUT_MS);
+                                }
+                            }
+                            emit_snapshot(
+                                &resp_tx,
+                                build_snapshot_from_controller(
+                                    &ctrl,
+                                    .running,
+                                    "RUNNING (waiting for breakpoint/exit)",
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                ),
+                            );
+                            handle_wait_for_pause(
+                                &mut ctrl,
+                                &resp_tx,
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            );
+                            ctrl_opt = move ctrl;
+                        },
+                        err(e) => {
+                            var msg = String::from("LLDB-DAP START FAILED: ");
+                            msg.push_str(e.message.view());
+                            emit_snapshot(
+                                &resp_tx,
+                                build_snapshot_from_controller(
+                                    &ctrl,
+                                    .disconnected,
+                                    msg.view(),
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                ),
+                            );
+                        },
+                    }
+                },
+                .continue_exec => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        match ctrl.continue_exec(DEBUG_OP_TIMEOUT_MS) {
+                            ok() => {
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        .running,
+                                        "RUNNING",
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                                handle_wait_for_pause(
+                                    &mut ctrl,
+                                    &resp_tx,
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                );
+                            },
+                            err(e) => {
+                                let st = map_dap_error_state(&e);
+                                var msg = String::from("CONTINUE FAILED: ");
+                                msg.push_str(e.message.view());
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        st,
+                                        msg.view(),
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                        }
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .step_over => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        match ctrl.step_over(DEBUG_OP_TIMEOUT_MS) {
+                            ok() => {
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        .running,
+                                        "STEPPING OVER",
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                                handle_wait_for_pause(
+                                    &mut ctrl,
+                                    &resp_tx,
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                );
+                            },
+                            err(e) => {
+                                let st = map_dap_error_state(&e);
+                                var msg = String::from("STEP OVER FAILED: ");
+                                msg.push_str(e.message.view());
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        st,
+                                        msg.view(),
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                        }
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .step_in => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        match ctrl.step_into(DEBUG_OP_TIMEOUT_MS) {
+                            ok() => {
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        .running,
+                                        "STEPPING INTO",
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                                handle_wait_for_pause(
+                                    &mut ctrl,
+                                    &resp_tx,
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                );
+                            },
+                            err(e) => {
+                                let st = map_dap_error_state(&e);
+                                var msg = String::from("STEP INTO FAILED: ");
+                                msg.push_str(e.message.view());
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        st,
+                                        msg.view(),
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                        }
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .step_out => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        match ctrl.step_out(DEBUG_OP_TIMEOUT_MS) {
+                            ok() => {
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        .running,
+                                        "STEPPING OUT",
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                                handle_wait_for_pause(
+                                    &mut ctrl,
+                                    &resp_tx,
+                                    last_build_log.view(),
+                                    last_eval_line.view(),
+                                );
+                            },
+                            err(e) => {
+                                let st = map_dap_error_state(&e);
+                                var msg = String::from("STEP OUT FAILED: ");
+                                msg.push_str(e.message.view());
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        st,
+                                        msg.view(),
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                        }
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .select_frame { frame_idx } => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        match ctrl.select_frame(frame_idx, DEBUG_OP_TIMEOUT_MS) {
+                            ok(_) => {
+                                let label = format_pause_status(&ctrl);
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        .stopped,
+                                        label.view(),
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                            err(e) => {
+                                let st = map_dap_error_state(&e);
+                                var msg = String::from("FRAME SELECT FAILED: ");
+                                msg.push_str(e.message.view());
+                                emit_snapshot(
+                                    &resp_tx,
+                                    build_snapshot_from_controller(
+                                        &ctrl,
+                                        st,
+                                        msg.view(),
+                                        last_build_log.view(),
+                                        last_eval_line.view(),
+                                    ),
+                                );
+                            },
+                        }
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .eval_expr { expr, add_watch } => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        if (add_watch && !expr.is_empty()) {
+                            ctrl.watches.add(expr.view());
+                        }
+                        let res = ctrl.eval_console(expr.view(), DEBUG_OP_TIMEOUT_MS);
+                        var line = String::from("> ");
+                        line.push_str(res.input_expr.view());
+                        line.push_str("  =>  ");
+                        line.push_str(res.output_text.view());
+                        last_eval_line = move line;
+                        let st = if (ctrl.is_paused) {
+                            DebugWorkerState::stopped
+                        } else if (ctrl.is_running) {
+                            DebugWorkerState::running
+                        } else {
+                            DebugWorkerState::idle
+                        };
+                        let label = if (ctrl.is_paused) {
+                            format_pause_status(&ctrl)
+                        } else {
+                            String::from(debug_worker_state_label(st))
+                        };
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                st,
+                                label.view(),
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .sync_file_bps { abs_path, lines } => {
+                    var c_in = mem_core::replace(&mut ctrl_opt, null);
+                    if let c_val = move c_in {
+                        var ctrl = move c_val;
+                        replace_file_breakpoints(
+                            &mut ctrl,
+                            abs_path.view(),
+                            lines.as_slice()
+                        );
+                        if (ctrl.is_running || ctrl.is_paused) {
+                            // Best-effort live breakpoint sync; adapter errors surface on next stop/state.
+                            discard ctrl.sync_breakpoints(
+                                abs_path.view(),
+                                DEBUG_OP_TIMEOUT_MS
+                            );
+                        }
+                        let st = if (ctrl.is_paused) {
+                            DebugWorkerState::stopped
+                        } else if (ctrl.is_running) {
+                            DebugWorkerState::running
+                        } else {
+                            DebugWorkerState::idle
+                        };
+                        let label = if (ctrl.is_paused) {
+                            format_pause_status(&ctrl)
+                        } else {
+                            String::from(debug_worker_state_label(st))
+                        };
+                        emit_snapshot(
+                            &resp_tx,
+                            build_snapshot_from_controller(
+                                &ctrl,
+                                st,
+                                label.view(),
+                                last_build_log.view(),
+                                last_eval_line.view(),
+                            ),
+                        );
+                        ctrl_opt = move ctrl;
+                    }
+                },
+                .stop_session => {
+                    let prev_ctrl = move ctrl_opt;
+                    ctrl_opt = stop_controller_opt(move prev_ctrl);
+                    last_eval_line = String::from("> ");
+                    emit_snapshot(
+                        &resp_tx,
+                        empty_snapshot(
+                            .terminated,
+                            "DEBUG SESSION STOPPED",
+                            last_build_log.view(),
+                            last_eval_line.view(),
+                        ),
+                    );
+                },
+                .shutdown => {
+                    let prev_ctrl = move ctrl_opt;
+                    ctrl_opt = stop_controller_opt(move prev_ctrl);
+                    running_loop = false;
+                },
+            }
+        }
+    }
+
+    let prev_ctrl = move ctrl_opt;
+    ctrl_opt = stop_controller_opt(move prev_ctrl);
+    // Receiver may already have timed out or dropped; ignore send error safely.
+    discard done_tx.try_send(true);
+}
+
+/// Non-blocking UI-side handle to the background debugger worker thread.
+pub struct AsyncDebugClient {
+    req_tx: mpsc::Sender<DebugWorkerReq>;
+    resp_rx: mpsc::Receiver<DebugSnapshotPayload>;
+    done_rx: mpsc::Receiver<bool>;
+    is_shutdown: bool;
+}
+
+/// Spawns the dedicated background debugger worker thread and returns its UI-side client handle.
+pub fn spawn_async_debug_worker(): AsyncDebugClient {
+    var req_ch = mpsc::channel<DebugWorkerReq>(32);
+    let req_tx = move req_ch.sender;
+    let req_rx = move req_ch.receiver;
+    var resp_ch = mpsc::channel<DebugSnapshotPayload>(32);
+    let resp_tx = move resp_ch.sender;
+    let resp_rx = move resp_ch.receiver;
+    var done_ch = mpsc::channel<bool>(1);
+    let done_tx = move done_ch.sender;
+    let done_rx = move done_ch.receiver;
+
+    let _worker = thread::start_void(
+        fn [move req_rx, move resp_tx, move done_tx]() {
+            run_debug_worker_loop(move req_rx, move resp_tx, move done_tx);
+        }
+    );
+
+    return AsyncDebugClient {
+        req_tx: move req_tx,
+        resp_rx: move resp_rx,
+        done_rx: move done_rx,
+        is_shutdown: false,
+    };
+}
+
+/// Sends a command to the background debugger worker without blocking the UI thread.
+pub fn AsyncDebugClient.send(req: DebugWorkerReq) {
+    if (self.is_shutdown) {
+        return;
+    }
+    // Non-blocking send; if the worker exited, drop safely.
+    discard self.req_tx.try_send(move req);
+}
+
+/// Polls for the next debugger snapshot payload without blocking the UI thread.
+pub fn AsyncDebugClient.try_recv(): DebugSnapshotPayload? {
+    return match self.resp_rx.try_recv() {
+        ok(snap) => snap,
+        // Empty queue or disconnected worker; UI keeps current snapshot cleanly.
+        err(_e) => null,
+    };
+}
+
+/// Requests orderly worker shutdown, draining any queued snapshots while waiting on `done_rx`
+/// so shutdown never deadlocks on a full channel.
+pub mut fn AsyncDebugClient.shutdown_and_wait() {
+    if (self.is_shutdown) {
+        return;
+    }
+    self.is_shutdown = true;
+    // Best-effort shutdown request; worker also exits on dropped channel.
+    discard self.req_tx.try_send(DebugWorkerReq::shutdown);
+    let start = Instant::now();
+    while (start.elapsed().as_millis() < DEBUG_SHUTDOWN_WAIT_MS) {
+        // Drain pending snapshots first to avoid any backpressure stall.
+        var draining = true;
+        while (draining) {
+            match self.resp_rx.try_recv() {
+                ok(_snap) => {},
+                // Queue drained or sender dropped.
+                err(_e) => {
+                    draining = false;
+                },
+            }
+        }
+        match self.done_rx.try_recv() {
+            ok(_) => {
+                return;
+            },
+            // Worker still stopping; wait briefly and continue draining.
+            err(_e) => {
+                thread::sleep(Duration::from_millis(2));
+            },
+        }
+    }
+}

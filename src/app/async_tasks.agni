@@ -1,6 +1,8 @@
 /// Non-blocking background worker tasks for Alloy desktop UI:
-/// Runs `agni check/build/run/test` and `--debug=full` + `lldb-dap.exe` off the UI thread via
-/// `std::thread::spawn_void` + `std::sync::mpsc::channel` so the Win32 message pump stays 60fps.
+/// Runs `agni check/build/run/test/fix/fmt`, `--debug=full` + `lldb-dap.exe`, Git status/diff/
+/// stage/commit/timeline, startup workspace discovery, and workspace search off the UI thread
+/// via `std::thread::start_void` + `std::sync::mpsc::channel` with operation IDs, workspace
+/// generations, and real `studio_platform::CancelToken` process cancellation.
 module app::async_tasks;
 
 import app::inspectors;
@@ -10,17 +12,28 @@ import std::path::PathView;
 import std::process::Command;
 import std::string::String;
 import std::string::StringView;
+import std::string::utf8;
 import std::sync::mpsc;
 import std::thread;
 import std::time::Instant;
 import studio_build_test;
-import studio_debug_inspect;
+import studio_language;
 import studio_platform;
 import studio_workbench;
 import studio_workflows;
 
+const MAX_SEARCH_FILE_BYTES: u64 = 2097152; // 2 MiB per file cap during workspace search
+const MAX_SEARCH_FILES: usize = 5000;
+const MAX_SEARCH_RESULTS: usize = 500;
+const MAX_SEARCH_DEPTH: usize = 12;
+const MAX_GIT_DISPLAY_PER_GROUP: usize = 200;
+const MAX_TIMELINE_COMMITS: usize = 50;
+
 /// Completed result from an asynchronous build, check, run, test, or fix command.
 pub struct AsyncBuildResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
     pub command_summary: String;
     pub stdout: String;
     pub stderr: String;
@@ -28,42 +41,130 @@ pub struct AsyncBuildResult {
     pub duration_ms: u32;
     pub is_test: bool;
     pub is_fix: bool;
+    pub test_outcomes: ArrayList<studio_build_test::ParsedTestCase>;
+    pub truncated_or_aborted: bool;
 }
 
-/// Completed result from an asynchronous `--debug=full` build + `lldb-dap.exe` launch.
-pub struct AsyncDebugResult {
-    pub ctrl: studio_debug_inspect::IdeDebugController;
-    pub status_label: String;
-    pub eval_line: String;
-    pub build_log: String;
-}
-
-/// Result from asynchronous `agni fmt --stdin` format-on-save.
+/// Result from asynchronous `agni fmt --stdin` single-document formatting.
 pub struct AsyncFmtResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
     pub doc_id: u64;
     pub rev: u64;
     pub path: String;
     pub formatted: String;
     pub ok: bool;
     pub changed: bool;
+    pub error_message: String;
 }
 
 /// Result from asynchronous Git refresh / stage / unstage / commit off the UI thread.
 pub struct AsyncGitResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
+    pub is_git_repo: bool;
+    pub refresh_ok: bool;
+    pub refresh_error: String;
+    pub is_detached_head: bool;
     pub branch: String;
+    pub total_staged: usize;
+    pub total_unstaged: usize;
+    pub total_untracked: usize;
+    pub total_conflicts: usize;
     pub items: ArrayList<studio_workbench::GitEntry>;
     pub action_summary: String;
     pub action_ok: bool;
     pub has_action_summary: bool;
 }
 
+/// Result from asynchronous side-aware Git diff load off the UI thread.
+pub struct AsyncGitDiffResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
+    pub rel_path: String;
+    pub side: u8;
+    pub rows: ArrayList<studio_workbench::DiffRow>;
+}
+
+/// Result from asynchronous Git file history load (Timeline panel, W02).
+pub struct AsyncTimelineResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
+    pub rel_path: String;
+    pub entries: ArrayList<studio_workbench::TimelineEntry>;
+    pub ok: bool;
+    pub error_message: String;
+}
+
+/// Result from asynchronous off-thread startup discovery (P01).
+pub struct AsyncStartupDiscoveryResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
+    pub tree: ArrayList<studio_platform::ProjectTreeEntry>;
+    pub tree_truncated: bool;
+    pub test_names: ArrayList<String>;
+    pub test_discovery_complete: bool;
+    pub test_discovery_error: String;
+    pub agni_version_label: String;
+}
+
+/// Result from asynchronous full-workspace text search with dirty overlays (P05).
+pub struct AsyncSearchResult {
+    pub op_id: u64;
+    pub ws_gen: u64;
+    pub cancelled: bool;
+    pub hits: ArrayList<studio_workbench::SearchHitEntry>;
+    pub files_searched: usize;
+    pub total_matches: usize;
+    pub truncated: bool;
+}
+
+fn side_u8_to_enum(side: u8): studio_workflows::GitEntrySide {
+    if (side == 0) {
+        return .staged;
+    }
+    if (side == 2) {
+        return .untracked;
+    }
+    if (side == 3) {
+        return .conflict;
+    }
+    return .unstaged;
+}
+
+fn run_cancellable_agni_cmd(
+    bin: StringView,
+    proj: StringView,
+    args: ArrayList<String>,
+    timeout_ms: u64,
+    cancel: &studio_platform::CancelToken,
+): studio_platform::ProcessResult {
+    var spec = studio_platform::ProcessSpec::new(bin);
+    spec.args = move args;
+    spec.cwd = inspectors::clone_str(proj);
+    spec.timeout_ms = timeout_ms;
+    spec.max_stdout_bytes = 4194304;
+    spec.max_stderr_bytes = 2097152;
+    return studio_platform::ProcessRunner::new().run_internal(&spec, cancel);
+}
+
 /// Spawns a non-blocking background thread executing a project build/check/run/test/lint/fmt config.
-/// Uses direct `Command` spawn for standard commands to eliminate manifest-scan startup delay!
+/// Uses `studio_platform::ProcessRunner` + `CancelToken` so Stop or workspace switch kills the
+/// running child cleanly. Supports optional `exact_test_selector` for `Run Test at Cursor` (C02/C03).
 pub fn spawn_async_build_task(
     project_dir: StringView,
     agni_bin: StringView,
     cfg_id: StringView,
     is_test: bool,
+    exact_test_selector: StringView,
+    op_id: u64,
+    ws_gen: u64,
+    cancel: studio_platform::CancelToken,
 ): mpsc::Receiver<AsyncBuildResult> {
     var ch = mpsc::channel<AsyncBuildResult>(2);
     var tx = move ch.sender;
@@ -72,100 +173,128 @@ pub fn spawn_async_build_task(
     let proj = inspectors::clone_str(project_dir);
     let bin = inspectors::clone_str(agni_bin);
     let cfg = inspectors::clone_str(cfg_id);
-
+    let exact_sel = inspectors::clone_str(exact_test_selector);
     let is_test_flag = is_test;
 
-    // Background worker is detached intentionally; completion is communicated via `rx`.
     let _worker = thread::start_void(
-        fn [move tx, move proj, move bin, move cfg, move is_test_flag]() {
+        fn [move tx, move proj, move bin, move cfg, move exact_sel, move is_test_flag, move op_id, move ws_gen, move cancel]() {
             let t0 = Instant::now();
             let c = cfg.view();
+            let sel = exact_sel.view().trim();
 
-            // Fast direct path for check / build / build-rel / test / lint / fmt (0ms manifest overhead!)
+            if (cancel.is_cancelled()) {
+                discard tx.send(
+                    AsyncBuildResult {
+                        op_id: op_id,
+                        ws_gen: ws_gen,
+                        cancelled: true,
+                        command_summary: String::from(c),
+                        stdout: String::new(),
+                        stderr: String::from("Cancelled before launch"),
+                        exit_code: -1,
+                        duration_ms: 1,
+                        is_test: is_test_flag,
+                        is_fix: false,
+                        test_outcomes: ArrayList<studio_build_test::ParsedTestCase>::new(),
+                        truncated_or_aborted: true,
+                    }
+                );
+                return;
+            }
+
+            // Fast cancellable direct path for standard check/build/test/lint/fmt actions.
             if (
                 c == "cfg-check" || c == "cfg-build-dev" || c == "cfg-build-rel" ||
-                    c == "cfg-test" || c == "cfg-lint" || c == "cfg-fmt"
+                    c == "cfg-test" || c == "cfg-lint" || c == "cfg-fmt" || sel.bytes().len() > 0
             ) {
-                let summary: StringView = if (c == "cfg-check") {
-                    "agni check"
+                var argv = ArrayList<String>::new();
+                var summary = String::new();
+                if (sel.bytes().len() > 0 && (is_test_flag || c == "cfg-test")) {
+                    argv.push(String::from("test"));
+                    argv.push(String::from("--release"));
+                    argv.push(inspectors::clone_str(sel));
+                    summary = String::from("agni test --release ");
+                    summary.push_str(sel);
+                } else if (c == "cfg-check") {
+                    argv.push(String::from("check"));
+                    summary = String::from("agni check");
                 } else if (c == "cfg-build-dev") {
-                    "agni build"
+                    argv.push(String::from("build"));
+                    summary = String::from("agni build");
                 } else if (c == "cfg-build-rel") {
-                    "agni build --release"
+                    argv.push(String::from("build"));
+                    argv.push(String::from("--release"));
+                    summary = String::from("agni build --release");
                 } else if (c == "cfg-test") {
-                    "agni test --release"
+                    argv.push(String::from("test"));
+                    argv.push(String::from("--release"));
+                    summary = String::from("agni test --release");
                 } else if (c == "cfg-lint") {
-                    "agni lint --test"
+                    argv.push(String::from("lint"));
+                    argv.push(String::from("--test"));
+                    summary = String::from("agni lint --test");
                 } else {
-                    "agni fmt src tests"
-                };
-                let out_res = if (c == "cfg-check") {
-                    Command::new(
-                        bin.view()
-                    ).arg("check").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
-                } else if (c == "cfg-build-dev") {
-                    Command::new(
-                        bin.view()
-                    ).arg("build").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
-                } else if (c == "cfg-build-rel") {
-                    Command::new(
-                        bin.view()
-                    ).arg(
-                        "build"
-                    ).arg("--release").cwd(
-                        proj.view()
-                    ).stdout(.piped).stderr(.piped).output()
-                } else if (c == "cfg-test") {
-                    Command::new(
-                        bin.view()
-                    ).arg(
-                        "test"
-                    ).arg("--release").cwd(
-                        proj.view()
-                    ).stdout(.piped).stderr(.piped).output()
-                } else if (c == "cfg-lint") {
-                    Command::new(
-                        bin.view()
-                    ).arg(
-                        "lint"
-                    ).arg("--test").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+                    argv.push(String::from("fmt"));
+                    argv.push(String::from("src"));
+                    argv.push(String::from("tests"));
+                    summary = String::from("agni fmt src tests");
+                }
+
+                let pres = run_cancellable_agni_cmd(
+                    bin.view(),
+                    proj.view(),
+                    move argv,
+                    300000,
+                    &cancel,
+                );
+                let dur = t0.elapsed().as_millis() as u32;
+                let was_cancelled = pres.cancelled || cancel.is_cancelled();
+                var out_s = String::from_utf8_lossy(pres.stdout.bytes.as_slice());
+                var err_s = String::from_utf8_lossy(pres.stderr.bytes.as_slice());
+                if (pres.stderr.truncated && pres.stderr.truncation_label.len() > 0) {
+                    err_s.push_str("\n");
+                    err_s.push_str(pres.stderr.truncation_label.view());
+                }
+                if (pres.stdout.truncated && pres.stdout.truncation_label.len() > 0) {
+                    out_s.push_str("\n");
+                    out_s.push_str(pres.stdout.truncation_label.view());
+                }
+                if (err_s.is_empty() && !pres.error_message.is_empty()) {
+                    err_s = inspectors::clone_str(pres.error_message.view());
+                }
+                let code = if (was_cancelled) {
+                    -1
                 } else {
-                    Command::new(
-                        bin.view()
-                    ).arg(
-                        "fmt"
-                    ).arg(
-                        "src"
-                    ).arg("tests").cwd(proj.view()).stdout(.piped).stderr(.piped).output()
+                    pres.exit_code ?? (if (pres.succeeded) { 0 } else { -1 })
                 };
-                let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
-                var out_s = String::new();
-                var err_s = String::new();
-                var code: i32 = -1;
-                match move out_res {
-                    ok(o) => {
-                        code = if (o.status.success()) { 0 } else { 1 };
-                        if (!o.stdout.is_empty()) {
-                            out_s = String::from_utf8_lossy(o.stdout.as_slice());
-                        }
-                        if (!o.stderr.is_empty()) {
-                            err_s = String::from_utf8_lossy(o.stderr.as_slice());
-                        }
-                    },
-                    err(_) => {
-                        err_s = String::from("Failed to spawn agni CLI");
-                    },
-                };
+
+                var outcomes = ArrayList<studio_build_test::ParsedTestCase>::new();
+                var trunc_abort = was_cancelled || pres.timed_out || pres.stdout.truncated;
+                if (is_test_flag || sel.bytes().len() > 0 || c == "cfg-test") {
+                    let parsed = studio_build_test::parse_agni_test_output(
+                        out_s.view(),
+                        err_s.view(),
+                        code,
+                    );
+                    outcomes = move parsed.cases;
+                    trunc_abort = trunc_abort || parsed.truncated_or_aborted;
+                }
+
                 // Receiver may have been dropped on window close; ignore send error safely.
                 discard tx.send(
                     AsyncBuildResult {
-                        is_test: is_test_flag,
-                        is_fix: false,
-                        command_summary: String::from(summary),
+                        op_id: op_id,
+                        ws_gen: ws_gen,
+                        cancelled: was_cancelled,
+                        command_summary: move summary,
                         stdout: move out_s,
                         stderr: move err_s,
                         exit_code: code,
                         duration_ms: if (dur > 0) { dur } else { 1 },
+                        is_test: is_test_flag || sel.bytes().len() > 0 || c == "cfg-test",
+                        is_fix: false,
+                        test_outcomes: move outcomes,
+                        truncated_or_aborted: trunc_abort,
                     }
                 );
                 return;
@@ -175,44 +304,72 @@ pub fn spawn_async_build_task(
 
             // Guard against spawning a recursive desktop IDE window when clicking Run on Alloy itself.
             if (cfg.view() == "cfg-run" && pm.manifest.name.view() == "agni_studio") {
-                var chk_opts = studio_build_test::AgniInvocationOptions::default();
-                chk_opts.cwd = inspectors::clone_str(proj.view());
-                let rep = studio_build_test::run_agni_check(bin.view(), &chk_opts);
-                let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
+                var args = ArrayList<String>::new();
+                args.push(String::from("check"));
+                let pres = run_cancellable_agni_cmd(
+                    bin.view(),
+                    proj.view(),
+                    move args,
+                    120000,
+                    &cancel,
+                );
+                let dur = t0.elapsed().as_millis() as u32;
+                let was_cancelled = pres.cancelled || cancel.is_cancelled();
                 var out = String::from(
                     "Verified Alloy workspace with `agni check` (open another project via the workspace dropdown to Run its binary)."
                 );
-                if (!rep.stderr_raw.view().bytes().is_empty()) {
+                let err_s = String::from_utf8_lossy(pres.stderr.bytes.as_slice());
+                if (!err_s.view().bytes().is_empty()) {
                     out.push_str("\n");
-                    out.push_str(rep.stderr_raw.view());
+                    out.push_str(err_s.view());
                 }
-                // Receiver may have been dropped on window close; ignore send error safely.
                 discard tx.send(
                     AsyncBuildResult {
-                        is_test: false,
-                        is_fix: false,
+                        op_id: op_id,
+                        ws_gen: ws_gen,
+                        cancelled: was_cancelled,
                         command_summary: String::from("agni check"),
                         stdout: move out,
                         stderr: String::new(),
-                        exit_code: rep.exit_code,
+                        exit_code: pres.exit_code ?? -1,
                         duration_ms: if (dur > 0) { dur } else { 1 },
+                        is_test: false,
+                        is_fix: false,
+                        test_outcomes: ArrayList<studio_build_test::ParsedTestCase>::new(),
+                        truncated_or_aborted: was_cancelled || pres.timed_out,
                     }
                 );
                 return;
             }
 
             let res = pm.execute_config(cfg.view());
-            let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
-            // Receiver may have been dropped on window close; ignore send error safely.
+            let dur = t0.elapsed().as_millis() as u32;
+            let was_cancelled = cancel.is_cancelled();
+            var outcomes = ArrayList<studio_build_test::ParsedTestCase>::new();
+            var trunc_abort = was_cancelled;
+            if (is_test_flag) {
+                let parsed = studio_build_test::parse_agni_test_output(
+                    res.stdout.view(),
+                    res.stderr.view(),
+                    res.exit_code,
+                );
+                outcomes = move parsed.cases;
+                trunc_abort = trunc_abort || parsed.truncated_or_aborted;
+            }
             discard tx.send(
                 AsyncBuildResult {
-                    is_test: is_test_flag,
-                    is_fix: false,
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: was_cancelled,
                     command_summary: move res.command_summary,
                     stdout: move res.stdout,
                     stderr: move res.stderr,
                     exit_code: res.exit_code,
                     duration_ms: if (dur > 0) { dur } else { 1 },
+                    is_test: is_test_flag,
+                    is_fix: false,
+                    test_outcomes: move outcomes,
+                    truncated_or_aborted: trunc_abort,
                 }
             );
         }
@@ -220,10 +377,12 @@ pub fn spawn_async_build_task(
     return rx;
 }
 
-/// Spawns a non-blocking background thread executing `agni fix` so quick-fix never stalls UI.
-pub fn spawn_async_fix_task(
+/// Spawns a non-blocking cancellable background thread executing `agni fix --dry-run` (C01 preview).
+pub fn spawn_async_fix_dry_run(
     project_dir: StringView,
     agni_bin: StringView,
+    op_id: u64,
+    ws_gen: u64,
 ): mpsc::Receiver<AsyncBuildResult> {
     var ch = mpsc::channel<AsyncBuildResult>(2);
     var tx = move ch.sender;
@@ -231,22 +390,25 @@ pub fn spawn_async_fix_task(
     let proj = inspectors::clone_str(project_dir);
     let bin = inspectors::clone_str(agni_bin);
 
-    // Background worker is detached intentionally; completion is communicated via `rx`.
     let _worker = thread::start_void(
-        fn [move tx, move proj, move bin]() {
+        fn [move tx, move proj, move bin, move op_id, move ws_gen]() {
             let t0 = Instant::now();
-            let fx = studio_build_test::run_agni_fix_apply(bin.view(), proj.view());
-            let dur = t0.elapsed().as_millis() as u32; // bounded by command timeout
-            // Receiver may have been dropped on window close; ignore send error safely.
+            let fx = studio_build_test::run_fix_dry_run(bin.view(), proj.view());
+            let dur = t0.elapsed().as_millis() as u32;
             discard tx.send(
                 AsyncBuildResult {
-                    is_test: false,
-                    is_fix: true,
-                    command_summary: String::from("agni fix"),
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: false,
+                    command_summary: String::from("agni fix --dry-run"),
                     stdout: move fx.summary,
                     stderr: String::new(),
                     exit_code: fx.exit_code,
                     duration_ms: if (dur > 0) { dur } else { 1 },
+                    is_test: false,
+                    is_fix: true,
+                    test_outcomes: ArrayList<studio_build_test::ParsedTestCase>::new(),
+                    truncated_or_aborted: false,
                 }
             );
         }
@@ -254,309 +416,184 @@ pub fn spawn_async_fix_task(
     return rx;
 }
 
-/// Spawns a non-blocking background thread compiling the active file/project with `--debug=full`
-/// and launching a live `lldb-dap.exe` debug session with the user's breakpoints.
-pub fn spawn_async_project_debug(
-    project_dir: StringView,
-    agni_bin: StringView,
-    active_src_path: StringView,
-    active_src_text: StringView,
-    bp_lines: Slice<i64>,
-): mpsc::Receiver<AsyncDebugResult> {
-    var ch = mpsc::channel<AsyncDebugResult>(2);
-    var tx = move ch.sender;
-    let rx = move ch.receiver;
-
-    let proj = inspectors::clone_str(project_dir);
-    let bin = inspectors::clone_str(agni_bin);
-    let src_path = inspectors::clone_str(active_src_path);
-    let src_text = inspectors::clone_str(active_src_text);
-    var bps = ArrayList<i64>::with_capacity(bp_lines.len());
-    var i: usize = 0;
-    while (i < bp_lines.len()) {
-        bps.push(bp_lines[i]);
-        i += 1;
-    }
-
-    // Background worker is detached intentionally; completion is communicated via `rx`.
-    let _worker = thread::start_void(
-        fn [move tx, move proj, move bin, move src_path, move src_text, move bps]() {
-            let out_dir = PathView::new(
-                proj.view()
-            ).join(PathView::new(".agni\\build\\debug"));
-            // Best-effort debug output directory creation; compiler check verifies artifact below.
-            discard fs::create_dir_all(out_dir.view());
-            let exe_path = out_dir.view().join(PathView::new("alloy_debug_target.exe"));
-            let exe_str = String::from_utf8_lossy(exe_path.as_bytes());
-
-            // Compile standalone active `.agni` file if it defines `fn main`, else build package.
-            let has_main = src_text.view().contains("fn main(");
-            let use_single_file = has_main && !src_path.view().bytes().is_empty() &&
-                src_path.view().ends_with(".agni");
-            let out_res = if (use_single_file) {
-                Command::new(
-                    bin.view()
-                ).arg(
-                    "build"
-                ).arg(
-                    src_path.view()
-                ).arg(
-                    "--debug=full"
-                ).arg(
-                    "-o"
-                ).arg(
-                    exe_str.view()
-                ).cwd(proj.view()).stdout(.piped).stderr(.piped).output()
-            } else {
-                Command::new(
-                    bin.view()
-                ).arg(
-                    "build"
-                ).arg(
-                    "--debug=full"
-                ).arg(
-                    "-o"
-                ).arg(
-                    exe_str.view()
-                ).cwd(proj.view()).stdout(.piped).stderr(.piped).output()
-            };
-
-            var build_ok = false;
-            var build_log = String::new();
-            match move out_res {
-                ok(o) => {
-                    build_ok = o.status.success();
-                    if (!o.stdout.is_empty()) {
-                        build_log.push_str(
-                            String::from_utf8_lossy(o.stdout.as_slice()).view()
-                        );
-                    }
-                    if (!o.stderr.is_empty()) {
-                        build_log.push_str(
-                            String::from_utf8_lossy(o.stderr.as_slice()).view()
-                        );
-                    }
-                },
-                err(_) => {
-                    build_log = String::from(
-                        "Failed to spawn agni compiler for --debug=full build"
-                    );
-                },
-            };
-
-            var ctrl = studio_debug_inspect::IdeDebugController::new();
-            var bi: usize = 0;
-            while (bi < bps.len()) {
-                ctrl.breakpoints.add_line(src_path.view(), bps[bi]);
-                bi += 1;
-            }
-
-            if (!build_ok) {
-                // Receiver may have been dropped on window close; ignore send error safely.
-                discard tx.send(
-                    AsyncDebugResult {
-                        ctrl: move ctrl,
-                        status_label: String::from("BUILD --debug=full FAILED (see Build panel)"),
-                        eval_line: String::from("> "),
-                        build_log: move build_log,
-                    }
-                );
-                return;
-            }
-
-            var status = String::from("LLDB-DAP START FAILED");
-            var eval_line = String::from("> ");
-            let started = ctrl.start_debug(
-                studio_debug_inspect::DEFAULT_LLDB_DAP_WIN,
-                exe_str.view(),
-                proj.view(),
-                src_path.view(),
-                src_text.view(),
-                false,
-                12000,
-            );
-            match move started {
-                ok() => {
-                    match ctrl.wait_for_pause(12000) {
-                        ok(_) => {
-                            status = String::from("PAUSED (live)");
-                        },
-                        err(_) => {
-                            status = String::from("RUNNING / EXITED");
-                        },
-                    };
-                },
-                err(_) => {
-                    status = String::from("LLDB-DAP START FAILED");
-                },
-            };
-
-            // If the UI receiver was dropped (Stop clicked, folder switched, or window closed),
-            // cleanly terminate the spawned `lldb-dap.exe` session so zero orphan processes remain.
-            match tx.send(
-                AsyncDebugResult {
-                    ctrl: move ctrl,
-                    status_label: move status,
-                    eval_line: move eval_line,
-                    build_log: move build_log,
-                }
-            ) {
-                ok() => {},
-                err(unsent) => {
-                    var u = move unsent;
-                    u.value.ctrl.stop_session(1500);
-                },
-            };
-        }
-    );
-    return rx;
-}
-
-/// Result from asynchronous Git diff load off the UI thread.
-pub struct AsyncGitDiffResult {
-    pub rel_path: String;
-    pub rows: ArrayList<studio_workbench::DiffRow>;
-}
-
-/// Spawns a non-blocking background `agni fmt --stdin` format-on-save worker.
-/// Never writes disk off-thread — UI thread checks `doc.revision == fres.rev` before writing atomically!
-pub fn spawn_async_fmt_on_save(
+/// Spawns a non-blocking single-document `agni fmt --stdin` worker (C01 + C10).
+/// Never runs repo-wide `agni fmt src tests`; propagates explicit timeout/UTF-8/empty errors.
+pub fn spawn_async_format_doc(
     agni_bin: StringView,
     doc_id: u64,
     rev: u64,
     path: StringView,
-    source: StringView,
+    source_text: StringView,
+    op_id: u64,
+    ws_gen: u64,
 ): mpsc::Receiver<AsyncFmtResult> {
     var ch = mpsc::channel<AsyncFmtResult>(2);
     var tx = move ch.sender;
     let rx = move ch.receiver;
     let bin = inspectors::clone_str(agni_bin);
     let fpath = inspectors::clone_str(path);
-    let src = inspectors::clone_str(source);
+    let src = inspectors::clone_str(source_text);
     let did = doc_id;
     let r = rev;
 
-    // Detached worker reports result over `rx` without stalling UI save.
     let _worker = thread::start_void(
-        fn [move tx, move bin, move fpath, move src, move did, move r]() {
-            let res = studio_build_test::format_agni_source_via_stdin(
+        fn [move tx, move bin, move fpath, move src, move did, move r, move op_id, move ws_gen]() {
+            let res = studio_build_test::format_agni_stdin(
                 bin.view(),
                 fpath.view(),
                 src.view(),
             );
-            // Receiver may drop on window close; ignore send failure safely.
             discard tx.send(
                 AsyncFmtResult {
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: false,
                     doc_id: did,
                     rev: r,
                     path: move fpath,
                     formatted: move res.formatted,
                     ok: res.ok,
                     changed: res.changed,
+                    error_message: move res.error_message,
                 }
             );
         }
     );
     return rx;
 }
-
-fn collect_git_status_bg(repo_dir: StringView): (String, ArrayList<studio_workbench::GitEntry>) {
-    var branch = String::from("main");
+fn collect_git_status_bg(
+    repo_dir: StringView,
+    op_id: u64,
+    ws_gen: u64,
+    action_summary: String,
+    action_ok: bool,
+    has_action_summary: bool,
+): AsyncGitResult {
+    let model = studio_workflows::GitPanelModel::open_safe(PathView::new(repo_dir));
+    let snap = model.snapshot(MAX_GIT_DISPLAY_PER_GROUP);
     var items = ArrayList<studio_workbench::GitEntry>::new();
-    match studio_workflows::GitPanelModel::open(PathView::new(repo_dir)) {
-        ok(git_panel) => {
-            if (!git_panel.branch_name.view().bytes().is_empty()) {
-                branch = inspectors::clone_str(git_panel.branch_name.view());
+
+    var gi: usize = 0;
+    while (gi < snap.staged.len()) {
+        let e = &snap.staged[gi];
+        items.push(
+            studio_workbench::GitEntry {
+                path: inspectors::clone_str(e.path_display.view()),
+                status_code: inspectors::clone_str(e.native_status_code.view()),
+                staged: true,
+                side: 0,
+                orig_path: inspectors::clone_str(e.orig_path_display.view()),
             }
-            var gi: usize = 0;
-            while (gi < git_panel.staged.len() && gi < 60) {
-                items.push(
-                    studio_workbench::GitEntry {
-                        path: inspectors::clone_str(
-                            git_panel.staged[gi].path_display.view()
-                        ),
-                        status_code: String::from("A"),
-                        staged: true,
-                    }
-                );
-                gi += 1;
+        );
+        gi += 1;
+    }
+    var ui: usize = 0;
+    while (ui < snap.unstaged.len()) {
+        let e = &snap.unstaged[ui];
+        items.push(
+            studio_workbench::GitEntry {
+                path: inspectors::clone_str(e.path_display.view()),
+                status_code: inspectors::clone_str(e.native_status_code.view()),
+                staged: false,
+                side: 1,
+                orig_path: inspectors::clone_str(e.orig_path_display.view()),
             }
-            var ui: usize = 0;
-            while (ui < git_panel.unstaged.len() && ui < 60) {
-                items.push(
-                    studio_workbench::GitEntry {
-                        path: inspectors::clone_str(
-                            git_panel.unstaged[ui].path_display.view()
-                        ),
-                        status_code: String::from("M"),
-                        staged: false,
-                    }
-                );
-                ui += 1;
+        );
+        ui += 1;
+    }
+    var uti: usize = 0;
+    while (uti < snap.untracked.len()) {
+        let e = &snap.untracked[uti];
+        items.push(
+            studio_workbench::GitEntry {
+                path: inspectors::clone_str(e.path_display.view()),
+                status_code: inspectors::clone_str(e.native_status_code.view()),
+                staged: false,
+                side: 2,
+                orig_path: inspectors::clone_str(e.orig_path_display.view()),
             }
-            var uti: usize = 0;
-            while (uti < git_panel.untracked.len() && uti < 60) {
-                items.push(
-                    studio_workbench::GitEntry {
-                        path: inspectors::clone_str(
-                            git_panel.untracked[uti].path_display.view()
-                        ),
-                        status_code: String::from("??"),
-                        staged: false,
-                    }
-                );
-                uti += 1;
+        );
+        uti += 1;
+    }
+    var ci: usize = 0;
+    while (ci < snap.conflicts.len()) {
+        let e = &snap.conflicts[ci];
+        items.push(
+            studio_workbench::GitEntry {
+                path: inspectors::clone_str(e.path_display.view()),
+                status_code: inspectors::clone_str(e.native_status_code.view()),
+                staged: false,
+                side: 3,
+                orig_path: inspectors::clone_str(e.orig_path_display.view()),
             }
-        },
-        err(_) => {
-            // Non-git workspace returns default branch and empty list safely.
-        },
+        );
+        ci += 1;
+    }
+
+    return AsyncGitResult {
+        op_id: op_id,
+        ws_gen: ws_gen,
+        cancelled: false,
+        is_git_repo: snap.is_git_repo,
+        refresh_ok: snap.refresh_ok,
+        refresh_error: move snap.refresh_error,
+        is_detached_head: snap.is_detached_head,
+        branch: move snap.branch_name,
+        total_staged: snap.total_staged,
+        total_unstaged: snap.total_unstaged,
+        total_untracked: snap.total_untracked,
+        total_conflicts: snap.total_conflicts,
+        items: move items,
+        action_summary: move action_summary,
+        action_ok: action_ok,
+        has_action_summary: has_action_summary,
     };
-    return (move branch, move items);
 }
 
-/// Spawns a non-blocking Git status/branch refresh off the UI thread.
-pub fn spawn_async_git_refresh(repo_dir: StringView): mpsc::Receiver<AsyncGitResult> {
+/// Spawns a non-blocking Git status/branch refresh off the UI thread (C07/C08).
+pub fn spawn_async_git_refresh(
+    repo_dir: StringView,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncGitResult> {
     var ch = mpsc::channel<AsyncGitResult>(2);
     var tx = move ch.sender;
     let rx = move ch.receiver;
     let repo = inspectors::clone_str(repo_dir);
     let _worker = thread::start_void(
-        fn [move tx, move repo]() {
-            let (br, its) = collect_git_status_bg(repo.view());
-            // Receiver may drop on exit; ignore send failure safely.
-            discard tx.send(
-                AsyncGitResult {
-                    branch: move br,
-                    items: move its,
-                    action_summary: String::new(),
-                    action_ok: true,
-                    has_action_summary: false,
-                }
+        fn [move tx, move repo, move op_id, move ws_gen]() {
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                String::new(),
+                true,
+                false,
             );
+            discard tx.send(move res);
         }
     );
     return rx;
 }
 
-/// Spawns a non-blocking Git stage/unstage toggle (`mode`: 0=toggle, 1=stage_all, 2=unstage_all)
-/// followed by a fresh Git status refresh.
+/// Spawns a non-blocking side-aware Git stage/unstage op (`side`: 0=staged->unstage, else stage;
+/// `mode`: 0=single, 1=stage_all, 2=unstage_all) followed by a fresh Git status refresh.
 pub fn spawn_async_git_stage_op(
     repo_dir: StringView,
     rel_path: StringView,
-    is_currently_staged: bool,
-    mode: u8,
+    side: u8,
+    op_mode: u8,
+    op_id: u64,
+    ws_gen: u64,
 ): mpsc::Receiver<AsyncGitResult> {
     var ch = mpsc::channel<AsyncGitResult>(2);
     var tx = move ch.sender;
     let rx = move ch.receiver;
     let repo = inspectors::clone_str(repo_dir);
     let path = inspectors::clone_str(rel_path);
-    let staged_flag = is_currently_staged;
-    let op_mode = mode;
 
     let _worker = thread::start_void(
-        fn [move tx, move repo, move path, move staged_flag, move op_mode]() {
+        fn [move tx, move repo, move path, move side, move op_mode, move op_id, move ws_gen]() {
             var ok_op = false;
             var summary = String::new();
             if (op_mode == 1) {
@@ -587,29 +624,30 @@ pub fn spawn_async_git_stage_op(
                 } else {
                     String::from("Failed to unstage all changes")
                 };
-            } else {
-                ok_op = if (staged_flag) {
-                    studio_workflows::git_unstage_path(repo.view(), path.view())
-                } else {
-                    studio_workflows::git_stage_path(repo.view(), path.view())
-                };
-                summary = if (staged_flag) {
+            } else if (side == 0) {
+                ok_op = studio_workflows::git_unstage_path(repo.view(), path.view());
+                summary = if (ok_op) {
                     String::from("Unstaged file")
                 } else {
+                    String::from("Failed to unstage file")
+                };
+            } else {
+                ok_op = studio_workflows::git_stage_path(repo.view(), path.view());
+                summary = if (ok_op) {
                     String::from("Staged file")
+                } else {
+                    String::from("Failed to stage file")
                 };
             }
-            let (br, its) = collect_git_status_bg(repo.view());
-            // Receiver may drop on exit; ignore send failure safely.
-            discard tx.send(
-                AsyncGitResult {
-                    branch: move br,
-                    items: move its,
-                    action_summary: move summary,
-                    action_ok: ok_op,
-                    has_action_summary: true,
-                }
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                move summary,
+                ok_op,
+                true,
             );
+            discard tx.send(move res);
         }
     );
     return rx;
@@ -619,6 +657,8 @@ pub fn spawn_async_git_stage_op(
 pub fn spawn_async_git_commit(
     repo_dir: StringView,
     message: StringView,
+    op_id: u64,
+    ws_gen: u64,
 ): mpsc::Receiver<AsyncGitResult> {
     var ch = mpsc::channel<AsyncGitResult>(2);
     var tx = move ch.sender;
@@ -627,31 +667,81 @@ pub fn spawn_async_git_commit(
     let msg = inspectors::clone_str(message);
 
     let _worker = thread::start_void(
-        fn [move tx, move repo, move msg]() {
+        fn [move tx, move repo, move msg, move op_id, move ws_gen]() {
             let (cok, csum) = studio_workflows::git_commit_staged(
                 repo.view(),
                 msg.view()
             );
-            let (br, its) = collect_git_status_bg(repo.view());
-            // Receiver may drop on exit; ignore send failure safely.
-            discard tx.send(
-                AsyncGitResult {
-                    branch: move br,
-                    items: move its,
-                    action_summary: move csum,
-                    action_ok: cok,
-                    has_action_summary: true,
-                }
+            let res = collect_git_status_bg(
+                repo.view(),
+                op_id,
+                ws_gen,
+                move csum,
+                cok,
+                true,
             );
+            discard tx.send(move res);
         }
     );
     return rx;
 }
 
-/// Spawns a non-blocking Git diff computation off the UI thread.
+fn append_added_untracked_rows(
+    proj: StringView,
+    rpath: StringView,
+    rows: &mut ArrayList<studio_workbench::DiffRow>,
+) {
+    let full = PathView::new(proj).join(PathView::new(rpath));
+    match fs::read_to_string(full.view()) {
+        ok(src) => {
+            rows.push(
+                studio_workbench::DiffRow {
+                    old_line: 0,
+                    new_line: 0,
+                    kind: studio_workbench::DiffRowKind::header,
+                    left_text: String::from("@@ -0,0 +1 @@ (new / untracked file)"),
+                    right_text: inspectors::clone_str(rpath),
+                }
+            );
+            let bs = src.view().bytes();
+            var ls: usize = 0;
+            var idx: usize = 0;
+            var ln: u32 = 1;
+            while (idx <= bs.len() && ln <= 200) {
+                if (idx == bs.len() || bs[idx] == b'\n') {
+                    var le = idx;
+                    if (le > ls && bs[le - 1] == b'\r') {
+                        le -= 1;
+                    }
+                    rows.push(
+                        studio_workbench::DiffRow {
+                            old_line: 0,
+                            new_line: ln,
+                            kind: studio_workbench::DiffRowKind::added,
+                            left_text: String::new(),
+                            right_text: String::from_utf8_lossy(bs[ls..le]),
+                        }
+                    );
+                    ls = idx + 1;
+                    ln += 1;
+                }
+                idx += 1;
+            }
+        },
+        err(_) => {
+            // Untracked file could not be read (deleted/unreadable); skip diff preview rows.
+        },
+    };
+}
+
+/// Spawns a non-blocking side-aware Git diff computation (`0=staged -> base/index`,
+/// `1=unstaged / 3=conflict -> index/worktree`, `2=untracked -> added lines`).
 pub fn spawn_async_git_diff(
     project_dir: StringView,
     rel_path: StringView,
+    side: u8,
+    op_id: u64,
+    ws_gen: u64,
 ): mpsc::Receiver<AsyncGitDiffResult> {
     var ch = mpsc::channel<AsyncGitDiffResult>(2);
     var tx = move ch.sender;
@@ -660,161 +750,412 @@ pub fn spawn_async_git_diff(
     let rpath = inspectors::clone_str(rel_path);
 
     let _worker = thread::start_void(
-        fn [move tx, move proj, move rpath]() {
+        fn [move tx, move proj, move rpath, move side, move op_id, move ws_gen]() {
             var rows = ArrayList<studio_workbench::DiffRow>::new();
-            var fd_opt: studio_workflows::FileDiff? = null;
-            match studio_workflows::diff_index_worktree(
+            if (side == 2) {
+                append_added_untracked_rows(proj.view(), rpath.view(), &mut rows);
+            } else {
+                let side_enum = side_u8_to_enum(side);
+                match studio_workflows::diff_for_side(
+                    PathView::new(proj.view()),
+                    rpath.view(),
+                    side_enum,
+                ) {
+                    ok(fd) => {
+                        var hi: usize = 0;
+                        while (hi < fd.hunks.len()) {
+                            let h = &fd.hunks[hi];
+                            var hdr = String::from("@@ -");
+                            hdr.push_str(
+                                studio_platform::format_u64(h.old_start as u64).view()
+                            );
+                            hdr.push(',');
+                            hdr.push_str(
+                                studio_platform::format_u64(h.old_count as u64).view()
+                            );
+                            hdr.push_str(" +");
+                            hdr.push_str(
+                                studio_platform::format_u64(h.new_start as u64).view()
+                            );
+                            hdr.push(',');
+                            hdr.push_str(
+                                studio_platform::format_u64(h.new_count as u64).view()
+                            );
+                            hdr.push_str(" @@");
+                            rows.push(
+                                studio_workbench::DiffRow {
+                                    old_line: 0,
+                                    new_line: 0,
+                                    kind: studio_workbench::DiffRowKind::header,
+                                    left_text: move hdr,
+                                    right_text: inspectors::clone_str(rpath.view()),
+                                }
+                            );
+                            var old_ln = h.old_start as u32;
+                            var new_ln = h.new_start as u32;
+                            var li: usize = 0;
+                            while (li < h.lines.len()) {
+                                let hl = &h.lines[li];
+                                let txt = String::from_utf8_lossy(hl.bytes.as_slice());
+                                match hl.kind {
+                                    .context => {
+                                        rows.push(
+                                            studio_workbench::DiffRow {
+                                                old_line: old_ln,
+                                                new_line: new_ln,
+                                                kind: studio_workbench::DiffRowKind::equal,
+                                                left_text: inspectors::clone_str(txt.view()),
+                                                right_text: move txt,
+                                            }
+                                        );
+                                        old_ln += 1;
+                                        new_ln += 1;
+                                    },
+                                    .removed => {
+                                        rows.push(
+                                            studio_workbench::DiffRow {
+                                                old_line: old_ln,
+                                                new_line: 0,
+                                                kind: studio_workbench::DiffRowKind::removed,
+                                                left_text: move txt,
+                                                right_text: String::new(),
+                                            }
+                                        );
+                                        old_ln += 1;
+                                    },
+                                    .added => {
+                                        rows.push(
+                                            studio_workbench::DiffRow {
+                                                old_line: 0,
+                                                new_line: new_ln,
+                                                kind: studio_workbench::DiffRowKind::added,
+                                                left_text: String::new(),
+                                                right_text: move txt,
+                                            }
+                                        );
+                                        new_ln += 1;
+                                    },
+                                    .no_newline_marker => {},
+                                };
+                                li += 1;
+                            }
+                            hi += 1;
+                        }
+                    },
+                    err(_) => {
+                        // Git diff failed (e.g. missing repo/index or deleted file); emit empty rows.
+                    },
+                };
+            }
+            discard tx.send(
+                AsyncGitDiffResult {
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: false,
+                    rel_path: move rpath,
+                    side: side,
+                    rows: move rows,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns a non-blocking Git file history load for the real Timeline panel (W02).
+pub fn spawn_async_git_timeline(
+    project_dir: StringView,
+    rel_path: StringView,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncTimelineResult> {
+    var ch = mpsc::channel<AsyncTimelineResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let proj = inspectors::clone_str(project_dir);
+    let rpath = inspectors::clone_str(rel_path);
+
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move rpath, move op_id, move ws_gen]() {
+            var entries = ArrayList<studio_workbench::TimelineEntry>::new();
+            var ok_flag = false;
+            var err_msg = String::new();
+            match studio_workflows::git_file_history(
                 PathView::new(proj.view()),
                 rpath.view(),
+                MAX_TIMELINE_COMMITS,
             ) {
-                ok(fd) => {
-                    if (!fd.hunks.is_empty()) {
-                        fd_opt = move fd;
+                ok(commits) => {
+                    ok_flag = true;
+                    var i: usize = 0;
+                    while (i < commits.len()) {
+                        let cm = &commits[i];
+                        entries.push(
+                            studio_workbench::TimelineEntry {
+                                hash: inspectors::clone_str(cm.short_hash.view()),
+                                summary: inspectors::clone_str(cm.subject.view()),
+                                author: inspectors::clone_str(cm.author.view()),
+                                relative_time: inspectors::clone_str(cm.date_iso.view()),
+                            }
+                        );
+                        i += 1;
                     }
                 },
                 err(_) => {
-                    // Worktree diff unavailable; fall back to HEAD-vs-index below.
+                    err_msg = String::from("Git timeline unavailable for this file");
                 },
             };
-            if (fd_opt == null) {
-                match studio_workflows::diff_base_index(
-                    PathView::new(proj.view()),
-                    rpath.view(),
-                ) {
-                    ok(fd) => {
-                        fd_opt = move fd;
-                    },
-                    err(_) => {
-                        // Non-git or untracked file falls back to showing added lines below.
-                    },
-                };
-            }
-            if let fd = &fd_opt {
-                var hi: usize = 0;
-                while (hi < fd.hunks.len()) {
-                    let h = &fd.hunks[hi];
-                    var hdr = String::from("@@ -");
-                    hdr.push_str(
-                        studio_platform::format_u64(h.old_start as u64).view()
-                    );
-                    hdr.push(',');
-                    hdr.push_str(
-                        studio_platform::format_u64(h.old_count as u64).view()
-                    );
-                    hdr.push_str(" +");
-                    hdr.push_str(
-                        studio_platform::format_u64(h.new_start as u64).view()
-                    );
-                    hdr.push(',');
-                    hdr.push_str(
-                        studio_platform::format_u64(h.new_count as u64).view()
-                    );
-                    hdr.push_str(" @@");
-                    rows.push(
-                        studio_workbench::DiffRow {
-                            old_line: 0,
-                            new_line: 0,
-                            kind: studio_workbench::DiffRowKind::header,
-                            left_text: move hdr,
-                            right_text: inspectors::clone_str(rpath.view()),
-                        }
-                    );
-                    var old_ln = h.old_start as u32;
-                    var new_ln = h.new_start as u32;
-                    var li: usize = 0;
-                    while (li < h.lines.len()) {
-                        let hl = &h.lines[li];
-                        let txt = String::from_utf8_lossy(hl.bytes.as_slice());
-                        match hl.kind {
-                            .context => {
-                                rows.push(
-                                    studio_workbench::DiffRow {
-                                        old_line: old_ln,
-                                        new_line: new_ln,
-                                        kind: studio_workbench::DiffRowKind::equal,
-                                        left_text: inspectors::clone_str(txt.view()),
-                                        right_text: move txt,
-                                    }
-                                );
-                                old_ln += 1;
-                                new_ln += 1;
-                            },
-                            .removed => {
-                                rows.push(
-                                    studio_workbench::DiffRow {
-                                        old_line: old_ln,
-                                        new_line: 0,
-                                        kind: studio_workbench::DiffRowKind::removed,
-                                        left_text: move txt,
-                                        right_text: String::new(),
-                                    }
-                                );
-                                old_ln += 1;
-                            },
-                            .added => {
-                                rows.push(
-                                    studio_workbench::DiffRow {
-                                        old_line: 0,
-                                        new_line: new_ln,
-                                        kind: studio_workbench::DiffRowKind::added,
-                                        left_text: String::new(),
-                                        right_text: move txt,
-                                    }
-                                );
-                                new_ln += 1;
-                            },
-                            .no_newline_marker => {},
-                        };
-                        li += 1;
-                    }
-                    hi += 1;
+            discard tx.send(
+                AsyncTimelineResult {
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: false,
+                    rel_path: move rpath,
+                    entries: move entries,
+                    ok: ok_flag,
+                    error_message: move err_msg,
                 }
+            );
+        }
+    );
+    return rx;
+}
+
+/// Spawns off-thread startup discovery (P01): project tree scan, workspace test discovery,
+/// and `agni --version` probe — ZERO pre-first-frame UI blocking.
+pub fn spawn_async_startup_discovery(
+    project_dir: StringView,
+    agni_bin: StringView,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncStartupDiscoveryResult> {
+    var ch = mpsc::channel<AsyncStartupDiscoveryResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let proj = inspectors::clone_str(project_dir);
+    let bin = inspectors::clone_str(agni_bin);
+
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move bin, move ws_gen]() {
+            let max_entries: usize = 4000;
+            let tree = studio_platform::scan_project_tree(
+                PathView::new(proj.view()),
+                max_entries,
+            );
+            let tree_truncated = tree.len() >= max_entries;
+
+            let ws_disc = studio_build_test::discover_workspace(proj.view(), "startup");
+            var test_names = ArrayList<String>::with_capacity(ws_disc.tests.len());
+            var ti: usize = 0;
+            while (ti < ws_disc.tests.len()) {
+                test_names.push(ws_disc.tests[ti].qualified_name.clone());
+                ti += 1;
             }
-            if (rows.is_empty()) {
-                let full = PathView::new(proj.view()).join(PathView::new(rpath.view()));
-                match fs::read_to_string(full.view()) {
-                    ok(src) => {
-                        rows.push(
-                            studio_workbench::DiffRow {
-                                old_line: 0,
-                                new_line: 0,
-                                kind: studio_workbench::DiffRowKind::header,
-                                left_text: String::from("@@ -0,0 +1 @@ (new / untracked file)"),
-                                right_text: inspectors::clone_str(rpath.view()),
-                            }
-                        );
-                        let bs = src.view().bytes();
-                        var ls: usize = 0;
-                        var idx: usize = 0;
-                        var ln: u32 = 1;
-                        while (idx <= bs.len() && ln <= 120) {
-                            if (idx == bs.len() || bs[idx] == b'\n') {
-                                var le = idx;
-                                if (le > ls && bs[le - 1] == b'\r') {
-                                    le -= 1;
-                                }
-                                rows.push(
-                                    studio_workbench::DiffRow {
-                                        old_line: 0,
-                                        new_line: ln,
-                                        kind: studio_workbench::DiffRowKind::added,
-                                        left_text: String::new(),
-                                        right_text: String::from_utf8_lossy(bs[ls..le]),
-                                    }
-                                );
-                                ls = idx + 1;
-                                ln += 1;
-                            }
-                            idx += 1;
+
+            var ver_label = String::from("Agni unavailable");
+            let vout = Command::new(
+                bin.view()
+            ).arg("--version").stdout(.piped).stderr(.piped).output();
+            match move vout {
+                ok(o) => {
+                    if (o.status.success()) {
+                        let vs = String::from_utf8_lossy(o.stdout.as_slice());
+                        let vt = vs.view().trim();
+                        if (vt.bytes().len() > 0) {
+                            ver_label = String::from(vt);
                         }
-                    },
-                    err(_) => {
-                        // Unreadable file returns empty diff rows cleanly.
-                    },
-                };
+                    }
+                },
+                err(_) => {
+                    // Version probe failed; keep fallback Agni version label.
+                },
+            };
+
+            discard tx.send(
+                AsyncStartupDiscoveryResult {
+                    op_id: 0,
+                    ws_gen: ws_gen,
+                    cancelled: false,
+                    tree: move tree,
+                    tree_truncated: tree_truncated,
+                    test_names: move test_names,
+                    test_discovery_complete: ws_disc.complete,
+                    test_discovery_error: move ws_disc.discovery_error,
+                    agni_version_label: move ver_label,
+                }
+            );
+        }
+    );
+    return rx;
+}
+
+fn should_skip_search_dir(name: StringView): bool {
+    return name == "." || name == ".." || name == ".git" || name == ".agni" ||
+        name == "node_modules" || name == "target" || name == "build" || name == "dist";
+}
+
+fn is_searchable_text_ext(name: StringView): bool {
+    return name.ends_with(".agni") || name.ends_with(".uix") || name.ends_with(".toml") ||
+        name.ends_with(".lock") || name.ends_with(".json") || name.ends_with(".md") ||
+        name.ends_with(".txt") || name.ends_with(".c") || name.ends_with(".h") ||
+        name.ends_with(".cpp") || name.ends_with(".hpp") || name.ends_with(".rs") ||
+        name.ends_with(".py") || name.ends_with(".js") || name.ends_with(".ts") ||
+        name.ends_with(".mjs") || name.ends_with(".ps1") || name.ends_with(".sh") ||
+        name.ends_with(".yml") || name.ends_with(".yaml") || name.ends_with(".csv") ||
+        name.ends_with(".wgsl") || name.ends_with(".hlsl") || name.ends_with(".glsl") ||
+        name.ends_with(".sql");
+}
+
+fn collect_search_files(
+    root: StringView,
+    rel_prefix: StringView,
+    depth: usize,
+    out: &mut ArrayList<studio_language::WorkspaceFileText>,
+    truncated: &mut bool,
+) {
+    if (depth > MAX_SEARCH_DEPTH || out.len() >= MAX_SEARCH_FILES) {
+        if (out.len() >= MAX_SEARCH_FILES) {
+            *truncated = true;
+        }
+        return;
+    }
+    let dir_path = if (rel_prefix.bytes().len() == 0) {
+        PathView::new(root).join(".")
+    } else {
+        PathView::new(root).join(rel_prefix)
+    };
+    let entries = match fs::read_dir(&dir_path) {
+        ok(es) => move es,
+        err(_) => {
+            return;
+        },
+    };
+    var i: usize = 0;
+    while (i < entries.len()) {
+        if (out.len() >= MAX_SEARCH_FILES) {
+            *truncated = true;
+            return;
+        }
+        let name_s = entries[i].name.to_string_lossy();
+        let name_v = name_s.view();
+        if (should_skip_search_dir(name_v)) {
+            i += 1;
+            continue;
+        }
+        var rel = String::new();
+        if (rel_prefix.bytes().len() > 0) {
+            rel.push_str(rel_prefix);
+            rel.push_byte(b'/');
+        }
+        rel.push_str(name_v);
+        match entries[i].kind {
+            .directory => {
+                collect_search_files(root, rel.view(), depth + 1, out, truncated);
+            },
+            .file => {
+                if (is_searchable_text_ext(name_v)) {
+                    let full = PathView::new(root).join(rel.view());
+                    var size_ok = true;
+                    match fs::metadata(&full) {
+                        ok(md) => {
+                            if (md.size > MAX_SEARCH_FILE_BYTES) {
+                                size_ok = false;
+                            }
+                        },
+                        err(_) => {
+                            size_ok = false;
+                        },
+                    };
+                    if (size_ok) {
+                        match fs::read_file(&full) {
+                            ok(bytes) => {
+                                if (utf8::validate(bytes.as_slice())) {
+                                    match String::from_utf8(move bytes) {
+                                        ok(text) => {
+                                            out.push(
+                                                studio_language::WorkspaceFileText {
+                                                    rel_path: move rel,
+                                                    text: move text,
+                                                }
+                                            );
+                                        },
+                                        err(_) => {
+                                            // Skip unreadable or non-UTF-8 file during workspace search.
+                                        },
+                                    };
+                                }
+                            },
+                            err(_) => {
+                                // Skip file whose metadata cannot be queried during search.
+                            },
+                        };
+                    }
+                }
+            },
+            _ => {},
+        };
+        i += 1;
+    }
+}
+
+/// Spawns an off-thread full-workspace search across ALL text files plus unsaved `overlays` (P05).
+pub fn spawn_async_workspace_search(
+    project_dir: StringView,
+    query: StringView,
+    overlays: ArrayList<studio_language::WorkspaceFileText>,
+    op_id: u64,
+    ws_gen: u64,
+): mpsc::Receiver<AsyncSearchResult> {
+    var ch = mpsc::channel<AsyncSearchResult>(2);
+    var tx = move ch.sender;
+    let rx = move ch.receiver;
+    let proj = inspectors::clone_str(project_dir);
+    let q_str = inspectors::clone_str(query);
+
+    let _worker = thread::start_void(
+        fn [move tx, move proj, move q_str, move overlays, move op_id, move ws_gen]() {
+            var disk_files = ArrayList<studio_language::WorkspaceFileText>::new();
+            var walk_truncated = false;
+            collect_search_files(
+                proj.view(),
+                "",
+                0,
+                &mut disk_files,
+                &mut walk_truncated
+            );
+            let q = studio_language::WorkspaceSearchQuery::simple(
+                q_str.view(),
+                MAX_SEARCH_RESULTS,
+            );
+            let res = studio_language::search_workspace_with_query(
+                disk_files.as_slice(),
+                overlays.as_slice(),
+                &q,
+            );
+            var hits = ArrayList<studio_workbench::SearchHitEntry>::with_capacity(
+                res.hits.len()
+            );
+            var i: usize = 0;
+            while (i < res.hits.len()) {
+                hits.push(
+                    studio_workbench::SearchHitEntry {
+                        file: inspectors::clone_str(res.hits[i].rel_path.view()),
+                        line: res.hits[i].line,
+                        preview: inspectors::clone_str(res.hits[i].preview.view()),
+                    }
+                );
+                i += 1;
             }
-            // Receiver may drop on exit; ignore send failure safely.
-            discard tx.send(AsyncGitDiffResult { rel_path: move rpath, rows: move rows, });
+            discard tx.send(
+                AsyncSearchResult {
+                    op_id: op_id,
+                    ws_gen: ws_gen,
+                    cancelled: false,
+                    hits: move hits,
+                    files_searched: res.files_searched,
+                    total_matches: res.total_matches,
+                    truncated: res.truncated || walk_truncated,
+                }
+            );
         }
     );
     return rx;

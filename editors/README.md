@@ -1,6 +1,6 @@
 # P02 Editor Integrations — Inventory, Audit & Adapters
 
-Real read-only inventory against `C:\repos\cairn\editors` (commit `db5597e7ce8def42900dcbe646d6a95952486313`, `agni 0.18.0`, VS Code `1.147.0`, Zed `1.33.0`). Neither `cairn` nor its editor trees are mutated.
+Real read-only inventory against `<REPOS_ROOT>/cairn/editors` (commit `db5597e7ce8def42900dcbe646d6a95952486313`, `agni 0.18.0`, VS Code `1.147.0`, Zed `1.33.0`). Neither `cairn` nor its editor trees are mutated.
 
 ## Existing Baseline Results (Executed Read-Only)
 | Client | Version | Check Run | Result |

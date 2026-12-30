@@ -10,14 +10,152 @@ import std::ops;
 import std::path::PathView;
 import std::string::String;
 import std::string::StringView;
+import std::string::utf8;
 import std::time::Instant;
 import transaction;
+
+/// Default threshold distinguishing normal editable files from large editable files (1 MiB).
+pub const DEFAULT_LARGE_EDITABLE_THRESHOLD_BYTES: u64 = 1048576;
 
 /// Default maximum editable file size before falling back to read-only paged viewing (32 MiB).
 pub const DEFAULT_MAX_EDITABLE_BYTES: u64 = 33554432;
 
 /// Default bounded viewport window size for read-only log viewing (64 KiB).
 pub const DEFAULT_LOG_WINDOW_BYTES: usize = 65536;
+
+/// Header sample size read by `probe_open_mode` for binary/UTF-8 classification (8 KiB).
+const OPEN_PROBE_SAMPLE_BYTES: usize = 8192;
+
+/// Classification returned by `probe_open_mode` before allocating a full document buffer.
+pub enum FileOpenKind: Copy, ops::Eq {
+    editable,
+    large_editable,
+    read_only_oversize,
+    read_only_binary,
+}
+
+/// Result of lightweight metadata + 8 KiB prefix probe for desktop file opening (P06).
+pub struct FileOpenProbe: Copy, ops::Eq {
+    pub kind: FileOpenKind;
+    pub size_bytes: u64;
+    pub sample_bytes: usize;
+    pub has_nul: bool;
+    pub valid_utf8_prefix: bool;
+}
+
+/// Validates a bounded file-prefix sample as UTF-8, allowing a truncated trailing scalar
+/// only when `sample_was_truncated` is true (i.e. file continues past the sample buffer).
+fn is_valid_utf8_sample(bytes: Slice<u8>, sample_was_truncated: bool): bool {
+    var pos: usize = 0;
+    let n = bytes.len();
+    while (pos < n) {
+        if (bytes[pos] < 0x80) {
+            pos += 1;
+            continue;
+        }
+        if let err_info = utf8::first_error(bytes[pos..n]) {
+            let is_trunc = match err_info.kind {
+                .truncated => true,
+                _ => false,
+            };
+            if (sample_was_truncated && is_trunc && err_info.offset + pos + 4 > n) {
+                return true;
+            }
+            return false;
+        }
+        break;
+    }
+    return true;
+}
+
+/// Lightweight desktop open probe reading only file metadata and at most an 8 KiB prefix.
+/// Distinguishes normal editable, large editable, large read-only paged, and binary files
+/// without loading oversized files into memory.
+pub fn probe_open_mode(
+    path: PathView,
+    large_threshold_bytes: u64,
+    max_editable_bytes: u64
+): FileOpenProbe fails LargeFileError {
+    let meta = match fs::metadata(path) {
+        ok(m) => m,
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+    let size = meta.size;
+    if (size > max_editable_bytes) {
+        return ok(
+            FileOpenProbe {
+                kind: .read_only_oversize,
+                size_bytes: size,
+                sample_bytes: 0,
+                has_nul: false,
+                valid_utf8_prefix: false,
+            }
+        );
+    }
+
+    var file = match fs::File::open(path) {
+        ok(f) => move f,
+        err(_) => {
+            return err(LargeFileError::io_error);
+        },
+    };
+    var sample = ArrayList<u8>::with_capacity(OPEN_PROBE_SAMPLE_BYTES);
+    var tmp: u8[1024] = [0; 1024];
+    var rem = OPEN_PROBE_SAMPLE_BYTES;
+    while (rem > 0) {
+        let want = if (rem > 1024) { 1024 } else { rem };
+        let got = match file.read(tmp[0..want]) {
+            ok(n) => n,
+            err(_) => {
+                return err(LargeFileError::io_error);
+            },
+        };
+        if (got == 0) {
+            break;
+        }
+        var i: usize = 0;
+        while (i < got) {
+            sample.push(tmp[i]);
+            i += 1;
+        }
+        rem -= got;
+        if (got < want) {
+            break;
+        }
+    }
+
+    let sl = sample.as_slice();
+    var has_nul = false;
+    var j: usize = 0;
+    while (j < sl.len()) {
+        if (sl[j] == 0) {
+            has_nul = true;
+            break;
+        }
+        j += 1;
+    }
+    let truncated = size > (sl.len() as u64);
+    let valid_u8 = !has_nul && is_valid_utf8_sample(sl, truncated);
+    let kind: FileOpenKind = if (has_nul || !valid_u8) {
+        .read_only_binary
+    } else if (size > large_threshold_bytes) {
+        .large_editable
+    } else {
+        .editable
+    };
+
+    return ok(
+        FileOpenProbe {
+            kind: kind,
+            size_bytes: size,
+            sample_bytes: sl.len(),
+            has_nul: has_nul,
+            valid_utf8_prefix: valid_u8,
+        }
+    );
+}
 
 /// Access mode assigned when opening a file.
 pub enum OpenMode: Copy, ops::Eq {
@@ -83,14 +221,16 @@ pub fn open_editable_file(
     let total_bytes = meta.size;
     if (total_bytes > max_editable_bytes) {
         // Do NOT read oversized files into an editable DocumentBuffer.
-        return ok(LargeOpenResult {
-            buffer: transaction::DocumentBuffer::new(key),
-            mode: .read_only_oversize,
-            total_bytes: total_bytes,
-            read_elapsed_us: 0,
-            ready_elapsed_us: 0,
-            first_viewport_bytes: 0,
-        });
+        return ok(
+            LargeOpenResult {
+                buffer: transaction::DocumentBuffer::new(key),
+                mode: .read_only_oversize,
+                total_bytes: total_bytes,
+                read_elapsed_us: 0,
+                ready_elapsed_us: 0,
+                first_viewport_bytes: 0,
+            }
+        );
     }
 
     let t_read = Instant::now();
@@ -107,14 +247,16 @@ pub fn open_editable_file(
         ok(d) => move d,
         err(_) => {
             let ready_us = t_ready.elapsed().as_micros();
-            return ok(LargeOpenResult {
-                buffer: transaction::DocumentBuffer::new(key),
-                mode: .read_only_invalid_utf8,
-                total_bytes: total_bytes,
-                read_elapsed_us: read_us,
-                ready_elapsed_us: ready_us,
-                first_viewport_bytes: 0,
-            });
+            return ok(
+                LargeOpenResult {
+                    buffer: transaction::DocumentBuffer::new(key),
+                    mode: .read_only_invalid_utf8,
+                    total_bytes: total_bytes,
+                    read_elapsed_us: read_us,
+                    ready_elapsed_us: ready_us,
+                    first_viewport_bytes: 0,
+                }
+            );
         },
     };
 
@@ -134,14 +276,16 @@ pub fn open_editable_file(
 
     var buf = transaction::DocumentBuffer::new(key);
     buf.doc = move doc;
-    return ok(LargeOpenResult {
-        buffer: move buf,
-        mode: .editable,
-        total_bytes: total_bytes,
-        read_elapsed_us: read_us,
-        ready_elapsed_us: ready_us,
-        first_viewport_bytes: vp_bytes,
-    });
+    return ok(
+        LargeOpenResult {
+            buffer: move buf,
+            mode: .editable,
+            total_bytes: total_bytes,
+            read_elapsed_us: read_us,
+            ready_elapsed_us: ready_us,
+            first_viewport_bytes: vp_bytes,
+        }
+    );
 }
 
 /// Strictly bounded read-only paged viewer for 100 MiB+ log files.
@@ -177,14 +321,16 @@ pub fn PagedLogViewer::open(
         },
     };
     var scratch = ArrayList<u8>::with_capacity(cap);
-    return ok(PagedLogViewer {
-        file: move file,
-        total_file_bytes: meta.size,
-        window_bytes: cap,
-        scratch: move scratch,
-        last_offset: 0,
-        last_read: 0,
-    });
+    return ok(
+        PagedLogViewer {
+            file: move file,
+            total_file_bytes: meta.size,
+            window_bytes: cap,
+            scratch: move scratch,
+            last_offset: 0,
+            last_read: 0,
+        }
+    );
 }
 
 /// Total file size on disk in bytes.
@@ -200,11 +346,7 @@ pub fn PagedLogViewer.guard_save(): bool fails LargeFileError {
 
 /// Seeks to `offset` and reads at most `window_bytes` into the bounded scratch buffer.
 pub mut fn PagedLogViewer.read_window(offset: u64): LogWindow fails LargeFileError {
-    let start = if (offset > self.total_file_bytes) {
-        self.total_file_bytes
-    } else {
-        offset
-    };
+    let start = if (offset > self.total_file_bytes) { self.total_file_bytes } else { offset };
     match self.file.seek(SeekFrom::start { offset: start }) {
         ok(_) => {},
         err(_) => {
@@ -242,15 +384,17 @@ pub mut fn PagedLogViewer.read_window(offset: u64): LogWindow fails LargeFileErr
     self.last_read = n_read;
     let text = String::from_utf8_lossy(self.scratch.as_slice());
 
-    return ok(LogWindow {
-        window_offset: start,
-        bytes_read: n_read,
-        bytes_in_memory: self.scratch.len(),
-        total_file_bytes: self.total_file_bytes,
-        has_prev: start > 0,
-        has_next: start + (n_read as u64) < self.total_file_bytes,
-        text: move text,
-    });
+    return ok(
+        LogWindow {
+            window_offset: start,
+            bytes_read: n_read,
+            bytes_in_memory: self.scratch.len(),
+            total_file_bytes: self.total_file_bytes,
+            has_prev: start > 0,
+            has_next: start + (n_read as u64) < self.total_file_bytes,
+            text: move text,
+        }
+    );
 }
 
 fn log_byte_lower_ascii(b: u8): u8 {
@@ -260,7 +404,12 @@ fn log_byte_lower_ascii(b: u8): u8 {
     return b;
 }
 
-fn log_match_at(hay: Slice<u8>, pos: usize, needle: Slice<u8>, case_sensitive: bool): bool {
+fn log_match_at(
+    hay: Slice<u8>,
+    pos: usize,
+    needle: Slice<u8>,
+    case_sensitive: bool
+): bool {
     let qlen = needle.len();
     if (pos + qlen > hay.len()) {
         return false;

@@ -4,9 +4,12 @@
 module app::controller;
 
 import app::debug_term;
+import app::diag_store;
+import app::doc_lifecycle;
 import app::inspectors;
 import seam;
 import std::collection::ArrayList;
+import std::encoding::hex;
 import std::fs;
 import std::path::PathView;
 import std::process::Command;
@@ -21,8 +24,68 @@ import studio_language;
 import studio_platform;
 import studio_workbench;
 
-/// Default path to the Agni compiler executable on Windows.
-pub const DEFAULT_AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+/// Default logical Agni toolchain command name (resolved dynamically via `resolve_agni_bin()`).
+pub const DEFAULT_AGNI_BIN: StringView = "agni";
+
+/// Dynamically resolves the active `agni` executable on host (never hardcoded user path).
+pub fn resolve_agni_bin(): String {
+    return studio_platform::resolve_agni_executable("");
+}
+
+/// Parses `entry = "..."` from `agni.toml` without spawning any compiler subprocesses (`P01`).
+fn parse_manifest_entry_rel(root_dir: StringView): String? {
+    let mp = PathView::new(root_dir).join(PathView::new("agni.toml"));
+    let text = match fs::read_to_string(mp.view()) {
+        ok(s) => move s,
+        err(_) => {
+            return null;
+        },
+    };
+    let bs = text.as_bytes();
+    var i: usize = 0;
+    while (i < bs.len()) {
+        var line_end = i;
+        while (line_end < bs.len() && bs[line_end] != b'\n') {
+            line_end += 1;
+        }
+        let line = text.view().slice(i, line_end).trim();
+        if (line.starts_with("entry")) {
+            let after_key = line.slice(5, line.bytes().len()).trim_start();
+            if (after_key.starts_with("=")) {
+                let rhs = after_key.slice(1, after_key.bytes().len()).trim();
+                let rb = rhs.bytes();
+                if (rb.len() >= 2 && rb[0] == b'"') {
+                    var q_end: usize = 1;
+                    while (q_end < rb.len() && rb[q_end] != b'"') {
+                        q_end += 1;
+                    }
+                    if (q_end > 1 && q_end < rb.len()) {
+                        return inspectors::clone_str(rhs.slice(1, q_end));
+                    }
+                }
+            }
+        }
+        i = if (line_end < bs.len()) { line_end + 1 } else { bs.len() };
+    }
+    return null;
+}
+
+/// Computes the user-config session file path hashed by canonical workspace root (outside Git checkout, `D09`).
+pub fn session_file_for_workspace(project_dir: StringView): String {
+    let cfg_root = studio_platform::resolve_user_config_dir();
+    let canon = studio_platform::canonical_file_key(project_dir);
+    let digest = studio_platform::sha256_bytes(canon.as_bytes());
+    let full_hex = hex::encode(&digest.bytes);
+    var leaf = String::from("session_");
+    let hlen = full_hex.len();
+    let take = if (hlen > 16) { 16 } else { hlen };
+    leaf.push_str(full_hex.view().slice(0, take));
+    leaf.push_str(".json");
+    let dir_p = PathView::new(cfg_root.view()).join(PathView::new("sessions"));
+    discard fs::create_dir_all(dir_p.view());
+    let full_p = dir_p.view().join(PathView::new(leaf.view()));
+    return String::from_utf8_lossy(full_p.as_bytes());
+}
 
 /// Probes the installed `agni` toolchain dynamically (`agni --version` -> e.g. `"Agni 0.19.0"`).
 fn detect_live_agni_version_label(agni_bin: StringView): String {
@@ -105,12 +168,13 @@ fn pick_entry_rel_path(
     return String::from("src\\main.agni");
 }
 
-/// Discovers real tests across root and workspace `packages/*` (marked `skipped` until run).
+/// Discovers real tests across root and workspace `packages/*` (marked `not_run` until executed).
 fn populate_workspace_tests(
     wb: &mut studio_workbench::StudioWorkbench,
     root_dir: StringView,
     pm: &studio_build_test::ProjectManager,
 ) {
+    let agni_bin = resolve_agni_bin();
     wb.bottom_tool.test_rows.clear();
     var ti: usize = 0;
     while (ti < pm.discovery_snap.tests.len() && ti < 48) {
@@ -118,48 +182,87 @@ fn populate_workspace_tests(
         wb.bottom_tool.test_rows.push(
             studio_workbench::TestResultRow {
                 name: inspectors::clone_str(t.qualified_name.view()),
-                status: studio_workbench::TestRowStatus::skipped,
+                status: studio_workbench::TestRowStatus::not_run,
                 duration_ms: 0,
             }
         );
         ti += 1;
     }
     if (wb.bottom_tool.test_rows.is_empty()) {
-        let pkgs: StringView[6] = [
-            "packages/workbench",
-            "packages/language",
-            "packages/debug_inspect",
-            "packages/platform",
-            "packages/editor_model",
-            "packages/build_test",
-        ];
-        var pi: usize = 0;
-        while (pi < 6 && wb.bottom_tool.test_rows.len() < 32) {
-            let mdir = PathView::new(root_dir).join(PathView::new(pkgs[pi]));
-            let mstr = String::from_utf8_lossy(mdir.as_bytes());
-            let mpm = studio_build_test::open_project(mstr.view(), DEFAULT_AGNI_BIN);
-            let snap = &mpm.discovery_snap;
-            var k: usize = 0;
-            while (k < snap.tests.len() && wb.bottom_tool.test_rows.len() < 32) {
-                wb.bottom_tool.test_rows.push(
-                    studio_workbench::TestResultRow {
-                        name: inspectors::clone_str(
-                            snap.tests[k].qualified_name.view()
-                        ),
-                        status: studio_workbench::TestRowStatus::skipped,
-                        duration_ms: 0,
-                    }
-                );
-                k += 1;
-            }
-            pi += 1;
+        let ws_disc = studio_build_test::discover_workspace(root_dir, agni_bin.view());
+        var wi: usize = 0;
+        while (wi < ws_disc.tests.len() && wb.bottom_tool.test_rows.len() < 48) {
+            wb.bottom_tool.test_rows.push(
+                studio_workbench::TestResultRow {
+                    name: inspectors::clone_str(
+                        ws_disc.tests[wi].qualified_name.view()
+                    ),
+                    status: studio_workbench::TestRowStatus::not_run,
+                    duration_ms: 0,
+                }
+            );
+            wi += 1;
         }
     }
 }
 
-/// Fast non-blocking workspace loader for interactive desktop startup:
+/// Instant pre-first-frame workspace loader (`P01`, `D07`, `W01`):
+/// ZERO synchronous `agni --version`, ZERO synchronous 6-package test discovery,
+/// ZERO 4,000-file scan before first frame, and ZERO fake sample-code fallback on read failure.
+pub fn load_project_workspace_instant(
+    wb: &mut studio_workbench::StudioWorkbench,
+    lifecycle: &mut doc_lifecycle::DocLifecycleManager,
+    root_dir: StringView,
+    entry_rel: StringView,
+    layout_field_lines: &mut ArrayList<u32>,
+    probe_cache: &mut studio_language::LanguageServerProbeCache,
+) {
+    wb.shell.project_name = String::from("Alloy");
+    wb.shell.workspace_label = folder_basename(root_dir);
+    wb.shell.workspace_context = inspectors::clone_str(root_dir);
+    wb.shell.status.trust = if (lifecycle.is_trusted) {
+        studio_workbench::TrustBadge::trusted
+    } else {
+        studio_workbench::TrustBadge::untrusted
+    };
+    wb.shell.status.compiler_version = String::from("Detecting...");
+    wb.wizard.toolchain_label = String::from("Detecting...");
+    wb.shell.run_config_label = String::from("Debug");
+    wb.shell.lsp_status = String::from("Starting LSP...");
+
+    // Determine initial entry strictly from explicit arg or `agni.toml` (no full scan, no fake fallback).
+    var chosen_rel = inspectors::clone_str(entry_rel);
+    if (chosen_rel.view().bytes().is_empty()) {
+        if let manifest_entry = parse_manifest_entry_rel(root_dir) {
+            chosen_rel = move manifest_entry;
+        }
+    }
+    if (!chosen_rel.view().bytes().is_empty()) {
+        let open_res = lifecycle.open_file(wb, chosen_rel.view(), false);
+        if let open_doc_id = open_res.0 {
+            if let didx = wb.find_doc_index(open_doc_id) {
+                let src_text = wb.docs[didx].slice_utf8(0, wb.docs[didx].byte_len());
+                inspectors::sync_dynamic_inspectors_for_active_doc(
+                    wb,
+                    chosen_rel.view(),
+                    src_text.view(),
+                    1,
+                    1,
+                    layout_field_lines,
+                    probe_cache,
+                );
+            }
+        } else if (!open_res.1.view().bytes().is_empty()) {
+            wb.shell.lsp_status = inspectors::clone_str(open_res.1.view());
+        }
+    }
+    wb.rebuild_palette_catalog();
+}
+
+/// Fast non-blocking workspace loader for screenshot capture / standalone callers:
 /// loads Explorer tree (up to 4000 files), packages/tests metadata, and initial entry document
-/// WITHOUT synchronously spawning `agni lsp`, `git status`, or `where.exe` on the UI thread!
+/// WITHOUT synchronously spawning `agni lsp`, `git status`, or `where.exe` on the UI thread,
+/// and NEVER substituting fake sample code under a real file path on read failure (`D07`).
 pub fn load_project_workspace_fast(
     wb: &mut studio_workbench::StudioWorkbench,
     root_dir: StringView,
@@ -167,14 +270,15 @@ pub fn load_project_workspace_fast(
     layout_field_lines: &mut ArrayList<u32>,
     probe_cache: &mut studio_language::LanguageServerProbeCache,
 ) {
+    let agni_bin = resolve_agni_bin();
     inspectors::load_project_explorer(wb, root_dir, false);
 
-    let pm = studio_build_test::open_project(root_dir, DEFAULT_AGNI_BIN);
+    let pm = studio_build_test::open_project(root_dir, agni_bin.view());
     wb.shell.project_name = String::from("Alloy");
     wb.shell.workspace_label = folder_basename(root_dir);
     wb.shell.workspace_context = inspectors::clone_str(root_dir);
-    wb.shell.status.trust = studio_workbench::TrustBadge::trusted;
-    let tc_label = detect_live_agni_version_label(DEFAULT_AGNI_BIN);
+    wb.shell.status.trust = studio_workbench::TrustBadge::untrusted;
+    let tc_label = detect_live_agni_version_label(agni_bin.view());
     wb.shell.status.compiler_version = inspectors::clone_str(tc_label.view());
     wb.wizard.toolchain_label = move tc_label;
     wb.shell.run_config_label = String::from("Debug");
@@ -204,34 +308,38 @@ pub fn load_project_workspace_fast(
 
     populate_workspace_tests(wb, root_dir, &pm);
 
-    let chosen_rel = if (entry_rel.bytes().is_empty()) {
-        pick_entry_rel_path(wb, root_dir)
-    } else {
-        inspectors::clone_str(entry_rel)
-    };
+    var chosen_rel = inspectors::clone_str(entry_rel);
+    if (chosen_rel.view().bytes().is_empty()) {
+        if let me = parse_manifest_entry_rel(root_dir) {
+            chosen_rel = move me;
+        } else {
+            chosen_rel = pick_entry_rel_path(wb, root_dir);
+        }
+    }
     let full_entry = PathView::new(root_dir).join(PathView::new(chosen_rel.view()));
-    let src_text = match fs::read_to_string(full_entry.view()) {
-        ok(s) => move s,
-        err(_) => String::from(
-            "module main;\n\nfn main(): i32 {\n    let x = 42;\n    return x;\n}\n"
-        ),
+    match fs::read_to_string(full_entry.view()) {
+        ok(src_text) => {
+            let entry_abs_str = String::from_utf8_lossy(full_entry.as_bytes());
+            wb.open_persistent_document(
+                entry_abs_str.view(),
+                chosen_rel.view(),
+                src_text.view()
+            );
+            inspectors::sync_dynamic_inspectors_for_active_doc(
+                wb,
+                chosen_rel.view(),
+                src_text.view(),
+                1,
+                1,
+                layout_field_lines,
+                probe_cache,
+            );
+        },
+        err(_) => {
+            // Honest empty state on unreadable entry (never invent fake sample code under real path, D07).
+            wb.shell.lsp_status = String::from("Entry file unreadable");
+        },
     };
-    let entry_abs_str = String::from_utf8_lossy(full_entry.as_bytes());
-    wb.open_persistent_document(
-        entry_abs_str.view(),
-        chosen_rel.view(),
-        src_text.view()
-    );
-
-    inspectors::sync_dynamic_inspectors_for_active_doc(
-        wb,
-        chosen_rel.view(),
-        src_text.view(),
-        1,
-        1,
-        layout_field_lines,
-        probe_cache,
-    );
     wb.rebuild_palette_catalog();
 }
 
@@ -242,14 +350,15 @@ pub fn load_project_workspace_state(
     entry_rel: StringView,
     layout_field_lines: &mut ArrayList<u32>,
 ): studio_language::IdeLspSession {
+    let agni_bin = resolve_agni_bin();
     inspectors::load_project_explorer(wb, root_dir, false);
 
-    let pm = studio_build_test::open_project(root_dir, DEFAULT_AGNI_BIN);
+    let pm = studio_build_test::open_project(root_dir, agni_bin.view());
     wb.shell.project_name = String::from("Alloy");
     wb.shell.workspace_label = folder_basename(root_dir);
     wb.shell.workspace_context = inspectors::clone_str(root_dir);
-    wb.shell.status.trust = studio_workbench::TrustBadge::trusted;
-    let tc_label = detect_live_agni_version_label(DEFAULT_AGNI_BIN);
+    wb.shell.status.trust = studio_workbench::TrustBadge::untrusted;
+    let tc_label = detect_live_agni_version_label(agni_bin.view());
     wb.shell.status.compiler_version = inspectors::clone_str(tc_label.view());
     wb.wizard.toolchain_label = move tc_label;
     wb.shell.run_config_label = String::from("Debug");
@@ -280,72 +389,78 @@ pub fn load_project_workspace_state(
     inspectors::refresh_git_panel(wb, root_dir);
     inspectors::populate_workspace_search(wb, root_dir, "struct");
 
-    let chosen_rel = if (entry_rel.bytes().is_empty()) {
-        pick_entry_rel_path(wb, root_dir)
-    } else {
-        inspectors::clone_str(entry_rel)
-    };
+    var chosen_rel = inspectors::clone_str(entry_rel);
+    if (chosen_rel.view().bytes().is_empty()) {
+        if let me = parse_manifest_entry_rel(root_dir) {
+            chosen_rel = move me;
+        } else {
+            chosen_rel = pick_entry_rel_path(wb, root_dir);
+        }
+    }
     let full_entry = PathView::new(root_dir).join(PathView::new(chosen_rel.view()));
-    let src_text = match fs::read_to_string(full_entry.view()) {
-        ok(s) => move s,
-        err(_) => String::from(
-            "module main;\n\nfn main(): i32 {\n    let x = 42;\n    return x;\n}\n"
-        ),
-    };
-    let entry_abs_str = String::from_utf8_lossy(full_entry.as_bytes());
-    wb.open_persistent_document(
-        entry_abs_str.view(),
-        chosen_rel.view(),
-        src_text.view()
-    );
-
-    var probe_cache = studio_language::LanguageServerProbeCache::new();
-    inspectors::sync_dynamic_inspectors_for_active_doc(
-        wb,
-        chosen_rel.view(),
-        src_text.view(),
-        1,
-        1,
-        layout_field_lines,
-        &mut probe_cache,
-    );
-
-    var sess = studio_language::IdeLspSession::start_for_workspace(DEFAULT_AGNI_BIN, root_dir);
-    if (studio_language::detect_alloy_language(
-        chosen_rel.view()
-    ) == studio_language::AlloyLangId::agni) {
-        let open_res = sess.open_file(entry_abs_str.view(), src_text.view());
-        if (!open_res.tokens.is_empty()) {
-            inspectors::apply_highlight_tokens(wb, &open_res.tokens);
-        }
-        if (!open_res.outline.is_empty()) {
-            inspectors::load_outline_from_items(wb, &open_res.outline);
-        }
-    }
-    if (sess.is_lsp_live()) {
-        wb.shell.lsp_status = String::from("Agni LSP ready");
-        wb.shell.status.workspace_context = String::from("agni lsp active");
-        let diags = sess.poll_diagnostics(entry_abs_str.view(), 300);
-        wb.bottom_tool.problems.clear();
-        var k: usize = 0;
-        while (k < diags.len()) {
-            let d = &diags[k];
-            var loc = inspectors::clone_str(chosen_rel.view());
-            loc.push(':');
-            loc.push_str(studio_platform::format_u64((d.line + 1) as u64).view());
-            wb.bottom_tool.problems.push(
-                studio_workbench::ProblemRow {
-                    is_error: d.severity <= 1,
-                    code: inspectors::clone_str(d.code.view()),
-                    message: inspectors::clone_str(d.message.view()),
-                    location: move loc,
-                }
+    var sess = studio_language::IdeLspSession::start_for_workspace(agni_bin.view(), root_dir);
+    match fs::read_to_string(full_entry.view()) {
+        ok(src_text) => {
+            let entry_abs_str = String::from_utf8_lossy(full_entry.as_bytes());
+            wb.open_persistent_document(
+                entry_abs_str.view(),
+                chosen_rel.view(),
+                src_text.view()
             );
-            k += 1;
-        }
-    } else {
-        wb.shell.lsp_status = String::from("Syntax-only");
-    }
+
+            var probe_cache = studio_language::LanguageServerProbeCache::new();
+            inspectors::sync_dynamic_inspectors_for_active_doc(
+                wb,
+                chosen_rel.view(),
+                src_text.view(),
+                1,
+                1,
+                layout_field_lines,
+                &mut probe_cache,
+            );
+
+            if (studio_language::detect_alloy_language(
+                chosen_rel.view()
+            ) == studio_language::AlloyLangId::agni) {
+                let open_res = sess.open_file(entry_abs_str.view(), src_text.view());
+                if (!open_res.tokens.is_empty()) {
+                    inspectors::apply_highlight_tokens(wb, &open_res.tokens);
+                }
+                if (!open_res.outline.is_empty()) {
+                    inspectors::load_outline_from_items(wb, &open_res.outline);
+                }
+            }
+            if (sess.is_lsp_live()) {
+                wb.shell.lsp_status = String::from("Agni LSP ready");
+                wb.shell.status.workspace_context = String::from("agni lsp active");
+                let diags = sess.poll_diagnostics(entry_abs_str.view(), 300);
+                wb.bottom_tool.problems.clear();
+                var k: usize = 0;
+                while (k < diags.len()) {
+                    let d = &diags[k];
+                    var loc = inspectors::clone_str(chosen_rel.view());
+                    loc.push(':');
+                    loc.push_str(
+                        studio_platform::format_u64((d.line + 1) as u64).view()
+                    );
+                    wb.bottom_tool.problems.push(
+                        studio_workbench::ProblemRow {
+                            is_error: d.severity <= 1,
+                            code: inspectors::clone_str(d.code.view()),
+                            message: inspectors::clone_str(d.message.view()),
+                            location: move loc,
+                        }
+                    );
+                    k += 1;
+                }
+            } else {
+                wb.shell.lsp_status = String::from("Syntax-only");
+            }
+        },
+        err(_) => {
+            wb.shell.lsp_status = String::from("Entry file unreadable");
+        },
+    };
 
     return sess;
 }
@@ -398,7 +513,8 @@ pub fn populate_hero_layout(
     wb.shell.git_branch = String::from("main");
     wb.shell.run_config_label = String::from("Debug");
     wb.shell.lsp_status = String::from("Agni LSP ready");
-    let hero_tc = detect_live_agni_version_label(DEFAULT_AGNI_BIN);
+    let agni_bin = resolve_agni_bin();
+    let hero_tc = detect_live_agni_version_label(agni_bin.view());
     wb.shell.status.compiler_version = inspectors::clone_str(hero_tc.view());
     wb.wizard.toolchain_label = move hero_tc;
     wb.shell.status.caret_line = 6;
@@ -426,7 +542,7 @@ pub fn populate_hero_layout(
     let t0 = Instant::now();
     var chk_opts = studio_build_test::AgniInvocationOptions::default();
     chk_opts.cwd = inspectors::clone_str(project_dir);
-    let chk_rep = studio_build_test::run_agni_check(DEFAULT_AGNI_BIN, &chk_opts);
+    let chk_rep = studio_build_test::run_agni_check(agni_bin.view(), &chk_opts);
     let elapsed_ms = t0.elapsed().as_millis() as u32;
     wb.bottom_tool.build_lines.clear();
     wb.bottom_tool.build_lines.push(String::from("$ agni build"));
@@ -502,36 +618,6 @@ pub fn apply_user_breakpoint_ui(
         let _removed = wb.bottom_tool.breakpoints.remove(idx);
     }
     return fpath;
-}
-
-/// Syncs user breakpoint toggle into an active `IdeDebugController` session.
-pub fn sync_user_breakpoint_dap(
-    dbg: &mut studio_debug_inspect::IdeDebugController,
-    fpath: StringView,
-    bp_line_1based: u32,
-    active: bool,
-) {
-    var existing_id: u64? = null;
-    var di: usize = 0;
-    while (di < dbg.breakpoints.items.len()) {
-        if (
-            dbg.breakpoints.items[di].line == (bp_line_1based as i64) &&
-                dbg.breakpoints.items[di].file_path.view() == fpath
-        ) {
-            existing_id = dbg.breakpoints.items[di].id;
-            break;
-        }
-        di += 1;
-    }
-    if (active && existing_id == null) {
-        dbg.breakpoints.add_line(fpath, bp_line_1based as i64);
-    } else if (!active) {
-        if let eid = existing_id {
-            dbg.breakpoints.remove(eid);
-        }
-    }
-    // Sync updated breakpoints to active DAP adapter if connected.
-    discard dbg.sync_breakpoints(fpath, 3000);
 }
 
 /// Parses `"path/to/file.agni:42"` into `(path, line_1based)` (`line == 0` if no line suffix).
@@ -614,13 +700,16 @@ pub fn snap_caret_utf8_crlf(bytes: Slice<u8>, target: usize): usize {
     return pos;
 }
 
-/// Restores saved session UI preferences (theme, docks, breakpoints) from `.agni-studio/session.json`.
+/// Restores saved session UI preferences (theme, docks, full tab paths, breakpoints)
+/// from user config dir (hashed per canonical workspace root, outside Git checkout, `D09`/`C09`).
 pub fn restore_workspace_session(
     wb: &mut studio_workbench::StudioWorkbench,
+    lifecycle: &mut doc_lifecycle::DocLifecycleManager,
     project_dir: StringView,
+    bp_store: &mut diag_store::CanonicalBreakpointStore,
 ) {
-    let spath = PathView::new(project_dir).join(PathView::new(".agni-studio\\session.json"));
-    if let st = studio_platform::load_session_state(spath.view()) {
+    let spath_str = session_file_for_workspace(project_dir);
+    if let st = studio_platform::load_session_state(PathView::new(spath_str.view())) {
         wb.shell.left_dock_open = st.left_dock_open;
         wb.shell.right_dock_open = st.right_dock_open;
         wb.shell.bottom_panel_open = st.bottom_panel_open;
@@ -629,36 +718,54 @@ pub fn restore_workspace_session(
             wb.shell.theme_label = String::from("Light");
             wb.palette = studio_workbench::StudioPalette::light();
         }
+        var ti: usize = 0;
+        while (ti < st.open_tabs.len()) {
+            let tab_p = st.open_tabs[ti].view();
+            if (!tab_p.bytes().is_empty()) {
+                let _open_res = lifecycle.open_file(wb, tab_p, false);
+            }
+            ti += 1;
+        }
+        if (!st.active_tab_rel.view().bytes().is_empty()) {
+            let _act_res = lifecycle.open_file(wb, st.active_tab_rel.view(), false);
+        }
+        wb.shell.status.caret_line = st.caret_line as usize;
+        wb.shell.status.caret_col = st.caret_col as usize;
         var bi: usize = 0;
         while (bi < st.breakpoints.len()) {
             let bp = &st.breakpoints[bi];
-            var loc = inspectors::clone_str(bp.rel_path.view());
-            loc.push(':');
-            loc.push_str(studio_platform::format_u64(bp.line as u64).view());
-            wb.bottom_tool.breakpoints.push(
-                studio_workbench::BreakpointRow {
-                    location: move loc,
-                    enabled: bp.enabled,
-                    condition: inspectors::clone_str(bp.condition.view()),
-                }
-            );
+            if (bp.line > 0 && !bp.rel_path.view().bytes().is_empty()) {
+                let canonical_bp = studio_platform::canonical_file_key(bp.rel_path.view());
+                bp_store.set_breakpoint(canonical_bp.view(), bp.line, bp.enabled);
+                var loc = inspectors::clone_str(
+                    folder_basename(canonical_bp.view()).view()
+                );
+                loc.push(':');
+                loc.push_str(studio_platform::format_u64(bp.line as u64).view());
+                wb.bottom_tool.breakpoints.push(
+                    studio_workbench::BreakpointRow {
+                        location: move loc,
+                        enabled: bp.enabled,
+                        condition: inspectors::clone_str(bp.condition.view()),
+                    }
+                );
+            }
             bi += 1;
         }
     }
 }
 
-/// Persists workspace session state atomically to `.agni-studio/session.json`.
+/// Persists workspace session state atomically under user config dir (outside Git checkout, `D09`),
+/// recording full open tab paths and canonical breakpoint paths from `CanonicalBreakpointStore` (`C09`).
 pub fn persist_workspace_session(
     wb: &studio_workbench::StudioWorkbench,
     project_dir: StringView,
+    bp_store: &diag_store::CanonicalBreakpointStore,
 ) {
-    let dir_p = PathView::new(project_dir).join(PathView::new(".agni-studio"));
-    // Best-effort creation of session directory; save_session_state returns false on I/O failure.
-    discard fs::create_dir_all(dir_p.view());
-    let spath = dir_p.view().join(PathView::new("session.json"));
+    let spath_str = session_file_for_workspace(project_dir);
 
     var st = studio_platform::AlloySessionState::defaults();
-    st.last_project_dir = inspectors::clone_str(project_dir);
+    st.last_project_dir = studio_platform::canonical_file_key(project_dir);
     st.is_light_theme = wb.shell.is_light_theme;
     st.left_dock_open = wb.shell.left_dock_open;
     st.right_dock_open = wb.shell.right_dock_open;
@@ -668,32 +775,40 @@ pub fn persist_workspace_session(
 
     var ti: usize = 0;
     while (ti < wb.shell.tabs.len()) {
-        st.open_tabs.push(inspectors::clone_str(wb.shell.tabs[ti].title.view()));
-        if (wb.shell.tabs[ti].tab_id == wb.shell.active_tab_id) {
-            st.active_tab_rel = inspectors::clone_str(wb.shell.tabs[ti].title.view());
+        let tab = &wb.shell.tabs[ti];
+        let tab_key = if (!tab.path.view().bytes().is_empty()) {
+            inspectors::clone_str(tab.path.view())
+        } else {
+            inspectors::clone_str(tab.title.view())
+        };
+        if (tab.tab_id == wb.shell.active_tab_id) {
+            st.active_tab_rel = inspectors::clone_str(tab_key.view());
         }
+        st.open_tabs.push(move tab_key);
         ti += 1;
     }
+    let all_bps = bp_store.all_entries();
     var bi: usize = 0;
-    while (bi < wb.bottom_tool.breakpoints.len()) {
-        let parsed = parse_problem_location(
-            wb.bottom_tool.breakpoints[bi].location.view()
-        );
-        if (parsed.1 > 0) {
+    while (bi < all_bps.len()) {
+        let bp = &all_bps[bi];
+        if (bp.line > 0) {
+            let full_key = if (!bp.canonical_key.view().bytes().is_empty()) {
+                inspectors::clone_str(bp.canonical_key.view())
+            } else {
+                studio_platform::canonical_file_key(bp.abs_path.view())
+            };
             st.breakpoints.push(
                 studio_platform::SessionBreakpoint {
-                    rel_path: move parsed.0,
-                    line: parsed.1,
-                    enabled: wb.bottom_tool.breakpoints[bi].enabled,
-                    condition: inspectors::clone_str(
-                        wb.bottom_tool.breakpoints[bi].condition.view()
-                    ),
+                    rel_path: move full_key,
+                    line: bp.line,
+                    enabled: true,
+                    condition: String::new(),
                 }
             );
         }
         bi += 1;
     }
-    studio_platform::save_session_state(spath.view(), &st);
+    studio_platform::save_session_state(PathView::new(spath_str.view()), &st);
 }
 
 /// Captures a real native frameless Win32 D3D12 + DirectWrite screenshot of Alloy in the requested mode.
@@ -714,13 +829,14 @@ pub fn run_capture_screenshot(
     var dbg_opt: studio_debug_inspect::IdeDebugController? = null;
     var layout_field_lines = ArrayList<u32>::new();
 
+    let agni_bin = resolve_agni_bin();
     if (mode == "hero_layout") {
         populate_hero_layout(&mut wb, project_dir, &mut layout_field_lines);
     } else if (mode == "debug") {
         inspectors::load_project_explorer(&mut wb, project_dir, false);
         dbg_opt = debug_term::start_live_debug_session(
             &mut wb,
-            DEFAULT_AGNI_BIN,
+            agni_bin.view(),
             &mut layout_field_lines,
         );
     } else if (mode == "wizard") {
@@ -760,7 +876,7 @@ pub fn run_capture_screenshot(
         );
         wb.shell.bottom_panel_open = true;
         wb.shell.bottom_panel_tab = studio_workbench::BottomPanelTab::terminal;
-        debug_term::run_live_conpty_snapshot(&mut wb, project_dir, DEFAULT_AGNI_BIN);
+        debug_term::run_live_conpty_snapshot(&mut wb, project_dir, agni_bin.view());
     } else if (mode == "light_theme") {
         populate_hero_layout(&mut wb, project_dir, &mut layout_field_lines);
         wb.shell.is_light_theme = true;
@@ -789,6 +905,9 @@ pub fn run_capture_screenshot(
                         label: inspectors::clone_str(comps[ci].label.view()),
                         detail: inspectors::clone_str(comps[ci].detail.view()),
                         kind_badge: inspectors::clone_str(comps[ci].kind_badge.view()),
+                        insert_text: inspectors::clone_str(comps[ci].label.view()),
+                        replace_start_col: -1,
+                        replace_end_col: -1,
                     }
                 );
                 ci += 1;
@@ -845,54 +964,4 @@ pub fn starter_content_for_new_file(rel_path: StringView): String {
         return String::from("# New Document\n\n");
     }
     return String::new();
-}
-
-/// Closes any open document/tab matching `rel_path` (relative to `active_project`) so
-/// `Ctrl+S` cannot resurrect renamed or deleted workspace files.
-pub fn close_open_doc_for_rel_path(
-    wb: &mut studio_workbench::StudioWorkbench,
-    active_project: StringView,
-    rel_path: StringView,
-) {
-    let joined = PathView::new(active_project).join(PathView::new(rel_path));
-    let full_s = String::from_utf8_lossy(joined.as_bytes());
-    var removed_doc_ids = ArrayList<u64>::new();
-    var di: usize = 0;
-    while (di < wb.docs.len()) {
-        let dp = wb.docs[di].path.view();
-        if (dp == full_s.view() || dp == rel_path || dp.ends_with(rel_path)) {
-            removed_doc_ids.push(wb.docs[di].doc_id);
-            let _rm = wb.docs.remove(di);
-        } else {
-            di += 1;
-        }
-    }
-    var ti: usize = 0;
-    while (ti < wb.shell.tabs.len()) {
-        let tp = wb.shell.tabs[ti].path.view();
-        var match_id = false;
-        var ri: usize = 0;
-        while (ri < removed_doc_ids.len()) {
-            if (wb.shell.tabs[ti].doc_id == removed_doc_ids[ri]) {
-                match_id = true;
-                break;
-            }
-            ri += 1;
-        }
-        if (match_id || tp == full_s.view() || tp == rel_path || tp.ends_with(rel_path)) {
-            let _rmt = wb.shell.tabs.remove(ti);
-        } else {
-            ti += 1;
-        }
-    }
-    if (wb.find_doc_index(wb.primary_view.doc_id) == null) {
-        if (!wb.shell.tabs.is_empty()) {
-            wb.shell.active_tab_id = wb.shell.tabs[0].tab_id;
-            wb.primary_view.doc_id = wb.shell.tabs[0].doc_id;
-            wb.pending_tab_switched = true;
-        } else {
-            wb.shell.active_tab_id = 0;
-            wb.primary_view.doc_id = 0;
-        }
-    }
 }

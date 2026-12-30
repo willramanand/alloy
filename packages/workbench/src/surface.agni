@@ -181,6 +181,9 @@ pub struct PopupItem {
     pub label: String;
     pub detail: String;
     pub kind_badge: String;
+    pub insert_text: String;
+    pub replace_start_col: i32;
+    pub replace_end_col: i32;
 }
 
 /// Floating autocomplete popup state attached to an `EditorViewport`.
@@ -371,10 +374,10 @@ pub fn paint_run_dropdown(
         "Run Project",
         "Build Dev",
         "Build Release",
-        "Run Tests",
+        "Run Workspace Tests",
         "Agni Check",
         "Agni Lint",
-        "Format Document",
+        "Format Workspace",
         "Start Debugging (F5)",
     ];
     for (ri in 0..8) {
@@ -564,10 +567,16 @@ pub struct EditorDocument {
     pub line_ending: LineEndingMode;
     /// Syntax token overlay spans.
     pub tokens: ArrayList<TokenSpan>;
+    /// Canonical normalized filesystem key for duplicate-buffer prevention.
+    pub canonical_key: String;
+    /// True when buffer has not yet been backed by a disk path.
+    pub is_untitled: bool;
+    /// Non-empty reason when buffer is read-only (blocks edits and saves).
+    pub read_only_reason: String;
     /// Count of explicit full-document reads (never incremented by paint).
     pub full_doc_serializations: u64;
-    /// Monotonic timestamp counter for deterministic undo coalescing.
-    next_ts_ms: u64;
+    /// Monotonic real wall-clock timestamp (ms) used for undo coalescing.
+    clock_ms: u64;
 }
 
 fn detect_line_ending(b: Slice<u8>): LineEndingMode {
@@ -606,8 +615,11 @@ pub fn EditorDocument::new(
         encoding: String::from("UTF-8"),
         line_ending: ending,
         tokens: ArrayList<TokenSpan>::new(),
+        canonical_key: String::from(path),
+        is_untitled: path.is_empty(),
+        read_only_reason: String::new(),
         full_doc_serializations: 0,
-        next_ts_ms: 1,
+        clock_ms: 0,
     };
 }
 
@@ -695,6 +707,58 @@ mut fn EditorDocument.sync_meta() {
     self.dirty = self.buffer.is_dirty();
 }
 
+/// Synchronizes `self.dirty` and `self.revision` strictly from `DocumentBuffer`.
+pub mut fn EditorDocument.sync_dirty_from_buffer() {
+    self.sync_meta();
+}
+
+/// Returns the current content state identity from `DocumentBuffer`.
+pub fn EditorDocument.current_state_id(): u64 => self.buffer.current_state_id();
+
+/// Returns the durable saved content state identity from `DocumentBuffer`.
+pub fn EditorDocument.saved_state_id(): u64 => self.buffer.saved_state_id();
+
+/// Sets the monotonic wall-clock timestamp (ms) used for subsequent edit transactions.
+pub mut fn EditorDocument.set_clock_ms(now_ms: u64) {
+    self.clock_ms = now_ms;
+}
+
+/// Returns true if edits/saves are currently disallowed due to `read_only_reason`.
+pub fn EditorDocument.is_read_only(): bool => !self.read_only_reason.is_empty();
+
+/// Applies a batch of validated non-overlapping `TextChange`s as ONE atomic undo entry.
+pub mut fn EditorDocument.apply_multi_changes(
+    changes: ArrayList<TextChange>,
+    origin: EditOrigin,
+    after_caret: usize,
+): bool {
+    if (self.is_read_only() || changes.is_empty()) {
+        return false;
+    }
+    var before_c = ArrayList<Caret>::new();
+    before_c.push(
+        Caret { anchor: changes[0].start_byte, head: changes[0].end_byte_exclusive }
+    );
+    var after_c = ArrayList<Caret>::new();
+    after_c.push(Caret { anchor: after_caret, head: after_caret });
+    let tx = self.buffer.make_tx(
+        origin,
+        move changes,
+        move before_c,
+        move after_c,
+        self.clock_ms
+    );
+    match self.buffer.apply(move tx) {
+        ok(_) => {
+            self.sync_meta();
+            return true;
+        },
+        err(_) => {
+            return false;
+        },
+    };
+}
+
 /// Applies a single validated `TextChange` transaction through `DocumentBuffer`.
 pub mut fn EditorDocument.apply_single_change(
     start: usize,
@@ -703,6 +767,9 @@ pub mut fn EditorDocument.apply_single_change(
     origin: EditOrigin,
     after_caret: usize,
 ): bool {
+    if (self.is_read_only()) {
+        return false;
+    }
     var changes = ArrayList<TextChange>::new();
     changes.push(
         TextChange {
@@ -715,9 +782,13 @@ pub mut fn EditorDocument.apply_single_change(
     before_c.push(Caret { anchor: start, head: end });
     var after_c = ArrayList<Caret>::new();
     after_c.push(Caret { anchor: after_caret, head: after_caret });
-    let ts = self.next_ts_ms;
-    self.next_ts_ms += 1;
-    let tx = self.buffer.make_tx(origin, move changes, move before_c, move after_c, ts);
+    let tx = self.buffer.make_tx(
+        origin,
+        move changes,
+        move before_c,
+        move after_c,
+        self.clock_ms
+    );
     match self.buffer.apply(move tx) {
         ok(_) => {
             self.sync_meta();
@@ -795,7 +866,25 @@ pub mut fn EditorDocument.mark_saved(saved_rev: u64) {
     self.saved_revision = saved_rev;
     if (saved_rev == self.buffer.revision()) {
         self.buffer.mark_saved();
+    } else {
+        self.buffer.break_undo_group();
     }
+    self.sync_meta();
+}
+
+/// Records a durable saved content `state_id` (safe even if newer edits arrived mid-save).
+pub mut fn EditorDocument.mark_saved_at_state(state_id: u64) {
+    self.buffer.mark_saved_at_state(state_id);
+    if (self.buffer.current_state_id() == state_id) {
+        self.saved_revision = self.buffer.revision();
+    }
+    self.sync_meta();
+}
+
+/// Checkpoints an external disk reload: marks clean and resets stale undo/redo stacks.
+pub mut fn EditorDocument.mark_external_reload_checkpoint() {
+    self.buffer.mark_external_reload_checkpoint();
+    self.saved_revision = self.buffer.revision();
     self.sync_meta();
 }
 
@@ -1308,6 +1397,9 @@ pub struct EditorViewport {
     pub hover_col: usize;
     pub hover_since_ms: u64;
     pub hover_requested: bool;
+    /// Monotonic generation IDs preventing stale async hover/completion responses.
+    pub hover_query_gen: u64;
+    pub completion_query_gen: u64;
     /// Multi-click tracking for double-click word / triple-click line selection.
     pub last_click_ms: u64;
     pub last_click_x: f32;
@@ -1380,6 +1472,8 @@ pub fn EditorViewport::new(
         hover_col: 0,
         hover_since_ms: 0,
         hover_requested: true,
+        hover_query_gen: 0,
+        completion_query_gen: 0,
         last_click_ms: 0,
         last_click_x: 0.0,
         last_click_y: 0.0,
@@ -1775,6 +1869,36 @@ fn syntax_lower_bound(spans: Slice<SyntaxTokenSpan>, start_byte: usize): usize {
     return lo;
 }
 
+/// Binary-searches sorted find match offsets for the first match with `offset + qlen > start_byte`.
+fn find_match_lower_bound(offsets: Slice<usize>, qlen: usize, start_byte: usize): usize {
+    var lo: usize = 0;
+    var hi: usize = offsets.len();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (offsets[mid] + qlen <= start_byte) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Binary-searches sorted diagnostic underlines for the first underline with `end_byte > start_byte`.
+fn diag_lower_bound(diags: Slice<DiagUnderline>, start_byte: usize): usize {
+    var lo: usize = 0;
+    var hi: usize = diags.len();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (diags[mid].end_byte <= start_byte) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 /// Advances or retreats `pos` to the nearest valid UTF-8 scalar boundary inside `bytes`.
 fn clamp_utf8_boundary_fwd(bytes: Slice<u8>, pos: usize): usize {
     var p = if (pos > bytes.len()) { bytes.len() } else { pos };
@@ -1946,15 +2070,26 @@ fn snap_utf8_boundary_bwd(doc: &EditorDocument, byte_off: usize): usize {
 /// Sets collapsed caret position clamped to `[0, doc.byte_len()]` on a UTF-8 scalar boundary
 /// and updates preferred visual column.
 pub mut fn EditorViewport.set_caret(doc: &EditorDocument, byte_off: usize) {
-    self.caret_byte = snap_utf8_boundary_bwd(doc, byte_off);
-    self.sel_anchor_byte = self.caret_byte;
+    let next = snap_utf8_boundary_bwd(doc, byte_off);
+    if (next != self.caret_byte || self.sel_anchor_byte != next) {
+        self.hover_query_gen += 1;
+        self.completion_query_gen += 1;
+    }
+    self.caret_byte = next;
+    self.sel_anchor_byte = next;
     self.refresh_preferred_visual_col(doc);
 }
 
 /// Sets an active selection range `(anchor, active)` snapped to UTF-8 scalar boundaries.
 pub mut fn EditorViewport.set_selection(doc: &EditorDocument, anchor: usize, active: usize) {
-    self.sel_anchor_byte = snap_utf8_boundary_bwd(doc, anchor);
-    self.caret_byte = snap_utf8_boundary_bwd(doc, active);
+    let next_a = snap_utf8_boundary_bwd(doc, anchor);
+    let next_c = snap_utf8_boundary_bwd(doc, active);
+    if (next_a != self.sel_anchor_byte || next_c != self.caret_byte) {
+        self.hover_query_gen += 1;
+        self.completion_query_gen += 1;
+    }
+    self.sel_anchor_byte = next_a;
+    self.caret_byte = next_c;
 }
 
 /// Returns normalized half-open selection range `[start, end]`.
@@ -2057,28 +2192,51 @@ pub fn EditorViewport.identifier_at_caret(doc: &EditorDocument): String {
     return String::from(ltxt.view().slice(s, e));
 }
 
-/// Replaces all whole-word occurrences of `rename_old_sym` with `rename_new_sym` back-to-front
-/// as undoable `EditOrigin::command` changes, returning the count replaced.
+fn is_valid_identifier(name: StringView): bool {
+    let b = name.bytes();
+    if (b.is_empty()) {
+        return false;
+    }
+    let c0 = b[0];
+    let start_ok = (c0 >= b'a' && c0 <= b'z') || (c0 >= b'A' && c0 <= b'Z') || c0 == b'_';
+    if (!start_ok) {
+        return false;
+    }
+    for (i in 1..b.len()) {
+        if (!is_word_byte(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Replaces all whole-word occurrences of `rename_old_sym` with `rename_new_sym`
+/// as ONE atomic undoable `DocumentBuffer` transaction, returning the count replaced.
+/// Rejects empty or invalid identifier names cleanly (returns `0`).
 pub mut fn EditorViewport.apply_rename_symbol(doc: &mut EditorDocument): usize {
     let old_b = self.rename_old_sym.view().bytes();
     let new_s = self.rename_new_sym.view();
-    if (old_b.is_empty() || self.rename_old_sym.view() == new_s) {
+    if (
+        old_b.is_empty() || self.rename_old_sym.view() == new_s || !is_valid_identifier(new_s) ||
+            doc.is_read_only()
+    ) {
         return 0;
     }
-    var hits = ArrayList<usize>::new();
+    var changes = ArrayList<TextChange>::new();
+    let old_len = old_b.len();
     let total_lines = doc.line_count();
     for (var line: usize = 0; line < total_lines; line += 1) {
         let ls = doc.line_start_byte(line);
         let le = doc.line_end_byte_no_eol(line);
-        if (le <= ls || le - ls < old_b.len()) {
+        if (le <= ls || le - ls < old_len) {
             continue;
         }
         let ltxt = doc.slice_utf8(ls, le);
         let tb = ltxt.view().bytes();
         var j: usize = 0;
-        while (j + old_b.len() <= tb.len()) {
+        while (j + old_len <= tb.len()) {
             var matched = true;
-            for (k in 0..old_b.len()) {
+            for (k in 0..old_len) {
                 if (tb[j + k] != old_b[k]) {
                     matched = false;
                     break;
@@ -2086,40 +2244,36 @@ pub mut fn EditorViewport.apply_rename_symbol(doc: &mut EditorDocument): usize {
             }
             if (matched) {
                 let left_ok = j == 0 || !is_word_byte(tb[j - 1]);
-                let right_ok = j + old_b.len() == tb.len() ||
-                    !is_word_byte(tb[j + old_b.len()]);
+                let right_ok = j + old_len == tb.len() || !is_word_byte(tb[j + old_len]);
                 if (left_ok && right_ok) {
-                    hits.push(ls + j);
-                    j += old_b.len();
+                    changes.push(
+                        TextChange {
+                            start_byte: ls + j,
+                            end_byte_exclusive: ls + j + old_len,
+                            inserted: String::from(new_s),
+                        }
+                    );
+                    j += old_len;
                     continue;
                 }
             }
             j += 1;
         }
     }
-    if (hits.is_empty()) {
+    let count = changes.len();
+    if (count == 0) {
         return 0;
     }
-    let old_len = old_b.len();
     let new_len = new_s.bytes().len();
-    var i = hits.len();
-    var last_caret: usize = 0;
-    while (i > 0) {
-        i -= 1;
-        let at = hits[i];
-        last_caret = at + new_len;
-        discard doc.apply_single_change(
-            at,
-            at + old_len,
-            new_s,
-            EditOrigin::command,
-            last_caret
-        );
+    let first_at = changes[0].start_byte;
+    let last_caret = first_at + new_len;
+    if (!doc.apply_multi_changes(move changes, EditOrigin::command, last_caret)) {
+        return 0;
     }
     let lim = doc.byte_len();
     self.set_caret(doc, if (last_caret > lim) { lim } else { last_caret });
     self.ensure_caret_visible(doc);
-    return hits.len();
+    return count;
 }
 
 /// Scans up to 8192 bytes from a bracket byte at `pos` to find its matching partner `()[]{}`.
@@ -2194,6 +2348,11 @@ pub fn find_matching_bracket_byte(doc: &EditorDocument, pos: usize): usize? {
     return null;
 }
 
+mut fn EditorViewport.bump_query_gens() {
+    self.hover_query_gen += 1;
+    self.completion_query_gen += 1;
+}
+
 /// Moves caret vertically by `dir` (`-1` up, `+1` down) preserving `preferred_visual_col`.
 pub mut fn EditorViewport.move_vertical(
     doc: &EditorDocument,
@@ -2221,9 +2380,14 @@ pub mut fn EditorViewport.move_vertical(
         self.tab_width,
     );
     let next_caret = win.window_start_byte + byte_col;
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = next_caret;
     if (!extend_selection) {
         self.sel_anchor_byte = next_caret;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.ensure_caret_visible(doc);
 }
@@ -2231,8 +2395,9 @@ pub mut fn EditorViewport.move_vertical(
 /// Moves caret left by one valid UTF-8 scalar boundary (never landing inside CR/LF).
 pub mut fn EditorViewport.move_left(doc: &EditorDocument, extend_selection: bool) {
     if (self.caret_byte == 0) {
-        if (!extend_selection) {
+        if (!extend_selection && self.sel_anchor_byte != 0) {
             self.sel_anchor_byte = 0;
+            self.bump_query_gens();
         }
         return;
     }
@@ -2242,6 +2407,7 @@ pub mut fn EditorViewport.move_left(doc: &EditorDocument, extend_selection: bool
     if (!extend_selection) {
         self.sel_anchor_byte = next_caret;
     }
+    self.bump_query_gens();
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
 }
@@ -2250,8 +2416,9 @@ pub mut fn EditorViewport.move_left(doc: &EditorDocument, extend_selection: bool
 pub mut fn EditorViewport.move_right(doc: &EditorDocument, extend_selection: bool) {
     let lim = doc.byte_len();
     if (self.caret_byte >= lim) {
-        if (!extend_selection) {
+        if (!extend_selection && self.sel_anchor_byte != lim) {
             self.sel_anchor_byte = lim;
+            self.bump_query_gens();
         }
         return;
     }
@@ -2261,6 +2428,7 @@ pub mut fn EditorViewport.move_right(doc: &EditorDocument, extend_selection: boo
     if (!extend_selection) {
         self.sel_anchor_byte = self.caret_byte;
     }
+    self.bump_query_gens();
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
 }
@@ -2281,9 +2449,14 @@ pub mut fn EditorViewport.move_line_start(doc: &EditorDocument, extend_selection
         first_ns = ls + k;
     }
     let target = if (self.caret_byte == first_ns) { ls } else { first_ns };
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = target;
     if (!extend_selection) {
         self.sel_anchor_byte = target;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
@@ -2359,9 +2532,14 @@ fn word_right_boundary(doc: &EditorDocument, pos: usize): usize {
 /// Moves caret left by one word boundary (`Ctrl+Left` / `Ctrl+Shift+Left`).
 pub mut fn EditorViewport.move_word_left(doc: &EditorDocument, extend_selection: bool) {
     let next_b = word_left_boundary(doc, self.caret_byte);
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = next_b;
     if (!extend_selection) {
         self.sel_anchor_byte = next_b;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
@@ -2370,9 +2548,14 @@ pub mut fn EditorViewport.move_word_left(doc: &EditorDocument, extend_selection:
 /// Moves caret right by one word boundary (`Ctrl+Right` / `Ctrl+Shift+Right`).
 pub mut fn EditorViewport.move_word_right(doc: &EditorDocument, extend_selection: bool) {
     let next_b = word_right_boundary(doc, self.caret_byte);
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = next_b;
     if (!extend_selection) {
         self.sel_anchor_byte = next_b;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
@@ -2380,9 +2563,14 @@ pub mut fn EditorViewport.move_word_right(doc: &EditorDocument, extend_selection
 
 /// Moves caret to the start of the document (`Ctrl+Home` / `Ctrl+Shift+Home`).
 pub mut fn EditorViewport.move_doc_start(doc: &EditorDocument, extend_selection: bool) {
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = 0;
     if (!extend_selection) {
         self.sel_anchor_byte = 0;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
@@ -2391,9 +2579,14 @@ pub mut fn EditorViewport.move_doc_start(doc: &EditorDocument, extend_selection:
 /// Moves caret to the end of the document (`Ctrl+End` / `Ctrl+Shift+End`).
 pub mut fn EditorViewport.move_doc_end(doc: &EditorDocument, extend_selection: bool) {
     let lim = doc.byte_len();
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = lim;
     if (!extend_selection) {
         self.sel_anchor_byte = lim;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
@@ -2448,9 +2641,14 @@ pub mut fn EditorViewport.select_line_at_caret(doc: &EditorDocument) {
 pub mut fn EditorViewport.move_line_end(doc: &EditorDocument, extend_selection: bool) {
     let lc = doc.byte_to_line_col(self.caret_byte);
     let le = doc.line_end_byte_no_eol(lc[0]);
+    let prev_c = self.caret_byte;
+    let prev_a = self.sel_anchor_byte;
     self.caret_byte = le;
     if (!extend_selection) {
         self.sel_anchor_byte = le;
+    }
+    if (self.caret_byte != prev_c || self.sel_anchor_byte != prev_a) {
+        self.bump_query_gens();
     }
     self.refresh_preferred_visual_col(doc);
     self.ensure_caret_visible(doc);
@@ -2458,8 +2656,12 @@ pub mut fn EditorViewport.move_line_end(doc: &EditorDocument, extend_selection: 
 
 /// Selects the entire document.
 pub mut fn EditorViewport.select_all(doc: &EditorDocument) {
+    let lim = doc.byte_len();
+    if (self.sel_anchor_byte != 0 || self.caret_byte != lim) {
+        self.bump_query_gens();
+    }
     self.sel_anchor_byte = 0;
-    self.caret_byte = doc.byte_len();
+    self.caret_byte = lim;
     self.refresh_preferred_visual_col(doc);
 }
 
@@ -2492,6 +2694,7 @@ pub mut fn EditorViewport.delete_selection(doc: &mut EditorDocument): EditDelta?
     }
     self.caret_byte = at;
     self.sel_anchor_byte = at;
+    self.bump_query_gens();
     self.ensure_caret_visible(doc);
     self.refresh_preferred_visual_col(doc);
     return EditDelta {
@@ -3040,6 +3243,7 @@ pub mut fn EditorViewport.commit_insert_with_origin(
     self.counters.committed_inputs += 1;
     self.caret_byte = at + ins_len;
     self.sel_anchor_byte = self.caret_byte;
+    self.bump_query_gens();
     if (line_delta != 0) {
         self.ensure_caret_visible(doc);
     }
@@ -3219,9 +3423,9 @@ pub mut fn EditorViewport.replace_current_match(doc: &mut EditorDocument): EditD
     };
 }
 
-/// Replaces ALL occurrences of `find_bar.query` back-to-front cleanly, returning count replaced.
+/// Replaces ALL occurrences of `find_bar.query` as ONE atomic undoable transaction, returning count replaced.
 pub mut fn EditorViewport.replace_all_matches(doc: &mut EditorDocument): usize {
-    if (self.find_bar.query.is_empty()) {
+    if (self.find_bar.query.is_empty() || doc.is_read_only()) {
         return 0;
     }
     self.recompute_find_matches(doc);
@@ -3232,27 +3436,39 @@ pub mut fn EditorViewport.replace_all_matches(doc: &mut EditorDocument): usize {
     let old_len = self.find_bar.query.view().bytes().len();
     let rep = self.find_bar.replace_query.view();
     let new_len = rep.bytes().len();
-    var i = total;
-    var last_caret: usize = 0;
-    while (i > 0) {
-        i -= 1;
+    var changes = ArrayList<TextChange>::new();
+    var prev_end: usize = 0;
+    for (i in 0..total) {
         let at = self.find_bar.match_offsets[i];
-        last_caret = at + new_len;
-        discard doc.apply_single_change(
-            at,
-            at + old_len,
-            rep,
-            EditOrigin::command,
-            last_caret
+        if (i > 0 && at < prev_end) {
+            continue;
+        }
+        changes.push(
+            TextChange {
+                start_byte: at,
+                end_byte_exclusive: at + old_len,
+                inserted: String::from(rep),
+            }
         );
+        prev_end = at + old_len;
+    }
+    let count = changes.len();
+    if (count == 0) {
+        return 0;
+    }
+    let first_at = changes[0].start_byte;
+    let last_caret = first_at + new_len;
+    if (!doc.apply_multi_changes(move changes, EditOrigin::command, last_caret)) {
+        return 0;
     }
     self.recompute_find_matches(doc);
     let lim = doc.byte_len();
     self.set_caret(doc, if (last_caret > lim) { lim } else { last_caret });
-    return total;
+    return count;
 }
 
-/// Commits the selected autocomplete popup item, replacing any identifier prefix before caret.
+/// Commits the selected autocomplete popup item using `insert_text` (or `label`)
+/// and optional replacement range (`replace_start_col..replace_end_col`).
 pub mut fn EditorViewport.commit_completion(doc: &mut EditorDocument): EditDelta? {
     if (!self.completion_popup.visible || self.completion_popup.items.is_empty()) {
         return null;
@@ -3262,13 +3478,27 @@ pub mut fn EditorViewport.commit_completion(doc: &mut EditorDocument): EditDelta
     } else {
         0
     };
-    let label = String::from(self.completion_popup.items[idx].label.view());
+    let item = &self.completion_popup.items[idx];
+    let text_to_insert = if (!item.insert_text.is_empty()) {
+        String::from(item.insert_text.view())
+    } else {
+        String::from(item.label.view())
+    };
+    let rep_start_col = item.replace_start_col;
+    let rep_end_col = item.replace_end_col;
     self.completion_popup.visible = false;
-    // Find identifier prefix start before caret on current line
+    self.completion_query_gen += 1;
     let lc = doc.byte_to_line_col(self.caret_byte);
     let ls = doc.line_start_byte(lc[0]);
     var pfx_start = self.caret_byte;
-    if (self.caret_byte > ls) {
+    var pfx_end = self.caret_byte;
+    if (rep_start_col >= 0 && rep_end_col >= rep_start_col) {
+        let le = doc.line_end_byte_no_eol(lc[0]);
+        let rs = ls + (rep_start_col as usize);
+        let re = ls + (rep_end_col as usize);
+        pfx_start = if (rs > le) { le } else { rs };
+        pfx_end = if (re > le) { le } else { re };
+    } else if (self.caret_byte > ls) {
         let pref = doc.slice_utf8(ls, self.caret_byte);
         let pb = pref.view().bytes();
         var k = pb.len();
@@ -3277,8 +3507,8 @@ pub mut fn EditorViewport.commit_completion(doc: &mut EditorDocument): EditDelta
         }
         pfx_start = ls + k;
     }
-    self.set_selection(doc, pfx_start, self.caret_byte);
-    return self.commit_insert_with_delta(doc, label.view());
+    self.set_selection(doc, pfx_start, pfx_end);
+    return self.commit_insert_with_delta(doc, text_to_insert.view());
 }
 
 /// Paints ONLY visible lines + bounded overscan into `dl` using the default Darcula dark palette.
@@ -3411,6 +3641,25 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
     var scratch_para = ShapedParagraph::new();
     var line_num_buf = String::with_capacity(16);
     var cur_y: f32 = ((range[0] as i64) - (self.scroll_line as i64)) as f32 * lh - self.scroll_sub_y;
+    let first_win_byte = if (range[0] < range[1]) {
+        doc.line_start_byte(range[0])
+    } else {
+        0
+    };
+    let find_qlen = self.find_bar.query.view().bytes().len();
+    var find_cursor: usize = if (self.find_bar.visible && find_qlen > 0) {
+        find_match_lower_bound(
+            self.find_bar.match_offsets.as_slice(),
+            find_qlen,
+            first_win_byte
+        )
+    } else {
+        0
+    };
+    var diag_cursor: usize = diag_lower_bound(
+        self.diag_underlines.as_slice(),
+        first_win_byte
+    );
 
     for (var line = range[0]; line < range[1]; line += 1) {
         let focus_b = if (line == caret_line) {
@@ -3669,8 +3918,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             guide_col += 4;
         }
 
-        if (self.find_bar.visible && !self.find_bar.query.is_empty()) {
-            let qlen = self.find_bar.query.view().bytes().len();
+        if (self.find_bar.visible && find_qlen > 0) {
             let inactive_st = CanvasShapeStyle {
                 fill_rgba: 0xF5B7_4244,
                 stroke_rgba: 0,
@@ -3681,10 +3929,18 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 stroke_rgba: 0,
                 stroke_w: 0.0
             };
-            for (mi in 0..self.find_bar.match_offsets.len()) {
+            let mcount = self.find_bar.match_offsets.len();
+            while (
+                find_cursor < mcount &&
+                    self.find_bar.match_offsets[find_cursor] + find_qlen <= win.window_start_byte
+            ) {
+                find_cursor += 1;
+            }
+            var mi = find_cursor;
+            while (mi < mcount && self.find_bar.match_offsets[mi] < win.window_end_byte) {
                 let ms = self.find_bar.match_offsets[mi];
-                let me = ms + qlen;
-                if (me > win.window_start_byte && ms < win.window_end_byte) {
+                let me = ms + find_qlen;
+                if (me > win.window_start_byte) {
                     let f0 = if (ms > win.window_start_byte) {
                         ms - win.window_start_byte
                     } else {
@@ -3705,6 +3961,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                     );
                     self.counters.draw_calls += 1;
                 }
+                mi += 1;
             }
         }
 
@@ -3842,12 +4099,18 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             dl.pop_clip();
         }
 
-        // Wavy diagnostic underlines intersecting this line.
-        for (di in 0..self.diag_underlines.len()) {
+        // Wavy diagnostic underlines intersecting this line (O(log M + visible)).
+        let dcount = self.diag_underlines.len();
+        while (
+            diag_cursor < dcount &&
+                self.diag_underlines[diag_cursor].end_byte <= win.window_start_byte
+        ) {
+            diag_cursor += 1;
+        }
+        var di = diag_cursor;
+        while (di < dcount && self.diag_underlines[di].start_byte < win.window_end_byte) {
             let du = &self.diag_underlines[di];
-            if (
-                du.end_byte > win.window_start_byte && du.start_byte < win.window_end_byte
-            ) {
+            if (du.end_byte > win.window_start_byte) {
                 let d0 = if (du.start_byte > win.window_start_byte) {
                     du.start_byte - win.window_start_byte
                 } else {
@@ -3876,6 +4139,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
                 );
                 self.counters.draw_calls += 1;
             }
+            di += 1;
         }
 
         // Matching bracket highlight box around caret bracket AND its nested partner (hoisted, clipped past gutter).
@@ -4529,7 +4793,7 @@ pub mut fn EditorViewport.paint_into_canvas_themed<B: TextBackend>(
             6.0,
             CanvasShapeStyle { fill_rgba: 0x1B1E_24FF, stroke_rgba: 0xFF91_4DFF, stroke_w: 1.0 }
         );
-        var rn_hdr = String::from("Rename '");
+        var rn_hdr = String::from("Replace Word in File: '");
         rn_hdr.push_str(self.rename_old_sym.view());
         rn_hdr.push('\'');
         dl.text_ex(

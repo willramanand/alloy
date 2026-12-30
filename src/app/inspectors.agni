@@ -1,8 +1,10 @@
 /// Modular Alloy workspace inspectors: Explorer tree, Breadcrumbs, P0–P3 multilingual highlighting,
-/// dynamic Type Layout & Ownership analysis, Symbol Docs & live Markdown Preview, Workspace Search,
-/// and live Git status / real `git diff` loading.
+/// revision-cached Type Layout & Ownership analysis (P03, L02, L03), paired `.uix` <-> `.agni`
+/// parity diagnostics (L09), Symbol Docs & live Markdown Preview, full Workspace Search with dirty
+/// overlays (P05), and live Git status / real `git diff` loading (C07, C08).
 module app::inspectors;
 
+import app::diag_store;
 import std::collection::ArrayList;
 import std::fs;
 import std::path::PathView;
@@ -16,6 +18,47 @@ import studio_workflows;
 
 /// Clones a `StringView` into an owned `String`.
 pub fn clone_str(s: StringView): String => String::from(s);
+
+/// Revision-keyed cache preventing redundant slicing, highlighting, parsing, and advisor scans
+/// on caret-only moves (`P03`).
+pub struct CachedDocAnalysis {
+    pub doc_id: u64;
+    pub revision: u64;
+    pub path: String;
+    pub lang_id: studio_language::AlloyLangId;
+    pub analyzed_structs: ArrayList<studio_debug_inspect::AnalyzedSourceStruct>;
+    pub struct_plans: ArrayList<studio_debug_inspect::StructPaddingPlan?>;
+    pub ownership_events: ArrayList<studio_debug_inspect::SourceOwnershipEvent>;
+    pub advisories: ArrayList<studio_debug_inspect::AdvisorSuggestion>;
+    pub tokens: ArrayList<studio_language::IdeHighlightToken>;
+    pub outline: ArrayList<studio_language::IdeOutlineItem>;
+    pub doc_signature: String;
+    pub doc_body: String;
+    pub md_preview_rows: ArrayList<studio_workbench::MarkdownPreviewRow>;
+    pub uix_component_name: String;
+    pub uix_has_negated: bool;
+}
+
+/// Creates an empty invalidated `CachedDocAnalysis`.
+pub fn CachedDocAnalysis::empty(): CachedDocAnalysis {
+    return CachedDocAnalysis {
+        doc_id: 0,
+        revision: 0,
+        path: String::new(),
+        lang_id: studio_language::AlloyLangId::plain_text,
+        analyzed_structs: ArrayList<studio_debug_inspect::AnalyzedSourceStruct>::new(),
+        struct_plans: ArrayList<studio_debug_inspect::StructPaddingPlan?>::new(),
+        ownership_events: ArrayList<studio_debug_inspect::SourceOwnershipEvent>::new(),
+        advisories: ArrayList<studio_debug_inspect::AdvisorSuggestion>::new(),
+        tokens: ArrayList<studio_language::IdeHighlightToken>::new(),
+        outline: ArrayList<studio_language::IdeOutlineItem>::new(),
+        doc_signature: String::new(),
+        doc_body: String::new(),
+        md_preview_rows: ArrayList<studio_workbench::MarkdownPreviewRow>::new(),
+        uix_component_name: String::new(),
+        uix_has_negated: false,
+    };
+}
 
 /// Converts `IdeHighlightToken` list from `studio_language` 1:1 into workbench `SyntaxTokenSpan`s.
 pub fn apply_highlight_tokens(
@@ -179,9 +222,652 @@ pub fn load_outline_from_items(
     }
 }
 
-/// Dynamically synchronizes language mode, P0–P3 syntax highlighting, Outline, Type Layout,
-/// Ownership events, Agni Smart Advisor (padding/ownership/naming/duplicates), Symbol Docs,
-/// and live Markdown Preview for the active file & cursor.
+fn outline_items_from_symbols(
+    syms: &ArrayList<studio_language::OutlineSymbol>,
+): ArrayList<studio_language::IdeOutlineItem> {
+    var out = ArrayList<studio_language::IdeOutlineItem>::with_capacity(syms.len());
+    var i: usize = 0;
+    while (i < syms.len()) {
+        let s = &syms[i];
+        let badge: StringView = match s.kind {
+            .function_decl => "fn",
+            .struct_decl => "st",
+            .union_decl => "un",
+            .enum_decl => "en",
+            .interface_decl => "if",
+            .const_decl => "cn",
+            .static_decl => "sv",
+            .type_alias => "ty",
+            .distinct_type => "dt",
+            .test_decl => "ts",
+            .module_decl => "md",
+        };
+        out.push(
+            studio_language::IdeOutlineItem {
+                name: clone_str(s.name.view()),
+                kind_name: String::from(badge),
+                line: (s.name_span.start_utf8.line + 1) as u32,
+                start_byte: s.name_span.start_byte,
+                end_byte: s.name_span.end_byte,
+                is_pub: s.is_pub,
+            }
+        );
+        i += 1;
+    }
+    return out;
+}
+
+fn pick_best_struct_index(
+    structs: &ArrayList<studio_debug_inspect::AnalyzedSourceStruct>,
+    cursor_line_1b: u32,
+): usize? {
+    if (structs.is_empty()) {
+        return null;
+    }
+    var best_exact: usize? = null;
+    var best_prev: usize? = null;
+    var best_prev_line: u32 = 0;
+    var i: usize = 0;
+    while (i < structs.len()) {
+        let st = &structs[i];
+        var max_ln = st.decl_line;
+        var fi: usize = 0;
+        while (fi < st.field_lines.len()) {
+            if (st.field_lines[fi] > max_ln) {
+                max_ln = st.field_lines[fi];
+            }
+            fi += 1;
+        }
+        if (cursor_line_1b >= st.decl_line && cursor_line_1b <= max_ln + 1) {
+            best_exact = i;
+            break;
+        }
+        if (st.decl_line <= cursor_line_1b && st.decl_line >= best_prev_line) {
+            best_prev_line = st.decl_line;
+            best_prev = i;
+        }
+        i += 1;
+    }
+    if let exact = best_exact {
+        return exact;
+    }
+    if let prev = best_prev {
+        return prev;
+    }
+    return 0;
+}
+
+fn apply_struct_layout_to_right_tool(
+    wb: &mut studio_workbench::StudioWorkbench,
+    analyzed: &studio_debug_inspect::AnalyzedSourceStruct,
+    plan_opt: (&studio_debug_inspect::StructPaddingPlan)?,
+    caret_line_1based: u32,
+    layout_field_lines_out: &mut ArrayList<u32>,
+): String {
+    layout_field_lines_out.clear();
+    wb.right_tool.type_name = clone_str(analyzed.layout.type_name.view());
+    wb.right_tool.type_size_bytes = analyzed.layout.size as u32;
+    wb.right_tool.type_align_bytes = analyzed.layout.align as u32;
+    wb.right_tool.layout_provenance = clone_str(
+        studio_debug_inspect::fact_provenance_label(analyzed.provenance)
+    );
+    wb.right_tool.layout_target = clone_str(analyzed.target_triple.view());
+
+    if let plan = plan_opt {
+        wb.right_tool.savable_padding_bytes = plan.saved_bytes;
+        wb.right_tool.optimized_size_bytes = plan.optimized_size;
+        wb.right_tool.layout_can_safely_optimize = plan.can_safely_apply;
+        wb.right_tool.layout_optimize_refusal = clone_str(plan.refusal_reason.view());
+    } else {
+        wb.right_tool.savable_padding_bytes = 0;
+        wb.right_tool.optimized_size_bytes = 0;
+        wb.right_tool.layout_can_safely_optimize = false;
+        wb.right_tool.layout_optimize_refusal = String::new();
+    }
+
+    wb.right_tool.layout_fields.clear();
+    var i: usize = 0;
+    while (i < analyzed.bars.len()) {
+        let b = &analyzed.bars[i];
+        let is_pad = b.is_padding || b.kind.view() == "padding" || b.kind.view() == "tail_padding";
+        let label = if (is_pad) {
+            String::from("padding")
+        } else {
+            clone_str(b.label.view())
+        };
+        wb.right_tool.layout_fields.push(
+            studio_workbench::LayoutFieldRow {
+                name: move label,
+                offset_bytes: b.offset as u32,
+                size_bytes: b.size as u32,
+                is_padding: is_pad,
+            }
+        );
+        let fline = if (i < analyzed.field_lines.len()) {
+            analyzed.field_lines[i]
+        } else {
+            analyzed.decl_line
+        };
+        layout_field_lines_out.push(fline);
+        i += 1;
+    }
+
+    var matched_idx: usize? = null;
+    var fi: usize = 0;
+    while (fi < layout_field_lines_out.len()) {
+        if (
+            layout_field_lines_out[fi] == caret_line_1based &&
+                !wb.right_tool.layout_fields[fi].is_padding
+        ) {
+            matched_idx = fi;
+            break;
+        }
+        fi += 1;
+    }
+    if let mi = matched_idx {
+        wb.right_tool.selected_layout_field_idx = mi;
+    } else if (wb.right_tool.selected_layout_field_idx >= wb.right_tool.layout_fields.len()) {
+        wb.right_tool.selected_layout_field_idx = 0;
+    }
+    return clone_str(analyzed.layout.type_name.view());
+}
+
+fn clear_right_layout(wb: &mut studio_workbench::StudioWorkbench, empty_label: StringView) {
+    wb.right_tool.type_name = String::from(empty_label);
+    wb.right_tool.type_size_bytes = 0;
+    wb.right_tool.type_align_bytes = 0;
+    wb.right_tool.savable_padding_bytes = 0;
+    wb.right_tool.optimized_size_bytes = 0;
+    wb.right_tool.layout_can_safely_optimize = false;
+    wb.right_tool.layout_optimize_refusal = String::new();
+    wb.right_tool.layout_provenance = String::new();
+    wb.right_tool.layout_target = String::new();
+    wb.right_tool.layout_fields.clear();
+}
+
+fn find_paired_agni_source(
+    wb: &studio_workbench::StudioWorkbench,
+    uix_path: StringView,
+): (String, String)? {
+    // 1. Prefer same-stem .agni in open buffers (unsaved edits take precedence).
+    let bs = uix_path.bytes();
+    var stem = uix_path;
+    if (bs.len() > 4 && bs[bs.len() - 4] == b'.') {
+        stem = uix_path.slice(0, bs.len() - 4);
+    }
+    var same_stem_agni = clone_str(stem);
+    same_stem_agni.push_str(".agni");
+    let same_key = studio_platform::canonical_file_key(same_stem_agni.view());
+
+    // Common sibling `.agni` candidates for Alloy/Veyl packages (e.g. ui/foo.uix -> src/shell.agni).
+    var dir_part = String::new();
+    var last_sep: usize = 0;
+    var has_sep = false;
+    var i: usize = 0;
+    while (i < bs.len()) {
+        if (bs[i] == b'/' || bs[i] == b'\\') {
+            last_sep = i;
+            has_sep = true;
+        }
+        i += 1;
+    }
+    if (has_sep) {
+        let dir_s = uix_path.slice(0, last_sep);
+        let dbs = dir_s.bytes();
+        var prev_sep: usize = 0;
+        var has_prev = false;
+        var j: usize = 0;
+        while (j < dbs.len()) {
+            if (dbs[j] == b'/' || dbs[j] == b'\\') {
+                prev_sep = j;
+                has_prev = true;
+            }
+            j += 1;
+        }
+        if (has_prev) {
+            dir_part = clone_str(dir_s.slice(0, prev_sep));
+        }
+    }
+
+    var cand_paths = ArrayList<String>::new();
+    cand_paths.push(move same_stem_agni);
+    if (!dir_part.is_empty()) {
+        var c1 = clone_str(dir_part.view());
+        c1.push_str("/src/shell.agni");
+        cand_paths.push(move c1);
+        var c2 = clone_str(dir_part.view());
+        c2.push_str("/src/lib.agni");
+        cand_paths.push(move c2);
+        var c3 = clone_str(dir_part.view());
+        c3.push_str("/src/main.agni");
+        cand_paths.push(move c3);
+    } else {
+        cand_paths.push(String::from("src/shell.agni"));
+        cand_paths.push(String::from("src/lib.agni"));
+        cand_paths.push(String::from("src/main.agni"));
+    }
+
+    // Check open buffers first so live unsaved edits in paired `.agni` are checked immediately.
+    var ci: usize = 0;
+    while (ci < cand_paths.len()) {
+        let ck = studio_platform::canonical_file_key(cand_paths[ci].view());
+        var di: usize = 0;
+        while (di < wb.docs.len()) {
+            let d = &wb.docs[di];
+            if (
+                d.canonical_key.view() == ck.view() ||
+                    (!same_key.is_empty() && d.canonical_key.view() == same_key.view())
+            ) {
+                let txt = d.buffer.doc.text();
+                return (clone_str(d.path.view()), move txt);
+            }
+            di += 1;
+        }
+        ci += 1;
+    }
+
+    // Fallback to disk sibling `.agni` candidates.
+    ci = 0;
+    while (ci < cand_paths.len()) {
+        let cp = PathView::new(cand_paths[ci].view());
+        match fs::read_to_string(cp) {
+            ok(txt) => {
+                return (clone_str(cand_paths[ci].view()), move txt);
+            },
+            err(_) => {
+                // Missing candidate; try next sibling path.
+            },
+        };
+        ci += 1;
+    }
+    return null;
+}
+
+fn clone_cached_md_rows(
+    src: &ArrayList<studio_workbench::MarkdownPreviewRow>,
+): ArrayList<studio_workbench::MarkdownPreviewRow> {
+    var out = ArrayList<studio_workbench::MarkdownPreviewRow>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(
+            studio_workbench::MarkdownPreviewRow {
+                kind: src[i].kind,
+                text: clone_str(src[i].text.view()),
+                meta: clone_str(src[i].meta.view()),
+            }
+        );
+        i += 1;
+    }
+    return out;
+}
+
+fn clone_cached_advisories(
+    src: &ArrayList<studio_debug_inspect::AdvisorSuggestion>,
+): ArrayList<studio_workbench::AdvisorRow> {
+    var out = ArrayList<studio_workbench::AdvisorRow>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        let adv = &src[i];
+        out.push(
+            studio_workbench::AdvisorRow {
+                code: clone_str(adv.code.view()),
+                title: clone_str(adv.title.view()),
+                detail: clone_str(adv.detail.view()),
+                line: adv.line,
+                is_warn: adv.severity_is_warn,
+            }
+        );
+        i += 1;
+    }
+    return out;
+}
+
+fn clone_cached_ownership(
+    src: &ArrayList<studio_debug_inspect::SourceOwnershipEvent>,
+): ArrayList<studio_workbench::OwnershipEventRow> {
+    var out = ArrayList<studio_workbench::OwnershipEventRow>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        let ev = &src[i];
+        out.push(
+            studio_workbench::OwnershipEventRow {
+                event_kind: clone_str(ev.event_kind.view()),
+                place: clone_str(ev.place.view()),
+                range_label: clone_str(ev.range_label.view()),
+                branch_label: clone_str(ev.branch_label.view()),
+                is_error: ev.is_error,
+            }
+        );
+        i += 1;
+    }
+    return out;
+}
+
+fn publish_uix_parity_diagnostics(
+    wb: &mut studio_workbench::StudioWorkbench,
+    uix_path: StringView,
+    uix_src: StringView,
+    uix_has_negated: bool,
+    diag_store_ref: &mut diag_store::WorkspaceDiagStore,
+) {
+    var items = ArrayList<studio_workbench::ProblemRow>::new();
+    if (uix_has_negated) {
+        items.push(
+            studio_workbench::ProblemRow {
+                is_error: false,
+                code: String::from("UIX_NEG_CLASS"),
+                message: String::from(
+                    "Negated class:foo=\"!bar\" binding detected; prefer positive class:is-open=\"bar\"."
+                ),
+                location: clone_str(uix_path),
+            }
+        );
+    }
+    if let paired = find_paired_agni_source(wb, uix_path) {
+        let (agni_path, agni_src) = move paired;
+        let report = studio_language::analyze_uix_agni_parity(
+            uix_path,
+            uix_src,
+            agni_path.view(),
+            agni_src.view(),
+        );
+        var i: usize = 0;
+        while (i < report.issues.len()) {
+            let iss = &report.issues[i];
+            var loc = clone_str(uix_path);
+            if (iss.uix_line > 0) {
+                loc.push(':');
+                loc.push_str(studio_platform::format_u64(iss.uix_line as u64).view());
+            } else if (iss.agni_line > 0) {
+                loc = clone_str(agni_path.view());
+                loc.push(':');
+                loc.push_str(studio_platform::format_u64(iss.agni_line as u64).view());
+            }
+            items.push(
+                studio_workbench::ProblemRow {
+                    is_error: false,
+                    code: String::from("UIX_PARITY"),
+                    message: clone_str(iss.message.view()),
+                    location: move loc,
+                }
+            );
+            i += 1;
+        }
+    }
+    let ckey = studio_platform::canonical_file_key(uix_path);
+    diag_store_ref.set_partition("uix_parity", ckey.view(), 0, move items);
+    wb.bottom_tool.problems = diag_store_ref.project_problems();
+}
+
+/// Revision-cached inspector synchronizer (`P03`, `L02`, `L03`, `L09`).
+/// When `cache.doc_id == doc_id && cache.revision == rev && cache.path == rel_or_abs_path`,
+/// performs ZERO `slice_utf8`, ZERO re-highlighting, ZERO full parse, and ZERO advisor rescan;
+/// only selects the cached struct/layout/plan for `cursor_line_1b` in O(structs).
+pub fn sync_inspectors_cached(
+    wb: &mut studio_workbench::StudioWorkbench,
+    cache: &mut CachedDocAnalysis,
+    doc_id: u64,
+    rev: u64,
+    rel_or_abs_path: StringView,
+    source_opt: StringView?,
+    cursor_line_1b: u32,
+    cursor_col_1b: u32,
+    layout_field_lines: &mut ArrayList<u32>,
+    probe_cache: &mut studio_language::LanguageServerProbeCache,
+    diag_store_ref: &mut diag_store::WorkspaceDiagStore,
+) {
+    let cache_hit = cache.doc_id == doc_id && cache.revision == rev &&
+        cache.path.view() == rel_or_abs_path;
+
+    if (!cache_hit) {
+        var owned_src = String::new();
+        var src_view: StringView = "";
+        if let provided = source_opt {
+            src_view = provided;
+        } else {
+            var di: usize = 0;
+            while (di < wb.docs.len()) {
+                if (wb.docs[di].doc_id == doc_id) {
+                    owned_src = wb.docs[di].buffer.doc.text();
+                    src_view = owned_src.view();
+                    break;
+                }
+                di += 1;
+            }
+        }
+
+        let lang_id = studio_language::detect_alloy_language(rel_or_abs_path);
+        let spec = studio_language::alloy_language_spec(lang_id);
+
+        cache.doc_id = doc_id;
+        cache.revision = rev;
+        cache.path = clone_str(rel_or_abs_path);
+        cache.lang_id = lang_id;
+        cache.tokens = studio_language::highlight_any_file(rel_or_abs_path, src_view);
+        cache.outline.clear();
+        cache.analyzed_structs.clear();
+        cache.struct_plans.clear();
+        cache.ownership_events.clear();
+        cache.advisories.clear();
+        cache.md_preview_rows.clear();
+        cache.doc_signature = String::new();
+        cache.doc_body = String::new();
+        cache.uix_component_name = String::new();
+        cache.uix_has_negated = false;
+
+        if (lang_id == studio_language::AlloyLangId::agni) {
+            let tree = studio_language::AgniSyntaxEngine::full_parse(src_view);
+            cache.outline = outline_items_from_symbols(&tree.symbols);
+
+            let tgt = studio_debug_inspect::target_windows_x64();
+            var si: usize = 0;
+            while (si < tree.symbols.len()) {
+                let sym = &tree.symbols[si];
+                var is_struct = false;
+                match sym.kind {
+                    .struct_decl => {
+                        is_struct = true;
+                    },
+                    _ => {},
+                }
+                if (is_struct) {
+                    let sline = (sym.name_span.start_utf8.line + 1) as u32;
+                    if let analyzed = studio_debug_inspect::analyze_struct_at_line(
+                        src_view,
+                        sline,
+                        &tgt
+                    ) {
+                        let plan_opt = studio_debug_inspect::plan_struct_padding_optimization(
+                            src_view,
+                            analyzed.layout.type_name.view(),
+                        );
+                        cache.analyzed_structs.push(move analyzed);
+                        cache.struct_plans.push(move plan_opt);
+                    }
+                }
+                si += 1;
+            }
+
+            cache.ownership_events = studio_debug_inspect::analyze_ownership_events_in_source(
+                src_view
+            );
+            cache.advisories = studio_debug_inspect::analyze_agni_file_advisories(src_view, 16);
+
+            let sdoc = studio_language::extract_symbol_doc_at_line(
+                src_view,
+                cursor_line_1b,
+                cursor_col_1b
+            );
+            cache.doc_signature = clone_str(sdoc.signature.view());
+            cache.doc_body = if (sdoc.doc_body.view().bytes().is_empty()) {
+                String::from("No leading /// doc comment on this declaration.")
+            } else {
+                clone_str(sdoc.doc_body.view())
+            };
+        } else if (lang_id == studio_language::AlloyLangId::markdown) {
+            let blocks = studio_language::parse_markdown_preview(src_view);
+            var bi: usize = 0;
+            while (bi < blocks.len()) {
+                let b = &blocks[bi];
+                let kid = studio_language::md_block_kind_id(b.kind);
+                cache.md_preview_rows.push(
+                    studio_workbench::MarkdownPreviewRow {
+                        kind: kid,
+                        text: clone_str(b.text.view()),
+                        meta: clone_str(b.meta.view()),
+                    }
+                );
+                if (kid <= 2) {
+                    let hbadge: StringView = if (kid == 0) {
+                        "H1"
+                    } else if (kid == 1) {
+                        "H2"
+                    } else {
+                        "H3"
+                    };
+                    cache.outline.push(
+                        studio_language::IdeOutlineItem {
+                            name: clone_str(b.text.view()),
+                            kind_name: String::from(hbadge),
+                            line: b.line,
+                            start_byte: 0,
+                            end_byte: 0,
+                            is_pub: kid == 0,
+                        }
+                    );
+                }
+                bi += 1;
+            }
+        } else if (lang_id == studio_language::AlloyLangId::veyl_uix) {
+            let uix_sum = studio_language::inspect_uix_source(src_view);
+            cache.uix_component_name = clone_str(uix_sum.component_name.view());
+            cache.uix_has_negated = uix_sum.has_negated_class_binding;
+            let blocks = studio_language::format_uix_inspector_markdown(&uix_sum);
+            var bi: usize = 0;
+            while (bi < blocks.len()) {
+                let b = &blocks[bi];
+                cache.md_preview_rows.push(
+                    studio_workbench::MarkdownPreviewRow {
+                        kind: studio_language::md_block_kind_id(b.kind),
+                        text: clone_str(b.text.view()),
+                        meta: clone_str(b.meta.view()),
+                    }
+                );
+                bi += 1;
+            }
+            var si: usize = 0;
+            while (si < uix_sum.states.len()) {
+                cache.outline.push(
+                    studio_language::IdeOutlineItem {
+                        name: clone_str(uix_sum.states[si].name.view()),
+                        kind_name: String::from("st"),
+                        line: uix_sum.states[si].line,
+                        start_byte: 0,
+                        end_byte: 0,
+                        is_pub: true,
+                    }
+                );
+                si += 1;
+            }
+            var ei: usize = 0;
+            while (ei < uix_sum.events.len()) {
+                cache.outline.push(
+                    studio_language::IdeOutlineItem {
+                        name: clone_str(uix_sum.events[ei].name.view()),
+                        kind_name: String::from("ev"),
+                        line: uix_sum.events[ei].line,
+                        start_byte: 0,
+                        end_byte: 0,
+                        is_pub: true,
+                    }
+                );
+                ei += 1;
+            }
+            // Publish paired `.uix` <-> `.agni` parity diagnostics in dedicated `"uix_parity"` partition (`L09`).
+            publish_uix_parity_diagnostics(
+                wb,
+                rel_or_abs_path,
+                src_view,
+                uix_sum.has_negated_class_binding,
+                diag_store_ref,
+            );
+        } else {
+            let probe = probe_cache.probe(lang_id);
+            var sig = clone_str(spec.display_name.view());
+            sig.push_str(" (");
+            sig.push_str(studio_language::alloy_tier_name(spec.tier));
+            sig.push_str(" — ");
+            sig.push_str(studio_language::alloy_support_level_name(spec.support_level));
+            sig.push(')');
+            cache.doc_signature = move sig;
+
+            var body = String::from("Language server: ");
+            if (probe.executable.view().bytes().is_empty()) {
+                body.push_str("Built-in native Alloy engine");
+            } else {
+                body.push_str(probe.executable.view());
+                body.push_str(" [");
+                body.push_str(probe.status.view());
+                body.push(']');
+                if (!probe.resolved_path.view().bytes().is_empty()) {
+                    body.push_str(" @ ");
+                    body.push_str(probe.resolved_path.view());
+                }
+            }
+            cache.doc_body = move body;
+        }
+
+        // Apply heavy cached artifacts only on cache miss (revision / doc change).
+        wb.shell.lang_mode = clone_str(spec.display_name.view());
+        apply_highlight_tokens(wb, &cache.tokens);
+        load_outline_from_items(wb, &cache.outline);
+        wb.right_tool.ownership_events = clone_cached_ownership(&cache.ownership_events);
+        wb.right_tool.advisor_rows = clone_cached_advisories(&cache.advisories);
+        wb.right_tool.md_preview_rows = clone_cached_md_rows(&cache.md_preview_rows);
+        wb.right_tool.doc_signature = clone_str(cache.doc_signature.view());
+        wb.right_tool.doc_body = clone_str(cache.doc_body.view());
+        if (
+            cache.lang_id == studio_language::AlloyLangId::markdown ||
+                cache.lang_id == studio_language::AlloyLangId::veyl_uix
+        ) {
+            wb.shell.right_dock_tab = studio_workbench::RightDockTab::docs;
+            wb.right_tool.mode = studio_workbench::RightToolViewMode::docs;
+        }
+    }
+
+    // Fast O(structs) selection runs on BOTH cache hit (caret move) and cache miss.
+    var active_symbol = String::new();
+    if (cache.lang_id == studio_language::AlloyLangId::agni) {
+        if let sidx = pick_best_struct_index(&cache.analyzed_structs, cursor_line_1b) {
+            var p_opt: (&studio_debug_inspect::StructPaddingPlan)? = null;
+            if let p = &cache.struct_plans[sidx] {
+                p_opt = p;
+            }
+            active_symbol = apply_struct_layout_to_right_tool(
+                wb,
+                &cache.analyzed_structs[sidx],
+                p_opt,
+                cursor_line_1b,
+                layout_field_lines,
+            );
+        } else {
+            layout_field_lines.clear();
+            clear_right_layout(wb, "(no struct in file)");
+        }
+    } else if (cache.lang_id == studio_language::AlloyLangId::veyl_uix) {
+        layout_field_lines.clear();
+        clear_right_layout(wb, "");
+        active_symbol = clone_str(cache.uix_component_name.view());
+    } else {
+        layout_field_lines.clear();
+        clear_right_layout(wb, "");
+    }
+
+    wb.shell.breadcrumbs = build_breadcrumbs_for_path(rel_or_abs_path, active_symbol.view());
+    wb.dirty_canvases = wb.dirty_canvases | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 9) | (1 << 10);
+}
+
+/// Legacy direct inspector sync kept for callers without a persistent `CachedDocAnalysis`.
 /// Uses `probe_cache` so external LSP probing NEVER spawns `where.exe` repeatedly on UI thread!
 pub fn sync_dynamic_inspectors_for_active_doc(
     wb: &mut studio_workbench::StudioWorkbench,
@@ -192,338 +878,92 @@ pub fn sync_dynamic_inspectors_for_active_doc(
     layout_field_lines_out: &mut ArrayList<u32>,
     probe_cache: &mut studio_language::LanguageServerProbeCache,
 ) {
-    let lang_id = studio_language::detect_alloy_language(rel_or_abs_path);
-    let spec = studio_language::alloy_language_spec(lang_id);
-    wb.shell.lang_mode = clone_str(spec.display_name.view());
-
-    let htoks = studio_language::highlight_any_file(rel_or_abs_path, source_text);
-    apply_highlight_tokens(wb, &htoks);
-
-    var active_symbol = String::new();
-    layout_field_lines_out.clear();
-    wb.right_tool.savable_padding_bytes = 0;
-    wb.right_tool.optimized_size_bytes = 0;
-    wb.right_tool.advisor_rows.clear();
-
-    if (lang_id == studio_language::AlloyLangId::agni) {
-        let tree = studio_language::AgniSyntaxEngine::full_parse(source_text);
-        load_outline_from_symbols(wb, &tree.symbols);
-
-        let tgt = studio_debug_inspect::target_windows_x64();
-        if let analyzed = studio_debug_inspect::analyze_struct_at_line(
-            source_text,
-            caret_line_1based,
-            &tgt
-        ) {
-            active_symbol = clone_str(analyzed.layout.type_name.view());
-            wb.right_tool.type_name = clone_str(analyzed.layout.type_name.view());
-            wb.right_tool.type_size_bytes = analyzed.layout.size as u32;
-            wb.right_tool.type_align_bytes = analyzed.layout.align as u32;
-            if let opt_lay = studio_debug_inspect::compute_struct_padding_optimization(
-                source_text,
-                analyzed.layout.type_name.view(),
-            ) {
-                wb.right_tool.savable_padding_bytes = opt_lay.saved_bytes;
-                wb.right_tool.optimized_size_bytes = opt_lay.optimized_size;
-            }
-            wb.right_tool.layout_fields.clear();
-            var i: usize = 0;
-            while (i < analyzed.bars.len()) {
-                let b = &analyzed.bars[i];
-                let is_pad = b.is_padding || b.kind.view() == "padding" ||
-                    b.kind.view() == "tail_padding";
-                let label = if (is_pad) {
-                    String::from("padding")
-                } else {
-                    clone_str(b.label.view())
-                };
-                wb.right_tool.layout_fields.push(
-                    studio_workbench::LayoutFieldRow {
-                        name: move label,
-                        offset_bytes: b.offset as u32,
-                        size_bytes: b.size as u32,
-                        is_padding: is_pad,
-                    }
-                );
-                let fline = if (i < analyzed.field_lines.len()) {
-                    analyzed.field_lines[i]
-                } else {
-                    analyzed.decl_line
-                };
-                layout_field_lines_out.push(fline);
-                i += 1;
-            }
-            var matched_idx: usize? = null;
-            var fi: usize = 0;
-            while (fi < layout_field_lines_out.len()) {
-                if (
-                    layout_field_lines_out[fi] == caret_line_1based &&
-                        !wb.right_tool.layout_fields[fi].is_padding
-                ) {
-                    matched_idx = fi;
-                    break;
-                }
-                fi += 1;
-            }
-            if let mi = matched_idx {
-                wb.right_tool.selected_layout_field_idx = mi;
-            } else if (wb.right_tool.selected_layout_field_idx >= wb.right_tool.layout_fields.len()) {
-                wb.right_tool.selected_layout_field_idx = 0;
-            }
-        } else {
-            wb.right_tool.type_name = String::from("(no struct in file)");
-            wb.right_tool.type_size_bytes = 0;
-            wb.right_tool.type_align_bytes = 0;
-            wb.right_tool.layout_fields.clear();
-        }
-
-        let own_evs = studio_debug_inspect::analyze_ownership_events_in_source(source_text);
-        wb.right_tool.ownership_events.clear();
-        var oi: usize = 0;
-        while (oi < own_evs.len()) {
-            let ev = &own_evs[oi];
-            wb.right_tool.ownership_events.push(
-                studio_workbench::OwnershipEventRow {
-                    event_kind: clone_str(ev.event_kind.view()),
-                    place: clone_str(ev.place.view()),
-                    range_label: clone_str(ev.range_label.view()),
-                    branch_label: clone_str(ev.branch_label.view()),
-                    is_error: ev.is_error,
-                }
-            );
-            oi += 1;
-        }
-
-        // Populate Agni-First Smart Advisor (padding, ownership/move, naming, duplicate blocks)
-        let advisories = studio_debug_inspect::analyze_agni_file_advisories(source_text, 16);
-        var ai: usize = 0;
-        while (ai < advisories.len()) {
-            let adv = &advisories[ai];
-            wb.right_tool.advisor_rows.push(
-                studio_workbench::AdvisorRow {
-                    code: clone_str(adv.code.view()),
-                    title: clone_str(adv.title.view()),
-                    detail: clone_str(adv.detail.view()),
-                    line: adv.line,
-                    is_warn: adv.severity_is_warn,
-                }
-            );
-            ai += 1;
-        }
-
-        wb.right_tool.md_preview_rows.clear();
-        let sdoc = studio_language::extract_symbol_doc_at_line(
-            source_text,
-            caret_line_1based,
-            caret_col_1based
-        );
-        wb.right_tool.doc_signature = clone_str(sdoc.signature.view());
-        wb.right_tool.doc_body = if (sdoc.doc_body.view().bytes().is_empty()) {
-            String::from("No leading /// doc comment on this declaration.")
-        } else {
-            clone_str(sdoc.doc_body.view())
-        };
-        if (
-            active_symbol.view().bytes().is_empty() && !sdoc.symbol_name.view().bytes().is_empty()
-        ) {
-            active_symbol = clone_str(sdoc.symbol_name.view());
-        }
-    } else if (lang_id == studio_language::AlloyLangId::markdown) {
-        wb.right_tool.type_name = String::new();
-        wb.right_tool.type_size_bytes = 0;
-        wb.right_tool.type_align_bytes = 0;
-        wb.right_tool.layout_fields.clear();
-        wb.right_tool.ownership_events.clear();
-        let blocks = studio_language::parse_markdown_preview(source_text);
-        wb.right_tool.md_preview_rows.clear();
-        wb.left_tool.outline.clear();
-        var bi: usize = 0;
-        while (bi < blocks.len()) {
-            let b = &blocks[bi];
-            let kid = studio_language::md_block_kind_id(b.kind);
-            wb.right_tool.md_preview_rows.push(
-                studio_workbench::MarkdownPreviewRow {
-                    kind: kid,
-                    text: clone_str(b.text.view()),
-                    meta: clone_str(b.meta.view()),
-                }
-            );
-            if (kid <= 2) {
-                let hbadge: StringView = if (kid == 0) {
-                    "H1"
-                } else if (kid == 1) {
-                    "H2"
-                } else {
-                    "H3"
-                };
-                wb.left_tool.outline.push(
-                    studio_workbench::OutlineEntry {
-                        name: clone_str(b.text.view()),
-                        kind_badge: String::from(hbadge),
-                        is_pub: kid == 0,
-                        line: b.line,
-                    }
-                );
-            }
-            bi += 1;
-        }
-        wb.shell.right_dock_tab = studio_workbench::RightDockTab::docs;
-        wb.right_tool.mode = studio_workbench::RightToolViewMode::docs;
-    } else if (lang_id == studio_language::AlloyLangId::veyl_uix) {
-        wb.right_tool.type_name = String::new();
-        wb.right_tool.type_size_bytes = 0;
-        wb.right_tool.type_align_bytes = 0;
-        wb.right_tool.layout_fields.clear();
-        wb.right_tool.ownership_events.clear();
-        let uix_sum = studio_language::inspect_uix_source(source_text);
-        if (!uix_sum.component_name.view().bytes().is_empty()) {
-            active_symbol = clone_str(uix_sum.component_name.view());
-        }
-        let blocks = studio_language::format_uix_inspector_markdown(&uix_sum);
-        wb.right_tool.md_preview_rows.clear();
-        var bi: usize = 0;
-        while (bi < blocks.len()) {
-            let b = &blocks[bi];
-            wb.right_tool.md_preview_rows.push(
-                studio_workbench::MarkdownPreviewRow {
-                    kind: studio_language::md_block_kind_id(b.kind),
-                    text: clone_str(b.text.view()),
-                    meta: clone_str(b.meta.view()),
-                }
-            );
-            bi += 1;
-        }
-        wb.left_tool.outline.clear();
-        var si: usize = 0;
-        while (si < uix_sum.states.len()) {
-            wb.left_tool.outline.push(
-                studio_workbench::OutlineEntry {
-                    name: clone_str(uix_sum.states[si].name.view()),
-                    kind_badge: String::from("st"),
-                    is_pub: true,
-                    line: uix_sum.states[si].line,
-                }
-            );
-            si += 1;
-        }
-        var ei: usize = 0;
-        while (ei < uix_sum.events.len()) {
-            wb.left_tool.outline.push(
-                studio_workbench::OutlineEntry {
-                    name: clone_str(uix_sum.events[ei].name.view()),
-                    kind_badge: String::from("ev"),
-                    is_pub: true,
-                    line: uix_sum.events[ei].line,
-                }
-            );
-            ei += 1;
-        }
-        // Remove prior UIX_NEG_CLASS rows for this file so caret moves never duplicate warnings.
-        var pkeep = ArrayList<studio_workbench::ProblemRow>::new();
-        var pi: usize = 0;
-        while (pi < wb.bottom_tool.problems.len()) {
-            let pr = &wb.bottom_tool.problems[pi];
-            if (!(pr.code.view() == "UIX_NEG_CLASS" && pr.location.view() == rel_or_abs_path)) {
-                pkeep.push(
-                    studio_workbench::ProblemRow {
-                        is_error: pr.is_error,
-                        code: clone_str(pr.code.view()),
-                        message: clone_str(pr.message.view()),
-                        location: clone_str(pr.location.view()),
-                    }
-                );
-            }
-            pi += 1;
-        }
-        wb.bottom_tool.problems = move pkeep;
-
-        if (uix_sum.has_negated_class_binding) {
-            wb.bottom_tool.problems.push(
-                studio_workbench::ProblemRow {
-                    is_error: false,
-                    code: String::from("UIX_NEG_CLASS"),
-                    message: String::from(
-                        "Negated class:foo=\"!bar\" binding detected; prefer positive class:is-open=\"bar\"."
-                    ),
-                    location: clone_str(rel_or_abs_path),
-                }
-            );
-        }
-        wb.shell.right_dock_tab = studio_workbench::RightDockTab::docs;
-        wb.right_tool.mode = studio_workbench::RightToolViewMode::docs;
-    } else {
-        wb.right_tool.type_name = String::new();
-        wb.right_tool.type_size_bytes = 0;
-        wb.right_tool.type_align_bytes = 0;
-        wb.right_tool.layout_fields.clear();
-        wb.right_tool.ownership_events.clear();
-        wb.left_tool.outline.clear();
-        wb.right_tool.md_preview_rows.clear();
-        let probe = probe_cache.probe(lang_id);
-        var sig = clone_str(spec.display_name.view());
-        sig.push_str(" (");
-        sig.push_str(studio_language::alloy_tier_name(spec.tier));
-        sig.push_str(" — ");
-        sig.push_str(studio_language::alloy_support_level_name(spec.support_level));
-        sig.push(')');
-        wb.right_tool.doc_signature = move sig;
-
-        var body = String::from("Language server: ");
-        if (probe.executable.view().bytes().is_empty()) {
-            body.push_str("Built-in native Alloy engine");
-        } else {
-            body.push_str(probe.executable.view());
-            body.push_str(" [");
-            body.push_str(probe.status.view());
-            body.push(']');
-            if (!probe.resolved_path.view().bytes().is_empty()) {
-                body.push_str(" @ ");
-                body.push_str(probe.resolved_path.view());
-            }
-        }
-        wb.right_tool.doc_body = move body;
-    }
-
-    wb.shell.breadcrumbs = build_breadcrumbs_for_path(rel_or_abs_path, active_symbol.view());
-    wb.dirty_canvases = wb.dirty_canvases | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 9) | (1 << 10);
+    var temp_cache = CachedDocAnalysis::empty();
+    var temp_diags = diag_store::WorkspaceDiagStore::new();
+    sync_inspectors_cached(
+        wb,
+        &mut temp_cache,
+        0,
+        1,
+        rel_or_abs_path,
+        source_text,
+        caret_line_1based,
+        caret_col_1based,
+        layout_field_lines_out,
+        probe_cache,
+        &mut temp_diags,
+    );
 }
 
-/// Refreshes live Git branch & changed files from the real repository on disk.
+/// Refreshes live Git branch & changed files from the real repository on disk (`C07`, `C08`).
 pub fn refresh_git_panel(wb: &mut studio_workbench::StudioWorkbench, root_dir: StringView) {
-    match studio_workflows::GitPanelModel::open(PathView::new(root_dir)) {
-        ok(git_panel) => {
-            if (!git_panel.branch_name.view().bytes().is_empty()) {
-                wb.shell.git_branch = clone_str(git_panel.branch_name.view());
-                wb.left_tool.branch_name = clone_str(git_panel.branch_name.view());
+    let git_panel = studio_workflows::GitPanelModel::open_safe(PathView::new(root_dir));
+    if (!git_panel.is_git_repo || !git_panel.refresh_ok) {
+        wb.shell.git_branch = String::new();
+        wb.left_tool.branch_name = String::new();
+        wb.left_tool.git_items.clear();
+        return;
+    }
+    wb.shell.git_branch = clone_str(git_panel.branch_name.view());
+    wb.left_tool.branch_name = clone_str(git_panel.branch_name.view());
+    wb.left_tool.git_items.clear();
+
+    var gi: usize = 0;
+    while (gi < git_panel.staged.len() && gi < 40) {
+        let e = &git_panel.staged[gi];
+        wb.left_tool.git_items.push(
+            studio_workbench::GitEntry {
+                path: clone_str(e.path_display.view()),
+                status_code: clone_str(e.native_status_code.view()),
+                staged: true,
+                side: 0,
+                orig_path: clone_str(e.orig_path_display.view()),
             }
-            wb.left_tool.git_items.clear();
-            var gi: usize = 0;
-            while (gi < git_panel.staged.len() && gi < 40) {
-                wb.left_tool.git_items.push(
-                    studio_workbench::GitEntry {
-                        path: clone_str(git_panel.staged[gi].path_display.view()),
-                        status_code: String::from("A"),
-                        staged: true,
-                    }
-                );
-                gi += 1;
+        );
+        gi += 1;
+    }
+    var ui: usize = 0;
+    while (ui < git_panel.unstaged.len() && ui < 40) {
+        let e = &git_panel.unstaged[ui];
+        wb.left_tool.git_items.push(
+            studio_workbench::GitEntry {
+                path: clone_str(e.path_display.view()),
+                status_code: clone_str(e.native_status_code.view()),
+                staged: false,
+                side: 1,
+                orig_path: clone_str(e.orig_path_display.view()),
             }
-            var ui: usize = 0;
-            while (ui < git_panel.unstaged.len() && ui < 40) {
-                wb.left_tool.git_items.push(
-                    studio_workbench::GitEntry {
-                        path: clone_str(git_panel.unstaged[ui].path_display.view()),
-                        status_code: String::from("M"),
-                        staged: false,
-                    }
-                );
-                ui += 1;
+        );
+        ui += 1;
+    }
+    var ti: usize = 0;
+    while (ti < git_panel.untracked.len() && ti < 40) {
+        let e = &git_panel.untracked[ti];
+        wb.left_tool.git_items.push(
+            studio_workbench::GitEntry {
+                path: clone_str(e.path_display.view()),
+                status_code: clone_str(e.native_status_code.view()),
+                staged: false,
+                side: 2,
+                orig_path: String::new(),
             }
-        },
-        err(_) => {
-            // Non-git workspaces omit Git panel entries safely.
-        },
-    };
+        );
+        ti += 1;
+    }
+    var ci: usize = 0;
+    while (ci < git_panel.conflicted.len() && ci < 40) {
+        let e = &git_panel.conflicted[ci];
+        wb.left_tool.git_items.push(
+            studio_workbench::GitEntry {
+                path: clone_str(e.path_display.view()),
+                status_code: clone_str(e.native_status_code.view()),
+                staged: false,
+                side: 3,
+                orig_path: clone_str(e.orig_path_display.view()),
+            }
+        );
+        ci += 1;
+    }
 }
 
 /// Runs real `git diff` on `rel_path` and populates side-by-side hunks into `wb.diff_model`.
@@ -673,7 +1113,8 @@ pub fn open_real_git_diff(
     return !wb.diff_model.rows.is_empty();
 }
 
-/// Runs a real workspace text search across project source files.
+/// Runs full workspace text search across ALL workspace text files overridden by dirty open
+/// buffers (`P05` — removes the old 48-file / 4-badge limit).
 pub fn populate_workspace_search(
     wb: &mut studio_workbench::StudioWorkbench,
     root_dir: StringView,
@@ -681,13 +1122,9 @@ pub fn populate_workspace_search(
 ) {
     var files = ArrayList<studio_language::WorkspaceFileText>::new();
     var i: usize = 0;
-    while (i < wb.left_tool.explorer.len() && files.len() < 48) {
+    while (i < wb.left_tool.explorer.len()) {
         let e = &wb.left_tool.explorer[i];
-        if (
-            !e.is_dir &&
-                (e.lang_badge.view() == "AG" || e.lang_badge.view() == "UI" ||
-                    e.lang_badge.view() == "TM" || e.lang_badge.view() == "MD")
-        ) {
+        if (!e.is_dir) {
             let full = PathView::new(root_dir).join(PathView::new(e.rel_path.view()));
             match fs::read_to_string(full.view()) {
                 ok(txt) => {
@@ -699,21 +1136,43 @@ pub fn populate_workspace_search(
                     );
                 },
                 err(_) => {
-                    // Non-git workspaces omit Git panel entries safely.
+                    // Skip unreadable or non-UTF-8 files safely.
                 },
             };
         }
         i += 1;
     }
-    let hits = studio_language::search_workspace_text(files.as_slice(), query, 50);
+
+    // Collect dirty open-buffer overlays so unsaved edits appear immediately in search results.
+    var overlays = ArrayList<studio_language::WorkspaceFileText>::new();
+    var di: usize = 0;
+    while (di < wb.docs.len()) {
+        let d = &wb.docs[di];
+        if (d.dirty && !d.is_untitled) {
+            overlays.push(
+                studio_language::WorkspaceFileText {
+                    rel_path: clone_str(d.path.view()),
+                    text: d.buffer.doc.text(),
+                }
+            );
+        }
+        di += 1;
+    }
+
+    let q = studio_language::WorkspaceSearchQuery::simple(query, 200);
+    let res = studio_language::search_workspace_with_query(
+        files.as_slice(),
+        overlays.as_slice(),
+        &q,
+    );
     wb.left_tool.search_hits.clear();
     var hi: usize = 0;
-    while (hi < hits.len()) {
+    while (hi < res.hits.len()) {
         wb.left_tool.search_hits.push(
             studio_workbench::SearchHitEntry {
-                file: clone_str(hits[hi].rel_path.view()),
-                line: hits[hi].line,
-                preview: clone_str(hits[hi].preview.view()),
+                file: clone_str(res.hits[hi].rel_path.view()),
+                line: res.hits[hi].line,
+                preview: clone_str(res.hits[hi].preview.view()),
             }
         );
         hi += 1;

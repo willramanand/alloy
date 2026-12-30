@@ -473,3 +473,461 @@ pub fn format_uix_inspector_markdown(
     }
     return blocks;
 }
+
+// ------------------------------------------------------------------ L09: paired .uix <-> .agni parity
+
+pub struct UixParityIssue {
+    pub kind: String;
+    pub symbol: String;
+    pub message: String;
+    pub uix_line: u32;
+    pub agni_line: u32;
+}
+
+pub struct UixJumpLink {
+    pub symbol: String;
+    pub kind: String;
+    pub uix_line: u32;
+    pub agni_line: u32;
+}
+
+pub struct UixParityReport {
+    pub uix_path: String;
+    pub agni_path: String;
+    pub state_count: usize;
+    pub event_count: usize;
+    pub binding_count: usize;
+    pub matched_count: usize;
+    pub issues: ArrayList<UixParityIssue>;
+    pub jump_links: ArrayList<UixJumpLink>;
+}
+
+pub fn UixParityReport.jump_to_agni(uix_line: u32): u32? {
+    for (i in 0..self.jump_links.len()) {
+        if (self.jump_links[i].uix_line == uix_line) {
+            return self.jump_links[i].agni_line;
+        }
+    }
+    return null;
+}
+
+pub fn UixParityReport.jump_to_uix(agni_line: u32): u32? {
+    for (i in 0..self.jump_links.len()) {
+        if (self.jump_links[i].agni_line == agni_line) {
+            return self.jump_links[i].uix_line;
+        }
+    }
+    return null;
+}
+
+struct UixAttrBinding {
+    kind: String;
+    attr_name: String;
+    value: String;
+    line: u32;
+}
+
+fn is_ident_char_u(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+        b == b'_';
+}
+
+fn extract_prefixed_attr_bindings(
+    bytes: Slice<u8>,
+    s: usize,
+    e: usize,
+    prefix: StringView,
+    kind_label: StringView,
+    line_no: u32,
+    out: &mut ArrayList<UixAttrBinding>
+) {
+    let pb = prefix.bytes();
+    var i = s;
+    while (i + pb.len() + 3 < e) {
+        if (starts_with(bytes, i, e, prefix)) {
+            let prev_ok = i == s || is_hws(bytes[i - 1]);
+            if (prev_ok) {
+                var p = i + pb.len();
+                let ns = p;
+                while (p < e && is_tag_char(bytes[p])) {
+                    p += 1;
+                }
+                let ne = p;
+                if (ne > ns && p + 2 <= e && bytes[p] == b'=' && bytes[p + 1] == b'"') {
+                    let vs = p + 2;
+                    var ve = vs;
+                    while (ve < e && bytes[ve] != b'"') {
+                        ve += 1;
+                    }
+                    let (vts, vte) = trim_hws(bytes, vs, ve);
+                    if (vte > vts) {
+                        out.push(
+                            UixAttrBinding {
+                                kind: String::from(kind_label),
+                                attr_name: String::from_utf8_lossy(bytes[ns..ne]),
+                                value: String::from_utf8_lossy(bytes[vts..vte]),
+                                line: line_no,
+                            }
+                        );
+                    }
+                    i = ve + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_first_ident(val: StringView): String {
+    let b = val.bytes();
+    var s: usize = 0;
+    while (s < b.len() && !is_ident_char_u(b[s])) {
+        s += 1;
+    }
+    var e = s;
+    while (e < b.len() && is_ident_char_u(b[e])) {
+        e += 1;
+    }
+    if (e > s) {
+        return String::from_utf8_lossy(b[s..e]);
+    }
+    return String::new();
+}
+
+fn find_ident_in_line(bytes: Slice<u8>, s: usize, e: usize, ident: StringView): bool {
+    let nb = ident.bytes();
+    if (nb.len() == 0 || e - s < nb.len()) {
+        return false;
+    }
+    var i = s;
+    while (i + nb.len() <= e) {
+        var ok_m = true;
+        for (j in 0..nb.len()) {
+            if (bytes[i + j] != nb[j]) {
+                ok_m = false;
+                break;
+            }
+        }
+        if (ok_m) {
+            let left_ok = i == s || !is_ident_char_u(bytes[i - 1]);
+            let right_ok = i + nb.len() == e || !is_ident_char_u(bytes[i + nb.len()]);
+            if (left_ok && right_ok) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn find_state_setter_line(agni_src: StringView, state_name: StringView): u32? {
+    var setter = String::from("set_state_");
+    setter.push_str(state_name);
+    var setter_call = String::from("set_state(\"");
+    setter_call.push_str(state_name);
+    setter_call.push_str("\"");
+    var quoted = String::from("\"");
+    quoted.push_str(state_name);
+    quoted.push_str("\"");
+
+    let bytes = agni_src.bytes();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        let line_v = String::from_utf8_lossy(bytes[ls..le]);
+        if (
+            find_ident_in_line(bytes, ls, le, setter.view()) ||
+                line_v.view().contains(setter_call.view()) ||
+                (line_v.view().contains("set_state") && line_v.view().contains(quoted.view()))
+        ) {
+            return line_no;
+        }
+    }
+    return null;
+}
+
+fn find_event_handler_line(agni_src: StringView, ev_name: StringView): u32? {
+    var prefixed = String::from("on_");
+    prefixed.push_str(ev_name);
+    var quoted = String::from("\"");
+    quoted.push_str(ev_name);
+    quoted.push_str("\"");
+
+    let bytes = agni_src.bytes();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (ts == te || starts_with(bytes, ts, te, "//")) {
+            continue;
+        }
+        let line_v = String::from_utf8_lossy(bytes[ts..te]);
+        if (
+            find_ident_in_line(bytes, ts, te, ev_name) ||
+                find_ident_in_line(bytes, ts, te, prefixed.view()) ||
+                line_v.view().contains(quoted.view())
+        ) {
+            return line_no;
+        }
+    }
+    return null;
+}
+
+fn find_uix_state_line(summary: &UixInspectionSummary, name: StringView): u32? {
+    for (i in 0..summary.states.len()) {
+        if (summary.states[i].name.view() == name) {
+            return summary.states[i].line;
+        }
+    }
+    return null;
+}
+
+fn find_uix_event_line(summary: &UixInspectionSummary, name: StringView): u32? {
+    for (i in 0..summary.events.len()) {
+        if (summary.events[i].name.view() == name) {
+            return summary.events[i].line;
+        }
+    }
+    return null;
+}
+
+/// Checks parity between every `@state`, `@event`, `class:`, and `on:*` binding in a `.uix`
+/// file and `set_state_*` / event handlers in the paired `.agni` source, producing exact
+/// diagnostics and bidirectional jump links.
+pub fn analyze_uix_agni_parity(
+    uix_path: StringView,
+    uix_src: StringView,
+    agni_path: StringView,
+    agni_src: StringView
+): UixParityReport {
+    let summary = inspect_uix_source(uix_src);
+    var issues = ArrayList<UixParityIssue>::new();
+    var jump_links = ArrayList<UixJumpLink>::new();
+    var bindings = ArrayList<UixAttrBinding>::new();
+    var matched_count: usize = 0;
+
+    // Collect `class:` and `on:` bindings from template lines (skipping <style> & comments).
+    let bytes = uix_src.bytes();
+    var i: usize = 0;
+    var line_no: u32 = 0;
+    var in_style = false;
+    while (i < bytes.len()) {
+        let ls = i;
+        while (i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r') {
+            i += 1;
+        }
+        let le = i;
+        if (i < bytes.len() && bytes[i] == b'\r') {
+            i += 1;
+        }
+        if (i < bytes.len() && bytes[i] == b'\n') {
+            i += 1;
+        }
+        line_no += 1;
+        let (ts, te) = trim_hws(bytes, ls, le);
+        if (ts == te || starts_with(bytes, ts, te, "//")) {
+            continue;
+        }
+        if (in_style) {
+            if (starts_with(bytes, ts, te, "</style")) {
+                in_style = false;
+            }
+            continue;
+        }
+        if (starts_with(bytes, ts, te, "<style")) {
+            in_style = true;
+            continue;
+        }
+        extract_prefixed_attr_bindings(
+            bytes,
+            ts,
+            te,
+            "class:",
+            "class",
+            line_no,
+            &mut bindings
+        );
+        extract_prefixed_attr_bindings(bytes, ts, te, "on:", "on", line_no, &mut bindings);
+    }
+
+    // 1. Check @state declarations against `set_state_<name>` / `set_state("<name>")` in `.agni`.
+    for (si in 0..summary.states.len()) {
+        let st = &summary.states[si];
+        if let agni_line = find_state_setter_line(agni_src, st.name.view()) {
+            matched_count += 1;
+            jump_links.push(
+                UixJumpLink {
+                    symbol: st.name.clone(),
+                    kind: String::from("state"),
+                    uix_line: st.line,
+                    agni_line: agni_line,
+                }
+            );
+        } else {
+            var msg = String::from("@state `");
+            msg.push_str(st.name.view());
+            msg.push_str("` has no matching set_state_");
+            msg.push_str(st.name.view());
+            msg.push_str(" in paired .agni");
+            issues.push(
+                UixParityIssue {
+                    kind: String::from("missing_state_setter"),
+                    symbol: st.name.clone(),
+                    message: move msg,
+                    uix_line: st.line,
+                    agni_line: 0,
+                }
+            );
+        }
+    }
+
+    // 2. Check @event declarations against handlers in `.agni`.
+    for (ei in 0..summary.events.len()) {
+        let ev = &summary.events[ei];
+        if let agni_line = find_event_handler_line(agni_src, ev.name.view()) {
+            matched_count += 1;
+            jump_links.push(
+                UixJumpLink {
+                    symbol: ev.name.clone(),
+                    kind: String::from("event"),
+                    uix_line: ev.line,
+                    agni_line: agni_line,
+                }
+            );
+        } else {
+            var msg = String::from("@event `");
+            msg.push_str(ev.name.view());
+            msg.push_str("` has no matching handler in paired .agni");
+            issues.push(
+                UixParityIssue {
+                    kind: String::from("missing_event_handler"),
+                    symbol: ev.name.clone(),
+                    message: move msg,
+                    uix_line: ev.line,
+                    agni_line: 0,
+                }
+            );
+        }
+    }
+
+    // 3. Check `class:*` and `on:*` bindings.
+    for (bi in 0..bindings.len()) {
+        let b = &bindings[bi];
+        let ident = extract_first_ident(b.value.view());
+        if (ident.is_empty()) {
+            continue;
+        }
+        if (b.kind.view() == "class") {
+            if let st_line = find_uix_state_line(&summary, ident.view()) {
+                matched_count += 1;
+                if let agni_line = find_state_setter_line(agni_src, ident.view()) {
+                    jump_links.push(
+                        UixJumpLink {
+                            symbol: move ident,
+                            kind: String::from("class_binding"),
+                            uix_line: b.line,
+                            agni_line: agni_line,
+                        }
+                    );
+                } else {
+                    discard st_line;
+                }
+            } else {
+                var msg = String::from("class:");
+                msg.push_str(b.attr_name.view());
+                msg.push_str(" binds unknown @state `");
+                msg.push_str(ident.view());
+                msg.push_str("`");
+                issues.push(
+                    UixParityIssue {
+                        kind: String::from("missing_class_state"),
+                        symbol: move ident,
+                        message: move msg,
+                        uix_line: b.line,
+                        agni_line: 0,
+                    }
+                );
+            }
+        } else if (b.kind.view() == "on") {
+            let ev_decl = find_uix_event_line(&summary, ident.view());
+            let agni_hit = find_event_handler_line(agni_src, ident.view());
+            if (ev_decl == null && summary.events.len() > 0) {
+                var msg = String::from("on:");
+                msg.push_str(b.attr_name.view());
+                msg.push_str(" references undeclared @event `");
+                msg.push_str(ident.view());
+                msg.push_str("`");
+                issues.push(
+                    UixParityIssue {
+                        kind: String::from("missing_event_decl"),
+                        symbol: ident.clone(),
+                        message: move msg,
+                        uix_line: b.line,
+                        agni_line: agni_hit ?? 0,
+                    }
+                );
+            } else if let al = agni_hit {
+                matched_count += 1;
+                jump_links.push(
+                    UixJumpLink {
+                        symbol: move ident,
+                        kind: String::from("event_binding"),
+                        uix_line: b.line,
+                        agni_line: al,
+                    }
+                );
+            } else {
+                var msg = String::from("on:");
+                msg.push_str(b.attr_name.view());
+                msg.push_str(" handler `");
+                msg.push_str(ident.view());
+                msg.push_str("` not found in paired .agni");
+                issues.push(
+                    UixParityIssue {
+                        kind: String::from("missing_event_handler"),
+                        symbol: move ident,
+                        message: move msg,
+                        uix_line: b.line,
+                        agni_line: 0,
+                    }
+                );
+            }
+        }
+    }
+
+    return UixParityReport {
+        uix_path: String::from(uix_path),
+        agni_path: String::from(agni_path),
+        state_count: summary.states.len(),
+        event_count: summary.events.len(),
+        binding_count: bindings.len(),
+        matched_count: matched_count,
+        issues: move issues,
+        jump_links: move jump_links,
+    };
+}

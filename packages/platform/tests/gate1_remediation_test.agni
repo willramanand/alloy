@@ -1,0 +1,406 @@
+module gate1_remediation_test;
+
+import studio_platform::{
+    FileBaseline,
+    FileChangeKind,
+    ProjectTreeEntry,
+    SingleDirScan,
+    bytes_eq,
+    canonical_file_key,
+    capture_baseline,
+    format_u64,
+    has_disk_file_changed_meta,
+    probe_host_and_toolchain,
+    resolve_agni_executable,
+    resolve_lldb_dap_executable,
+    resolve_user_config_dir,
+    scan_project_tree,
+    scan_single_directory,
+};
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::string::String;
+import std::thread;
+import std::time::duration::Duration;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_write(path: PathView, bytes: Slice<u8>) {
+    match fs::write_file(path, bytes) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "fs::write_file failed");
+        },
+    }
+}
+
+fn must_mkdir(path: PathView) {
+    match fs::create_dir_all(path) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "fs::create_dir_all failed");
+        },
+    }
+}
+
+fn must_baseline(path: PathView): FileBaseline {
+    match capture_baseline(path) {
+        ok(b) => {
+            return move b;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn lower_byte(b: u8): u8 {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn ci_cmp_bytes(a: Slice<u8>, b: Slice<u8>): i32 {
+    let n = if (a.len() < b.len()) { a.len() } else { b.len() };
+    for (i in 0..n) {
+        let la = lower_byte(a[i]);
+        let lb = lower_byte(b[i]);
+        if (la != lb) {
+            return if (la < lb) { -1 } else { 1 };
+        }
+    }
+    if (a.len() < b.len()) {
+        return -1;
+    }
+    if (a.len() > b.len()) {
+        return 1;
+    }
+    return 0;
+}
+
+fn ends_with_ci(hay: Slice<u8>, suffix: Slice<u8>): bool {
+    if (suffix.len() > hay.len()) {
+        return false;
+    }
+    let off = hay.len() - suffix.len();
+    for (i in 0..suffix.len()) {
+        if (lower_byte(hay[off + i]) != lower_byte(suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn replace_slash(src: Slice<u8>, from: u8, to: u8): String {
+    var out = String::new();
+    for (i in 0..src.len()) {
+        out.push_byte(if (src[i] == from) { to } else { src[i] });
+    }
+    return out;
+}
+
+fn upper_ascii(src: Slice<u8>): String {
+    var out = String::new();
+    for (i in 0..src.len()) {
+        let b = src[i];
+        if (b >= 97 && b <= 122) {
+            out.push_byte(b - 32);
+        } else {
+            out.push_byte(b);
+        }
+    }
+    return out;
+}
+
+fn pad4(v: usize): String {
+    var d = format_u64(v as u64);
+    var out = String::new();
+    let db = d.as_bytes();
+    var p = db.len();
+    while (p < 4) {
+        out.push_byte(48);
+        p += 1;
+    }
+    out.push_str(&d);
+    return out;
+}
+
+fn test_canonical_file_key() {
+    assert(canonical_file_key("").is_empty(), "empty key stays empty");
+
+    // Relative nonexistent variants collapse to one canonical key on Windows.
+    @target::os("windows") {
+        let k1 = canonical_file_key("src/foo.agni");
+        let k2 = canonical_file_key("src\\foo.agni");
+        let k3 = canonical_file_key("SRC\\FOO.AGNI");
+        let k4 = canonical_file_key("./src/./sub/../foo.agni");
+        assert(!k1.is_empty(), "non-empty relative canonical key");
+        assert(bytes_eq(k1.as_bytes(), k2.as_bytes()), "slash styles match");
+        assert(bytes_eq(k1.as_bytes(), k3.as_bytes()), "case normalized");
+        assert(bytes_eq(k1.as_bytes(), k4.as_bytes()), "dot segments normalized");
+    }
+
+    // Existing file variants (mixed slashes, uppercase, verbatim prefix, dot segments).
+    let td = must_td();
+    let sub = td.path().join(PathView::new("SubDir"));
+    must_mkdir(sub.view());
+    let real_file = sub.view().join(PathView::new("Demo.agni"));
+    must_write(real_file.view(), "fn main() {}\n".bytes());
+    let raw_s = String::from_utf8_lossy(real_file.as_bytes());
+    let k_base = canonical_file_key(&raw_s);
+    let fwd = replace_slash(raw_s.as_bytes(), 92, 47);
+    let k_fwd = canonical_file_key(&fwd);
+    assert(bytes_eq(k_base.as_bytes(), k_fwd.as_bytes()), "existing fwd/back match");
+
+    @target::os("windows") {
+        let up = upper_ascii(raw_s.as_bytes());
+        let k_up = canonical_file_key(&up);
+        assert(
+            bytes_eq(k_base.as_bytes(), k_up.as_bytes()),
+            "existing uppercase matches"
+        );
+
+        var verb = String::from("\\\\?\\");
+        verb.push_str(&raw_s);
+        let k_verb = canonical_file_key(&verb);
+        assert(
+            bytes_eq(k_base.as_bytes(), k_verb.as_bytes()),
+            "verbatim prefix stripped"
+        );
+
+        let dot_path = sub.view().join(PathView::new("..\\SubDir\\.\\Demo.agni"));
+        let dot_s = String::from_utf8_lossy(dot_path.as_bytes());
+        let k_dot = canonical_file_key(&dot_s);
+        assert(
+            bytes_eq(k_base.as_bytes(), k_dot.as_bytes()),
+            "existing dot segments match"
+        );
+
+        // Nonexistent child under existing dir with mixed case/slashes.
+        let m1 = sub.view().join(PathView::new("NewFile.agni"));
+        let m1_s = String::from_utf8_lossy(m1.as_bytes());
+        let m2_s = upper_ascii(replace_slash(m1_s.as_bytes(), 92, 47).as_bytes());
+        assert(
+            bytes_eq(
+                canonical_file_key(&m1_s).as_bytes(),
+                canonical_file_key(&m2_s).as_bytes()
+            ),
+            "nonexistent child under existing dir matches across slash/case"
+        );
+    }
+}
+
+fn test_resolve_toolchain_paths() {
+    let td = must_td();
+    let fake_bin = td.path().join(PathView::new("custom_tool.exe"));
+    must_write(fake_bin.view(), "stub".bytes());
+    let fake_s = String::from_utf8_lossy(fake_bin.as_bytes());
+    let missing_bin = td.path().join(PathView::new("does_not_exist.exe"));
+    let missing_s = String::from_utf8_lossy(missing_bin.as_bytes());
+
+    // Explicit existing override wins.
+    let ov_agni = resolve_agni_executable(&fake_s);
+    assert(
+        bytes_eq(ov_agni.as_bytes(), fake_s.as_bytes()),
+        "override agni respected"
+    );
+    let ov_dap = resolve_lldb_dap_executable(&fake_s);
+    assert(
+        bytes_eq(ov_dap.as_bytes(), fake_s.as_bytes()),
+        "override lldb-dap respected"
+    );
+
+    // Nonexistent override falls back cleanly to real installed agni.
+    let agni_resolved = resolve_agni_executable(&missing_s);
+    assert(!agni_resolved.is_empty(), "agni resolved non-empty");
+    let inv = probe_host_and_toolchain(&agni_resolved);
+    assert(inv.probe_errors.len() == 0, "resolved agni probes cleanly");
+
+    // lldb-dap fallback returns either empty or an existing file.
+    let dap_resolved = resolve_lldb_dap_executable(&missing_s);
+    if (!dap_resolved.is_empty()) {
+        let exists = match fs::exists(PathView::new(&dap_resolved)) {
+            ok(b) => b,
+            err(_e) => false,
+        };
+        assert(exists, "resolved lldb-dap path exists when non-empty");
+    }
+
+    // User config dir ends with Alloy / alloy.
+    let cfg = resolve_user_config_dir();
+    assert(!cfg.is_empty(), "user config dir non-empty");
+    assert(
+        ends_with_ci(cfg.as_bytes(), "alloy".bytes()),
+        "user config dir targets Alloy"
+    );
+}
+
+fn is_change_kind(actual: FileChangeKind, expected: FileChangeKind): bool {
+    return bytes_eq(actual.label().bytes(), expected.label().bytes());
+}
+
+fn test_has_disk_file_changed_meta() {
+    let td = must_td();
+    let p = td.path().join(PathView::new("sample.agni"));
+    let ps = String::from_utf8_lossy(p.as_bytes());
+    must_write(p.view(), "hello world\n".bytes());
+    let base = must_baseline(p.view());
+
+    // 1. Unchanged file: metadata matches -> ZERO whole-file read!
+    let p_same = has_disk_file_changed_meta(&ps, &base);
+    assert(is_change_kind(p_same.kind, .unchanged), "unchanged file detected");
+    @target::os("windows") {
+        assert(!p_same.did_read_content, "unchanged file skipped content read on Windows");
+    }
+
+    // 2. Identity-missing baseline with identical content -> hashes and reports unchanged.
+    var no_id_base = must_baseline(p.view());
+    no_id_base.identity.volume_id = 0;
+    no_id_base.identity.file_id = 0;
+    let p_noid = has_disk_file_changed_meta(&ps, &no_id_base);
+    assert(is_change_kind(p_noid.kind, .unchanged), "missing-id unchanged after hash");
+    assert(p_noid.did_read_content, "missing-id forces content hash");
+
+    // 3. Same-size content edit after tick -> reads/hashes and reports modified.
+    thread::sleep(Duration::from_millis(30));
+    must_write(p.view(), "HELLO WORLD\n".bytes());
+    let p_mod_same_sz = has_disk_file_changed_meta(&ps, &base);
+    assert(is_change_kind(p_mod_same_sz.kind, .modified), "same-size edit detected");
+    assert(p_mod_same_sz.did_read_content, "same-size edit hashed content");
+
+    // 4. Different-size content edit -> fast-path modified without full read.
+    let base2 = must_baseline(p.view());
+    thread::sleep(Duration::from_millis(30));
+    must_write(p.view(), "much longer file contents than before!\n".bytes());
+    let p_mod_sz = has_disk_file_changed_meta(&ps, &base2);
+    assert(is_change_kind(p_mod_sz.kind, .modified), "size-change edit detected");
+    assert(!p_mod_sz.did_read_content, "size-change skipped full read");
+
+    // 5. Deleted file -> .deleted, no read.
+    match fs::remove_file(p.view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "remove_file failed");
+        },
+    }
+    let p_del = has_disk_file_changed_meta(&ps, &base2);
+    assert(is_change_kind(p_del.kind, .deleted), "deleted file detected");
+    assert(!p_del.did_read_content, "deleted file skipped read");
+
+    // 6. Directory & empty path -> .unreadable.
+    let ds = String::from_utf8_lossy(td.path().as_bytes());
+    let p_dir = has_disk_file_changed_meta(&ds, &base2);
+    assert(is_change_kind(p_dir.kind, .unreadable), "dir reported unreadable");
+    let p_empty = has_disk_file_changed_meta("", &base2);
+    assert(is_change_kind(p_empty.kind, .unreadable), "empty path reported unreadable");
+}
+
+fn assert_entries_sorted_dirs_first(entries: &ArrayList<ProjectTreeEntry>) {
+    var i: usize = 1;
+    while (i < entries.len()) {
+        let prev = &entries[i - 1];
+        let cur = &entries[i];
+        if (prev.is_dir != cur.is_dir) {
+            assert(prev.is_dir && !cur.is_dir, "directories must sort before files");
+        } else {
+            assert(
+                ci_cmp_bytes(prev.name.as_bytes(), cur.name.as_bytes()) <= 0,
+                "siblings must sort case-insensitively ascending"
+            );
+        }
+        i += 1;
+    }
+}
+
+fn test_project_fs_sort_2000_plus_and_single_dir_scan() {
+    let td = must_td();
+    let root = td.path();
+
+    // Seed skipped dirs that must be excluded.
+    must_mkdir(root.join(PathView::new(".git")).view());
+    must_mkdir(root.join(PathView::new("target")).view());
+
+    // Seed 20 real dirs out of order with mixed case.
+    for (d in 0..20) {
+        let rev: usize = 19 - (d as usize);
+        var dn = if (d % 2 == 0) { String::from("Dir_") } else { String::from("dir_") };
+        dn.push_str(&pad4(rev));
+        must_mkdir(root.join(PathView::new(&dn)).view());
+    }
+
+    // Seed 2,100 files out of order (coprime stride) with mixed case.
+    let total_files: usize = 2100;
+    for (i in 0..total_files) {
+        let scrambled = (i * 733 + 17) % total_files;
+        var fn_name = if (i % 2 == 0) {
+            String::from("File_")
+        } else {
+            String::from("file_")
+        };
+        fn_name.push_str(&pad4(scrambled));
+        fn_name.push_str(".agni");
+        must_write(root.join(PathView::new(&fn_name)).view(), "x".bytes());
+    }
+
+    // Uncapped single-dir scan sees all 2,120 eligible entries sorted deterministically.
+    let full: SingleDirScan = scan_single_directory(root, 4000);
+    assert(full.total_seen == 2120, "all 2120 eligible entries counted");
+    assert(!full.truncated, "not truncated at cap 4000");
+    assert(full.entries.len() == 2120, "all 2120 entries emitted");
+    assert_entries_sorted_dirs_first(&full.entries);
+    assert(
+        full.entries[0].is_dir && bytes_eq(
+            full.entries[0].name.as_bytes(),
+            "dir_0000".bytes()
+        ) || full.entries[0].is_dir && bytes_eq(
+            full.entries[0].name.as_bytes(),
+            "Dir_0000".bytes()
+        ),
+        "first dir is 0000"
+    );
+    assert(
+        full.entries[19].is_dir && !full.entries[20].is_dir,
+        "20 dirs before files"
+    );
+    assert(
+        ends_with_ci(full.entries[20].name.as_bytes(), "0000.agni".bytes()),
+        "first file is 0000"
+    );
+    assert(
+        ends_with_ci(full.entries[2119].name.as_bytes(), "2099.agni".bytes()),
+        "last file is 2099"
+    );
+
+    // Truncated single-dir scan preserves total_seen, sets truncated=true, keeps sorted prefix.
+    let capped = scan_single_directory(root, 50);
+    assert(capped.total_seen == 2120, "capped scan reports full total_seen");
+    assert(capped.truncated, "capped scan sets truncated=true");
+    assert(capped.entries.len() == 50, "capped scan emits exactly 50 entries");
+    assert_entries_sorted_dirs_first(&capped.entries);
+
+    // Recursive scan_project_tree also uses O(N log N) sort and returns sorted flat entries.
+    let tree = scan_project_tree(root, 2500);
+    assert(tree.len() == 2120, "scan_project_tree returns 2120 entries");
+    assert_entries_sorted_dirs_first(&tree);
+}
+
+fn main() {
+    test_canonical_file_key();
+    test_resolve_toolchain_paths();
+    test_has_disk_file_changed_meta();
+    test_project_fs_sort_2000_plus_and_single_dir_scan();
+}

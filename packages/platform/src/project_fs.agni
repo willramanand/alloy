@@ -217,26 +217,174 @@ struct RawChild {
     size_bytes: u64;
 }
 
-fn sort_raw_children(items: &mut ArrayList<RawChild>) {
-    var sorted = ArrayList<RawChild>::new();
-    while (items.len() > 0) {
-        var best: usize = 0;
-        for (i in 1..items.len()) {
-            let a = &items[i];
-            let b = &items[best];
-            var better = false;
-            if (a.is_dir && !b.is_dir) {
-                better = true;
-            } else if (a.is_dir == b.is_dir && ci_cmp(&a.name, &b.name) < 0) {
-                better = true;
-            }
-            if (better) {
-                best = i;
-            }
-        }
-        sorted.push(items.remove(best));
+fn raw_child_less(a: &RawChild, b: &RawChild): bool {
+    if (a.is_dir != b.is_dir) {
+        return a.is_dir;
     }
-    *items = move sorted;
+    return ci_cmp(&a.name, &b.name) < 0;
+}
+
+/// Stable iterative bottom-up merge sort (O(N log N) worst-case, zero recursion).
+/// Returns permutation indices into `items` sorted dirs-first, case-insensitive.
+fn sort_raw_children_order(items: &ArrayList<RawChild>): ArrayList<usize> {
+    let n = items.len();
+    var order = ArrayList<usize>::new();
+    order.reserve(n);
+    for (i in 0..n) {
+        order.push(i);
+    }
+    if (n <= 1) {
+        return move order;
+    }
+    var scratch = ArrayList<usize>::new();
+    scratch.reserve(n);
+    for (_i in 0..n) {
+        scratch.push(0);
+    }
+    var width: usize = 1;
+    var src_is_order = true;
+    while (width < n) {
+        var left: usize = 0;
+        while (left < n) {
+            let mid = if (left + width < n) { left + width } else { n };
+            let right = if (mid + width < n) { mid + width } else { n };
+            var i = left;
+            var j = mid;
+            var k = left;
+            if (src_is_order) {
+                while (i < mid && j < right) {
+                    let ai = order[i];
+                    let bi = order[j];
+                    if (raw_child_less(&items[bi], &items[ai])) {
+                        scratch[k] = bi;
+                        j += 1;
+                    } else {
+                        scratch[k] = ai;
+                        i += 1;
+                    }
+                    k += 1;
+                }
+                while (i < mid) {
+                    scratch[k] = order[i];
+                    i += 1;
+                    k += 1;
+                }
+                while (j < right) {
+                    scratch[k] = order[j];
+                    j += 1;
+                    k += 1;
+                }
+            } else {
+                while (i < mid && j < right) {
+                    let ai = scratch[i];
+                    let bi = scratch[j];
+                    if (raw_child_less(&items[bi], &items[ai])) {
+                        order[k] = bi;
+                        j += 1;
+                    } else {
+                        order[k] = ai;
+                        i += 1;
+                    }
+                    k += 1;
+                }
+                while (i < mid) {
+                    order[k] = scratch[i];
+                    i += 1;
+                    k += 1;
+                }
+                while (j < right) {
+                    order[k] = scratch[j];
+                    j += 1;
+                    k += 1;
+                }
+            }
+            left = right;
+        }
+        src_is_order = !src_is_order;
+        if (width > n / 2) {
+            break;
+        }
+        width = width * 2;
+    }
+    if (!src_is_order) {
+        return move scratch;
+    }
+    return move order;
+}
+
+/// Result of scanning a single directory level on demand (P06).
+pub struct SingleDirScan {
+    pub entries: ArrayList<ProjectTreeEntry>;
+    pub truncated: bool;
+    pub total_seen: usize;
+}
+
+/// Scans one directory level on demand, skipping build/VCS dirs and links, sorting
+/// deterministically dirs-first case-insensitively in O(N log N), and reporting
+/// exact truncation status (`truncated`, `total_seen`).
+pub fn scan_single_directory(dir: PathView, max_entries: usize): SingleDirScan {
+    let cap = if (max_entries == 0) { 4000 } else { max_entries };
+    var out = ArrayList<ProjectTreeEntry>::new();
+    let dir_entries = match fs::read_dir(dir) {
+        ok(es) => move es,
+        err(_e) => {
+            return SingleDirScan { entries: move out, truncated: false, total_seen: 0 };
+        },
+    };
+    var children = ArrayList<RawChild>::new();
+    for (i in 0..dir_entries.len()) {
+        let e = &dir_entries[i];
+        let nb = e.name.as_bytes();
+        let child_abs = dir.join(PathView::from_bytes(nb));
+        var id_opt: file_io::FileIdentity? = null;
+        match file_io::probe_file_identity(child_abs.view()) {
+            ok(id) => {
+                id_opt = id;
+            },
+            err(_e) => {},
+        }
+        let id = id_opt ?? continue;
+        if (id.is_symlink || id.is_junction || id.is_reparse_point) {
+            continue;
+        }
+        if (id.is_dir && should_skip_tree_dir(nb)) {
+            continue;
+        }
+        if (!id.is_dir && !id.is_regular) {
+            continue;
+        }
+        children.push(
+            RawChild {
+                name: String::from_utf8_lossy(nb),
+                is_dir: id.is_dir,
+                size_bytes: if (id.is_dir) { 0 } else { id.size },
+            }
+        );
+    }
+    let total_seen = children.len();
+    let order = sort_raw_children_order(&children);
+    let emit_count = if (total_seen < cap) { total_seen } else { cap };
+    out.reserve(emit_count);
+    for (k in 0..emit_count) {
+        let c = &children[order[k]];
+        let badge = lang_badge_for_name(&c.name, c.is_dir);
+        let cname = c.name.clone();
+        out.push(
+            ProjectTreeEntry {
+                rel_path: cname.clone(),
+                name: move cname,
+                is_dir: c.is_dir,
+                depth: 0,
+                size_bytes: c.size_bytes,
+                lang_badge: String::from(badge),
+            }
+        );
+    }
+    return SingleDirScan {
+        entries: move out,
+        truncated: total_seen > cap,
+        total_seen: total_seen,
+    };
 }
 
 fn walk_tree(
@@ -286,12 +434,12 @@ fn walk_tree(
             }
         );
     }
-    sort_raw_children(&mut children);
-    for (i in 0..children.len()) {
+    let order = sort_raw_children_order(&children);
+    for (k in 0..order.len()) {
         if (out.len() >= max_entries) {
             return;
         }
-        let c = &children[i];
+        let c = &children[order[k]];
         let rel = join_rel(rel_prefix, &c.name);
         let badge = lang_badge_for_name(&c.name, c.is_dir);
         let is_d = c.is_dir;

@@ -1,27 +1,62 @@
 module test_external_lsp_and_uix;
 
 import std::collection::array_list::ArrayList;
+import std::env;
 import std::fs;
+import std::fs::TempDir;
 import std::json;
-import std::process;
 import std::string::String;
 import std::string::StringView;
 import studio_language::context::str_eq;
+import studio_language::external_lsp::ExternalLspPool;
 import studio_language::external_lsp::ExternalLspSession;
 import studio_language::external_lsp::lsp_language_id;
+import studio_language::external_lsp::utf16_col_to_utf8_byte;
+import studio_language::external_lsp::utf8_byte_col_to_utf16;
 import studio_language::ide_lsp_service::format_hover_card;
+import studio_language::ide_lsp_service::parse_completion_items;
 import studio_language::multilingual::AlloyLangId;
 import studio_language::multilingual::LanguageServerProbeCache;
 import studio_language::multilingual::MdBlockKind;
+import studio_language::uix_inspector::analyze_uix_agni_parity;
 import studio_language::uix_inspector::format_uix_inspector_markdown;
 import studio_language::uix_inspector::inspect_uix_source;
 import studio_language::workspace_query::HoverCardInfo;
+import studio_language::workspace_query::WorkspaceFileText;
+import studio_language::workspace_query::WorkspaceSearchQuery;
 import studio_language::workspace_query::extract_hover_card_at_pos;
 import studio_language::workspace_query::extract_word_at_pos;
+import studio_language::workspace_query::search_workspace_with_query;
+
+fn resolve_agni_exe(): String {
+    match env::var_str("AGNI_BIN") {
+        ok(opt) => {
+            if let p = move opt {
+                if (!p.is_empty()) {
+                    return move p;
+                }
+            }
+        },
+        err(_) => {},
+    };
+    match env::var_str("LOCALAPPDATA") {
+        ok(opt) => {
+            if let base = move opt {
+                if (!base.is_empty()) {
+                    var full = move base;
+                    full.push_str("\\agni\\bin\\agni.exe");
+                    return full;
+                }
+            }
+        },
+        err(_) => {},
+    };
+    return String::from("agni");
+}
 
 fn main() {
     // 1. Inspect REAL packages/workbench/ui/studio_shell.uix
-    let uix_path = "c:\\repos\\agni-studio\\packages\\workbench\\ui\\studio_shell.uix";
+    let uix_path = "..\\workbench\\ui\\studio_shell.uix";
     let uix_src = match fs::read_to_string(uix_path) {
         ok(s) => move s,
         err(_) => {
@@ -84,19 +119,19 @@ fn main() {
     assert(saw_warn, "inspector markdown must emit warning quote for negated class binding");
 
     // 3. ExternalLspSession handles unavailable languages cleanly (no crash, honest status)
-    var json_lsp = ExternalLspSession::try_start(.json, "c:\\repos\\agni-studio");
+    var json_lsp = ExternalLspSession::try_start(.json, "..\\..");
     assert(
         !json_lsp.is_live() && str_eq(json_lsp.status.view(), "not_installed"),
         "JSON must report not_installed cleanly"
     );
     assert(
-        json_lsp.hover("c:\\repos\\agni-studio\\agni.toml", 0, 0, 500) == null,
+        json_lsp.hover("..\\..\\agni.toml", 0, 0, 500) == null,
         "hover on non-live session must safely return null"
     );
     json_lsp.shutdown();
 
     // Test a P3 language probe cleanly (may be available or not_installed depending on host)
-    var rs_lsp = ExternalLspSession::try_start(.rust, "c:\\repos\\agni-studio");
+    var rs_lsp = ExternalLspSession::try_start(.rust, "..\\..");
     assert(
         str_eq(
             rs_lsp.status.view(),
@@ -135,31 +170,16 @@ fn main() {
         "PlainText LSP languageId must be plaintext"
     );
 
-    // 5. Exercise REAL live ExternalLspSession path: did_open -> did_change -> hover -> shutdown!
-    let agni_exe = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
-    var tmp_dir = String::from("C:\\Users\\willr\\AppData\\Local\\Temp\\agni_studio_extlsp_");
-    let pid = process::id();
-    var pstr = String::new();
-    var pv = pid;
-    if (pv == 0) {
-        pstr.push_str("0");
-    } else {
-        var rev = ArrayList<u8>::new();
-        while (pv > 0) {
-            rev.push(b'0' + ((pv % 10) as u8));
-            pv /= 10;
-        }
-        var out = ArrayList<u8>::with_capacity(rev.len());
-        var ri = rev.len();
-        while (ri > 0) {
-            ri -= 1;
-            out.push(rev[ri]);
-        }
-        pstr = String::from_utf8_lossy(out.as_slice());
-    }
-    tmp_dir.push_str(pstr.view());
-    discard fs::remove_dir_all(tmp_dir.view());
-    discard fs::create_dir_all(tmp_dir.view());
+    // 5. Exercise REAL live ExternalLspSession + ExternalLspPool path (L04, L05, L07)
+    let agni_exe = resolve_agni_exe();
+    let tmp = match TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "failed to create TempDir");
+            return;
+        },
+    };
+    let tmp_dir = String::from_utf8_lossy(tmp.path().as_bytes());
     var live_file = tmp_dir.clone();
     live_file.push_str("\\live_ext.agni");
     let v1 = "module live_ext;\npub fn compute(x: i32): i32 {\n    return x + 1;\n}\n";
@@ -171,7 +191,7 @@ fn main() {
     args.push(String::from("--stdio"));
     var live_ext = ExternalLspSession::start_with_executable(
         .agni,
-        agni_exe,
+        agni_exe.view(),
         args.as_slice(),
         tmp_dir.view()
     );
@@ -179,8 +199,25 @@ fn main() {
         live_ext.is_live() && str_eq(live_ext.status.view(), "running"),
         "ExternalLspSession::start_with_executable must launch live agni lsp"
     );
+    assert(
+        live_ext.capabilities.supports_hover && live_ext.capabilities.supports_diagnostics,
+        "live agni lsp capabilities must report hover + diagnostics"
+    );
     live_ext.did_open(live_file.view(), v1);
+    assert(
+        (live_ext.tracked_doc_version(live_file.view()) ?? 0) == 1,
+        "first open version is 1"
+    );
+    live_ext.did_open(live_file.view(), v1);
+    assert(
+        (live_ext.tracked_doc_version(live_file.view()) ?? 0) == 1,
+        "duplicate open is no-op"
+    );
     live_ext.did_change(live_file.view(), 2, v2);
+    assert(
+        (live_ext.tracked_doc_version(live_file.view()) ?? 0) == 2,
+        "did_change bumps version"
+    );
     let hov_opt = live_ext.hover(live_file.view(), 1, 9, 5000);
     assert(hov_opt != null, "live ExternalLspSession hover must return response");
     if let hov_json = move hov_opt {
@@ -193,11 +230,57 @@ fn main() {
         };
         assert(has_res, "live ExternalLspSession hover must contain contents.value");
     }
+    let ext_def = live_ext.definition(live_file.view(), 1, 9, 5000);
+    assert(ext_def != null, "ExternalLspSession definition must return response");
+    let ext_comp = live_ext.completions(live_file.view(), 2, 11, 5000);
+    assert(ext_comp != null, "ExternalLspSession completions must return response");
+    let ext_diag = live_ext.poll_diagnostics(live_file.view(), 5000);
+    assert(
+        ext_diag.status == .complete && ext_diag.items.len() == 0,
+        "ExternalLspSession poll_diagnostics must report .complete w/ 0 errors"
+    );
+    live_ext.did_close(live_file.view());
+    assert(
+        live_ext.tracked_doc_version(live_file.view()) == null,
+        "did_close must untrack doc"
+    );
     live_ext.shutdown();
     assert(
         !live_ext.is_live() && str_eq(live_ext.status.view(), "stopped"),
         "shutdown must stop live ExternalLspSession cleanly"
     );
+
+    // Multi-session ExternalLspPool keeps separate workspace/language sessions isolated
+    var pool = ExternalLspPool::new(3);
+    discard pool.register_executable_session(
+        tmp_dir.view(),
+        .agni,
+        agni_exe.view(),
+        args.as_slice()
+    );
+    discard pool.ensure_session(tmp_dir.view(), .json);
+    assert(pool.active_count() == 2, "pool must hold both Agni and JSON slots concurrently");
+    assert(pool.is_live(tmp_dir.view(), .agni), "Agni slot must remain live");
+    assert(
+        !pool.is_live(tmp_dir.view(), .json),
+        "JSON slot honestly reports not live"
+    );
+    assert(
+        pool.capabilities_for(tmp_dir.view(), .agni) != null,
+        "pool must expose negotiated capabilities"
+    );
+    pool.did_open(tmp_dir.view(), .agni, live_file.view(), v2);
+    assert(
+        pool.hover(tmp_dir.view(), .agni, live_file.view(), 1, 9, 5000) != null,
+        "pool hover must route to live Agni session"
+    );
+    discard pool.shutdown_session(tmp_dir.view(), .json);
+    assert(
+        pool.active_count() == 1 && pool.is_live(tmp_dir.view(), .agni),
+        "closing JSON slot must NOT disturb live Agni session"
+    );
+    pool.shutdown_all();
+    assert(pool.active_count() == 0, "shutdown_all must stop all pool sessions");
     discard fs::remove_dir_all(tmp_dir.view());
 
     // 6. Wave 14: 0ms symbol hover card & UTF-8-safe word extraction
@@ -381,4 +464,146 @@ fn main() {
         "only title goes to header when prose precedes fence"
     );
     assert(mixed.body_lines.len() == 2, "prose and non-leading fence stay in body");
+
+    // 9. L08: CompletionItem fidelity (kind_badge, distinct insert_text, textEdit range) + UTF-16 emoji col
+    let comp_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"label\":\"println\",\"kind\":3,\"detail\":\"fn println(s: StringView)\",\"insertText\":\"println($1)\",\"textEdit\":{\"newText\":\"println()\",\"range\":{\"start\":{\"line\":2,\"character\":4},\"end\":{\"line\":2,\"character\":8}}}}]}}";
+    let parsed_comps = parse_completion_items(comp_json, "pri");
+    assert(parsed_comps.len() == 1, "must parse completion item");
+    assert(
+        str_eq(parsed_comps[0].kind_badge.view(), "fn"),
+        "CompletionItemKind 3 must map to fn badge"
+    );
+    assert(
+        str_eq(parsed_comps[0].insert_text.view(), "println()"),
+        "LSP 3.17: textEdit.newText must take precedence over insertText"
+    );
+    assert(
+        parsed_comps[0].has_replace_range && parsed_comps[0].replace_start_col == 4 && parsed_comps[0].replace_end_col == 8,
+        "must preserve textEdit replacement range"
+    );
+    // InsertReplaceEdit fallback (replace/insert when range absent)
+    let ire_json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"label\":\"format\",\"kind\":3,\"insertText\":\"ignored\",\"textEdit\":{\"newText\":\"format_doc\",\"insert\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"replace\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":7}}}}]}";
+    let ire_comps = parse_completion_items(ire_json, "for");
+    assert(ire_comps.len() == 1, "must parse InsertReplaceEdit item");
+    assert(
+        str_eq(ire_comps[0].insert_text.view(), "format_doc"),
+        "InsertReplaceEdit must prefer textEdit.newText"
+    );
+    assert(
+        ire_comps[0].has_replace_range && ire_comps[0].replace_start_col == 1 && ire_comps[0].replace_end_col == 7,
+        "InsertReplaceEdit must extract replace range"
+    );
+    let emoji_line = "a😀b foo";
+    // 'a'(1) + '😀'(4) + 'b'(1) + ' '(1) = 7 UTF-8 bytes; in UTF-16: 1 + 2 + 1 + 1 = 5 units
+    assert(
+        utf8_byte_col_to_utf16(emoji_line, 7) == 5,
+        "UTF-8 byte 7 after a😀b must convert to UTF-16 col 5"
+    );
+    assert(
+        utf16_col_to_utf8_byte(emoji_line, 5) == 7,
+        "UTF-16 col 5 after a😀b must convert back to UTF-8 byte 7"
+    );
+
+    // 10. L09: Paired .uix <-> .agni parity diagnostics & bidirectional jump links
+    let sample_uix = "@ui 1\n@component demo.Panel\n@state bool open = false\n@state bool unused_flag = false\n@event save_clicked()\n@event ghost_ev()\n<box class:is-open=\"open\" class:is-bad=\"missing_state\" on:click=\"save_clicked\" on:tap=\"undeclared_ev\"/>\n";
+    let sample_agni = "module panel;\npub fn update() {\n    set_state_open(true);\n}\npub fn on_save_clicked() {\n}\n";
+    let parity = analyze_uix_agni_parity(
+        "ui/panel.uix",
+        sample_uix,
+        "src/panel.agni",
+        sample_agni
+    );
+    assert(parity.state_count == 2 && parity.event_count == 2, "parity counts states/events");
+    var saw_missing_setter = false;
+    var saw_missing_ev = false;
+    var saw_missing_cls = false;
+    var saw_missing_ev_decl = false;
+    for (pi in 0..parity.issues.len()) {
+        let k = parity.issues[pi].kind.view();
+        if (str_eq(k, "missing_state_setter")) {
+            saw_missing_setter = true;
+        } else if (str_eq(k, "missing_event_handler")) {
+            saw_missing_ev = true;
+        } else if (str_eq(k, "missing_class_state")) {
+            saw_missing_cls = true;
+        } else if (str_eq(k, "missing_event_decl")) {
+            saw_missing_ev_decl = true;
+        }
+    }
+    assert(
+        saw_missing_setter && saw_missing_ev && saw_missing_cls && saw_missing_ev_decl,
+        "parity analyzer must detect all 4 mismatch kinds"
+    );
+    assert(
+        (parity.jump_to_agni(3) ?? 0) == 3,
+        "open @state line 3 jumps to set_state_open line 3"
+    );
+    assert(
+        (parity.jump_to_uix(5) ?? 0) == 5,
+        "on_save_clicked line 5 jumps to @event line 5"
+    );
+
+    // 11. P05: WorkspaceSearchQuery dirty overlays, case, whole-word, globs, binary skip, truncation
+    var disk_files = ArrayList<WorkspaceFileText>::new();
+    disk_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("src/app.agni"),
+            text: String::from("let Token = 1;\nlet token_other = 2;\nlet token = 3;\n"),
+        }
+    );
+    disk_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("docs/notes.md"),
+            text: String::from("disk old notes\ntoken in markdown\n"),
+        }
+    );
+    disk_files.push(
+        WorkspaceFileText {
+            rel_path: String::from("assets/raw.bin"),
+            text: String::from("token\0binary"),
+        }
+    );
+    var overlays = ArrayList<WorkspaceFileText>::new();
+    overlays.push(
+        WorkspaceFileText {
+            rel_path: String::from("docs/notes.md"),
+            text: String::from("dirty token edit\nanother token line\n"),
+        }
+    );
+    overlays.push(
+        WorkspaceFileText {
+            rel_path: String::from("config.toml"),
+            text: String::from("mode = \"token\"\n"),
+        }
+    );
+    let sq = WorkspaceSearchQuery {
+        query: String::from("token"),
+        case_sensitive: true,
+        whole_word: true,
+        include_glob: String::from("*.agni,*.md,*.toml"),
+        exclude_glob: String::new(),
+        max_results: 2,
+    };
+    let sres = search_workspace_with_query(
+        disk_files.as_slice(),
+        overlays.as_slice(),
+        &sq
+    );
+    assert(sres.files_searched == 3, "must search .agni, dirty .md, and overlay-only .toml");
+    assert(sres.hits.len() == 2, "must cap returned hits at max_results=2");
+    assert(
+        sres.truncated && sres.total_matches == 4,
+        "must report truncated=true & total_matches=4"
+    );
+    assert(
+        str_eq(
+            sres.hits[0].rel_path.view(),
+            "src/app.agni"
+        ) && sres.hits[0].line == 3,
+        "case_sensitive + whole_word must skip Token and token_other"
+    );
+    assert(
+        sres.hits[1].preview.view().contains("dirty token edit"),
+        "dirty overlay must override stale disk file content"
+    );
 }

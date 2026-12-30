@@ -4,7 +4,18 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$agniExe = "C:\Users\willr\AppData\Local\agni\bin\agni.exe"
+function Resolve-AgniExe {
+    if ($env:AGNI_BIN -and (Test-Path $env:AGNI_BIN)) { return $env:AGNI_BIN }
+    if ($env:LOCALAPPDATA) {
+        $local = Join-Path $env:LOCALAPPDATA "agni\bin\agni.exe"
+        if (Test-Path $local) { return $local }
+    }
+    $cmd = Get-Command agni -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Could not locate agni executable. Set AGNI_BIN or add agni to PATH."
+}
+
+$agniExe = Resolve-AgniExe
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tmp = Join-Path $env:TEMP ("agni_p01_4_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null

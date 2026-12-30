@@ -85,8 +85,122 @@ pub struct IdeCompletionItem {
     pub label: String;
     pub detail: String;
     pub kind: u32;
+    pub kind_badge: String;
     pub insert_text: String;
+    pub has_replace_range: bool;
+    pub replace_start_col: u32;
+    pub replace_end_col: u32;
     pub score: i32;
+}
+
+pub enum DiagPollStatus: Copy, Eq {
+    complete,
+    timeout,
+    unavailable,
+    failed,
+}
+
+pub fn diag_poll_status_id(s: DiagPollStatus): u32 {
+    return match s {
+        .complete => 0,
+        .timeout => 1,
+        .unavailable => 2,
+        .failed => 3,
+    };
+}
+
+pub fn DiagPollStatus.eq(other: &Self): bool {
+    return diag_poll_status_id(*self) == diag_poll_status_id(*other);
+}
+
+pub struct DiagPollResult {
+    pub status: DiagPollStatus;
+    pub items: ArrayList<IdeDiagnostic>;
+    pub error_msg: String;
+}
+
+/// Converts an LSP `CompletionItemKind` numeric value to a short UI badge.
+pub fn lsp_completion_kind_badge(kind: u32): StringView {
+    return match kind {
+        2 => "fn",
+        3 => "fn",
+        4 => "fn",
+        5 => "fld",
+        6 => "var",
+        7 => "st",
+        8 => "st",
+        9 => "mod",
+        10 => "fld",
+        13 => "en",
+        14 => "kw",
+        20 => "en",
+        21 => "var",
+        22 => "st",
+        _ => "sym",
+    };
+}
+
+/// Converts a UTF-8 byte column within `line_text` into a UTF-16 code-unit column.
+pub fn utf8_col_to_utf16(line_text: StringView, utf8_byte_col: usize): usize {
+    let bytes = line_text.bytes();
+    let limit = if (utf8_byte_col < bytes.len()) { utf8_byte_col } else { bytes.len() };
+    var i: usize = 0;
+    var u16_col: usize = 0;
+    while (i < limit) {
+        let b = bytes[i];
+        var step: usize = 1;
+        var units: usize = 1;
+        if (b >= 0xF0) {
+            step = 4;
+            units = 2;
+        } else if (b >= 0xE0) {
+            step = 3;
+            units = 1;
+        } else if (b >= 0xC0) {
+            step = 2;
+            units = 1;
+        }
+        if (i + step > bytes.len()) {
+            break;
+        }
+        if (i + step > limit) {
+            break;
+        }
+        i += step;
+        u16_col += units;
+    }
+    return u16_col;
+}
+
+/// Converts a UTF-16 code-unit column within `line_text` into a scalar-aligned UTF-8 byte column.
+pub fn utf16_col_to_utf8(line_text: StringView, utf16_col: usize): usize {
+    let bytes = line_text.bytes();
+    var i: usize = 0;
+    var u16_cur: usize = 0;
+    while (i < bytes.len() && u16_cur < utf16_col) {
+        let b = bytes[i];
+        var step: usize = 1;
+        var units: usize = 1;
+        if (b >= 0xF0) {
+            step = 4;
+            units = 2;
+        } else if (b >= 0xE0) {
+            step = 3;
+            units = 1;
+        } else if (b >= 0xC0) {
+            step = 2;
+            units = 1;
+        }
+        if (i + step > bytes.len()) {
+            break;
+        }
+        if (u16_cur + units > utf16_col) {
+            break;
+        }
+        i += step;
+        u16_cur += units;
+    }
+    return i;
 }
 
 pub struct IdeHoverInfo {
@@ -498,14 +612,22 @@ fn sort_completions(items: &mut ArrayList<IdeCompletionItem>) {
                 label: items[j].label.clone(),
                 detail: items[j].detail.clone(),
                 kind: items[j].kind,
+                kind_badge: items[j].kind_badge.clone(),
                 insert_text: items[j].insert_text.clone(),
+                has_replace_range: items[j].has_replace_range,
+                replace_start_col: items[j].replace_start_col,
+                replace_end_col: items[j].replace_end_col,
                 score: items[j].score,
             };
             items[j] = IdeCompletionItem {
                 label: items[j - 1].label.clone(),
                 detail: items[j - 1].detail.clone(),
                 kind: items[j - 1].kind,
+                kind_badge: items[j - 1].kind_badge.clone(),
                 insert_text: items[j - 1].insert_text.clone(),
+                has_replace_range: items[j - 1].has_replace_range,
+                replace_start_col: items[j - 1].replace_start_col,
+                replace_end_col: items[j - 1].replace_end_col,
                 score: items[j - 1].score,
             };
             items[j - 1] = move tmp;
@@ -541,14 +663,50 @@ pub fn parse_completion_items(
             if let label = item.get("label").as_str() {
                 let detail = item.get("detail").as_str() ?? "";
                 let kind = (item.get("kind").as_u64() ?? 0) as u32;
-                let ins = item.get("insertText").as_str() ?? label;
+                let badge = lsp_completion_kind_badge(kind);
+                let text_edit = item.get("textEdit");
+                let has_te = !is_absent_or_null(text_edit.kind());
+                var ins = label;
+                if (has_te) {
+                    if let te_new = text_edit.get("newText").as_str() {
+                        ins = te_new;
+                    } else if let itxt = item.get("insertText").as_str() {
+                        ins = itxt;
+                    }
+                } else if let itxt = item.get("insertText").as_str() {
+                    ins = itxt;
+                }
+                var has_range = false;
+                var r_start: u32 = 0;
+                var r_end: u32 = 0;
+                if (has_te) {
+                    let rng = text_edit.get("range");
+                    let rep_rng = text_edit.get("replace");
+                    let ins_rng = text_edit.get("insert");
+                    let chosen = if (!is_absent_or_null(rng.kind())) {
+                        rng
+                    } else if (!is_absent_or_null(rep_rng.kind())) {
+                        rep_rng
+                    } else {
+                        ins_rng
+                    };
+                    if (!is_absent_or_null(chosen.kind())) {
+                        has_range = true;
+                        r_start = (chosen.get("start").get("character").as_u64() ?? 0) as u32;
+                        r_end = (chosen.get("end").get("character").as_u64() ?? 0) as u32;
+                    }
+                }
                 let score = completion_prefix_score(label, prefix);
                 out.push(
                     IdeCompletionItem {
                         label: String::from(label),
                         detail: String::from(detail),
                         kind: kind,
+                        kind_badge: String::from(badge),
                         insert_text: String::from(ins),
+                        has_replace_range: has_range,
+                        replace_start_col: r_start,
+                        replace_end_col: r_end,
                         score: score,
                     }
                 );
@@ -721,6 +879,13 @@ struct CachedAgniDoc {
     engine: syntax::AgniSyntaxEngine;
 }
 
+struct TrackedOpenDoc {
+    uri: String;
+    text: String;
+    version: i64;
+    server_gen: u64;
+}
+
 /// High-level live IDE language service wrapping real `LspClient`,
 /// incremental `AgniSyntaxEngine`, and `LanguageRegistry` companion tokenizers.
 pub struct IdeLspSession {
@@ -729,9 +894,11 @@ pub struct IdeLspSession {
     pub agni_exe: String;
     pub offline_syntax_only: bool;
     pub server_version: String;
+    pub server_generation: u64;
     pub last_error: String;
     pub registry: companion::LanguageRegistry;
     cached_docs: ArrayList<CachedAgniDoc>;
+    open_docs: ArrayList<TrackedOpenDoc>;
     clients: ArrayList<lsp_client::LspClient>;
 }
 
@@ -746,9 +913,11 @@ pub fn IdeLspSession::start_for_workspace(
         agni_exe: String::from(agni_exe),
         offline_syntax_only: true,
         server_version: String::new(),
+        server_generation: 0,
         last_error: String::new(),
         registry: companion::LanguageRegistry::default(),
         cached_docs: ArrayList<CachedAgniDoc>::new(),
+        open_docs: ArrayList<TrackedOpenDoc>::new(),
         clients: ArrayList<lsp_client::LspClient>::new(),
     };
     match lsp_client::LspClient::spawn(agni_exe, root_uri.view(), .utf8) {
@@ -758,6 +927,7 @@ pub fn IdeLspSession::start_for_workspace(
                 ok() => {
                     session.offline_syntax_only = false;
                     session.server_version = live.server_version.clone();
+                    session.server_generation = live.generation;
                     session.clients.push(move live);
                 },
                 err(e) => {
@@ -775,6 +945,27 @@ pub fn IdeLspSession::start_for_workspace(
 
 pub fn IdeLspSession.is_lsp_live(): bool {
     return !self.offline_syntax_only && self.clients.len() > 0 && self.clients[0].alive;
+}
+
+fn IdeLspSession.find_open_doc(uri: StringView): usize? {
+    for (i in 0..self.open_docs.len()) {
+        if (context::str_eq(self.open_docs[i].uri.view(), uri)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+pub fn IdeLspSession.tracked_open_count(): usize {
+    return self.open_docs.len();
+}
+
+pub fn IdeLspSession.tracked_doc_version(path: StringView): i64? {
+    let uri = context::path_to_file_uri(path);
+    if let idx = self.find_open_doc(uri.view()) {
+        return self.open_docs[idx].version;
+    }
+    return null;
 }
 
 fn IdeLspSession.find_cached_doc(uri: StringView): usize? {
@@ -817,13 +1008,48 @@ pub mut fn IdeLspSession.open_file(path: StringView, text: StringView): IdeOpenF
         } else {
             self.cached_docs.push(CachedAgniDoc { uri: uri.clone(), engine: move eng, });
         }
+        let open_idx = self.find_open_doc(uri.view());
+        var already_open = false;
+        var text_unchanged = false;
+        if let oidx = open_idx {
+            already_open = true;
+            text_unchanged = context::str_eq(self.open_docs[oidx].text.view(), text);
+            if (!text_unchanged) {
+                self.open_docs[oidx].text = String::from(text);
+                self.open_docs[oidx].version += 1;
+            }
+        } else {
+            self.open_docs.push(
+                TrackedOpenDoc {
+                    uri: uri.clone(),
+                    text: String::from(text),
+                    version: 1,
+                    server_gen: self.server_generation,
+                }
+            );
+        }
         if (self.is_lsp_live()) {
-            match self.clients[0].did_open(uri.view(), "agni", text) {
-                ok() => {},
-                err(e) => {
-                    self.last_error = move e.message;
-                },
-            };
+            if (already_open && self.clients[0].is_doc_open_on_server(uri.view())) {
+                if (!text_unchanged) {
+                    match self.clients[0].did_change_full(uri.view(), text) {
+                        ok() => {},
+                        err(e) => {
+                            self.last_error = move e.message;
+                        },
+                    };
+                }
+            } else {
+                match self.clients[0].did_open(uri.view(), "agni", text) {
+                    ok() => {
+                        if let oidx2 = self.find_open_doc(uri.view()) {
+                            self.open_docs[oidx2].server_gen = self.server_generation;
+                        }
+                    },
+                    err(e) => {
+                        self.last_error = move e.message;
+                    },
+                };
+            }
         }
         return IdeOpenFileResult {
             uri: move uri,
@@ -881,10 +1107,29 @@ pub mut fn IdeLspSession.edit_file(path: StringView, new_text: StringView): IdeE
             outline = map_agni_outline(&eng.tree);
             self.cached_docs.push(CachedAgniDoc { uri: uri.clone(), engine: move eng, });
         }
+        if let oidx = self.find_open_doc(uri.view()) {
+            if (!context::str_eq(self.open_docs[oidx].text.view(), new_text)) {
+                self.open_docs[oidx].text = String::from(new_text);
+                self.open_docs[oidx].version += 1;
+            }
+        } else {
+            self.open_docs.push(
+                TrackedOpenDoc {
+                    uri: uri.clone(),
+                    text: String::from(new_text),
+                    version: 1,
+                    server_gen: self.server_generation,
+                }
+            );
+        }
         if (self.is_lsp_live()) {
-            if (self.clients[0].get_doc_sent_version(uri.view()) == null) {
+            if (!self.clients[0].is_doc_open_on_server(uri.view())) {
                 match self.clients[0].did_open(uri.view(), "agni", new_text) {
-                    ok() => {},
+                    ok() => {
+                        if let oidx2 = self.find_open_doc(uri.view()) {
+                            self.open_docs[oidx2].server_gen = self.server_generation;
+                        }
+                    },
                     err(e) => {
                         self.last_error = move e.message;
                     },
@@ -1018,13 +1263,101 @@ pub fn IdeLspSession.cached_source(path: StringView): String? {
     return null;
 }
 
-pub mut fn IdeLspSession.poll_diagnostics(
+/// Explicitly closes a document on the LSP server and drops local caches.
+pub mut fn IdeLspSession.close_file(path: StringView) {
+    let uri = context::path_to_file_uri(path);
+    if let oidx = self.find_open_doc(uri.view()) {
+        discard self.open_docs.remove(oidx);
+    }
+    if let cidx = self.find_cached_doc(uri.view()) {
+        discard self.cached_docs.remove(cidx);
+    }
+    if (self.is_lsp_live()) {
+        match self.clients[0].did_close(uri.view()) {
+            ok() => {},
+            err(e) => {
+                self.last_error = move e.message;
+            },
+        };
+    }
+}
+
+/// Replays all tracked open snapshots (including unsaved edits) onto the live server.
+pub mut fn IdeLspSession.replay_open_docs(): usize {
+    if (!self.is_lsp_live()) {
+        return 0;
+    }
+    var count: usize = 0;
+    for (i in 0..self.open_docs.len()) {
+        let uri = self.open_docs[i].uri.clone();
+        let text = self.open_docs[i].text.clone();
+        var ok_send = false;
+        if (self.clients[0].is_doc_open_on_server(uri.view())) {
+            match self.clients[0].did_change_full(uri.view(), text.view()) {
+                ok() => {
+                    ok_send = true;
+                },
+                err(e) => {
+                    self.last_error = move e.message;
+                },
+            };
+        } else {
+            match self.clients[0].did_open(uri.view(), "agni", text.view()) {
+                ok() => {
+                    ok_send = true;
+                },
+                err(e) => {
+                    self.last_error = move e.message;
+                },
+            };
+        }
+        if (ok_send) {
+            if let sent_ver = self.clients[0].get_doc_sent_version(uri.view()) {
+                self.open_docs[i].version = sent_ver;
+            }
+            self.open_docs[i].server_gen = self.server_generation;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Restarts the underlying LSP server (bounded) and replays all open documents.
+pub mut fn IdeLspSession.restart_and_replay(timeout_ms: u64): bool {
+    if (self.clients.len() == 0) {
+        return false;
+    }
+    match self.clients[0].restart_and_replay(timeout_ms) {
+        ok() => {
+            self.offline_syntax_only = false;
+            self.server_generation = self.clients[0].generation;
+            for (i in 0..self.open_docs.len()) {
+                let uri = self.open_docs[i].uri.clone();
+                if let sent_ver = self.clients[0].get_doc_sent_version(uri.view()) {
+                    self.open_docs[i].version = sent_ver;
+                }
+                self.open_docs[i].server_gen = self.server_generation;
+            }
+            return true;
+        },
+        err(e) => {
+            self.last_error = move e.message;
+            return false;
+        },
+    };
+}
+
+pub mut fn IdeLspSession.poll_diagnostics_checked(
     path: StringView,
     timeout_ms: u64
-): ArrayList<IdeDiagnostic> {
+): DiagPollResult {
     var out = ArrayList<IdeDiagnostic>::new();
     if (!self.is_lsp_live()) {
-        return out;
+        return DiagPollResult {
+            status: .unavailable,
+            items: move out,
+            error_msg: String::from("lsp_not_running"),
+        };
     }
     let uri = context::path_to_file_uri(path);
     if (self.clients[0].has_unsent_edit(uri.view())) {
@@ -1035,8 +1368,13 @@ pub mut fn IdeLspSession.poll_diagnostics(
     let raw = match self.clients[0].wait_for_diagnostics(uri.view(), min_ver, timeout_ms) {
         ok(d) => move d,
         err(e) => {
-            self.last_error = move e.message;
-            return out;
+            let is_to = e.message.view().contains("timed out");
+            self.last_error = e.message.clone();
+            return DiagPollResult {
+                status: if (is_to) { .timeout } else { .failed },
+                items: move out,
+                error_msg: move e.message,
+            };
         },
     };
     for (i in 0..raw.len()) {
@@ -1053,7 +1391,19 @@ pub mut fn IdeLspSession.poll_diagnostics(
             }
         );
     }
-    return out;
+    return DiagPollResult {
+        status: .complete,
+        items: move out,
+        error_msg: String::new(),
+    };
+}
+
+pub mut fn IdeLspSession.poll_diagnostics(
+    path: StringView,
+    timeout_ms: u64
+): ArrayList<IdeDiagnostic> {
+    let res = self.poll_diagnostics_checked(path, timeout_ms);
+    return move res.items;
 }
 
 pub mut fn IdeLspSession.shutdown() {

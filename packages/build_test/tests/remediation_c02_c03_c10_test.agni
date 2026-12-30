@@ -1,0 +1,356 @@
+/// Gate 1+2 remediation tests covering C10 (fmt hardening), C02 (per-test parser & cursor test),
+/// C03 (multi-member workspace discovery 150+ tests), and C04/W06 (portable AGNI_BIN resolution).
+module remediation_c02_c03_c10_test;
+
+import std::fs;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import studio_build_test::discovery;
+import studio_build_test::exact_runner;
+import studio_build_test::fmt_fix;
+
+fn write_text(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing temp fixture file");
+}
+
+fn build_mock_fmt_exe(agni_bin: StringView, dir: &PathView): String {
+    let helper_src = dir.join("mock_fmt.agni");
+    let helper_exe = dir.join("mock_fmt.exe");
+    let code = "module mock_fmt;\nimport std::env;\nimport std::io;\nimport std::io::stream;\nimport std::thread;\nimport std::time::Duration;\nfn main() {\n    var mode: u8 = 0;\n    let args = env::args();\n    let sl = args.as_slice();\n    var i: usize = 0;\n    while (i < sl.len()) {\n        let s = sl[i].to_string_lossy();\n        if (s.view().contains(\"e.agni\")) { mode = 1; }\n        else if (s.view().contains(\"u.agni\")) { mode = 2; }\n        else if (s.view().contains(\"h.agni\")) { mode = 3; }\n        i += 1;\n    }\n    if (mode == 3) {\n        thread::sleep(Duration::from_secs(10));\n        return;\n    }\n    var stdin_h = io::stdin();\n    var buf: u8[1024] = [0; 1024];\n    while (true) {\n        match stdin_h.read((&mut buf)[0..1024]) {\n            ok(n) => { if (n == 0) { break; } },\n            err(_) => { break; },\n        }\n    }\n    if (mode == 2) {\n        var stdout_h = io::stdout();\n        let bad: u8[4] = [0xFF, 0xFE, 0x80, 0x0A];\n        discard stream::write_all(&mut stdout_h, bad[0..4]);\n    }\n}\n";
+    write_text(&helper_src.as_path_view(), code);
+    let src_s = helper_src.as_path_view().to_string_lossy();
+    let exe_s = helper_exe.as_path_view().to_string_lossy();
+    let build = Command::new(
+        agni_bin
+    ).arg(
+        "build"
+    ).arg(src_s.view()).arg("-o").arg(exe_s.view()).stdout(.piped).stderr(.piped).output();
+    match move build {
+        ok(o) => {
+            assert((o.status.code() ?? -1) == 0, "failed compiling mock_fmt.exe");
+        },
+        err(_) => {
+            assert(false, "failed spawning agni build for mock_fmt.exe");
+        },
+    }
+    return exe_s;
+}
+
+fn main() {
+    let agni_bin_owned = discovery::resolve_agni_bin();
+    let agni_bin = agni_bin_owned.view();
+    assert(agni_bin.bytes().len() > 0, "resolve_agni_bin must return non-empty path");
+
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(root.view());
+
+    // -----------------------------------------------------------------------
+    // 1. C10: Harden fmt_fix against empty output, nonzero exit, invalid UTF-8, & timeout
+    // -----------------------------------------------------------------------
+    let valid_src = "module  m;\nfn main( ):i32{return 1;}\n";
+    let fmt_ok = fmt_fix::format_agni_stdin(agni_bin, "src/m.agni", valid_src);
+    assert(fmt_ok.ok && fmt_ok.changed, "valid agni fmt --stdin alias must succeed");
+
+    // 1a. Non-zero exit preserves original source
+    let broken_src = "module m; fn broken( { {";
+    let fmt_nz = fmt_fix::format_agni_source_via_stdin(agni_bin, "src/b.agni", broken_src);
+    assert(!fmt_nz.ok && !fmt_nz.changed, "nonzero exit must fail");
+    assert(fmt_nz.formatted.view() == broken_src, "nonzero exit must preserve original");
+    assert(fmt_nz.error_message.len() > 0, "nonzero exit must include error message");
+
+    // Compile one tiny real helper exe that drains stdin and simulates empty, bad UTF-8, and hung formatters.
+    let mock_exe = build_mock_fmt_exe(agni_bin, &rpv);
+
+    // 1b. Empty stdout on exit 0 for non-whitespace source MUST be rejected
+    let fmt_empty = fmt_fix::format_agni_source_via_stdin(
+        mock_exe.view(),
+        "src/e.agni",
+        "module e;\n"
+    );
+    assert(!fmt_empty.ok, "empty stdout for non-empty input must be rejected");
+    assert(fmt_empty.formatted.view() == "module e;\n", "empty rejection preserves source");
+    assert(
+        fmt_empty.error_message.view().contains("empty"),
+        "empty rejection error must explain empty output"
+    );
+
+    // 1c. Invalid UTF-8 stdout on exit 0 MUST be rejected (no lossy U+FFFD pass-through!)
+    let fmt_bad_u8 = fmt_fix::format_agni_source_via_stdin(
+        mock_exe.view(),
+        "src/u.agni",
+        "module u;\n"
+    );
+    assert(!fmt_bad_u8.ok, "invalid UTF-8 output must be rejected");
+    assert(
+        fmt_bad_u8.formatted.view() == "module u;\n",
+        "invalid UTF-8 rejection preserves source"
+    );
+    assert(
+        fmt_bad_u8.error_message.view().contains("UTF-8"),
+        "invalid UTF-8 rejection must mention UTF-8"
+    );
+
+    // 1d. Hung formatter MUST be killed after timeout_ms and return explicit timeout error
+    let fmt_timeout = fmt_fix::format_agni_source_via_stdin_with_timeout(
+        mock_exe.view(),
+        "src/h.agni",
+        "module h;\n",
+        150
+    );
+    assert(!fmt_timeout.ok, "hung formatter must fail with timeout");
+    assert(
+        fmt_timeout.error_message.view().contains("timed out"),
+        "timeout failure must state timed out"
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. C02: Structured per-test output parser & resolve_test_at_cursor
+    // -----------------------------------------------------------------------
+    let mixed_stdout = "test alpha::adds ... ok (12ms)\r\ntest alpha::fails_now ... FAILED (3ms)\r\ntest alpha::skip_me ... ignored\r\ntest alpha::unrun ... not_run\r\nprogram tests/smoke.agni ... ok (45ms)\r\nprogram tests/crash.agni ... FAILED (exit 1)\r\n";
+    let parsed = exact_runner::parse_agni_test_output(mixed_stdout, "", 1);
+    assert(parsed.cases.len() == 6, "must parse all 6 test entries");
+    assert(parsed.passed_count == 2, "must count 2 passed");
+    assert(parsed.failed_count == 2, "must count 2 failed");
+    assert(parsed.skipped_count == 1, "must count 1 skipped");
+    assert(parsed.not_run_count == 1, "must count 1 not_run");
+    assert(
+        parsed.cases[0].status == .passed && parsed.cases[0].duration_ms == 12,
+        "alpha::adds pass/duration"
+    );
+    assert(
+        parsed.cases[1].status == .failed && parsed.cases[1].duration_ms == 3,
+        "alpha::fails_now failed"
+    );
+    assert(parsed.cases[2].status == .skipped, "alpha::skip_me skipped");
+    assert(parsed.cases[3].status == .not_run, "alpha::unrun not_run");
+    assert(
+        parsed.cases[4].name.view() == "tests/smoke.agni" && parsed.cases[4].status == .passed,
+        "program smoke ok"
+    );
+    assert(
+        parsed.cases[5].name.view() == "tests/crash.agni" && parsed.cases[5].status == .failed,
+        "program crash fail"
+    );
+
+    // Aborted build with zero test lines marks truncated_or_aborted instead of pass
+    let aborted = exact_runner::parse_agni_test_output("", "error E0001: compile failure", 1);
+    assert(
+        aborted.truncated_or_aborted && aborted.aborted_count == 1,
+        "empty nonzero run must mark aborted"
+    );
+
+    // resolve_test_at_cursor: inside test body, outside test, and test program
+    let src_with_tests = "module math;\n\nfn helper(): i32 {\n    return 1;\n}\n\ntest \"adds_two\" {\n    let x = helper();\n    assert(x == 1);\n}\n";
+    assert(
+        discovery::resolve_test_at_cursor("src/math.agni", src_with_tests, 4) == null,
+        "helper line must return null"
+    );
+    let hit_line8 = discovery::resolve_test_at_cursor("src/math.agni", src_with_tests, 8);
+    assert(hit_line8 != null, "line inside test body must resolve");
+    let hit_name = (move hit_line8) ?? String::new();
+    assert(hit_name.view() == "math::adds_two", "must return exact qualified test name");
+    assert(
+        discovery::resolve_test_at_cursor("src/math.agni", src_with_tests, 12) == null,
+        "past EOF must return null"
+    );
+
+    let prog_hit = discovery::resolve_test_at_cursor(
+        "tests/smoke_prog.agni",
+        "module s;\nfn main() {}\n",
+        2
+    );
+    assert(
+        prog_hit != null && ((move prog_hit) ?? String::new()).view() == "smoke_prog",
+        "test program must resolve stem"
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. C03: Real multi-member workspace discovery (4 packages, 160 tests!)
+    // -----------------------------------------------------------------------
+    let ws_dir = rpv.join("ws_demo");
+    let ws_pv = ws_dir.as_path_view();
+    discard fs::create_dir_all(&ws_pv.join("src"));
+    write_text(
+        &ws_pv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"ws_root\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n[dependencies]\nmember_a = { path = \"packages/member_a\" }\nmember_b = { path = \"packages/member_b\" }\nmember_c = { path = \"packages/member_c\" }\n"
+    );
+
+    var pkg_names: StringView[4] = ["ws_root", "member_a", "member_b", "member_c"];
+    var pi: usize = 0;
+    while (pi < 4) {
+        let pdir = if (pi == 0) {
+            ws_pv.join(".")
+        } else {
+            ws_pv.join("packages").as_path_view().join(pkg_names[pi])
+        };
+        let psrc = pdir.as_path_view().join("src");
+        discard fs::create_dir_all(&psrc);
+        if (pi > 0) {
+            var m = String::from("[package]\nname = \"");
+            m.push_str(pkg_names[pi]);
+            m.push_str("\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n");
+            write_text(
+                &pdir.as_path_view().join("agni.toml").as_path_view(),
+                m.view()
+            );
+        }
+        var body = String::from("module lib;\n");
+        var ti: usize = 0;
+        while (ti < 40) {
+            body.push_str("test \"case_");
+            body.push_str(discovery::format_usize(ti).view());
+            body.push_str("\" { assert(true); }\n");
+            ti += 1;
+        }
+        write_text(
+            &psrc.as_path_view().join("lib.agni").as_path_view(),
+            body.view()
+        );
+        pi += 1;
+    }
+
+    let ws_disc = discovery::discover_workspace(
+        ws_dir.as_path_view().to_string_lossy().view(),
+        "ctx-ws"
+    );
+    assert(ws_disc.complete, "complete 4-member workspace must report complete == true");
+    assert(ws_disc.packages_discovered == 4, "must discover root + 3 members");
+    assert(ws_disc.total_discovered == 160, "must discover all 160 tests across 4 packages");
+    assert(ws_disc.discovery_error.len() == 0, "complete workspace has no discovery error");
+
+    // Missing declared path dependency must report complete == false + explicit discovery_error
+    let broken_ws = rpv.join("ws_broken");
+    let bw_pv = broken_ws.as_path_view();
+    discard fs::create_dir_all(&bw_pv.join("src"));
+    write_text(
+        &bw_pv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"ws_b\"\nversion = \"0.1.0\"\nentry = \"src/lib.agni\"\n[dependencies]\nghost = { path = \"packages/does_not_exist\" }\n"
+    );
+    write_text(
+        &bw_pv.join("src").as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\n"
+    );
+    let bad_disc = discovery::discover_workspace(
+        broken_ws.as_path_view().to_string_lossy().view(),
+        "ctx-bad"
+    );
+    assert(!bad_disc.complete, "missing member must mark workspace discovery incomplete");
+    assert(
+        bad_disc.discovery_error.len() > 0,
+        "missing member must populate discovery_error"
+    );
+
+    // 4. Reviewer #364 regression tests:
+    // 4a. Unexplained nonzero exit after passing line must flag truncated_or_aborted + aborted case
+    let partial_abort = exact_runner::parse_agni_test_output(
+        "test alpha::ok ... ok (2ms)\r\ntest alpha::sk ... ignored(reason)\r\ntest alpha::nr ... not_run(filter)\r\n",
+        "terminated unexpectedly",
+        1
+    );
+    assert(partial_abort.passed_count == 1, "partial run passed count");
+    assert(partial_abort.skipped_count == 1, "ignored(reason) tail must classify skipped");
+    assert(partial_abort.not_run_count == 1, "not_run(filter) tail must classify not_run");
+    assert(
+        partial_abort.truncated_or_aborted && partial_abort.aborted_count == 1,
+        "unexplained nonzero exit must mark aborted"
+    );
+
+    // 4b. JSON fast path uses qualified_name and flags truncated_or_aborted on negative exit_code
+    let json_out = "{\"schema_version\":\"1.0\",\"tool_version\":\"0.18.0\",\"command\":\"test\",\"status\":\"failed\",\"test_cases\":[{\"module\":\"mod_a\",\"name\":\"adds\",\"qualified_name\":\"mod_a::adds\",\"status\":\"pass\",\"message\":\"\"}]}";
+    let parsed_json = exact_runner::parse_agni_test_output(json_out, "signal kill", -1);
+    assert(
+        parsed_json.cases.len() == 2 && parsed_json.cases[0].name.view() == "mod_a::adds" && parsed_json.cases[1].status == .aborted,
+        "JSON fast path must prefer qualified_name and append aborted case on negative exit"
+    );
+    assert(
+        parsed_json.truncated_or_aborted && parsed_json.aborted_count == 1,
+        "JSON negative exit must set truncated_or_aborted and aborted case"
+    );
+
+    // 4c. Multi-line [workspace] members, [dependencies.<pkg>] dotted table, and `filepath` non-match
+    let ml_ws = rpv.join("ws_multiline");
+    let ml_pv = ml_ws.as_path_view();
+    discard fs::create_dir_all(&ml_pv.join("src"));
+    discard fs::create_dir_all(
+        &ml_pv.join("members").as_path_view().join("m1").as_path_view().join("src")
+    );
+    discard fs::create_dir_all(
+        &ml_pv.join("members").as_path_view().join("m2").as_path_view().join("src")
+    );
+    discard fs::create_dir_all(
+        &ml_pv.join("ext").as_path_view().join("dotted").as_path_view().join("src")
+    );
+    write_text(
+        &ml_pv.join("agni.toml").as_path_view(),
+        "[package]\nname = \"ml_root\"\nentry = \"src/lib.agni\"\n[workspace]\nmembers = [\n  \"members/m1\",\n  \"members/m2\",\n]\n[dependencies]\nother = { filepath = \"should/not/match\" }\n[dependencies.dotted]\npath = \"ext/dotted\"\n"
+    );
+    write_text(
+        &ml_pv.join("src").as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\ntest \"r\" { assert(true); }\n"
+    );
+    write_text(
+        &ml_pv.join(
+            "members"
+        ).as_path_view().join("m1").as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"m1\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_text(
+        &ml_pv.join(
+            "members"
+        ).as_path_view().join(
+            "m1"
+        ).as_path_view().join("src").as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\ntest \"t1\" { assert(true); }\n"
+    );
+    write_text(
+        &ml_pv.join(
+            "members"
+        ).as_path_view().join("m2").as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"m2\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_text(
+        &ml_pv.join(
+            "members"
+        ).as_path_view().join(
+            "m2"
+        ).as_path_view().join("src").as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\ntest \"t2\" { assert(true); }\n"
+    );
+    write_text(
+        &ml_pv.join(
+            "ext"
+        ).as_path_view().join("dotted").as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"dotted\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_text(
+        &ml_pv.join(
+            "ext"
+        ).as_path_view().join(
+            "dotted"
+        ).as_path_view().join("src").as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\ntest \"td\" { assert(true); }\n"
+    );
+    let ml_disc = discovery::discover_workspace(
+        ml_ws.as_path_view().to_string_lossy().view(),
+        "ctx-ml"
+    );
+    assert(
+        ml_disc.complete,
+        "multiline workspace + dotted dep must be complete (filepath ignored)"
+    );
+    assert(ml_disc.packages_discovered == 4, "must discover root + m1 + m2 + dotted");
+    assert(ml_disc.total_discovered == 4, "must discover 4 tests across all 4 packages");
+}

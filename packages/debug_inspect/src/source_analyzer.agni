@@ -8,10 +8,43 @@ import ide_debug_controller;
 import layout;
 
 import std::collection::array_list::ArrayList;
+import std::ops::Eq;
 import std::string::String;
 import std::string::StringView;
 
 pub const MAX_SOURCE_OWNERSHIP_EVENTS: usize = 64;
+
+/// Provenance and confidence grade for layout and ownership facts (L03).
+pub enum FactProvenance: Copy, Eq {
+    compiler_verified,
+    source_exact_primitives,
+    source_estimated,
+    unavailable,
+}
+
+fn fact_provenance_code(p: FactProvenance): u8 {
+    return match p {
+        .compiler_verified => 0,
+        .source_exact_primitives => 1,
+        .source_estimated => 2,
+        .unavailable => 3,
+    };
+}
+
+/// Equality implementation for `FactProvenance`.
+pub fn FactProvenance::Eq.eq(other: &Self): bool {
+    return fact_provenance_code(*self) == fact_provenance_code(*other);
+}
+
+/// Stable string label for a `FactProvenance` grade.
+pub fn fact_provenance_label(p: FactProvenance): StringView {
+    return match p {
+        .compiler_verified => "compiler_verified",
+        .source_exact_primitives => "source_exact_primitives",
+        .source_estimated => "source_estimated",
+        .unavailable => "unavailable",
+    };
+}
 
 /// Analyzed struct layout paired with proportional visual bars and 1:1 source line mapping.
 pub struct AnalyzedSourceStruct {
@@ -21,6 +54,12 @@ pub struct AnalyzedSourceStruct {
     pub field_lines: ArrayList<u32>;
     pub doc_signature: String;
     pub doc_comment: String;
+    /// Provenance grade (`source_exact_primitives` or `source_estimated`, never `compiler_verified`).
+    pub provenance: FactProvenance;
+    /// Target ABI triple used to compute this layout (e.g. `windows-x64`).
+    pub target_triple: String;
+    /// Count of fields whose size/alignment fell back to a conservative estimate.
+    pub estimated_field_count: usize;
 }
 
 /// Dynamic ownership or borrow event extracted from real `.agni` source text.
@@ -31,6 +70,10 @@ pub struct SourceOwnershipEvent {
     pub branch_label: String;
     pub line: u32;
     pub is_error: bool;
+    /// Provenance grade (`.source_estimated` for source-scanned events).
+    pub provenance: FactProvenance;
+    /// Honest confidence label describing how the event was inferred.
+    pub confidence_label: String;
 }
 
 struct ParsedFieldRaw {
@@ -52,6 +95,7 @@ struct KnownStructSize {
     name: String;
     size: usize;
     align: usize;
+    is_estimated: bool;
 }
 
 fn is_ascii_ident_start(b: u8): bool {
@@ -176,11 +220,11 @@ fn base_type_ident(raw: StringView): StringView {
 fn lookup_known_struct(
     known: Slice<KnownStructSize>,
     type_name: StringView
-): (usize, usize)? {
+): (usize, usize, bool)? {
     let base = base_type_ident(type_name);
     for (i in 0..known.len()) {
         if (known[i].name.view() == type_name || known[i].name.view() == base) {
-            return (known[i].size, known[i].align);
+            return (known[i].size, known[i].align, known[i].is_estimated);
         }
     }
     return null;
@@ -300,9 +344,9 @@ fn resolve_field_abi(
         return (40, ptr_al, false);
     }
 
-    // Struct declared in the same source file.
+    // Struct declared in the same source file (propagate `is_estimated`).
     if let ks = lookup_known_struct(known, t) {
-        return (ks.0, ks.1, false);
+        return ks;
     }
 
     // Unknown nominal type -> conservative pointer-sized estimate (flagged unstable, never panics).
@@ -608,19 +652,20 @@ fn parse_all_structs(source: StringView): ArrayList<ParsedStructRaw> {
 }
 
 /// Computes layout for one parsed struct using `known` previously-computed struct sizes.
+/// Returns `(TypeLayout, estimated_field_count)`.
 fn build_type_layout_for_parsed(
     st: &ParsedStructRaw,
     target: &layout::LayoutTarget,
     known: Slice<KnownStructSize>
-): layout::TypeLayout {
+): (layout::TypeLayout, usize) {
     var specs = ArrayList<layout::FieldSpec>::new();
-    var any_estimated = false;
+    var est_count: usize = 0;
     var est_note = String::new();
     for (i in 0..st.fields.len()) {
         let f = &st.fields[i];
         let abi = resolve_field_abi(f.type_name.view(), target, known, 0);
         if (abi.2) {
-            any_estimated = true;
+            est_count += 1;
             if (est_note.is_empty()) {
                 est_note = String::from("conservative size estimate for ");
                 est_note.push_str(f.type_name.view());
@@ -635,6 +680,7 @@ fn build_type_layout_for_parsed(
             )
         );
     }
+    let any_estimated = est_count > 0;
     var lay = layout::compute_struct_layout(
         st.name.view(),
         target,
@@ -645,7 +691,7 @@ fn build_type_layout_for_parsed(
     if (any_estimated) {
         lay.unknown_reason = move est_note;
     }
-    return lay;
+    return (move lay, est_count);
 }
 
 /// Dynamically parses real `.agni` source text, selects the struct enclosing `cursor_line_1based`
@@ -664,12 +710,17 @@ pub fn analyze_struct_at_line(
     // Build size table incrementally so nested previously-declared structs resolve accurately.
     var known = ArrayList<KnownStructSize>::new();
     for (i in 0..structs.len()) {
-        let lay_i = build_type_layout_for_parsed(&structs[i], target, known.as_slice());
+        let built_i = build_type_layout_for_parsed(
+            &structs[i],
+            target,
+            known.as_slice()
+        );
         known.push(
             KnownStructSize {
                 name: structs[i].name.clone(),
-                size: lay_i.size,
-                align: lay_i.align,
+                size: built_i.0.size,
+                align: built_i.0.align,
+                is_estimated: built_i.1 > 0,
             }
         );
     }
@@ -703,9 +754,16 @@ pub fn analyze_struct_at_line(
     }
 
     let st = &structs[chosen];
-    // Recompute using only sizes declared before `chosen` (fallback to full table if self-free).
-    let lay = build_type_layout_for_parsed(st, target, known.as_slice());
+    // Recompute using the full table and report exact provenance + estimated field count.
+    let built = build_type_layout_for_parsed(st, target, known.as_slice());
+    let lay = move built.0;
+    let est_count = built.1;
     let bars = ide_debug_controller::build_layout_visual_bars(&lay);
+    let prov = if (est_count > 0) {
+        FactProvenance::source_estimated
+    } else {
+        FactProvenance::source_exact_primitives
+    };
 
     // Align `field_lines` 1:1 with `bars` (`decl_line` for padding/tail-padding/symbolic/empty).
     var field_lines = ArrayList<u32>::new();
@@ -731,6 +789,9 @@ pub fn analyze_struct_at_line(
         field_lines: move field_lines,
         doc_signature: st.doc_signature.clone(),
         doc_comment: st.doc_comment.clone(),
+        provenance: prov,
+        target_triple: target.name.clone(),
+        estimated_field_count: est_count,
     };
 }
 
@@ -972,6 +1033,8 @@ pub fn analyze_ownership_events_in_source(source: StringView): ArrayList<SourceO
                             branch_label: cur_fn.clone(),
                             line: line_no,
                             is_error: false,
+                            provenance: .source_estimated,
+                            confidence_label: String::from("source_scan_heuristic"),
                         }
                     );
                 }
@@ -992,6 +1055,8 @@ pub fn analyze_ownership_events_in_source(source: StringView): ArrayList<SourceO
                             branch_label: cur_fn.clone(),
                             line: line_no,
                             is_error: false,
+                            provenance: .source_estimated,
+                            confidence_label: String::from("source_scan_heuristic"),
                         }
                     );
                 } else if let idx_s = masked.find("&") {
@@ -1024,6 +1089,8 @@ pub fn analyze_ownership_events_in_source(source: StringView): ArrayList<SourceO
                                 branch_label: cur_fn.clone(),
                                 line: line_no,
                                 is_error: false,
+                                provenance: .source_estimated,
+                                confidence_label: String::from("source_scan_heuristic"),
                             }
                         );
                     }
@@ -1045,6 +1112,8 @@ pub fn analyze_ownership_events_in_source(source: StringView): ArrayList<SourceO
                             branch_label: cur_fn.clone(),
                             line: line_no,
                             is_error: false,
+                            provenance: .source_estimated,
+                            confidence_label: String::from("source_scan_heuristic"),
                         }
                     );
                 }

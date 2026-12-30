@@ -1,0 +1,1250 @@
+/// Unified document lifecycle manager (`app::doc_lifecycle`) closing D01-D07, D09, P04, P06, W01.
+///
+/// Governs:
+/// - Canonical identity deduplication and split-safe open/focus (`D04`, `D06`)
+/// - Pre-open metadata + 8 KiB prefix probe for binary/oversize files (`P06`)
+/// - Honest open failures with zero sample-code fallback (`D07`)
+/// - Baseline-checked durable atomic saves preserving dirty state on concurrent edits (`D01`, `D02`)
+/// - Append-only checksummed recovery journal checkpoints and crash replay (`D03`)
+/// - Metadata-first external disk change detection with zero reads on unchanged files (`P04`)
+/// - Exact path-boundary rename/delete retargeting live buffers in place (`D05`)
+/// - Clean closed-buffer eviction under memory cap (`D04`)
+/// - User-controlled recovery/trust storage outside any Git checkout (`D09`)
+module app::doc_lifecycle;
+
+import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_editor_model::{
+    DEFAULT_LARGE_EDITABLE_THRESHOLD_BYTES,
+    DEFAULT_LOG_WINDOW_BYTES,
+    DEFAULT_MAX_EDITABLE_BYTES,
+    EditOrigin,
+    PagedLogViewer,
+    probe_open_mode,
+};
+import studio_platform::{
+    AcquireOutcome,
+    DEFAULT_MAX_JOURNAL_BYTES,
+    FileBaseline,
+    FileWriterLock,
+    JournalRecord,
+    MAX_RECORD_PAYLOAD_BYTES,
+    RecoveryJournal,
+    SaveOutcome,
+    WorkspaceTrustService,
+    canonical_file_key,
+    capture_baseline,
+    delete_workspace_file_safe,
+    has_disk_file_changed_meta,
+    is_safe_workspace_rel_path,
+    key_for_path,
+    reconcile_disk_state,
+    rename_workspace_entry,
+    resolve_user_config_dir,
+    save_document_atomic,
+    sha256_bytes,
+};
+import studio_workbench::{LineEndingMode, StudioWorkbench};
+
+/// High-level save outcome returned by `DocLifecycleManager.save_document`.
+pub enum SaveOutcomeKind: Copy {
+    saved,
+    conflict,
+    read_only_refused,
+    untitled_needs_path,
+    write_failed,
+    not_found,
+}
+
+/// Result of attempting to save one document through `DocLifecycleManager`.
+pub struct DocSaveResult {
+    pub kind: SaveOutcomeKind;
+    pub doc_id: u64;
+    pub saved_state_id: u64;
+    pub message: String;
+    pub canonical_key: String;
+}
+
+/// Per-document durable identity, OS baseline, and writer-lock lease record.
+pub struct DocRecord {
+    pub doc_id: u64;
+    pub canonical_key: String;
+    pub abs_path: String;
+    pub baseline: FileBaseline?;
+    pub has_lease: bool;
+}
+
+/// Unified workspace document lifecycle coordinator.
+pub struct DocLifecycleManager {
+    pub workspace_root: String;
+    pub records: ArrayList<DocRecord>;
+    pub writer_lock: FileWriterLock;
+    pub journal: RecoveryJournal?;
+    pub trust: WorkspaceTrustService;
+    pub is_trusted: bool;
+}
+
+fn is_abs_path(s: StringView): bool {
+    let b = s.bytes();
+    if (b.len() == 0) {
+        return false;
+    }
+    if (b.len() >= 2 && b[1] == b':') {
+        return true;
+    }
+    return b[0] == b'/' || b[0] == b'\\';
+}
+
+fn resolve_abs_path(workspace_root: StringView, rel_or_abs: StringView): String {
+    if (is_abs_path(rel_or_abs)) {
+        return String::from(rel_or_abs);
+    }
+    let joined = PathView::new(workspace_root).join(PathView::new(rel_or_abs));
+    return String::from_utf8_lossy(joined.as_bytes());
+}
+
+fn leaf_name(path_text: StringView): String {
+    let pv = PathView::new(path_text);
+    if let lf = pv.file_name() {
+        return String::from_utf8_lossy(lf.as_bytes());
+    }
+    return String::from(path_text);
+}
+
+fn join_path_text(base: StringView, leaf: StringView): String {
+    let joined = PathView::new(base).join(PathView::new(leaf));
+    return String::from_utf8_lossy(joined.as_bytes());
+}
+
+fn detect_eol_mode(bytes: Slice<u8>): LineEndingMode {
+    let lim = if (bytes.len() > 8192) { 8192 } else { bytes.len() };
+    var i: usize = 0;
+    while (i + 1 < lim) {
+        if (bytes[i] == b'\r' && bytes[i + 1] == b'\n') {
+            return LineEndingMode::crlf;
+        }
+        i += 1;
+    }
+    return LineEndingMode::lf;
+}
+
+fn workspace_journal_name(workspace_root: StringView): String {
+    let key = canonical_file_key(workspace_root);
+    let dig = sha256_bytes(key.as_bytes()).to_hex();
+    var out = String::from("ws_");
+    let db = dig.as_bytes();
+    let keep = if (db.len() >= 16) { 16 } else { db.len() };
+    let prefix = String::from_utf8_lossy(db[0..keep]);
+    out.push_str(&prefix);
+    out.push_str(".journal");
+    return out;
+}
+
+/// Checks whether `candidate_key` equals `target_key` or is a strict descendant inside
+/// directory `target_key`. Prevents `foo.agni` from matching `myfoo.agni` or `nested/foo.agni`.
+fn path_matches_exact_or_child(candidate_key: StringView, target_key: StringView): bool {
+    let cb = candidate_key.bytes();
+    let tb = target_key.bytes();
+    if (tb.len() == 0 || cb.len() < tb.len()) {
+        return false;
+    }
+    for (i in 0..tb.len()) {
+        if (cb[i] != tb[i]) {
+            return false;
+        }
+    }
+    if (cb.len() == tb.len()) {
+        return true;
+    }
+    let sep = cb[tb.len()];
+    return sep == b'\\' || sep == b'/';
+}
+
+/// When `old_abs` is renamed to `new_abs`, returns the retargeted path for `cur_path`
+/// iff its canonical key matches `old_key` (exact) or sits under `old_key` (directory rename).
+fn retarget_path_for_rename(
+    cur_path: StringView,
+    cur_key: StringView,
+    old_key: StringView,
+    new_abs: StringView
+): String? {
+    if (!path_matches_exact_or_child(cur_key, old_key)) {
+        return null;
+    }
+    let ck = cur_key.bytes();
+    let ok_b = old_key.bytes();
+    if (ck.len() == ok_b.len()) {
+        return String::from(new_abs);
+    }
+    // Preserve relative suffix after the directory separator following `old_key`.
+    let cp = cur_path.bytes();
+    if (
+        cp.len() > ok_b.len() && (cp[ok_b.len()] == b'\\' || cp[ok_b.len()] == b'/')
+    ) {
+        let suffix_start = ok_b.len() + 1;
+        let suffix = String::from_utf8_lossy(cp[suffix_start..cp.len()]);
+        return join_path_text(new_abs, &suffix);
+    }
+    let suffix = String::from_utf8_lossy(ck[(ok_b.len() + 1)..ck.len()]);
+    return join_path_text(new_abs, &suffix);
+}
+
+fn clone_journal_record(src: &JournalRecord): JournalRecord {
+    var payload = ArrayList<u8>::new();
+    payload.extend_from_slice(src.payload.as_slice());
+    return JournalRecord {
+        generation: src.generation,
+        sequence: src.sequence,
+        kind: src.kind,
+        timestamp_ms: src.timestamp_ms,
+        doc_revision: src.doc_revision,
+        doc_key: src.doc_key.clone(),
+        before_digest: src.before_digest.clone(),
+        after_digest: src.after_digest.clone(),
+        payload: move payload,
+        crc32: src.crc32,
+        frame_sha256: src.frame_sha256,
+    };
+}
+
+fn has_open_tab_for_doc(wb: &StudioWorkbench, doc_id: u64): bool {
+    for (i in 0..wb.shell.tabs.len()) {
+        if (wb.shell.tabs[i].doc_id == doc_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn init_trust_service(cfg_dir: StringView, trust_dir: StringView): WorkspaceTrustService {
+    let trust_path = join_path_text(trust_dir, "grants.json");
+    match WorkspaceTrustService::open(PathView::new(&trust_path)) {
+        ok(t) => {
+            return t;
+        },
+        err(_e) => {
+            // Primary trust store unavailable; fall back to secondary user-config store below.
+        },
+    }
+    let alt = join_path_text(cfg_dir, "trust_fallback.json");
+    match WorkspaceTrustService::open(PathView::new(&alt)) {
+        ok(t2) => {
+            return t2;
+        },
+        err(_e2) => {
+            assert(false, "DocLifecycleManager: cannot initialize user trust store");
+            while (true) {}
+        },
+    }
+}
+
+/// Opens a `DocLifecycleManager` for `workspace_root`, placing the recovery journal and
+/// trust store in user-controlled config storage outside the Git checkout (`D09`).
+/// Workspace trust starts strictly from persisted user grant (never self-granted).
+pub fn DocLifecycleManager::new(workspace_root: StringView): DocLifecycleManager {
+    let cfg_dir = resolve_user_config_dir();
+    let rec_dir = join_path_text(&cfg_dir, "recovery");
+    match fs::create_dir_all(PathView::new(&rec_dir)) {
+        ok() => {},
+        err(_e) => {
+            // Non-fatal: journal open below will gracefully remain null if dir is unwritable.
+        },
+    }
+    let jname = workspace_journal_name(workspace_root);
+    let jpath = join_path_text(&rec_dir, &jname);
+    var journal_opt: RecoveryJournal? = null;
+    match RecoveryJournal::open(PathView::new(&jpath), DEFAULT_MAX_JOURNAL_BYTES) {
+        ok(j) => {
+            journal_opt = move j;
+        },
+        err(_e) => {
+            // Journal unavailable; in-memory editing and atomic saves remain operational.
+        },
+    }
+
+    let trust_dir = join_path_text(&cfg_dir, "trust");
+    match fs::create_dir_all(PathView::new(&trust_dir)) {
+        ok() => {},
+        err(_e) => {
+            // Non-fatal: WorkspaceTrustService::open handles missing dir by staying untrusted.
+        },
+    }
+    let trust_svc = init_trust_service(&cfg_dir, &trust_dir);
+    let trusted = if (!workspace_root.is_empty()) {
+        trust_svc.is_trusted(PathView::new(workspace_root))
+    } else {
+        false
+    };
+    return DocLifecycleManager {
+        workspace_root: String::from(workspace_root),
+        records: ArrayList<DocRecord>::new(),
+        writer_lock: FileWriterLock::new(null),
+        journal: move journal_opt,
+        trust: move trust_svc,
+        is_trusted: trusted,
+    };
+}
+
+/// Explicitly grants user trust to `self.workspace_root` and persists in user config storage.
+pub mut fn DocLifecycleManager.grant_trust(): bool {
+    if (self.workspace_root.is_empty()) {
+        return false;
+    }
+    match self.trust.grant_root(PathView::new(&self.workspace_root)) {
+        ok(_id) => {
+            self.is_trusted = true;
+            return true;
+        },
+        err(_e) => {
+            return false;
+        },
+    }
+}
+
+/// Revokes user trust for `self.workspace_root` mid-session.
+pub mut fn DocLifecycleManager.revoke_trust(): bool {
+    if (self.workspace_root.is_empty()) {
+        return false;
+    }
+    match self.trust.revoke_root(PathView::new(&self.workspace_root)) {
+        ok(_res) => {
+            self.is_trusted = false;
+            return true;
+        },
+        err(_e) => {
+            return false;
+        },
+    }
+}
+
+fn DocLifecycleManager.find_record_by_doc(doc_id: u64): usize? {
+    for (i in 0..self.records.len()) {
+        if (self.records[i].doc_id == doc_id) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn DocLifecycleManager.find_record_by_key(canonical_key: StringView): usize? {
+    if (canonical_key.is_empty()) {
+        return null;
+    }
+    for (i in 0..self.records.len()) {
+        if (self.records[i].canonical_key.view() == canonical_key) {
+            return i;
+        }
+    }
+    return null;
+}
+
+mut fn DocLifecycleManager.upsert_record(
+    doc_id: u64,
+    canonical_key: StringView,
+    abs_path: StringView,
+    baseline: FileBaseline?,
+    has_lease: bool
+) {
+    if let ridx = self.find_record_by_doc(doc_id) {
+        self.records[ridx].canonical_key = String::from(canonical_key);
+        self.records[ridx].abs_path = String::from(abs_path);
+        self.records[ridx].baseline = move baseline;
+        self.records[ridx].has_lease = has_lease;
+        return;
+    }
+    self.records.push(
+        DocRecord {
+            doc_id: doc_id,
+            canonical_key: String::from(canonical_key),
+            abs_path: String::from(abs_path),
+            baseline: move baseline,
+            has_lease: has_lease,
+        }
+    );
+}
+
+mut fn DocLifecycleManager.release_record_lease(rec_idx: usize) {
+    if (!self.records[rec_idx].has_lease) {
+        return;
+    }
+    let ap = self.records[rec_idx].abs_path.clone();
+    match key_for_path(PathView::new(&ap)) {
+        ok(lk) => {
+            self.writer_lock.release(&lk, 1);
+        },
+        err(_e) => {
+            // File may already be deleted/moved; lease cleanup proceeds silently.
+        },
+    }
+    self.records[rec_idx].has_lease = false;
+}
+
+/// Opens or focuses a file keyed by canonical identity (`D04`, `D06`, `D07`, `P06`).
+/// - Reuses existing buffer/revision/undo without disk re-read when already open.
+/// - Probes metadata + 8 KiB prefix before loading (refuses binary, pages oversize read-only).
+/// - Returns `(null, error_msg)` on failure without ever substituting sample code.
+pub mut fn DocLifecycleManager.open_file(
+    wb: &mut StudioWorkbench,
+    rel_or_abs: StringView,
+    open_in_split: bool
+): (u64?, String) {
+    if (rel_or_abs.is_empty()) {
+        return (null, String::from("cannot open empty file path"));
+    }
+    let abs_path = resolve_abs_path(&self.workspace_root, rel_or_abs);
+    let ckey = canonical_file_key(&abs_path);
+    let label = leaf_name(&abs_path);
+
+    // D04/D06: Already open -> reuse existing buffer, revision, and undo history in place.
+    if let existing_idx = wb.find_doc_by_canonical_key(&ckey) {
+        let existing_id = wb.docs[existing_idx].doc_id;
+        wb.open_or_focus_document(&ckey, &abs_path, &label, "", open_in_split);
+        return (existing_id, String::new());
+    }
+
+    // P06: Metadata + 8 KiB prefix probe before allocating a full document string.
+    let pv = PathView::new(&abs_path);
+    let probe = match probe_open_mode(
+        pv,
+        DEFAULT_LARGE_EDITABLE_THRESHOLD_BYTES,
+        DEFAULT_MAX_EDITABLE_BYTES
+    ) {
+        ok(p) => p,
+        err(_e) => {
+            return (null, String::from("failed to inspect file on disk"));
+        },
+    };
+    match probe.kind {
+        .read_only_binary => {
+            return (null, String::from("binary file cannot be opened as UTF-8 text"));
+        },
+        .read_only_oversize => {
+            var viewer = match PagedLogViewer::open(pv, DEFAULT_LOG_WINDOW_BYTES) {
+                ok(v) => move v,
+                err(_e) => {
+                    return (
+                        null,
+                        String::from("failed to open oversized file for read-only preview"),
+                    );
+                },
+            };
+            let win = match viewer.read_window(0) {
+                ok(w) => move w,
+                err(_e) => {
+                    return (
+                        null,
+                        String::from("failed to read initial preview window for large file"),
+                    );
+                },
+            };
+            let did = wb.open_or_focus_document(
+                &ckey,
+                &abs_path,
+                &label,
+                &win.text,
+                open_in_split
+            );
+            let ro_msg = String::from("large file opened read-only (bounded preview)");
+            if let didx = wb.find_doc_index(did) {
+                wb.docs[didx].is_untitled = false;
+                wb.docs[didx].read_only_reason = ro_msg.clone();
+            }
+            self.upsert_record(did, &ckey, &abs_path, null, false);
+            return (did, move ro_msg);
+        },
+        .editable | .large_editable => {},
+    }
+
+    // Read real disk bytes; never substitute sample code on failure (D07).
+    var raw_bytes_opt: ArrayList<u8>? = null;
+    var read_err: String? = null;
+    match fs::read_file(pv) {
+        ok(b) => {
+            raw_bytes_opt = move b;
+        },
+        err(e) => {
+            read_err = String::from(e.description());
+        },
+    }
+    if let rmsg = move read_err {
+        return (null, move rmsg);
+    }
+    let raw_bytes = move raw_bytes_opt ?? return (
+        null,
+        String::from("read returned no data")
+    );
+    let text = match String::from_utf8(move raw_bytes) {
+        ok(s) => move s,
+        err(_e) => {
+            return (null, String::from("file is not valid UTF-8 text"));
+        },
+    };
+
+    var baseline_opt: FileBaseline? = null;
+    match capture_baseline(pv) {
+        ok(b) => {
+            baseline_opt = move b;
+        },
+        err(_e) => {
+            // Proceeding without baseline forces conflict check caution on save.
+        },
+    }
+
+    var has_lease = false;
+    var lock_ro_reason: String? = null;
+    match key_for_path(pv) {
+        ok(lk) => {
+            let acq: AcquireOutcome = self.writer_lock.acquire(move lk, 1);
+            match move acq {
+                .granted { lease: _ } => {
+                    has_lease = true;
+                },
+                .read_only {
+                    key: _,
+                    owner_window_id: _,
+                    owner_pid: _,
+                    owner_epoch: _,
+                    reason,
+                } => {
+                    lock_ro_reason = move reason;
+                },
+            }
+        },
+        err(_e) => {
+            // Writer lock unavailable on non-standard path; proceed without lease.
+        },
+    }
+
+    let did = wb.open_or_focus_document(&ckey, &abs_path, &label, &text, open_in_split);
+    if let didx = wb.find_doc_index(did) {
+        wb.docs[didx].is_untitled = false;
+        wb.docs[didx].line_ending = detect_eol_mode(text.as_bytes());
+        if let ro = move lock_ro_reason {
+            wb.docs[didx].read_only_reason = move ro;
+        }
+    }
+    self.upsert_record(did, &ckey, &abs_path, move baseline_opt, has_lease);
+    return (did, String::new());
+}
+
+/// Saves a single document durably via `save_document_atomic` checked against its `FileBaseline`
+/// (`D01`, `D02`, `D06`). Preserves dirty state when newer edits exist or on conflict.
+pub mut fn DocLifecycleManager.save_document(
+    wb: &mut StudioWorkbench,
+    doc_id: u64,
+    expected_rev: u64
+): DocSaveResult {
+    let didx = wb.find_doc_index(
+        doc_id
+    ) ?? return DocSaveResult {
+        kind: .not_found,
+        doc_id: doc_id,
+        saved_state_id: 0,
+        message: String::from("document not open"),
+        canonical_key: String::new(),
+    };
+    if (wb.docs[didx].is_read_only()) {
+        return DocSaveResult {
+            kind: .read_only_refused,
+            doc_id: doc_id,
+            saved_state_id: 0,
+            message: wb.docs[didx].read_only_reason.clone(),
+            canonical_key: wb.docs[didx].canonical_key.clone(),
+        };
+    }
+    if (wb.docs[didx].is_untitled || wb.docs[didx].path.is_empty()) {
+        return DocSaveResult {
+            kind: .untitled_needs_path,
+            doc_id: doc_id,
+            saved_state_id: 0,
+            message: String::from("untitled document requires Save As path"),
+            canonical_key: wb.docs[didx].canonical_key.clone(),
+        };
+    }
+    let cur_rev = wb.docs[didx].revision;
+    if (expected_rev != 0 && cur_rev != expected_rev) {
+        return DocSaveResult {
+            kind: .write_failed,
+            doc_id: doc_id,
+            saved_state_id: 0,
+            message: String::from("document revision changed since save was requested"),
+            canonical_key: wb.docs[didx].canonical_key.clone(),
+        };
+    }
+
+    let state_id = wb.docs[didx].current_state_id();
+    let rec_idx_opt = self.find_record_by_doc(doc_id);
+    let abs_path = if let ri = rec_idx_opt {
+        self.records[ri].abs_path.clone()
+    } else {
+        resolve_abs_path(&self.workspace_root, &wb.docs[didx].path)
+    };
+    let ckey = if (!wb.docs[didx].canonical_key.is_empty()) {
+        wb.docs[didx].canonical_key.clone()
+    } else {
+        canonical_file_key(&abs_path)
+    };
+    var base_copy: FileBaseline? = null;
+    if let ri = rec_idx_opt {
+        if let b = &self.records[ri].baseline {
+            base_copy = FileBaseline {
+                canonical_target: b.canonical_target.clone(),
+                identity: b.identity,
+                digest: b.digest,
+                encoding: b.encoding,
+                newline: b.newline,
+                has_final_newline: b.has_final_newline,
+                line_count: b.line_count,
+            };
+        }
+    }
+    let doc_text = wb.docs[didx].serialize_full_for_io();
+    let outcome = if let b = &base_copy {
+        save_document_atomic(
+            PathView::new(&self.workspace_root),
+            PathView::new(&abs_path),
+            doc_text.as_bytes(),
+            b,
+            cur_rev,
+            wb.docs[didx].revision,
+            .none
+        )
+    } else {
+        save_document_atomic(
+            PathView::new(&self.workspace_root),
+            PathView::new(&abs_path),
+            doc_text.as_bytes(),
+            null,
+            cur_rev,
+            wb.docs[didx].revision,
+            .none
+        )
+    };
+    match move outcome {
+        .saved {
+            baseline: new_base,
+            saved_revision: _,
+            still_dirty: _,
+            durability: _,
+            stage: _,
+        } => {
+            wb.docs[didx].mark_saved_at_state(state_id);
+            wb.docs[didx].break_undo_group();
+            wb.sync_all_tab_dirty_badges();
+            let after_hex = new_base.digest.to_hex();
+            let had_lease = if let ri = rec_idx_opt {
+                self.records[ri].has_lease
+            } else {
+                false
+            };
+            self.upsert_record(doc_id, &ckey, &abs_path, move new_base, had_lease);
+            if let j = &mut self.journal {
+                let empty = ArrayList<u8>::new();
+                match j.append(
+                    .commit_save,
+                    &ckey,
+                    cur_rev,
+                    "",
+                    &after_hex,
+                    empty.as_slice()
+                ) {
+                    ok(_seq) => {},
+                    err(_e) => {
+                        // File is already durably replaced on disk; journal failure is non-fatal.
+                    },
+                }
+            }
+            return DocSaveResult {
+                kind: .saved,
+                doc_id: doc_id,
+                saved_state_id: state_id,
+                message: String::from("saved"),
+                canonical_key: move ckey,
+            };
+        },
+        .conflict { reason, expected_digest: _, disk_digest: _, stage: _ } => {
+            wb.sync_all_tab_dirty_badges();
+            return DocSaveResult {
+                kind: .conflict,
+                doc_id: doc_id,
+                saved_state_id: 0,
+                message: move reason,
+                canonical_key: move ckey,
+            };
+        },
+        .link_disclosure { kind: _, target: _, message } => {
+            wb.sync_all_tab_dirty_badges();
+            return DocSaveResult {
+                kind: .write_failed,
+                doc_id: doc_id,
+                saved_state_id: 0,
+                message: move message,
+                canonical_key: move ckey,
+            };
+        },
+        .scope_denied { reason } => {
+            wb.sync_all_tab_dirty_badges();
+            return DocSaveResult {
+                kind: .write_failed,
+                doc_id: doc_id,
+                saved_state_id: 0,
+                message: move reason,
+                canonical_key: move ckey,
+            };
+        },
+        .failed { stage: _, message, temp_path: _, replaced: _, durability: _ } => {
+            wb.sync_all_tab_dirty_badges();
+            return DocSaveResult {
+                kind: .write_failed,
+                doc_id: doc_id,
+                saved_state_id: 0,
+                message: move message,
+                canonical_key: move ckey,
+            };
+        },
+    }
+}
+
+/// Saves every dirty open document, deduplicated strictly by `canonical_key`.
+pub mut fn DocLifecycleManager.save_all_documents(
+    wb: &mut StudioWorkbench
+): ArrayList<DocSaveResult> {
+    var pending_ids = ArrayList<u64>::new();
+    var pending_revs = ArrayList<u64>::new();
+    var seen_keys = ArrayList<String>::new();
+    for (i in 0..wb.docs.len()) {
+        wb.docs[i].sync_dirty_from_buffer();
+        if (!wb.docs[i].dirty) {
+            continue;
+        }
+        let ck = if (!wb.docs[i].canonical_key.is_empty()) {
+            wb.docs[i].canonical_key.clone()
+        } else {
+            wb.docs[i].path.clone()
+        };
+        var dup = false;
+        for (k in 0..seen_keys.len()) {
+            if (seen_keys[k].view() == ck.view()) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        seen_keys.push(move ck);
+        pending_ids.push(wb.docs[i].doc_id);
+        pending_revs.push(wb.docs[i].revision);
+    }
+    var results = ArrayList<DocSaveResult>::new();
+    for (i in 0..pending_ids.len()) {
+        results.push(self.save_document(wb, pending_ids[i], pending_revs[i]));
+    }
+    return results;
+}
+
+/// Appends a dirty snapshot checkpoint for `doc_id` to the workspace `RecoveryJournal` (`D03`).
+pub mut fn DocLifecycleManager.checkpoint_dirty_doc(wb: &StudioWorkbench, doc_id: u64) {
+    let didx = wb.find_doc_index(doc_id) ?? return;
+    if (
+        !wb.docs[didx].dirty || wb.docs[didx].is_read_only() ||
+            wb.docs[didx].canonical_key.is_empty()
+    ) {
+        return;
+    }
+    let payload_text = wb.docs[didx].buffer.doc.text();
+    let payload_bytes = payload_text.as_bytes();
+    if (payload_bytes.len() > MAX_RECORD_PAYLOAD_BYTES) {
+        return;
+    }
+    var before_hex = String::new();
+    if let ri = self.find_record_by_doc(doc_id) {
+        if let b = &self.records[ri].baseline {
+            before_hex = b.digest.to_hex();
+        }
+    }
+    let after_hex = sha256_bytes(payload_bytes).to_hex();
+    let ckey = wb.docs[didx].canonical_key.clone();
+    let rev = wb.docs[didx].revision;
+    if let j = &mut self.journal {
+        match j.append(
+            .checkpoint_dirty,
+            &ckey,
+            rev,
+            &before_hex,
+            &after_hex,
+            payload_bytes
+        ) {
+            ok(_seq) => {},
+            err(_e) => {
+                // Recovery journal write failed; in-memory dirty buffer remains untouched.
+            },
+        }
+    }
+}
+
+/// Flushes every dirty open document into the workspace `RecoveryJournal` (`D03`).
+pub mut fn DocLifecycleManager.flush_all_dirty_to_journal(wb: &StudioWorkbench) {
+    for (i in 0..wb.docs.len()) {
+        if (wb.docs[i].dirty) {
+            self.checkpoint_dirty_doc(wb, wb.docs[i].doc_id);
+        }
+    }
+}
+
+/// Clears recovery journal entries for discarded dirty documents so restarting after
+/// choosing "Discard" never resurrects discarded edits (`D03`).
+pub mut fn DocLifecycleManager.clear_discarded_journal_entries(wb: &StudioWorkbench) {
+    if let j = &mut self.journal {
+        let empty = ArrayList<u8>::new();
+        for (i in 0..wb.docs.len()) {
+            let is_dirty = wb.docs[i].dirty || wb.docs[i].buffer.is_dirty();
+            if (!is_dirty || wb.docs[i].canonical_key.is_empty()) {
+                continue;
+            }
+            let ckey = wb.docs[i].canonical_key.clone();
+            let rev = wb.docs[i].revision;
+            match j.append(.close_clean, &ckey, rev, "", "", empty.as_slice()) {
+                ok(_seq) => {},
+                err(_e) => {
+                    // Best-effort clear; user already confirmed discarding in-memory edits.
+                },
+            }
+        }
+    }
+}
+
+/// Replays uncommitted dirty checkpoints from the recovery journal into `wb` on startup (`D03`).
+/// Never overwrites externally modified disk files.
+pub mut fn DocLifecycleManager.replay_recovery_into_workbench(wb: &mut StudioWorkbench): usize {
+    // Deduplicate to the latest valid record per canonical doc_key.
+    var latest = ArrayList<JournalRecord>::new();
+    if let j = &self.journal {
+        let replay = j.replay();
+        for (i in 0..replay.records.len()) {
+            let rec = &replay.records[i];
+            var found: usize? = null;
+            for (k in 0..latest.len()) {
+                if (latest[k].doc_key.view() == rec.doc_key.view()) {
+                    found = k;
+                    break;
+                }
+            }
+            if let fi = found {
+                latest[fi] = clone_journal_record(rec);
+            } else {
+                latest.push(clone_journal_record(rec));
+            }
+        }
+    } else {
+        return 0;
+    }
+
+    var restored: usize = 0;
+    for (i in 0..latest.len()) {
+        let rec = &latest[i];
+        let is_dirty_cp = match rec.kind {
+            .checkpoint_dirty => true,
+            _ => false,
+        };
+        if (!is_dirty_cp) {
+            continue;
+        }
+        let disk_bytes_opt: ArrayList<u8>? = match fs::read_file(
+            PathView::new(&rec.doc_key)
+        ) {
+            ok(b) => move b,
+            err(_e) => null,
+        };
+        let report = if let db = &disk_bytes_opt {
+            reconcile_disk_state(rec, db.as_slice())
+        } else {
+            reconcile_disk_state(rec, null)
+        };
+        let should_restore = match report.verdict {
+            .recoverable_dirty | .external_conflict | .disk_missing => true,
+            .already_committed | .indeterminate => false,
+        };
+        if (!should_restore) {
+            continue;
+        }
+        var rec_str_opt: String? = null;
+        match String::from_utf8(move report.recovery_payload) {
+            ok(s) => {
+                rec_str_opt = move s;
+            },
+            err(_e) => {
+                // Skip non-UTF-8 recovery payloads rather than inserting corrupted bytes.
+            },
+        }
+        let recovered_text = move rec_str_opt ?? continue;
+        let label = leaf_name(&rec.doc_key);
+        let base_text = if let db = &disk_bytes_opt {
+            String::from_utf8_lossy(db.as_slice())
+        } else {
+            String::new()
+        };
+        let did = wb.open_or_focus_document(
+            &rec.doc_key,
+            &rec.doc_key,
+            &label,
+            &base_text,
+            false
+        );
+        if let didx = wb.find_doc_index(did) {
+            let old_len = wb.docs[didx].byte_len();
+            let base_state = wb.docs[didx].current_state_id();
+            let _ok = wb.docs[didx].apply_single_change(
+                0,
+                old_len,
+                &recovered_text,
+                EditOrigin::external_reload,
+                recovered_text.as_bytes().len()
+            );
+            // Keep baseline state clean so recovered edits show as dirty until saved.
+            wb.docs[didx].mark_saved_at_state(base_state);
+            wb.docs[didx].is_untitled = false;
+            var baseline_opt: FileBaseline? = null;
+            match capture_baseline(PathView::new(&rec.doc_key)) {
+                ok(b) => {
+                    baseline_opt = move b;
+                },
+                err(_e) => {
+                    // Missing or unreadable target leaves baseline null until next save/poll.
+                },
+            }
+            self.upsert_record(
+                did,
+                &rec.doc_key,
+                &rec.doc_key,
+                move baseline_opt,
+                false
+            );
+            restored += 1;
+        }
+    }
+    wb.sync_all_tab_dirty_badges();
+    return restored;
+}
+
+/// Checks ALL open documents against disk using metadata-first `has_disk_file_changed_meta` (`P04`).
+/// Performs zero whole-file reads on unchanged files. Reloads clean modified files cleanly and
+/// emits warnings for dirty-modified, deleted, or unreadable files.
+pub mut fn DocLifecycleManager.poll_open_files_metadata(
+    wb: &mut StudioWorkbench
+): ArrayList<String> {
+    var warnings = ArrayList<String>::new();
+    for (i in 0..wb.docs.len()) {
+        if (wb.docs[i].is_untitled || wb.docs[i].path.is_empty()) {
+            continue;
+        }
+        let did = wb.docs[i].doc_id;
+        let ri = self.find_record_by_doc(did) ?? continue;
+        let probe = if let base = &self.records[ri].baseline {
+            has_disk_file_changed_meta(&self.records[ri].abs_path, base)
+        } else {
+            continue;
+        };
+        match probe.kind {
+            .unchanged => {},
+            .deleted => {
+                var msg = String::from("file deleted on disk: ");
+                msg.push_str(&wb.docs[i].path);
+                warnings.push(move msg);
+            },
+            .unreadable => {
+                var msg = String::from("file unreadable on disk: ");
+                msg.push_str(&wb.docs[i].path);
+                msg.push_str(" (");
+                msg.push_str(&probe.detail);
+                msg.push_str(")");
+                warnings.push(move msg);
+            },
+            .modified => {
+                wb.docs[i].sync_dirty_from_buffer();
+                if (wb.docs[i].dirty) {
+                    var msg = String::from(
+                        "external conflict: file changed on disk while unsaved edits exist: "
+                    );
+                    msg.push_str(&wb.docs[i].path);
+                    warnings.push(move msg);
+                    continue;
+                }
+                let ap = self.records[ri].abs_path.clone();
+                let pv = PathView::new(&ap);
+                var raw_opt: ArrayList<u8>? = null;
+                match fs::read_file(pv) {
+                    ok(b) => {
+                        raw_opt = move b;
+                    },
+                    err(_e) => {
+                        var msg = String::from("failed reading modified file: ");
+                        msg.push_str(&wb.docs[i].path);
+                        warnings.push(move msg);
+                        continue;
+                    },
+                }
+                let raw = move raw_opt ?? continue;
+                var new_txt_opt: String? = null;
+                match String::from_utf8(move raw) {
+                    ok(s) => {
+                        new_txt_opt = move s;
+                    },
+                    err(_e) => {
+                        var msg = String::from("externally modified file is no longer UTF-8: ");
+                        msg.push_str(&wb.docs[i].path);
+                        warnings.push(move msg);
+                    },
+                }
+                let new_text = move new_txt_opt ?? continue;
+                let old_len = wb.docs[i].byte_len();
+                let _ok = wb.docs[i].apply_single_change(
+                    0,
+                    old_len,
+                    &new_text,
+                    EditOrigin::external_reload,
+                    0
+                );
+                wb.docs[i].mark_external_reload_checkpoint();
+                wb.docs[i].line_ending = detect_eol_mode(new_text.as_bytes());
+                // Clamp/snap active view carets to a valid UTF-8/CRLF boundary after reload (P04).
+                let nb = new_text.as_bytes();
+                let new_len = nb.len();
+                if (wb.primary_view.doc_id == did) {
+                    var clamped = if (wb.primary_view.caret_byte > new_len) {
+                        new_len
+                    } else {
+                        wb.primary_view.caret_byte
+                    };
+                    if (
+                        clamped > 0 && clamped < new_len && nb[clamped - 1] == b'\r' &&
+                            nb[clamped] == b'\n'
+                    ) {
+                        clamped -= 1;
+                    }
+                    wb.primary_view.set_caret(&wb.docs[i], clamped);
+                }
+                if (wb.secondary_view.doc_id == did) {
+                    var clamped = if (wb.secondary_view.caret_byte > new_len) {
+                        new_len
+                    } else {
+                        wb.secondary_view.caret_byte
+                    };
+                    if (
+                        clamped > 0 && clamped < new_len && nb[clamped - 1] == b'\r' &&
+                            nb[clamped] == b'\n'
+                    ) {
+                        clamped -= 1;
+                    }
+                    wb.secondary_view.set_caret(&wb.docs[i], clamped);
+                }
+                match capture_baseline(pv) {
+                    ok(nb) => {
+                        self.records[ri].baseline = move nb;
+                    },
+                    err(_e) => {
+                        // Baseline refresh failed; next poll will re-verify metadata.
+                    },
+                }
+                var msg = String::from("reloaded externally modified file: ");
+                msg.push_str(&wb.docs[i].path);
+                warnings.push(move msg);
+            },
+        }
+    }
+    wb.sync_all_tab_dirty_badges();
+    return warnings;
+}
+
+/// Renames a workspace entry and retargets matching open buffers, tabs, and baselines in place
+/// using strict canonical path-boundary checks (`D05`).
+pub mut fn DocLifecycleManager.rename_entry_exact(
+    wb: &mut StudioWorkbench,
+    old_rel: StringView,
+    new_rel: StringView
+): (bool, String) {
+    if (!is_safe_workspace_rel_path(old_rel) || !is_safe_workspace_rel_path(new_rel)) {
+        return (false, String::from("invalid or out-of-scope relative path"));
+    }
+    if (!rename_workspace_entry(&self.workspace_root, old_rel, new_rel)) {
+        return (false, String::from("rename failed on disk"));
+    }
+    let old_abs = resolve_abs_path(&self.workspace_root, old_rel);
+    let new_abs = resolve_abs_path(&self.workspace_root, new_rel);
+    let old_key = canonical_file_key(&old_abs);
+
+    for (i in 0..wb.docs.len()) {
+        let cur_key = if (!wb.docs[i].canonical_key.is_empty()) {
+            wb.docs[i].canonical_key.clone()
+        } else {
+            canonical_file_key(&wb.docs[i].path)
+        };
+        if let retargeted = retarget_path_for_rename(
+            &wb.docs[i].path,
+            &cur_key,
+            &old_key,
+            &new_abs
+        ) {
+            let new_key = canonical_file_key(&retargeted);
+            let did = wb.docs[i].doc_id;
+            wb.docs[i].path = retargeted.clone();
+            wb.docs[i].canonical_key = new_key.clone();
+            wb.docs[i].is_untitled = false;
+            for (t in 0..wb.shell.tabs.len()) {
+                if (wb.shell.tabs[t].doc_id == did) {
+                    wb.shell.tabs[t].path = retargeted.clone();
+                    wb.shell.tabs[t].title = leaf_name(&retargeted);
+                }
+            }
+            if let ri = self.find_record_by_doc(did) {
+                self.release_record_lease(ri);
+                self.records[ri].abs_path = retargeted.clone();
+                self.records[ri].canonical_key = new_key.clone();
+                match capture_baseline(PathView::new(&retargeted)) {
+                    ok(nb) => {
+                        self.records[ri].baseline = move nb;
+                    },
+                    err(_e) => {
+                        // Renamed target baseline refresh failed; next save/poll will re-probe.
+                    },
+                }
+                match key_for_path(PathView::new(&retargeted)) {
+                    ok(lk) => {
+                        match self.writer_lock.acquire(move lk, 1) {
+                            .granted { lease: _ } => {
+                                self.records[ri].has_lease = true;
+                            },
+                            _ => {
+                                self.records[ri].has_lease = false;
+                            },
+                        }
+                    },
+                    err(_e) => {
+                        // Lock key unavailable after rename; buffer remains open without a new lease.
+                    },
+                }
+            }
+        }
+    }
+    wb.sync_all_tab_dirty_badges();
+    wb.dirty_canvases = 0xFFFF;
+    return (true, move new_abs);
+}
+
+/// Deletes a workspace entry safely using strict canonical path-boundary checks (`D05`).
+/// Refuses deletion if any matching open buffer (exact file or child of directory) has unsaved edits.
+pub mut fn DocLifecycleManager.delete_entry_exact(
+    wb: &mut StudioWorkbench,
+    del_rel: StringView
+): (bool, String) {
+    if (!is_safe_workspace_rel_path(del_rel)) {
+        return (false, String::from("invalid or out-of-scope relative path"));
+    }
+    let del_abs = resolve_abs_path(&self.workspace_root, del_rel);
+    let del_key = canonical_file_key(&del_abs);
+
+    // Refuse deletion if any matching open document is dirty.
+    for (i in 0..wb.docs.len()) {
+        wb.docs[i].sync_dirty_from_buffer();
+        let cur_key = if (!wb.docs[i].canonical_key.is_empty()) {
+            wb.docs[i].canonical_key.clone()
+        } else {
+            canonical_file_key(&wb.docs[i].path)
+        };
+        if (path_matches_exact_or_child(&cur_key, &del_key) && wb.docs[i].dirty) {
+            return (
+                false,
+                String::from("cannot delete file with unsaved edits; save or discard first"),
+            );
+        }
+    }
+
+    if (!delete_workspace_file_safe(&self.workspace_root, del_rel)) {
+        return (false, String::from("delete failed on disk"));
+    }
+
+    // Collect matching doc IDs, close their tabs, remove buffers and records.
+    var removed_ids = ArrayList<u64>::new();
+    var di: usize = 0;
+    while (di < wb.docs.len()) {
+        let cur_key = if (!wb.docs[di].canonical_key.is_empty()) {
+            wb.docs[di].canonical_key.clone()
+        } else {
+            canonical_file_key(&wb.docs[di].path)
+        };
+        if (path_matches_exact_or_child(&cur_key, &del_key)) {
+            let did = wb.docs[di].doc_id;
+            removed_ids.push(did);
+            wb.docs.remove(di);
+            continue;
+        }
+        di += 1;
+    }
+    for (r in 0..removed_ids.len()) {
+        let did = removed_ids[r];
+        var ti: usize = 0;
+        while (ti < wb.shell.tabs.len()) {
+            if (wb.shell.tabs[ti].doc_id == did) {
+                let tid = wb.shell.tabs[ti].tab_id;
+                wb.shell.close_tab(tid);
+                continue;
+            }
+            ti += 1;
+        }
+        if (wb.primary_view.doc_id == did) {
+            wb.primary_view.doc_id = 0;
+        }
+        if (wb.secondary_view.doc_id == did) {
+            wb.secondary_view.doc_id = 0;
+        }
+        if let ri = self.find_record_by_doc(did) {
+            self.release_record_lease(ri);
+            self.records.remove(ri);
+        }
+    }
+    wb.sync_all_tab_dirty_badges();
+    wb.dirty_canvases = 0xFFFF;
+    return (true, String::new());
+}
+
+/// Evicts oldest clean documents with no open tab when closed-buffer bytes exceed `max_closed_bytes` (`D04`).
+/// Never evicts dirty documents or documents currently visible in primary/secondary panes.
+pub mut fn DocLifecycleManager.evict_clean_closed_buffers(
+    wb: &mut StudioWorkbench,
+    max_closed_bytes: usize
+) {
+    var total_closed_bytes: usize = 0;
+    for (i in 0..wb.docs.len()) {
+        wb.docs[i].sync_dirty_from_buffer();
+        let did = wb.docs[i].doc_id;
+        let in_pane = wb.primary_view.doc_id == did ||
+            (wb.shell.split_open && wb.secondary_view.doc_id == did);
+        if (!wb.docs[i].dirty && !has_open_tab_for_doc(wb, did) && !in_pane) {
+            total_closed_bytes += wb.docs[i].byte_len();
+        }
+    }
+    var i: usize = 0;
+    while (total_closed_bytes > max_closed_bytes && i < wb.docs.len()) {
+        let did = wb.docs[i].doc_id;
+        let in_pane = wb.primary_view.doc_id == did ||
+            (wb.shell.split_open && wb.secondary_view.doc_id == did);
+        if (!wb.docs[i].dirty && !has_open_tab_for_doc(wb, did) && !in_pane) {
+            let blen = wb.docs[i].byte_len();
+            if let ri = self.find_record_by_doc(did) {
+                self.release_record_lease(ri);
+                self.records.remove(ri);
+            }
+            wb.docs.remove(i);
+            total_closed_bytes = if (total_closed_bytes >= blen) {
+                total_closed_bytes - blen
+            } else {
+                0
+            };
+            continue;
+        }
+        i += 1;
+    }
+}

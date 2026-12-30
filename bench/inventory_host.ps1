@@ -3,14 +3,27 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$agniExe = "C:\Users\willr\AppData\Local\agni\bin\agni.exe"
-$lldbDap = "C:\Program Files\LLVM\bin\lldb-dap.exe"
+function Resolve-AgniExe {
+    if ($env:AGNI_BIN -and (Test-Path $env:AGNI_BIN)) { return $env:AGNI_BIN }
+    if ($env:LOCALAPPDATA) {
+        $local = Join-Path $env:LOCALAPPDATA "agni\bin\agni.exe"
+        if (Test-Path $local) { return $local }
+    }
+    $cmd = Get-Command agni -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Could not locate agni executable. Set AGNI_BIN or add agni to PATH."
+}
+
+$agniExe = Resolve-AgniExe
+$lldbDap = if ($env:LLDB_DAP_BIN) { $env:LLDB_DAP_BIN } elseif ($env:ProgramFiles) { Join-Path $env:ProgramFiles "LLVM\bin\lldb-dap.exe" } else { "lldb-dap.exe" }
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$reposRoot = if ($env:REPOS_ROOT) { $env:REPOS_ROOT } else { Split-Path -Parent $repoRoot }
+$cairnDir = if ($env:CAIRN_DIR) { $env:CAIRN_DIR } else { Join-Path $reposRoot "cairn" }
 
 function Sanitize-Path([string]$p) {
     if (-not $p) { return $null }
     $s = $p -replace [regex]::Escape($env:USERPROFILE), "<USER_HOME>"
-    $s = $s -replace [regex]::Escape("C:\repos"), "<REPOS_ROOT>"
+    $s = $s -replace [regex]::Escape($reposRoot), "<REPOS_ROOT>"
     return ($s -replace "\\", "/")
 }
 
@@ -112,11 +125,11 @@ $gitVer = if (Get-Command git.exe -ErrorAction SilentlyContinue) { (& git.exe --
 
 $repos = @(
     (Get-RepoInventory $repoRoot "agni-studio" "studio"),
-    (Get-RepoInventory "C:\repos\kiln" "kiln" "R-consumer"),
-    (Get-RepoInventory "C:\repos\pageweir" "pageweir" "R-consumer"),
-    (Get-RepoInventory "C:\repos\vortex-game" "vortex-game" "R-consumer"),
-    (Get-RepoInventory "C:\repos\cairn" "cairn" "toolchain-and-editors-readonly"),
-    (Get-RepoInventory "C:\repos\clynx-packages" "clynx-packages" "ui-packages-readonly")
+    (Get-RepoInventory (Join-Path $reposRoot "kiln") "kiln" "R-consumer"),
+    (Get-RepoInventory (Join-Path $reposRoot "pageweir") "pageweir" "R-consumer"),
+    (Get-RepoInventory (Join-Path $reposRoot "vortex-game") "vortex-game" "R-consumer"),
+    (Get-RepoInventory $cairnDir "cairn" "toolchain-and-editors-readonly"),
+    (Get-RepoInventory (Join-Path $reposRoot "clynx-packages") "clynx-packages" "ui-packages-readonly")
 )
 
 $manifest = [ordered]@{

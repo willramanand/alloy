@@ -84,6 +84,68 @@ pub struct WorktreeInfo {
     pub is_locked: bool;
 }
 
+/// Exact Git side of a status entry in the Source Control panel.
+pub enum GitEntrySide: Copy, ops::Eq {
+    staged,
+    unstaged,
+    untracked,
+    conflict,
+}
+
+/// One commit record returned by `git_file_history` (powers the Timeline panel).
+pub struct GitCommitEntry {
+    pub hash: String;
+    pub short_hash: String;
+    pub author: String;
+    pub date_iso: String;
+    pub subject: String;
+}
+
+/// Formats the exact native Git status code (`A`, `M`, `D`, `R`, `C`, `UU`, `??`, etc.)
+/// for one entry side without collapsing distinct codes into `A` or `M`.
+pub fn format_native_status_code(
+    kind: StatusEntryKind,
+    index_status: u8,
+    worktree_status: u8,
+    side: GitEntrySide
+): String {
+    match kind {
+        .untracked => {
+            return String::from("??");
+        },
+        .ignored => {
+            return String::from("!!");
+        },
+        .unmerged => {
+            var buf = ArrayList<u8>::with_capacity(2);
+            if (index_status != 0 && index_status != 32 && index_status != 46) {
+                buf.push(index_status);
+            }
+            if (worktree_status != 0 && worktree_status != 32 && worktree_status != 46) {
+                buf.push(worktree_status);
+            }
+            if (buf.len() == 0) {
+                return String::from("U");
+            }
+            return String::from_utf8_lossy(buf.as_slice());
+        },
+        _ => {
+            let code = match side {
+                .staged => index_status,
+                .unstaged => worktree_status,
+                .untracked => 63,
+                .conflict => 85,
+            };
+            if (code == 0 || code == 32 || code == 46) {
+                return String::new();
+            }
+            var buf = ArrayList<u8>::with_capacity(1);
+            buf.push(code);
+            return String::from_utf8_lossy(buf.as_slice());
+        },
+    }
+}
+
 /// Distinct comparison scope (P12.1.2).
 pub enum DiffScope: Copy, ops::Eq {
     base_index,
@@ -999,6 +1061,193 @@ pub fn diff_index_worktree(repo_dir: PathView, rel_path: StringView): FileDiff f
     let args: StringView[5] = ["diff", "--no-color", "-U3", "--", rel_path];
     let raw = try run_git_allow_diff(repo_dir, args[0..5]);
     return ok(parse_unified_diff(raw.as_slice(), .index_worktree, rel_path));
+}
+
+fn diff_untracked_file(repo_dir: PathView, rel_path: StringView): FileDiff fails GitError {
+    let full = join_repo_path(repo_dir, rel_path);
+    let content = match fs::read_bytes(full.as_path_view()) {
+        ok(b) => move b,
+        err(_e) => {
+            return err(GitError::io_error);
+        },
+    };
+    var lines = ArrayList<HunkLine>::new();
+    let bs = content.as_slice();
+    var pos: usize = 0;
+    var count: usize = 0;
+    while (pos < bs.len()) {
+        var nl = pos;
+        while (nl < bs.len() && bs[nl] != 10) {
+            nl += 1;
+        }
+        var line_end = nl;
+        if (line_end > pos && bs[line_end - 1] == 13) {
+            line_end -= 1;
+        }
+        lines.push(HunkLine { kind: .added, bytes: copy_bytes(bs[pos..line_end]), });
+        count += 1;
+        pos = if (nl < bs.len()) { nl + 1 } else { bs.len() };
+    }
+    var hunks = ArrayList<DiffHunk>::new();
+    if (count > 0) {
+        var hdr = String::from("@@ -0,0 +1,");
+        hdr.push_str(format_usize_dec(count).view());
+        hdr.push_str(" @@");
+        hunks.push(
+            DiffHunk {
+                header: move hdr,
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: count,
+                lines: move lines,
+            }
+        );
+    }
+    return ok(
+        FileDiff {
+            scope: .index_worktree,
+            path_bytes: copy_bytes(rel_path.bytes()),
+            is_binary: false,
+            header_lines: ArrayList<String>::new(),
+            hunks: move hunks,
+        }
+    );
+}
+
+fn format_usize_dec(n: usize): String {
+    if (n == 0) {
+        return String::from("0");
+    }
+    var rev = ArrayList<u8>::new();
+    var v = n;
+    while (v > 0) {
+        rev.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return String::from_utf8_lossy(out.as_slice());
+}
+
+/// Side-aware diff helper:
+/// - `.staged` ALWAYS runs `diff_base_index` (`git diff --cached -- <path>`)
+/// - `.unstaged` and `.conflict` ALWAYS run `diff_index_worktree` (`git diff -- <path>`)
+/// - `.untracked` produces a single-hunk added diff directly from worktree bytes.
+pub fn diff_for_side(
+    repo_dir: PathView,
+    rel_path: StringView,
+    side: GitEntrySide
+): FileDiff fails GitError {
+    if (!is_safe_git_rel_path(rel_path)) {
+        return err(GitError::io_error);
+    }
+    return match side {
+        .staged => diff_base_index(repo_dir, rel_path),
+        .unstaged => diff_index_worktree(repo_dir, rel_path),
+        .conflict => diff_index_worktree(repo_dir, rel_path),
+        .untracked => diff_untracked_file(repo_dir, rel_path),
+    };
+}
+
+/// Fetches recent commit history for `rel_path` (newest first) using NUL-delimited `git log`.
+/// Returns an empty list on an unborn repo or a file with no commits yet.
+pub fn git_file_history(
+    repo_dir: PathView,
+    rel_path: StringView,
+    max_commits: usize
+): ArrayList<GitCommitEntry> fails GitError {
+    if (!is_safe_git_rel_path(rel_path)) {
+        return err(GitError::io_error);
+    }
+    if (max_commits == 0) {
+        return ok(ArrayList<GitCommitEntry>::new());
+    }
+    let count_s = format_usize_dec(max_commits);
+    let args: StringView[6] = [
+        "log",
+        "-n",
+        count_s.view(),
+        "--pretty=format:%H%x00%h%x00%an%x00%aI%x00%s%x00",
+        "--",
+        rel_path
+    ];
+    var raw = ArrayList<u8>::new();
+    var git_ok_log = false;
+    var log_err: GitError = GitError::command_failed;
+    match run_git(repo_dir, args[0..6]) {
+        ok(b) => {
+            raw = move b;
+            git_ok_log = true;
+        },
+        err(e) => {
+            log_err = e;
+        },
+    }
+    if (!git_ok_log) {
+        // Unborn HEAD (no commits yet) yields empty history rather than crashing Timeline UI.
+        let check_head: StringView[3] = ["rev-parse", "--verify", "HEAD"];
+        match run_git(repo_dir, check_head[0..3]) {
+            ok(_h) => {
+                return err(log_err);
+            },
+            err(_no_head) => {
+                return ok(ArrayList<GitCommitEntry>::new());
+            },
+        }
+    }
+    var out = ArrayList<GitCommitEntry>::new();
+    let bs = raw.as_slice();
+    var pos: usize = 0;
+    while (pos < bs.len() && out.len() < max_commits) {
+        while (pos < bs.len() && (bs[pos] == 10 || bs[pos] == 13)) {
+            pos += 1;
+        }
+        if (pos >= bs.len()) {
+            break;
+        }
+        let n0 = next_nul(bs, pos);
+        if (n0 >= bs.len()) {
+            break;
+        }
+        let hash_s = String::from_utf8_lossy(bs[pos..n0]);
+        pos = n0 + 1;
+        let n1 = next_nul(bs, pos);
+        if (n1 >= bs.len()) {
+            break;
+        }
+        let short_s = String::from_utf8_lossy(bs[pos..n1]);
+        pos = n1 + 1;
+        let n2 = next_nul(bs, pos);
+        if (n2 >= bs.len()) {
+            break;
+        }
+        let author_s = String::from_utf8_lossy(bs[pos..n2]);
+        pos = n2 + 1;
+        let n3 = next_nul(bs, pos);
+        if (n3 >= bs.len()) {
+            break;
+        }
+        let date_s = String::from_utf8_lossy(bs[pos..n3]);
+        pos = n3 + 1;
+        let n4 = next_nul(bs, pos);
+        let subj_s = String::from_utf8_lossy(bs[pos..n4]);
+        pos = if (n4 < bs.len()) { n4 + 1 } else { bs.len() };
+        out.push(
+            GitCommitEntry {
+                hash: move hash_s,
+                short_hash: move short_s,
+                author: move author_s,
+                date_iso: move date_s,
+                subject: move subj_s,
+            }
+        );
+    }
+    return ok(out);
 }
 
 fn join_repo_path(repo_dir: PathView, rel_path: StringView): Path {

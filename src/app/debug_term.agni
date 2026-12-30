@@ -2,6 +2,7 @@
 /// terminal bridge (`PtySession` -> `TerminalEmu` -> `TerminalGridSurface`).
 module app::debug_term;
 
+import app::async_debug;
 import app::inspectors;
 import std::collection::ArrayList;
 import std::env;
@@ -183,6 +184,178 @@ fn path_basename(p: StringView): StringView {
         i += 1;
     }
     return if (last < bs.len()) { p.slice(last, bs.len()) } else { p };
+}
+
+/// Projects an owned `DebugSnapshotPayload` emitted by the background debugger worker (`P07`, `C09`)
+/// into `wb.bottom_tool` and primary gutter verification/execution markers without touching DAP from UI.
+pub fn sync_debug_ui_from_snapshot(
+    wb: &mut studio_workbench::StudioWorkbench,
+    snap: &async_debug::DebugSnapshotPayload,
+) {
+    wb.bottom_tool.debug_status = inspectors::clone_str(snap.status_label.view());
+    wb.bottom_tool.eval_console_line = inspectors::clone_str(snap.eval_line.view());
+    wb.bottom_tool.frames.clear();
+    wb.bottom_tool.variables.clear();
+    wb.bottom_tool.breakpoints.clear();
+    wb.primary_view.gutter_meta.clear();
+
+    var fi: usize = 0;
+    while (fi < snap.frames.len()) {
+        let f = &snap.frames[fi];
+        var loc = if (f.source_path.view().bytes().is_empty()) {
+            String::from("main.agni")
+        } else {
+            inspectors::clone_str(f.source_path.view())
+        };
+        if (f.line > 0) {
+            loc.push(':');
+            loc.push_str(studio_platform::format_u64(f.line as u64).view());
+        }
+        wb.bottom_tool.frames.push(
+            studio_workbench::StackFrameRow {
+                depth: f.depth as u32,
+                function_name: inspectors::clone_str(f.name.view()),
+                location: move loc,
+            }
+        );
+        fi += 1;
+    }
+
+    var vi: usize = 0;
+    while (vi < snap.locals.len()) {
+        let v = &snap.locals[vi];
+        wb.bottom_tool.variables.push(
+            studio_workbench::VariableRow {
+                name: inspectors::clone_str(v.name.view()),
+                type_name: inspectors::clone_str(v.type_name.view()),
+                value: inspectors::clone_str(v.value_text.view()),
+                optimized_out: v.optimized_out,
+                expandable: v.expandable,
+                expanded: false,
+            }
+        );
+        vi += 1;
+    }
+
+    var wi: usize = 0;
+    while (wi < snap.watches.len()) {
+        let w = &snap.watches[wi];
+        var wname = String::from("[watch] ");
+        wname.push_str(w.expression.view());
+        wb.bottom_tool.variables.push(
+            studio_workbench::VariableRow {
+                name: move wname,
+                type_name: inspectors::clone_str(w.type_name.view()),
+                value: inspectors::clone_str(w.value_text.view()),
+                optimized_out: false,
+                expandable: false,
+                expanded: false,
+            }
+        );
+        wi += 1;
+    }
+
+    let exec_line_0based: usize? = if (snap.stop_line > 0) {
+        (snap.stop_line - 1) as usize
+    } else {
+        null
+    };
+
+    var active_key = String::new();
+    if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+        if (!wb.docs[didx].canonical_key.view().bytes().is_empty()) {
+            active_key = inspectors::clone_str(wb.docs[didx].canonical_key.view());
+        } else {
+            active_key = studio_platform::canonical_file_key(wb.docs[didx].path.view());
+        }
+    }
+    let stop_key = if (!snap.stop_file.view().bytes().is_empty()) {
+        studio_platform::canonical_file_key(snap.stop_file.view())
+    } else {
+        String::new()
+    };
+    let stop_in_active = !active_key.is_empty() &&
+        (stop_key.is_empty() || stop_key.view() == active_key.view());
+
+    var bi: usize = 0;
+    while (bi < snap.breakpoints.len()) {
+        let bp = &snap.breakpoints[bi];
+        let leaf = path_basename(bp.abs_path.view());
+        var bloc = if (leaf.bytes().is_empty()) {
+            String::from("main.agni")
+        } else {
+            inspectors::clone_str(leaf)
+        };
+        let disp_line = if (bp.verified && bp.verified_line > 0) {
+            bp.verified_line
+        } else {
+            bp.line
+        };
+        bloc.push(':');
+        bloc.push_str(studio_platform::format_u64(disp_line as u64).view());
+        wb.bottom_tool.breakpoints.push(
+            studio_workbench::BreakpointRow {
+                location: move bloc,
+                enabled: bp.enabled,
+                condition: String::new(),
+            }
+        );
+        let bp_key = studio_platform::canonical_file_key(bp.abs_path.view());
+        if (!active_key.is_empty() && bp_key.view() == active_key.view()) {
+            let ln0 = if (disp_line > 0) { (disp_line - 1) as usize } else { 0 };
+            var is_exec = false;
+            if (stop_in_active) {
+                if let some_ln = exec_line_0based {
+                    is_exec = some_ln == ln0;
+                }
+            }
+            let bp_kind = if (!bp.enabled) {
+                studio_workbench::BreakpointMarkerKind::disabled
+            } else {
+                studio_workbench::BreakpointMarkerKind::active
+            };
+            wb.primary_view.gutter_meta.push(
+                studio_workbench::LineGutterMeta {
+                    line: ln0,
+                    bp: bp_kind,
+                    is_exec_line: is_exec,
+                    diag_severity: 0,
+                    git_bar: studio_workbench::GitBarKind::none,
+                    is_fold_start: false,
+                    is_folded: false,
+                }
+            );
+        }
+        bi += 1;
+    }
+
+    if (stop_in_active) {
+        if let eln = exec_line_0based {
+            var found = false;
+            var gi: usize = 0;
+            while (gi < wb.primary_view.gutter_meta.len()) {
+                if (wb.primary_view.gutter_meta[gi].line == eln) {
+                    wb.primary_view.gutter_meta[gi].is_exec_line = true;
+                    found = true;
+                    break;
+                }
+                gi += 1;
+            }
+            if (!found) {
+                wb.primary_view.gutter_meta.push(
+                    studio_workbench::LineGutterMeta {
+                        line: eln,
+                        bp: studio_workbench::BreakpointMarkerKind::none,
+                        is_exec_line: true,
+                        diag_severity: 0,
+                        git_bar: studio_workbench::GitBarKind::none,
+                        is_fold_start: false,
+                        is_folded: false,
+                    }
+                );
+            }
+        }
+    }
 }
 
 /// Syncs a live paused `IdeDebugController` into the Workbench Debug 3-Pane Tool Window,
@@ -409,8 +582,9 @@ pub fn start_live_debug_session(
         ctrl.breakpoints.set_enabled(bp4, false);
         ctrl.watches.add("sum + i");
 
+        let dap_path = studio_debug_inspect::resolve_default_lldb_dap_path();
         let started = ctrl.start_debug(
-            studio_debug_inspect::DEFAULT_LLDB_DAP_WIN,
+            dap_path.view(),
             exe_path_str.view(),
             dbg_dir_str.view(),
             src_path_str.view(),

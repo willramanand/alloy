@@ -6,6 +6,7 @@
 module agni_advisor;
 
 import layout;
+import source_analyzer;
 
 import std::collection::array_list::ArrayList;
 import std::ops::Eq;
@@ -13,6 +14,7 @@ import std::string::String;
 import std::string::StringView;
 
 const DUP_WINDOW_LINES: usize = 5;
+const MAX_BUCKET_PROBES: usize = 8;
 const MIN_PADDING_SAVE_BYTES: u64 = 4;
 
 /// Category of smart advisory produced for an Agni source file.
@@ -47,11 +49,17 @@ pub fn advisor_kind_label(k: AdvisorKind): StringView {
     };
 }
 
-/// Result of computing a padding-reducing field reordering for one struct.
+/// Result of computing a safe, lossless padding-reducing field reordering for one struct.
 pub struct StructOptimizeResult {
     /// Name of the struct analyzed.
     pub struct_name: String;
-    /// Original byte size on `windows-x64`.
+    /// Target ABI triple used for the calculation (e.g. `windows-x64`).
+    pub target_triple: String;
+    /// Provenance grade for the layout calculation (`source_exact_primitives` / `source_estimated`).
+    pub provenance: source_analyzer::FactProvenance;
+    /// Count of fields whose size/alignment used an estimate (always 0 when safely applied).
+    pub estimated_field_count: usize;
+    /// Original byte size on `target_triple`.
     pub original_size: u64;
     /// Optimized byte size after descending-alignment field reordering.
     pub optimized_size: u64;
@@ -61,10 +69,38 @@ pub struct StructOptimizeResult {
     pub struct_start_line: u32;
     /// 1-based closing line of the struct declaration.
     pub struct_end_line: u32;
-    /// Reconstructed cleanly indented struct source block with reordered fields.
+    /// Reconstructed lossless struct source block preserving docs, comments, indentation, and EOL.
     pub optimized_source: String;
     /// Compact comma-separated summary of the reordered field names.
     pub field_order_summary: String;
+    /// Human-readable preview diff showing old vs new field order and byte savings.
+    pub preview_diff: String;
+}
+
+/// Full planning result for struct padding optimization, including explicit refusal state (L02).
+pub struct StructPaddingPlan {
+    pub struct_name: String;
+    pub target_triple: String;
+    pub provenance: source_analyzer::FactProvenance;
+    pub estimated_field_count: usize;
+    pub has_estimated_fields: bool;
+    pub can_safely_apply: bool;
+    pub refusal_reason: String;
+    pub original_size: u64;
+    pub optimized_size: u64;
+    pub saved_bytes: u64;
+    pub struct_start_line: u32;
+    pub struct_end_line: u32;
+    pub optimized_source: String;
+    pub field_order_summary: String;
+    pub preview_diff: String;
+}
+
+/// Output and complexity telemetry from the O(N) hash-bucket duplicate-block scanner (P02).
+pub struct DuplicateScanStats {
+    pub advisories: ArrayList<AdvisorSuggestion>;
+    pub comparisons_performed: u64;
+    pub windows_scanned: u64;
 }
 
 /// One actionable Agni-first advisory emitted by `analyze_agni_file_advisories`.
@@ -90,27 +126,39 @@ struct AdvField {
     name: String;
     type_name: String;
     raw_decl: String;
+    raw_block: String;
     trailing_comment: String;
     size: usize;
     align: usize;
+    is_estimated: bool;
+    has_attr: bool;
     sep: u8;
 }
 
 struct AdvStruct {
     name: String;
     header_line: String;
+    raw_header_line: String;
+    raw_closing_line: String;
     indent: String;
+    eol: String;
     is_c_struct: bool;
     is_single_line: bool;
+    has_layout_attr: bool;
+    has_field_attr: bool;
+    has_unsafe_syntax: bool;
+    unsafe_reason: String;
     start_line: u32;
     end_line: u32;
     fields: ArrayList<AdvField>;
+    trailing_body_lines: ArrayList<String>;
 }
 
 struct KnownSizeEntry {
     name: String;
     size: usize;
     align: usize;
+    is_estimated: bool;
 }
 
 struct NormLine {
@@ -345,11 +393,11 @@ fn base_type_ident(raw: StringView): StringView {
     return t;
 }
 
-fn lookup_known(known: Slice<KnownSizeEntry>, name: StringView): (usize, usize)? {
+fn lookup_known(known: Slice<KnownSizeEntry>, name: StringView): (usize, usize, bool)? {
     let base = base_type_ident(name);
     for (i in 0..known.len()) {
         if (known[i].name.view() == name || known[i].name.view() == base) {
-            return (known[i].size, known[i].align);
+            return (known[i].size, known[i].align, known[i].is_estimated);
         }
     }
     return null;
@@ -360,28 +408,28 @@ fn resolve_abi(
     target: &layout::LayoutTarget,
     known: Slice<KnownSizeEntry>,
     depth: u32
-): (usize, usize) {
+): (usize, usize, bool) {
     let ptr_sz = target.pointer_bytes;
     let ptr_al = target.pointer_bytes;
     if (depth > 8) {
-        return (ptr_sz, ptr_al);
+        return (ptr_sz, ptr_al, true);
     }
     let t = strip_type_wrappers(raw_type);
     if (t.is_empty()) {
-        return (ptr_sz, ptr_al);
+        return (ptr_sz, ptr_al, true);
     }
     if (t.ends_with("?")) {
         let inner = strip_type_wrappers(t.slice(0, t.byte_len() - 1));
         if (
             inner.starts_with("&") || inner.starts_with("*") || inner.ends_with("*")
         ) {
-            return (ptr_sz, ptr_al);
+            return (ptr_sz, ptr_al, false);
         }
         let iv = resolve_abi(inner, target, known, depth + 1);
-        return (align_up(iv.0 + 1, iv.1), iv.1);
+        return (align_up(iv.0 + 1, iv.1), iv.1, iv.2);
     }
     if (t.starts_with("&") || t.starts_with("*") || t.ends_with("*")) {
-        return (ptr_sz, ptr_al);
+        return (ptr_sz, ptr_al, false);
     }
     if (t.ends_with("]") && !t.starts_with("[")) {
         if let br = t.rfind("[") {
@@ -394,13 +442,14 @@ fn resolve_abi(
                     cnt = v;
                     ok_c = true;
                 },
-                // allow(W0928): non-literal array length (const/generic expr); fall back to default ABI.
+                // allow(W0928): non-literal array length (const/generic expr); fall back to estimated ABI.
                 err(_e) => {}
             }
             if (ok_c) {
                 let ev = resolve_abi(elem_s, target, known, depth + 1);
-                return (ev.0 * cnt, ev.1);
+                return (ev.0 * cnt, ev.1, ev.2);
             }
+            return (ptr_sz, ptr_al, true);
         }
     }
     if (t.starts_with("[") && t.ends_with("]")) {
@@ -415,26 +464,27 @@ fn resolve_abi(
                     cnt = v;
                     ok_c = true;
                 },
-                // allow(W0928): non-literal array length (const/generic expr); fall back to default ABI.
+                // allow(W0928): non-literal array length (const/generic expr); fall back to estimated ABI.
                 err(_e) => {}
             }
             if (ok_c) {
                 let ev = resolve_abi(elem_s, target, known, depth + 1);
-                return (ev.0 * cnt, ev.1);
+                return (ev.0 * cnt, ev.1, ev.2);
             }
+            return (ptr_sz, ptr_al, true);
         }
     }
     if (t == "void" || t == "()") {
-        return (0, 1);
+        return (0, 1, false);
     }
     if (t == "bool" || t == "u8" || t == "i8") {
-        return (1, 1);
+        return (1, 1, false);
     }
     if (t == "u16" || t == "i16") {
-        return (2, 2);
+        return (2, 2, false);
     }
     if (t == "u32" || t == "i32" || t == "f32" || t == "char") {
-        return (4, 4);
+        return (4, 4, false);
     }
     if (
         t == "u64" || t == "i64" || t == "f64" || t == "usize" || t == "isize" || t == "c_size" ||
@@ -444,26 +494,48 @@ fn resolve_abi(
         if (t == "u64" || t == "i64" || t == "f64") {
             al = target.max_scalar_align;
         }
-        return (8, al);
+        return (8, al, false);
     }
     if (t == "u128" || t == "i128") {
-        return (16, 16);
+        return (16, 16, false);
     }
     let base = base_type_ident(t);
     if (base == "StringView" || base == "Slice" || base == "SliceMut" || base == "PathView") {
-        return (ptr_sz * 2, ptr_al);
+        return (ptr_sz * 2, ptr_al, false);
     }
     if (base == "String" || base == "ArrayList" || base == "PathBuf") {
-        return (40, ptr_al);
+        return (40, ptr_al, false);
     }
     if let ks = lookup_known(known, t) {
         return ks;
     }
-    return (ptr_sz, ptr_al);
+    return (ptr_sz, ptr_al, true);
+}
+
+fn skip_leading_attrs_idx(s: StringView): (usize, bool) {
+    let bs = s.bytes();
+    var i: usize = 0;
+    var found = false;
+    while (i < bs.len()) {
+        while (i < bs.len() && (bs[i] == b' ' || bs[i] == b'\t')) {
+            i += 1;
+        }
+        if (i < bs.len() && bs[i] == b'@') {
+            found = true;
+            while (i < bs.len() && bs[i] != b' ' && bs[i] != b'\t') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    return (i, found);
 }
 
 fn parse_struct_header_info(trimmed: StringView): (StringView, bool, bool)? {
-    var rest = trimmed;
+    let skipped = skip_leading_attrs_idx(trimmed);
+    var rest = trimmed.slice(skipped.0, trimmed.byte_len()).trim();
+    let has_attr_repr = skipped.1;
     if (rest.starts_with("pub(pkg) ")) {
         rest = rest.slice(9, rest.byte_len()).trim();
     } else if (rest.starts_with("pub ")) {
@@ -475,7 +547,7 @@ fn parse_struct_header_info(trimmed: StringView): (StringView, bool, bool)? {
     if (rest.starts_with("linear ")) {
         rest = rest.slice(7, rest.byte_len()).trim();
     }
-    var is_c = false;
+    var is_c = has_attr_repr;
     if (rest.starts_with("c ")) {
         is_c = true;
         rest = rest.slice(2, rest.byte_len()).trim();
@@ -501,17 +573,41 @@ fn parse_struct_header_info(trimmed: StringView): (StringView, bool, bool)? {
     return (name, is_c, has_close);
 }
 
+fn is_layout_constraining_attr(trimmed: StringView): bool {
+    return trimmed.starts_with("@repr") || trimmed.starts_with("@packed") ||
+        trimmed.starts_with("@align") || trimmed.starts_with("@c_layout") ||
+        trimmed.starts_with("@codegen::packed") || trimmed.starts_with("@codegen::align");
+}
+
+fn join_prefix_and_line(
+    prefix: Slice<String>,
+    raw_line: StringView,
+    eol: StringView
+): String {
+    var out = String::new();
+    for (i in 0..prefix.len()) {
+        out.push_str(prefix[i].view());
+        out.push_str(eol);
+    }
+    out.push_str(raw_line);
+    return out;
+}
+
 fn parse_one_field(
     raw_decl: StringView,
+    raw_block: StringView,
     trailing_comment: StringView,
     sep: u8,
+    has_attr: bool,
     orig_index: usize
 ): AdvField? {
     let trimmed = raw_decl.trim();
     if (trimmed.is_empty()) {
         return null;
     }
-    var s = trimmed;
+    let skipped = skip_leading_attrs_idx(trimmed);
+    var s = trimmed.slice(skipped.0, trimmed.byte_len()).trim();
+    let field_has_attr = has_attr || skipped.1;
     if (s.starts_with("pub(pkg) ")) {
         s = s.slice(9, s.byte_len()).trim();
     } else if (s.starts_with("pub ")) {
@@ -565,21 +661,26 @@ fn parse_one_field(
         name: String::from(fname),
         type_name: String::from(tpart),
         raw_decl: String::from(trimmed),
+        raw_block: String::from(raw_block),
         trailing_comment: String::from(trailing_comment.trim()),
         size: 0,
         align: 1,
+        is_estimated: false,
+        has_attr: field_has_attr,
         sep: sep,
     };
 }
 
 fn append_adv_fields(
     seg: StringView,
+    raw_block: StringView,
     trailing_comment: StringView,
+    has_attr: bool,
     fields: &mut ArrayList<AdvField>
-) {
+): usize {
     let s = seg.trim();
     if (s.is_empty()) {
-        return;
+        return 0;
     }
     let bs = s.bytes();
     var start: usize = 0;
@@ -604,7 +705,7 @@ fn append_adv_fields(
         } else if ((ch == b',' || ch == b';') && da == 0 && dp == 0 && db == 0) {
             let piece = s.slice(start, i);
             let idx = fields.len();
-            if let f = parse_one_field(piece, "", ch, idx) {
+            if let f = parse_one_field(piece, raw_block, "", ch, has_attr, idx) {
                 fields.push(move f);
                 seg_count += 1;
             }
@@ -612,16 +713,19 @@ fn append_adv_fields(
         }
     }
     if (start < bs.len()) {
-        let piece = s.slice(start, bs.len());
-        let idx = fields.len();
-        if let f = parse_one_field(piece, trailing_comment, b';', idx) {
-            fields.push(move f);
-            seg_count += 1;
+        let piece = s.slice(start, bs.len()).trim();
+        if (!piece.is_empty()) {
+            let idx = fields.len();
+            if let f = parse_one_field(piece, raw_block, trailing_comment, 0, has_attr, idx) {
+                fields.push(move f);
+                seg_count += 1;
+            }
         }
     } else if (seg_count > 0 && !trailing_comment.trim().is_empty()) {
         let last_i = fields.len() - 1;
         fields[last_i].trailing_comment = String::from(trailing_comment.trim());
     }
+    return seg_count;
 }
 
 fn parse_structs_for_advisor(source: StringView): ArrayList<AdvStruct> {
@@ -630,10 +734,21 @@ fn parse_structs_for_advisor(source: StringView): ArrayList<AdvStruct> {
     var brace_depth: i32 = 0;
     var cur_name = String::new();
     var cur_header = String::new();
+    var cur_raw_header = String::new();
     var cur_indent = String::new();
+    var cur_eol = String::from("\n");
     var cur_is_c = false;
+    var cur_has_layout_attr = false;
+    var cur_has_field_attr = false;
+    var cur_has_unsafe = false;
+    var cur_unsafe_reason = String::new();
     var cur_start: u32 = 0;
     var cur_fields = ArrayList<AdvField>::new();
+    var cur_trailing_body = ArrayList<String>::new();
+    var pending_prefix = ArrayList<String>::new();
+    var pending_has_attr = false;
+    var prev_struct_layout_attr = false;
+    var saw_comment_before_blank = false;
 
     var pos: usize = 0;
     let total = source.byte_len();
@@ -643,7 +758,13 @@ fn parse_structs_for_advisor(source: StringView): ArrayList<AdvStruct> {
         while (line_end < total && source.byte(line_end) != b'\n') {
             line_end += 1;
         }
-        let raw_line = source.slice(pos, line_end).trim_end();
+        var line_has_crlf = false;
+        var raw_end = line_end;
+        if (raw_end > pos && source.byte(raw_end - 1) == b'\r') {
+            line_has_crlf = true;
+            raw_end -= 1;
+        }
+        let raw_line = source.slice(pos, raw_end);
         if (line_end < total) {
             pos = line_end + 1;
         } else {
@@ -655,99 +776,282 @@ fn parse_structs_for_advisor(source: StringView): ArrayList<AdvStruct> {
         let comment = parts.1;
 
         if (!in_struct) {
+            if (is_layout_constraining_attr(code)) {
+                prev_struct_layout_attr = true;
+                line_no += 1;
+                continue;
+            }
             if let hdr = parse_struct_header_info(code) {
                 cur_name = String::from(hdr.0);
                 cur_is_c = hdr.1;
+                cur_has_layout_attr = prev_struct_layout_attr || code.contains("@repr") ||
+                    code.contains("@packed") || code.contains("@align");
+                prev_struct_layout_attr = false;
+                cur_has_field_attr = false;
+                cur_has_unsafe = false;
+                cur_unsafe_reason = String::new();
                 cur_indent = String::from(leading_ws_slice(raw_line));
+                cur_raw_header = String::from(raw_line);
+                cur_eol = if (line_has_crlf) {
+                    String::from("\r\n")
+                } else {
+                    String::from("\n")
+                };
                 cur_start = line_no;
                 cur_fields = ArrayList<AdvField>::new();
+                cur_trailing_body = ArrayList<String>::new();
+                pending_prefix = ArrayList<String>::new();
+                pending_has_attr = false;
+                saw_comment_before_blank = false;
+
+                if (code.contains("/*") || code.contains("*/")) {
+                    cur_has_unsafe = true;
+                    cur_unsafe_reason = String::from(
+                        "struct header contains block comment that cannot be losslessly reordered"
+                    );
+                }
                 if let ob = code.find("{") {
                     cur_header = String::from(code.slice(0, ob + 1).trim());
                     let after_open = code.slice(ob + 1, code.byte_len());
                     if let cb = after_open.find("}") {
-                        append_adv_fields(
+                        let added = append_adv_fields(
                             after_open.slice(0, cb),
+                            raw_line,
                             comment,
+                            false,
                             &mut cur_fields
                         );
+                        if (added > 0 && !cur_has_unsafe) {
+                            cur_has_unsafe = true;
+                            cur_unsafe_reason = String::from(
+                                "single-line struct syntax cannot be losslessly reordered"
+                            );
+                        }
                         out.push(
                             AdvStruct {
                                 name: move cur_name,
                                 header_line: move cur_header,
+                                raw_header_line: move cur_raw_header,
+                                raw_closing_line: String::from(raw_line),
                                 indent: move cur_indent,
+                                eol: move cur_eol,
                                 is_c_struct: cur_is_c,
                                 is_single_line: true,
+                                has_layout_attr: cur_has_layout_attr,
+                                has_field_attr: cur_has_field_attr,
+                                has_unsafe_syntax: cur_has_unsafe,
+                                unsafe_reason: move cur_unsafe_reason,
                                 start_line: cur_start,
                                 end_line: line_no,
                                 fields: move cur_fields,
+                                trailing_body_lines: move cur_trailing_body,
                             }
                         );
                         cur_name = String::new();
                         cur_header = String::new();
+                        cur_raw_header = String::new();
                         cur_indent = String::new();
+                        cur_eol = String::from("\n");
+                        cur_unsafe_reason = String::new();
                         cur_fields = ArrayList<AdvField>::new();
+                        cur_trailing_body = ArrayList<String>::new();
                     } else {
                         in_struct = true;
                         brace_depth = 1;
-                        append_adv_fields(after_open, comment, &mut cur_fields);
-                    }
-                }
-            }
-        } else {
-            if (!code.is_empty()) {
-                if (brace_depth == 1) {
-                    if let cb = code.find("}") {
-                        append_adv_fields(code.slice(0, cb), comment, &mut cur_fields);
-                        out.push(
-                            AdvStruct {
-                                name: move cur_name,
-                                header_line: move cur_header,
-                                indent: move cur_indent,
-                                is_c_struct: cur_is_c,
-                                is_single_line: false,
-                                start_line: cur_start,
-                                end_line: line_no,
-                                fields: move cur_fields,
-                            }
+                        let added = append_adv_fields(
+                            after_open,
+                            raw_line,
+                            comment,
+                            false,
+                            &mut cur_fields
                         );
-                        cur_name = String::new();
-                        cur_header = String::new();
-                        cur_indent = String::new();
-                        cur_fields = ArrayList<AdvField>::new();
-                        in_struct = false;
-                        brace_depth = 0;
-                    } else {
-                        append_adv_fields(code, comment, &mut cur_fields);
-                    }
-                } else {
-                    let cb = code.bytes();
-                    for (ci in 0..cb.len()) {
-                        if (cb[ci] == b'{') {
-                            brace_depth += 1;
-                        } else if (cb[ci] == b'}') {
-                            brace_depth -= 1;
+                        if (added > 0 && !cur_has_unsafe) {
+                            cur_has_unsafe = true;
+                            cur_unsafe_reason = String::from(
+                                "field declared on struct header line cannot be losslessly reordered"
+                            );
                         }
                     }
-                    if (brace_depth <= 0) {
+                }
+            } else if (!code.is_empty() && !code.starts_with("@")) {
+                prev_struct_layout_attr = false;
+            }
+        } else {
+            if (line_has_crlf) {
+                cur_eol = String::from("\r\n");
+            }
+            if (raw_line.contains("/*") || raw_line.contains("*/")) {
+                cur_has_unsafe = true;
+                if (cur_unsafe_reason.is_empty()) {
+                    cur_unsafe_reason = String::from(
+                        "struct contains block comments that cannot be losslessly reordered"
+                    );
+                }
+            }
+            if (brace_depth == 1) {
+                if (code.is_empty()) {
+                    if (!comment.is_empty()) {
+                        pending_prefix.push(String::from(raw_line));
+                        saw_comment_before_blank = false;
+                    } else if (pending_prefix.len() > 0) {
+                        saw_comment_before_blank = true;
+                    }
+                } else if (code.starts_with("@") && !code.contains(":")) {
+                    pending_prefix.push(String::from(raw_line));
+                    pending_has_attr = true;
+                    cur_has_field_attr = true;
+                    saw_comment_before_blank = false;
+                } else if (code.contains("}")) {
+                    if let cb = code.find("}") {
+                        let before_close = code.slice(0, cb).trim();
+                        if (!before_close.is_empty()) {
+                            let added = append_adv_fields(
+                                before_close,
+                                raw_line,
+                                comment,
+                                pending_has_attr,
+                                &mut cur_fields
+                            );
+                            if (added > 0 && !cur_has_unsafe) {
+                                cur_has_unsafe = true;
+                                cur_unsafe_reason = String::from(
+                                    "field declared on closing brace line cannot be losslessly reordered"
+                                );
+                            }
+                        } else if (pending_prefix.len() > 0) {
+                            for (pi in 0..pending_prefix.len()) {
+                                cur_trailing_body.push(pending_prefix[pi].clone());
+                            }
+                        }
+                        if (saw_comment_before_blank && !cur_has_unsafe) {
+                            cur_has_unsafe = true;
+                            cur_unsafe_reason = String::from(
+                                "detached comment inside struct body cannot be safely reordered"
+                            );
+                        }
                         out.push(
                             AdvStruct {
                                 name: move cur_name,
                                 header_line: move cur_header,
+                                raw_header_line: move cur_raw_header,
+                                raw_closing_line: String::from(raw_line),
                                 indent: move cur_indent,
+                                eol: move cur_eol,
                                 is_c_struct: cur_is_c,
                                 is_single_line: false,
+                                has_layout_attr: cur_has_layout_attr,
+                                has_field_attr: cur_has_field_attr,
+                                has_unsafe_syntax: cur_has_unsafe,
+                                unsafe_reason: move cur_unsafe_reason,
                                 start_line: cur_start,
                                 end_line: line_no,
                                 fields: move cur_fields,
+                                trailing_body_lines: move cur_trailing_body,
                             }
                         );
                         cur_name = String::new();
                         cur_header = String::new();
+                        cur_raw_header = String::new();
                         cur_indent = String::new();
+                        cur_eol = String::from("\n");
+                        cur_unsafe_reason = String::new();
                         cur_fields = ArrayList<AdvField>::new();
+                        cur_trailing_body = ArrayList<String>::new();
+                        pending_prefix = ArrayList<String>::new();
+                        pending_has_attr = false;
+                        saw_comment_before_blank = false;
                         in_struct = false;
                         brace_depth = 0;
                     }
+                } else {
+                    if (saw_comment_before_blank && !cur_has_unsafe) {
+                        cur_has_unsafe = true;
+                        cur_unsafe_reason = String::from(
+                            "detached comment inside struct body cannot be safely reordered"
+                        );
+                    }
+                    let raw_block = join_prefix_and_line(
+                        pending_prefix.as_slice(),
+                        raw_line,
+                        cur_eol.view()
+                    );
+                    let prev_len = cur_fields.len();
+                    let added = append_adv_fields(
+                        code,
+                        raw_block.view(),
+                        comment,
+                        pending_has_attr,
+                        &mut cur_fields
+                    );
+                    if (added > 1 && !cur_has_unsafe) {
+                        cur_has_unsafe = true;
+                        cur_unsafe_reason = String::from(
+                            "multiple fields on one source line cannot be losslessly reordered"
+                        );
+                    } else if (added == 0 && !cur_has_unsafe) {
+                        cur_has_unsafe = true;
+                        cur_unsafe_reason = String::from("unrecognized syntax inside struct body");
+                    }
+                    if (added > 0 && cur_fields.len() > prev_len) {
+                        for (fi in prev_len..cur_fields.len()) {
+                            if (cur_fields[fi].has_attr) {
+                                cur_has_field_attr = true;
+                            }
+                        }
+                    }
+                    pending_prefix = ArrayList<String>::new();
+                    pending_has_attr = false;
+                    saw_comment_before_blank = false;
+                }
+            } else {
+                let cb = code.bytes();
+                for (ci in 0..cb.len()) {
+                    if (cb[ci] == b'{') {
+                        brace_depth += 1;
+                    } else if (cb[ci] == b'}') {
+                        brace_depth -= 1;
+                    }
+                }
+                if (brace_depth <= 0) {
+                    cur_has_unsafe = true;
+                    if (cur_unsafe_reason.is_empty()) {
+                        cur_unsafe_reason = String::from(
+                            "nested braces inside struct body cannot be safely reordered"
+                        );
+                    }
+                    out.push(
+                        AdvStruct {
+                            name: move cur_name,
+                            header_line: move cur_header,
+                            raw_header_line: move cur_raw_header,
+                            raw_closing_line: String::from(raw_line),
+                            indent: move cur_indent,
+                            eol: move cur_eol,
+                            is_c_struct: cur_is_c,
+                            is_single_line: false,
+                            has_layout_attr: cur_has_layout_attr,
+                            has_field_attr: cur_has_field_attr,
+                            has_unsafe_syntax: cur_has_unsafe,
+                            unsafe_reason: move cur_unsafe_reason,
+                            start_line: cur_start,
+                            end_line: line_no,
+                            fields: move cur_fields,
+                            trailing_body_lines: move cur_trailing_body,
+                        }
+                    );
+                    cur_name = String::new();
+                    cur_header = String::new();
+                    cur_raw_header = String::new();
+                    cur_indent = String::new();
+                    cur_eol = String::from("\n");
+                    cur_unsafe_reason = String::new();
+                    cur_fields = ArrayList<AdvField>::new();
+                    cur_trailing_body = ArrayList<String>::new();
+                    pending_prefix = ArrayList<String>::new();
+                    pending_has_attr = false;
+                    saw_comment_before_blank = false;
+                    in_struct = false;
+                    brace_depth = 0;
                 }
             }
         }
@@ -783,27 +1087,31 @@ fn compute_order_size(
     return lay.size as u64;
 }
 
-fn optimize_one_struct(
+fn plan_one_struct(
     st: &AdvStruct,
     target: &layout::LayoutTarget,
     known: Slice<KnownSizeEntry>
-): StructOptimizeResult? {
-    if (st.is_c_struct || st.fields.len() < 2) {
-        return null;
-    }
+): StructPaddingPlan {
     var resolved = ArrayList<AdvField>::new();
+    var est_count: usize = 0;
     for (i in 0..st.fields.len()) {
         let f = &st.fields[i];
         let abi = resolve_abi(f.type_name.view(), target, known, 0);
+        if (abi.2) {
+            est_count += 1;
+        }
         resolved.push(
             AdvField {
                 orig_index: f.orig_index,
                 name: f.name.clone(),
                 type_name: f.type_name.clone(),
                 raw_decl: f.raw_decl.clone(),
+                raw_block: f.raw_block.clone(),
                 trailing_comment: f.trailing_comment.clone(),
                 size: abi.0,
                 align: abi.1,
+                is_estimated: abi.2,
+                has_attr: f.has_attr,
                 sep: f.sep,
             }
         );
@@ -816,11 +1124,11 @@ fn optimize_one_struct(
         opt_order.push(i);
     }
 
-    let orig_size = compute_order_size(
-        resolved.as_slice(),
-        orig_order.as_slice(),
-        target
-    );
+    let orig_size = if (resolved.len() > 0) {
+        compute_order_size(resolved.as_slice(), orig_order.as_slice(), target)
+    } else {
+        0
+    };
 
     // Stable sort descending by alignment, tie-break descending size, then original index.
     let n = opt_order.len();
@@ -846,48 +1154,144 @@ fn optimize_one_struct(
         }
     }
 
-    let opt_size = compute_order_size(resolved.as_slice(), opt_order.as_slice(), target);
-    if (opt_size >= orig_size) {
-        return null;
+    let opt_size = if (resolved.len() > 0) {
+        compute_order_size(resolved.as_slice(), opt_order.as_slice(), target)
+    } else {
+        0
+    };
+    let prov = if (est_count > 0) {
+        source_analyzer::FactProvenance::source_estimated
+    } else {
+        source_analyzer::FactProvenance::source_exact_primitives
+    };
+    let saved = if (orig_size > opt_size) { orig_size - opt_size } else { 0 };
+
+    // Check strict safety / eligibility refusals (L02).
+    var can_apply = true;
+    var refusal = String::new();
+    if (st.is_c_struct || st.has_layout_attr) {
+        can_apply = false;
+        refusal = String::from(
+            "struct uses C/repr/packed/align layout constraints; reordering refused"
+        );
+    } else if (st.has_field_attr) {
+        can_apply = false;
+        refusal = String::from(
+            "struct contains field attributes whose layout/ordering constraints cannot be verified"
+        );
+    } else if (st.has_unsafe_syntax) {
+        can_apply = false;
+        refusal = st.unsafe_reason.clone();
+    } else if (st.fields.len() < 2) {
+        can_apply = false;
+        refusal = String::from("struct has fewer than 2 fields; no reordering possible");
+    } else if (est_count > 0) {
+        can_apply = false;
+        refusal = String::from(
+            "struct contains unknown/estimated field types; refusing speculative reordering"
+        );
+    } else if (saved == 0) {
+        can_apply = false;
+        refusal = String::from("struct layout is already optimal (0 bytes saved)");
+    } else {
+        for (i in 0..opt_order.len()) {
+            if (i + 1 < opt_order.len() && resolved[opt_order[i]].sep == 0) {
+                can_apply = false;
+                refusal = String::from("field missing trailing separator cannot be safely moved");
+                break;
+            }
+        }
     }
 
     var summary = String::new();
     var rebuilt = String::new();
-    rebuilt.push_str(st.indent.view());
-    rebuilt.push_str(st.header_line.view());
-    rebuilt.push_str("\n");
-    for (i in 0..opt_order.len()) {
-        let f = &resolved[opt_order[i]];
-        if (i > 0) {
-            summary.push_str(", ");
+    var preview = String::new();
+    if (can_apply) {
+        let eol = st.eol.view();
+        rebuilt.push_str(st.raw_header_line.view());
+        rebuilt.push_str(eol);
+        for (i in 0..opt_order.len()) {
+            let f = &resolved[opt_order[i]];
+            if (i > 0) {
+                summary.push_str(", ");
+            }
+            summary.push_str(f.name.view());
+            rebuilt.push_str(f.raw_block.view());
+            rebuilt.push_str(eol);
         }
-        summary.push_str(f.name.view());
-        rebuilt.push_str(st.indent.view());
-        rebuilt.push_str("    ");
-        rebuilt.push_str(f.raw_decl.view());
-        if (f.sep == b',') {
-            rebuilt.push_str(",");
-        } else {
-            rebuilt.push_str(";");
+        for (ti in 0..st.trailing_body_lines.len()) {
+            rebuilt.push_str(st.trailing_body_lines[ti].view());
+            rebuilt.push_str(eol);
         }
-        if (!f.trailing_comment.is_empty()) {
-            rebuilt.push_str(" ");
-            rebuilt.push_str(f.trailing_comment.view());
-        }
-        rebuilt.push_str("\n");
-    }
-    rebuilt.push_str(st.indent.view());
-    rebuilt.push_str("}");
+        rebuilt.push_str(st.raw_closing_line.view());
 
-    return StructOptimizeResult {
+        preview.push_str("struct ");
+        preview.push_str(st.name.view());
+        preview.push_str(": ");
+        push_u64_dec(&mut preview, orig_size);
+        preview.push_str(" B -> ");
+        push_u64_dec(&mut preview, opt_size);
+        preview.push_str(" B (save ");
+        push_u64_dec(&mut preview, saved);
+        preview.push_str(" B)\n");
+        for (i in 0..resolved.len()) {
+            preview.push_str("- ");
+            preview.push_str(resolved[i].name.view());
+            preview.push_str(": ");
+            preview.push_str(resolved[i].type_name.view());
+            preview.push_str("\n");
+        }
+        for (i in 0..opt_order.len()) {
+            let f = &resolved[opt_order[i]];
+            preview.push_str("+ ");
+            preview.push_str(f.name.view());
+            preview.push_str(": ");
+            preview.push_str(f.type_name.view());
+            preview.push_str("\n");
+        }
+    }
+
+    return StructPaddingPlan {
         struct_name: st.name.clone(),
+        target_triple: target.name.clone(),
+        provenance: prov,
+        estimated_field_count: est_count,
+        has_estimated_fields: est_count > 0,
+        can_safely_apply: can_apply,
+        refusal_reason: move refusal,
         original_size: orig_size,
         optimized_size: opt_size,
-        saved_bytes: orig_size - opt_size,
+        saved_bytes: saved,
         struct_start_line: st.start_line,
         struct_end_line: st.end_line,
         optimized_source: move rebuilt,
         field_order_summary: move summary,
+        preview_diff: move preview,
+    };
+}
+
+fn optimize_one_struct(
+    st: &AdvStruct,
+    target: &layout::LayoutTarget,
+    known: Slice<KnownSizeEntry>
+): StructOptimizeResult? {
+    let plan = plan_one_struct(st, target, known);
+    if (!plan.can_safely_apply || plan.saved_bytes == 0) {
+        return null;
+    }
+    return StructOptimizeResult {
+        struct_name: move plan.struct_name,
+        target_triple: move plan.target_triple,
+        provenance: plan.provenance,
+        estimated_field_count: plan.estimated_field_count,
+        original_size: plan.original_size,
+        optimized_size: plan.optimized_size,
+        saved_bytes: plan.saved_bytes,
+        struct_start_line: plan.struct_start_line,
+        struct_end_line: plan.struct_end_line,
+        optimized_source: move plan.optimized_source,
+        field_order_summary: move plan.field_order_summary,
+        preview_diff: move plan.preview_diff,
     };
 }
 
@@ -898,9 +1302,13 @@ fn build_known_table(
     var known = ArrayList<KnownSizeEntry>::new();
     for (i in 0..structs.len()) {
         var specs = ArrayList<layout::FieldSpec>::new();
+        var any_est = structs[i].is_c_struct || structs[i].has_layout_attr;
         for (j in 0..structs[i].fields.len()) {
             let f = &structs[i].fields[j];
             let abi = resolve_abi(f.type_name.view(), target, known.as_slice(), 0);
+            if (abi.2) {
+                any_est = true;
+            }
             specs.push(
                 layout::FieldSpec::concrete(
                     f.name.view(),
@@ -915,21 +1323,40 @@ fn build_known_table(
             target,
             specs.as_slice(),
             "natural",
-            false
+            any_est
         );
         known.push(
             KnownSizeEntry {
                 name: structs[i].name.clone(),
                 size: lay.size,
                 align: lay.align,
+                is_estimated: any_est,
             }
         );
     }
     return known;
 }
 
-/// Computes a field reordering for `struct_name` in `source` that minimizes padding bytes.
-/// Returns `null` when the struct is missing, is a C ABI struct, or cannot save any bytes.
+/// Plans padding optimization for `struct_name` in `source` with explicit refusal metadata (L02).
+/// Returns `null` only when `struct_name` does not exist in `source`.
+pub fn plan_struct_padding_optimization(
+    source: StringView,
+    struct_name: StringView
+): StructPaddingPlan? {
+    let target = layout::target_windows_x64();
+    let structs = parse_structs_for_advisor(source);
+    let known = build_known_table(structs.as_slice(), &target);
+    for (i in 0..structs.len()) {
+        if (structs[i].name.view() == struct_name) {
+            return plan_one_struct(&structs[i], &target, known.as_slice());
+        }
+    }
+    return null;
+}
+
+/// Computes a safe, lossless field reordering for `struct_name` in `source` that minimizes padding.
+/// Returns `null` when missing, unsafe/constrained (`@repr(C)`/`c struct`/field attrs/block comments),
+/// contains unknown/estimated field types, or cannot save any bytes.
 pub fn compute_struct_padding_optimization(
     source: StringView,
     struct_name: StringView
@@ -1193,6 +1620,156 @@ fn push_u32_dec(out: &mut String, v: u32) {
 
 fn push_u64_dec(out: &mut String, v: u64) {
     out.fmt_unsigned(v, 0, b'D', 0);
+}
+
+fn next_pow2_min64(min_val: usize): usize {
+    var cap: usize = 64;
+    while (cap < min_val) {
+        if (cap > (0x40000000 as usize)) {
+            return cap;
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
+fn scan_duplicates_from_norm_lines(
+    norm_lines: Slice<NormLine>,
+    max_items: usize,
+    out: &mut ArrayList<AdvisorSuggestion>
+): (u64, u64) {
+    let n_norm = norm_lines.len();
+    var comparisons: u64 = 0;
+    if (max_items == 0 || n_norm < DUP_WINDOW_LINES * 2) {
+        return (0, 0);
+    }
+    let win_count = n_norm - DUP_WINDOW_LINES + 1;
+    var hashes = ArrayList<u64>::with_capacity(win_count);
+    for (i in 0..win_count) {
+        hashes.push(hash_window(norm_lines, i));
+    }
+    var covered = ArrayList<u8>::new();
+    covered.resize(win_count, 0);
+
+    // O(N) hash-bucket index with bounded per-bucket probe cap (P02).
+    let bucket_count = next_pow2_min64(win_count * 2);
+    let mask = bucket_count - 1;
+    var bucket_head = ArrayList<i32>::new();
+    bucket_head.resize(bucket_count, -1);
+    var next_in_bucket = ArrayList<i32>::new();
+    next_in_bucket.resize(win_count, -1);
+
+    for (i in 0..win_count) {
+        if (out.len() >= max_items) {
+            break;
+        }
+        let b = (hashes[i] as usize) & mask;
+        if (covered[i] == 0) {
+            var cur_idx = bucket_head[b];
+            var probes: usize = 0;
+            while (cur_idx >= 0 && probes < MAX_BUCKET_PROBES) {
+                probes += 1;
+                // Non-negative by construction (only non-negative indices are stored in bucket_head).
+                let prev = cur_idx as usize;
+                if (i >= prev + DUP_WINDOW_LINES && covered[prev] == 0) {
+                    comparisons += 1;
+                    if (
+                        hashes[prev] == hashes[i] && windows_equal(norm_lines, prev, i)
+                    ) {
+                        var match_len = DUP_WINDOW_LINES;
+                        while (
+                            prev + match_len < i && i + match_len < n_norm &&
+                                norm_lines[prev + match_len].text.view() == norm_lines[i + match_len].text.view()
+                        ) {
+                            match_len += 1;
+                        }
+                        let a_start = norm_lines[prev].line_no;
+                        let a_end = norm_lines[prev + match_len - 1].line_no;
+                        let b_start = norm_lines[i].line_no;
+                        let b_end = norm_lines[i + match_len - 1].line_no;
+                        var detail = String::from("Lines ");
+                        push_u32_dec(&mut detail, a_start);
+                        detail.push_str("..");
+                        push_u32_dec(&mut detail, a_end);
+                        detail.push_str(" duplicate lines ");
+                        push_u32_dec(&mut detail, b_start);
+                        detail.push_str("..");
+                        push_u32_dec(&mut detail, b_end);
+                        detail.push_str(" — extract helper fn");
+
+                        out.push(
+                            AdvisorSuggestion {
+                                kind: .duplicate_code,
+                                severity_is_warn: true,
+                                code: String::from("AGNI_DUP"),
+                                line: b_start,
+                                title: String::from("Duplicate code block detected"),
+                                detail: move detail,
+                                fix_hint: String::from("Extract shared helper function"),
+                            }
+                        );
+
+                        var k: usize = 0;
+                        while (k < match_len) {
+                            if (prev + k < win_count) {
+                                covered[prev + k] = 1;
+                            }
+                            if (i + k < win_count) {
+                                covered[i + k] = 1;
+                            }
+                            k += 1;
+                        }
+                        break;
+                    }
+                }
+                cur_idx = next_in_bucket[prev];
+            }
+        }
+        next_in_bucket[i] = bucket_head[b];
+        bucket_head[b] = i as i32; // bounded: window count fits in i32 for in-memory source
+    }
+
+    return (comparisons, win_count as u64);
+}
+
+/// Runs the O(N) hash-bucket duplicate-block scanner standalone and returns comparison telemetry.
+pub fn scan_duplicates_with_stats(source: StringView, max_items: usize): DuplicateScanStats {
+    var norm_lines = ArrayList<NormLine>::new();
+    var pos: usize = 0;
+    let total = source.byte_len();
+    var line_no: u32 = 1;
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && source.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = source.slice(pos, line_end);
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+        let parts = split_code_and_line_comment(raw_line);
+        let code = parts.0.trim();
+        if (!code.is_empty()) {
+            let norm = normalize_ws(code);
+            if (!norm.is_empty()) {
+                norm_lines.push(NormLine { line_no: line_no, text: move norm });
+            }
+        }
+        line_no += 1;
+    }
+    var advs = ArrayList<AdvisorSuggestion>::new();
+    let stats = scan_duplicates_from_norm_lines(
+        norm_lines.as_slice(),
+        max_items,
+        &mut advs
+    );
+    return DuplicateScanStats {
+        advisories: move advs,
+        comparisons_performed: stats.0,
+        windows_scanned: stats.1,
+    };
 }
 
 /// Runs all Wave 16 Agni-first smart advisories (`AGNI_PAD`, `AGNI_OWN`, `AGNI_NAME`, `AGNI_DUP`)
@@ -1523,80 +2100,13 @@ pub fn analyze_agni_file_advisories(
         }
     }
 
-    // 4. AGNI_DUP: Duplicate 5+ normalized-line code blocks (overlapping windows deduplicated).
-    let n_norm = norm_lines.len();
-    if (n_norm >= DUP_WINDOW_LINES * 2) {
-        let win_count = n_norm - DUP_WINDOW_LINES + 1;
-        var hashes = ArrayList<u64>::with_capacity(win_count);
-        for (i in 0..win_count) {
-            hashes.push(hash_window(norm_lines.as_slice(), i));
-        }
-        var covered = ArrayList<u8>::new();
-        covered.resize(win_count, 0);
-
-        for (i in 0..win_count) {
-            if (out.len() >= max_items) {
-                return out;
-            }
-            if (covered[i] != 0) {
-                continue;
-            }
-            var j = i + DUP_WINDOW_LINES;
-            while (j < win_count) {
-                if (
-                    covered[j] == 0 && hashes[i] == hashes[j] &&
-                        windows_equal(norm_lines.as_slice(), i, j)
-                ) {
-                    // Extend match greedily across contiguous duplicate lines.
-                    var match_len = DUP_WINDOW_LINES;
-                    while (
-                        i + match_len < j && j + match_len < n_norm &&
-                            norm_lines[i + match_len].text.view() == norm_lines[j + match_len].text.view()
-                    ) {
-                        match_len += 1;
-                    }
-                    let a_start = norm_lines[i].line_no;
-                    let a_end = norm_lines[i + match_len - 1].line_no;
-                    let b_start = norm_lines[j].line_no;
-                    let b_end = norm_lines[j + match_len - 1].line_no;
-                    var detail = String::from("Lines ");
-                    push_u32_dec(&mut detail, a_start);
-                    detail.push_str("..");
-                    push_u32_dec(&mut detail, a_end);
-                    detail.push_str(" duplicate lines ");
-                    push_u32_dec(&mut detail, b_start);
-                    detail.push_str("..");
-                    push_u32_dec(&mut detail, b_end);
-                    detail.push_str(" — extract helper fn");
-
-                    out.push(
-                        AdvisorSuggestion {
-                            kind: .duplicate_code,
-                            severity_is_warn: true,
-                            code: String::from("AGNI_DUP"),
-                            line: b_start,
-                            title: String::from("Duplicate code block detected"),
-                            detail: move detail,
-                            fix_hint: String::from("Extract shared helper function"),
-                        }
-                    );
-
-                    // Mark overlapping windows covered to avoid noisy duplicate hits.
-                    var k: usize = 0;
-                    while (k < match_len) {
-                        if (i + k < win_count) {
-                            covered[i + k] = 1;
-                        }
-                        if (j + k < win_count) {
-                            covered[j + k] = 1;
-                        }
-                        k += 1;
-                    }
-                    break;
-                }
-                j += 1;
-            }
-        }
+    // 4. AGNI_DUP: O(N) hash-bucket duplicate 5+ normalized-line code blocks (overlaps deduped).
+    if (out.len() < max_items) {
+        let _dup_stats = scan_duplicates_from_norm_lines(
+            norm_lines.as_slice(),
+            max_items,
+            &mut out
+        );
     }
 
     return out;

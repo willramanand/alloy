@@ -1,9 +1,10 @@
 module test_ide_lsp_service;
 
 import std::collection::array_list::ArrayList;
+import std::env;
 import std::fs;
+import std::fs::TempDir;
 import std::io::println;
-import std::process;
 import std::process::Command;
 import std::string::String;
 import std::string::StringView;
@@ -16,28 +17,30 @@ import studio_language::ide_lsp_service::IdeLspSession;
 import studio_language::ide_lsp_service::ide_highlight_kind_id;
 import studio_language::ide_lsp_service::parse_hover_info;
 
-const AGNI_EXE: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
-
-fn fmt_u32(n: u32): String {
-    var v = n;
-    if (v == 0) {
-        return String::from("0");
-    }
-    var rev = ArrayList<u8>::new();
-    while (v > 0) {
-        rev.push(b'0' + ((v % 10) as u8));
-        v /= 10;
-    }
-    var out = ArrayList<u8>::with_capacity(rev.len());
-    var i = rev.len();
-    while (i > 0) {
-        i -= 1;
-        out.push(rev[i]);
-    }
-    return match String::from_utf8(move out) {
-        ok(s) => s,
-        err(_) => String::from("0"),
+fn resolve_agni_exe(): String {
+    match env::var_str("AGNI_BIN") {
+        ok(opt) => {
+            if let p = move opt {
+                if (!p.is_empty()) {
+                    return move p;
+                }
+            }
+        },
+        err(_) => {},
     };
+    match env::var_str("LOCALAPPDATA") {
+        ok(opt) => {
+            if let base = move opt {
+                if (!base.is_empty()) {
+                    var full = move base;
+                    full.push_str("\\agni\\bin\\agni.exe");
+                    return full;
+                }
+            }
+        },
+        err(_) => {},
+    };
+    return String::from("agni");
 }
 
 fn has_kind(tokens: &ArrayList<IdeHighlightToken>, kind: IdeHighlightKind): bool {
@@ -50,8 +53,8 @@ fn has_kind(tokens: &ArrayList<IdeHighlightToken>, kind: IdeHighlightKind): bool
     return false;
 }
 
-fn query_cli_version(): String {
-    match Command::new(AGNI_EXE).arg("--version").output() {
+fn query_cli_version(agni_exe: StringView): String {
+    match Command::new(agni_exe).arg("--version").output() {
         ok(out) => {
             let txt = String::from_utf8_lossy(out.stdout.as_slice());
             let view = txt.view().trim();
@@ -66,18 +69,23 @@ fn query_cli_version(): String {
     };
 }
 
-fn is_supported_live_agni(server_ver: StringView): bool {
-    let cli_ver = query_cli_version();
+fn is_supported_live_agni(agni_exe: StringView, server_ver: StringView): bool {
+    let cli_ver = query_cli_version(agni_exe);
     return !server_ver.is_empty() && !cli_ver.is_empty() &&
         str_eq(server_ver, cli_ver.view()) &&
         (server_ver.starts_with("0.18.") || server_ver.starts_with("0.19."));
 }
 
 fn main() {
-    let pid_str = fmt_u32(process::id());
-    var dir = String::from("C:\\Users\\willr\\AppData\\Local\\Temp\\agni_studio_w4_");
-    dir.push_str(pid_str.view());
-    discard fs::remove_dir_all(dir.view());
+    let agni_exe = resolve_agni_exe();
+    let tmp = match TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "failed to create temp dir");
+            return;
+        },
+    };
+    let dir = String::from_utf8_lossy(tmp.path().as_bytes());
     var src_dir = dir.clone();
     src_dir.push_str("\\src");
     discard fs::create_dir_all(src_dir.view());
@@ -98,16 +106,37 @@ fn main() {
     discard fs::write_file(main_path.view(), main_src.bytes());
 
     // 1. Live `agni 0.18.0 lsp --stdio` session
-    var session = IdeLspSession::start_for_workspace(AGNI_EXE, dir.view());
-    assert(session.is_lsp_live(), "IdeLspSession must start live agni 0.18.0 lsp");
+    var session = IdeLspSession::start_for_workspace(agni_exe.view(), dir.view());
+    assert(session.is_lsp_live(), "IdeLspSession must start live agni lsp");
     assert(
-        is_supported_live_agni(session.server_version.view()),
+        is_supported_live_agni(agni_exe.view(), session.server_version.view()),
         "server version must match live Agni CLI (>= 0.18)"
     );
 
     // Open math_util.agni & verify rich JetBrains syntax token categories
     let math_open = session.open_file(math_path.view(), math_src);
     assert(math_open.tokens.len() > 20, "math_util must yield rich highlight tokens");
+    assert(
+        (session.tracked_doc_version(math_path.view()) ?? 0) == 1,
+        "first open_file must record version 1"
+    );
+    // L05: re-opening unchanged file keeps version 1; re-opening changed text bumps version via didChange
+    discard session.open_file(math_path.view(), math_src);
+    assert(
+        (session.tracked_doc_version(math_path.view()) ?? 0) == 1,
+        "re-opening unchanged file must not bump version or resend didOpen"
+    );
+    let math_v2 = "module math_util;\n/// Computes a weighted score.\npub const WEIGHT: i32 = 4;\npub fn weighted_sum(a: i32, b: i32): i32 {\n    if (a > b) {\n        return a * WEIGHT + b;\n    }\n    return a + b;\n}\n";
+    discard session.open_file(math_path.view(), math_v2);
+    assert(
+        (session.tracked_doc_version(math_path.view()) ?? 0) == 2,
+        "re-opening changed file must bump monotonic version via didChange"
+    );
+    discard session.open_file(math_path.view(), math_src);
+    assert(
+        (session.tracked_doc_version(math_path.view()) ?? 0) == 3,
+        "restoring math_src must bump monotonic version to 3"
+    );
     assert(
         has_kind(&math_open.tokens, .keyword),
         "must highlight keyword (pub/fn/const)"
@@ -130,6 +159,11 @@ fn main() {
     let main_open = session.open_file(main_path.view(), main_src);
     assert(main_open.tokens.len() > 15, "main must yield highlight tokens");
 
+    let initial_diags_res = session.poll_diagnostics_checked(main_path.view(), 5000);
+    assert(
+        initial_diags_res.status == .complete && initial_diags_res.items.len() == 0,
+        "valid main.agni must report .complete with zero diagnostics"
+    );
     let initial_diags = session.poll_diagnostics(main_path.view(), 5000);
     assert(initial_diags.len() == 0, "valid main.agni must have zero diagnostics");
 
@@ -268,6 +302,44 @@ fn main() {
         ".c must map keywords/comments/directives to unified highlight kinds"
     );
 
+    // L05: restart_and_replay preserves open documents across server generations
+    let gen_before = session.server_generation;
+    assert(
+        session.restart_and_replay(10000),
+        "IdeLspSession restart_and_replay must succeed"
+    );
+    assert(
+        session.server_generation == gen_before + 1,
+        "restart_and_replay must bump server_generation"
+    );
+    let post_restart_diags = session.poll_diagnostics_checked(main_path.view(), 5000);
+    assert(
+        post_restart_diags.status == .complete,
+        "replayed doc must yield .complete diagnostics after restart"
+    );
+    // L05: direct replay_open_docs() syncs open_docs version with wire sent_version
+    let ver_before_replay = session.tracked_doc_version(main_path.view()) ?? 0;
+    let replayed = session.replay_open_docs();
+    assert(replayed >= 1, "replay_open_docs must replay tracked live docs");
+    assert(
+        (session.tracked_doc_version(main_path.view()) ?? 0) > ver_before_replay,
+        "replay_open_docs must sync bumped server version into open_docs"
+    );
+    // L07: live timeout MUST classify as .timeout, never .failed or empty .complete
+    var ghost_path = src_dir.clone();
+    ghost_path.push_str("\\never_opened_timeout.agni");
+    let timeout_diags = session.poll_diagnostics_checked(ghost_path.view(), 30);
+    assert(
+        timeout_diags.status == .timeout && timeout_diags.error_msg.view().contains("timed out"),
+        "live unopened doc wait must return DiagPollStatus::timeout"
+    );
+    // L05: explicit close_file drops tracked entry
+    let count_before_close = session.tracked_open_count();
+    session.close_file(utf_path.view());
+    assert(
+        session.tracked_open_count() + 1 == count_before_close,
+        "close_file must remove tracked document"
+    );
     session.shutdown();
     assert(!session.is_lsp_live(), "session must report not live after shutdown");
 
@@ -297,6 +369,11 @@ fn main() {
     assert(
         offline.query_definition(math_path.view(), 3, 10) == null,
         "offline definition must safely return null"
+    );
+    let off_diags = offline.poll_diagnostics_checked(math_path.view(), 200);
+    assert(
+        off_diags.status == .unavailable && !off_diags.error_msg.is_empty(),
+        "offline poll_diagnostics_checked must report .unavailable"
     );
     offline.shutdown();
 

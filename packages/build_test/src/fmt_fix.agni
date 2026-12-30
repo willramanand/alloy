@@ -7,9 +7,15 @@ import std::process::Child;
 import std::process::Command;
 import std::string::String;
 import std::string::StringView;
+import std::string::utf8;
 import std::sync::AtomicShared;
 import std::sync::Mutex;
 import std::thread;
+import std::time::Duration;
+import std::time::Instant;
+
+/// Default bounded timeout for `agni fmt --stdin` (15 seconds).
+pub const DEFAULT_FMT_TIMEOUT_MS: u64 = 15000;
 
 /// Result of running `agni fmt --stdin --stdin-filepath <virtual_path>`.
 pub struct FormatResult {
@@ -26,6 +32,13 @@ pub struct FixRunResult {
     pub summary: String;
 }
 
+struct PipeIoState {
+    bytes: ArrayList<u8>;
+    io_error: bool;
+    completed: bool;
+    error_detail: String;
+}
+
 fn trim_non_empty(primary: StringView, fallback: StringView): String {
     let p = primary.trim();
     if (p.bytes().len() > 0) {
@@ -34,13 +47,27 @@ fn trim_non_empty(primary: StringView, fallback: StringView): String {
     return String::from(fallback.trim());
 }
 
-/// Formats Agni source code through real `agni fmt --stdin --stdin-filepath <virtual_path>`.
-/// Writes `source` on a dedicated thread and closes stdin so large inputs cannot deadlock pipes.
-/// On non-zero exit (for example syntax error), returns `ok: false` with original `source` unchanged.
-pub fn format_agni_source_via_stdin(
+fn is_all_whitespace(text: StringView): bool {
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch != b' ' && ch != b'\t' && ch != b'\r' && ch != b'\n') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Formats Agni source code through real `agni fmt --stdin --stdin-filepath <virtual_path>`
+/// with an explicit deadline, strict UTF-8 validation, empty-output refusal, and full
+/// stdin/stdout/stderr I/O error propagation.
+pub fn format_agni_source_via_stdin_with_timeout(
     agni_bin: StringView,
     virtual_path: StringView,
-    source: StringView
+    source: StringView,
+    timeout_ms: u64
 ): FormatResult {
     let vpath = if (virtual_path.trim().bytes().len() > 0) { virtual_path } else { "untitled.agni" };
     let cmd = Command::new(
@@ -74,30 +101,85 @@ pub fn format_agni_source_via_stdin(
     let stdout_opt = child.take_stdout();
     let stderr_opt = child.take_stderr();
 
+    let write_state = AtomicShared::new(
+        Mutex::new(
+            PipeIoState {
+                bytes: ArrayList<u8>::new(),
+                io_error: false,
+                completed: false,
+                error_detail: String::new(),
+            }
+        )
+    );
+    let out_state = AtomicShared::new(
+        Mutex::new(
+            PipeIoState {
+                bytes: ArrayList<u8>::new(),
+                io_error: false,
+                completed: false,
+                error_detail: String::new(),
+            }
+        )
+    );
+    let err_state = AtomicShared::new(
+        Mutex::new(
+            PipeIoState {
+                bytes: ArrayList<u8>::new(),
+                io_error: false,
+                completed: false,
+                error_detail: String::new(),
+            }
+        )
+    );
+
+    let write_state_t = write_state.clone();
+    let out_state_t = out_state.clone();
+    let err_state_t = err_state.clone();
+
     var src_bytes = ArrayList<u8>::with_capacity(source.bytes().len());
     src_bytes.extend_from_slice(source.bytes());
     let writer = thread::start_void(
-        fn [move stdin_opt, move src_bytes]() {
+        fn [move stdin_opt, move src_bytes, move write_state_t]() {
             if let s0 = move stdin_opt {
                 var s = move s0;
                 if (src_bytes.len() > 0) {
-                    discard stream::write_all(&mut s, src_bytes.as_slice());
+                    match stream::write_all(&mut s, src_bytes.as_slice()) {
+                        ok() => {},
+                        err(_) => {
+                            write_state_t.get().with(
+                                fn(st: &mut PipeIoState) {
+                                    st.io_error = true;
+                                    st.error_detail = String::from(
+                                        "failed writing source to formatter stdin"
+                                    );
+                                }
+                            );
+                        },
+                    }
                 }
                 // Dropping `s` here closes the child's stdin pipe (EOF).
+            } else {
+                write_state_t.get().with(
+                    fn(st: &mut PipeIoState) {
+                        st.io_error = true;
+                        st.error_detail = String::from("formatter stdin pipe unavailable");
+                    }
+                );
             }
+            write_state_t.get().with(
+                fn(st: &mut PipeIoState) {
+                    st.completed = true;
+                }
+            );
         }
     );
 
-    let out_buf_shared = AtomicShared::new(Mutex::new(ArrayList<u8>::new()));
-    let err_buf_shared = AtomicShared::new(Mutex::new(ArrayList<u8>::new()));
-    let out_buf_t = out_buf_shared.clone();
-    let err_buf_t = err_buf_shared.clone();
-
     let out_reader = thread::start_void(
-        fn [move stdout_opt, move out_buf_t]() {
+        fn [move stdout_opt, move out_state_t]() {
             if let p0 = move stdout_opt {
                 var p = move p0;
                 var local = ArrayList<u8>::new();
+                var read_err = false;
                 var chunk: u8[16384] = [0; 16384];
                 while (true) {
                     var n: usize = 0;
@@ -107,16 +189,31 @@ pub fn format_agni_source_via_stdin(
                             n = k;
                             ok_r = true;
                         },
-                        err(_) => {},
+                        err(_) => {
+                            read_err = true;
+                        },
                     }
                     if (!ok_r || n == 0) {
                         break;
                     }
                     local.extend_from_slice((&chunk)[0..n]);
                 }
-                out_buf_t.get().with(
-                    fn(dst: &mut ArrayList<u8>) {
-                        dst.extend_from_slice(local.as_slice());
+                out_state_t.get().with(
+                    fn [move local, move read_err](dst: &mut PipeIoState) {
+                        dst.bytes.extend_from_slice(local.as_slice());
+                        dst.completed = true;
+                        if (read_err) {
+                            dst.io_error = true;
+                            dst.error_detail = String::from("I/O error reading formatter stdout");
+                        }
+                    }
+                );
+            } else {
+                out_state_t.get().with(
+                    fn(dst: &mut PipeIoState) {
+                        dst.io_error = true;
+                        dst.completed = true;
+                        dst.error_detail = String::from("formatter stdout pipe unavailable");
                     }
                 );
             }
@@ -124,10 +221,11 @@ pub fn format_agni_source_via_stdin(
     );
 
     let err_reader = thread::start_void(
-        fn [move stderr_opt, move err_buf_t]() {
+        fn [move stderr_opt, move err_state_t]() {
             if let p0 = move stderr_opt {
                 var p = move p0;
                 var local = ArrayList<u8>::new();
+                var read_err = false;
                 var chunk: u8[16384] = [0; 16384];
                 while (true) {
                     var n: usize = 0;
@@ -137,49 +235,141 @@ pub fn format_agni_source_via_stdin(
                             n = k;
                             ok_r = true;
                         },
-                        err(_) => {},
+                        err(_) => {
+                            read_err = true;
+                        },
                     }
                     if (!ok_r || n == 0) {
                         break;
                     }
                     local.extend_from_slice((&chunk)[0..n]);
                 }
-                err_buf_t.get().with(
-                    fn(dst: &mut ArrayList<u8>) {
-                        dst.extend_from_slice(local.as_slice());
+                err_state_t.get().with(
+                    fn [move local, move read_err](dst: &mut PipeIoState) {
+                        dst.bytes.extend_from_slice(local.as_slice());
+                        dst.completed = true;
+                        if (read_err) {
+                            dst.io_error = true;
+                            dst.error_detail = String::from("I/O error reading formatter stderr");
+                        }
+                    }
+                );
+            } else {
+                err_state_t.get().with(
+                    fn(dst: &mut PipeIoState) {
+                        dst.io_error = true;
+                        dst.completed = true;
+                        dst.error_detail = String::from("formatter stderr pipe unavailable");
                     }
                 );
             }
         }
     );
 
-    // Drain writer, stdout, and stderr concurrently BEFORE `child.wait()` so large outputs
-    // can never fill a pipe buffer and deadlock the child.
-    discard (move writer).join();
-    discard (move out_reader).join();
-    discard (move err_reader).join();
-
+    // Wait for child with bounded deadline while reader/writer threads drain pipes concurrently.
+    let started = Instant::now();
+    var timed_out = false;
     var wait_ok = false;
     var exit_code: i32 = -1;
-    match child.wait() {
-        ok(st) => {
-            wait_ok = true;
-            exit_code = st.code() ?? -1;
-        },
-        err(_) => {},
+    let effective_timeout = if (timeout_ms == 0) { DEFAULT_FMT_TIMEOUT_MS } else { timeout_ms };
+    while (true) {
+        match child.try_wait() {
+            ok(status_opt) => {
+                if let st = status_opt {
+                    wait_ok = true;
+                    exit_code = st.code() ?? -1;
+                    break;
+                }
+            },
+            err(_) => {
+                discard child.kill();
+                discard child.wait();
+                break;
+            },
+        }
+        if (started.elapsed().as_millis() >= effective_timeout) {
+            timed_out = true;
+            discard child.kill();
+            discard child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 
-    let stdout_s = out_buf_shared.get().with(
-        fn(b: &mut ArrayList<u8>): String {
-            return String::from_utf8_lossy(b.as_slice());
-        }
-    );
-    let stderr_s = err_buf_shared.get().with(
-        fn(b: &mut ArrayList<u8>): String {
-            return String::from_utf8_lossy(b.as_slice());
+    (move writer).join();
+    (move out_reader).join();
+    (move err_reader).join();
+
+    var writer_joined = false;
+    var write_err = false;
+    var write_msg = String::new();
+    write_state.get().with(
+        fn(st: &mut PipeIoState) {
+            writer_joined = st.completed;
+            write_err = st.io_error;
+            if (st.io_error) {
+                write_msg = st.error_detail.clone();
+            }
         }
     );
 
+    var out_joined = false;
+    var out_read_err = false;
+    var out_read_msg = String::new();
+    var out_valid_utf8 = false;
+    var stdout_s = String::new();
+    var out_len: usize = 0;
+    out_state.get().with(
+        fn(st: &mut PipeIoState) {
+            out_joined = st.completed;
+            out_read_err = st.io_error;
+            if (st.io_error) {
+                out_read_msg = st.error_detail.clone();
+            }
+            out_len = st.bytes.len();
+            if (utf8::validate(st.bytes.as_slice())) {
+                out_valid_utf8 = true;
+                var copy_b = ArrayList<u8>::with_capacity(st.bytes.len());
+                copy_b.extend_from_slice(st.bytes.as_slice());
+                match String::from_utf8(move copy_b) {
+                    ok(s) => {
+                        stdout_s = move s;
+                    },
+                    err(_) => {
+                        out_valid_utf8 = false;
+                    },
+                }
+            }
+        }
+    );
+
+    var err_joined = false;
+    var err_read_err = false;
+    var stderr_s = String::new();
+    err_state.get().with(
+        fn(st: &mut PipeIoState) {
+            err_joined = st.completed;
+            err_read_err = st.io_error;
+            stderr_s = String::from_utf8_lossy(st.bytes.as_slice());
+        }
+    );
+
+    if (timed_out) {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: String::from("agni fmt --stdin timed out and was terminated"),
+        };
+    }
+    if (!writer_joined || !out_joined || !err_joined) {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: String::from("formatter I/O worker thread failed to join cleanly"),
+        };
+    }
     if (!wait_ok) {
         return FormatResult {
             ok: false,
@@ -188,26 +378,88 @@ pub fn format_agni_source_via_stdin(
             error_message: String::from("failed waiting for agni fmt --stdin exit"),
         };
     }
-    if (exit_code == 0) {
-        let changed = stdout_s.view() != source;
+    if (exit_code != 0) {
+        let err_msg = if (stderr_s.view().trim().bytes().len() > 0) {
+            String::from(stderr_s.view().trim())
+        } else {
+            String::from("agni fmt --stdin failed")
+        };
         return FormatResult {
-            ok: true,
-            formatted: move stdout_s,
-            changed: changed,
-            error_message: String::new(),
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: move err_msg,
         };
     }
-    let err_msg = if (stderr_s.view().trim().bytes().len() > 0) {
-        String::from(stderr_s.view().trim())
-    } else {
-        String::from("agni fmt --stdin failed")
-    };
+    if (write_err) {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: move write_msg,
+        };
+    }
+    if (out_read_err || err_read_err) {
+        let msg = if (out_read_err) {
+            move out_read_msg
+        } else {
+            String::from("I/O error reading formatter stderr")
+        };
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: move msg,
+        };
+    }
+    if (!out_valid_utf8) {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: String::from("formatter returned invalid UTF-8 output"),
+        };
+    }
+    if (!is_all_whitespace(source) && is_all_whitespace(stdout_s.view())) {
+        return FormatResult {
+            ok: false,
+            formatted: String::from(source),
+            changed: false,
+            error_message: String::from("formatter returned empty output for non-empty source"),
+        };
+    }
+
+    let changed = stdout_s.view() != source;
     return FormatResult {
-        ok: false,
-        formatted: String::from(source),
-        changed: false,
-        error_message: move err_msg,
+        ok: true,
+        formatted: move stdout_s,
+        changed: changed,
+        error_message: String::new(),
     };
+}
+
+/// Formats Agni source code through real `agni fmt --stdin --stdin-filepath <virtual_path>`
+/// using `DEFAULT_FMT_TIMEOUT_MS`.
+pub fn format_agni_source_via_stdin(
+    agni_bin: StringView,
+    virtual_path: StringView,
+    source: StringView
+): FormatResult {
+    return format_agni_source_via_stdin_with_timeout(
+        agni_bin,
+        virtual_path,
+        source,
+        DEFAULT_FMT_TIMEOUT_MS
+    );
+}
+
+/// Alias export for callers using `format_agni_stdin`.
+pub fn format_agni_stdin(
+    agni_bin: StringView,
+    virtual_path: StringView,
+    source: StringView
+): FormatResult {
+    return format_agni_source_via_stdin(agni_bin, virtual_path, source);
 }
 
 fn run_agni_fix_mode(
@@ -252,6 +504,11 @@ fn run_agni_fix_mode(
 /// Runs real `agni fix --dry-run` in `project_dir` without modifying files.
 pub fn run_agni_fix_preview(agni_bin: StringView, project_dir: StringView): FixRunResult {
     return run_agni_fix_mode(agni_bin, project_dir, true);
+}
+
+/// Alias export for callers using `run_fix_dry_run`.
+pub fn run_fix_dry_run(agni_bin: StringView, project_dir: StringView): FixRunResult {
+    return run_agni_fix_preview(agni_bin, project_dir);
 }
 
 /// Runs real `agni fix` in `project_dir` to apply compiler fixes.

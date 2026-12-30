@@ -29,12 +29,15 @@ pub import chrome_views::paint_tab_bar_hover;
 pub import chrome_views::paint_top_chrome;
 pub import chrome_views::paint_top_chrome_hover;
 
+pub import commands::CMD_BUILD_FMT;
 pub import commands::CMD_BUILD_RUN;
 pub import commands::CMD_CONTEXT_ACTIONS;
 pub import commands::CMD_DEBUG_START;
 pub import commands::CMD_DEBUG_STOP;
 pub import commands::CMD_DOCK_LEFT_TOGGLE;
 pub import commands::CMD_DOCK_RIGHT_TOGGLE;
+pub import commands::CMD_EDIT_FORMAT_DOC;
+pub import commands::CMD_EDIT_QUICK_FIX_CURSOR;
 pub import commands::CMD_ESCAPE_UNWIND;
 pub import commands::CMD_FILE_SAVE;
 pub import commands::CMD_GOTO_DEFINITION;
@@ -46,7 +49,9 @@ pub import commands::CMD_PANEL_BOTTOM_TOGGLE;
 pub import commands::CMD_RENAME;
 pub import commands::CMD_SEARCH_EVERYWHERE;
 pub import commands::CMD_TAB_RESTORE;
+pub import commands::CMD_TEST_RUN_ALL;
 pub import commands::CMD_TEST_RUN_AT_CURSOR;
+pub import commands::CMD_VIEW_SETTINGS;
 pub import commands::CMD_VIEW_SPLIT;
 pub import commands::CTX_COMPOSING_IME;
 pub import commands::CTX_DIALOG_OPEN;
@@ -222,6 +227,7 @@ pub import tool_views::TemplateChoice;
 pub import tool_views::TemplateWizardModel;
 pub import tool_views::TestResultRow;
 pub import tool_views::TestRowStatus;
+pub import tool_views::TimelineEntry;
 pub import tool_views::VariableRow;
 pub import tool_views::hit_test_right_tab;
 pub import tool_views::truncate_ellipsis;
@@ -329,6 +335,54 @@ fn create_text_backend(headless: bool): StudioTextBackend fails SeamError {
     @target::os("linux") {
         return ok(StudioTextBackend::mock { inner: MockTextBackend::new() });
     }
+}
+
+/// Reason an interactive unsaved-changes confirmation prompt was opened (`D03`).
+pub enum ClosePromptReason: u8 impl Copy {
+    none = 0,
+    window_close = 1,
+    last_tab = 2,
+    open_folder = 3,
+    wizard_create = 4,
+}
+
+/// Interactive close-confirmation modal state (`D03`).
+/// `choice`: `0=pending, 1=save_all, 2=discard, 3=cancel`.
+pub struct ClosePromptState {
+    pub visible: bool;
+    pub reason: ClosePromptReason;
+    pub dirty_paths: ArrayList<String>;
+    pub choice: u8;
+}
+
+pub fn ClosePromptState::empty(): ClosePromptState {
+    return ClosePromptState {
+        visible: false,
+        reason: ClosePromptReason::none,
+        dirty_paths: ArrayList<String>::new(),
+        choice: 0,
+    };
+}
+
+/// Persistent user preference model backing the dedicated Settings view (`W02`).
+pub struct StudioSettingsState {
+    pub font_size: f32;
+    pub tab_size: u32;
+    pub format_on_save: bool;
+    pub theme: String;
+    pub agni_bin: String;
+    pub external_reload_mode: String;
+}
+
+pub fn StudioSettingsState::defaults(): StudioSettingsState {
+    return StudioSettingsState {
+        font_size: 14.0,
+        tab_size: 4,
+        format_on_save: false,
+        theme: String::from("dark"),
+        agni_bin: String::new(),
+        external_reload_mode: String::from("prompt"),
+    };
 }
 
 /// Result returned by `recover_surface_after_gpu_loss` (`P03.4`, `6.4`).
@@ -471,10 +525,23 @@ pub struct StudioWorkbench {
     pub pending_tab_switched: bool;
     /// Set when user clicks a file row in Left Dock `Git Changes`.
     pub pending_open_git_diff_path: String;
+    /// Exact Git side for `pending_open_git_diff_path` (`0=staged, 1=unstaged, 2=untracked, 3=conflict`).
+    pub pending_open_git_diff_side: u8;
     /// Set when user clicks a Debug sub-bar control button (`"continue"`, `"next"`, `"stepIn"`, `"stepOut"`, `"stop"`).
     pub pending_debug_cmd: String;
     /// Set when `CMD_FILE_SAVE` runs via shortcut or command palette.
     pub pending_save_doc: bool;
+    /// Targeted document ID captured at `Ctrl+S` dispatch (`D06`).
+    pub pending_save_doc_id: u64;
+    /// Targeted pane ID (`1=primary`, `2=secondary`) captured at `Ctrl+S` dispatch (`D06`).
+    pub pending_save_pane_id: u32;
+    /// Targeted document revision captured at `Ctrl+S` dispatch (`D06`).
+    pub pending_save_rev: u64;
+    /// Interactive unsaved-changes confirmation prompt (`D03`).
+    pub close_prompt: ClosePromptState;
+    /// Dedicated Settings overlay state (`W02`).
+    pub settings: StudioSettingsState;
+    pub settings_open: bool;
     /// Synced host CapsLock state used by `vk_to_typed_text`.
     pub caps_lock_active: bool;
     /// Timestamp of last user keyboard/click input for solid-then-blink caret.
@@ -522,6 +589,8 @@ pub struct StudioWorkbench {
     pub pending_save_all_docs: bool;
     /// Relative path requested for Git stage/unstage toggle (`[+]`/`[-]`).
     pub pending_git_toggle_stage_path: String;
+    /// Exact Git side for `pending_git_toggle_stage_path` (`0=staged, 1=unstaged, 2=untracked, 3=conflict`).
+    pub pending_git_toggle_side: u8;
     /// Commit message submitted from Git sidebar input (`Enter`).
     pub pending_git_commit_msg: String;
     /// Active pane splitter drag (`0=none, 1=left, 2=right, 3=bottom`).
@@ -719,8 +788,15 @@ pub fn build_studio_app(
         pending_show_layout_in_editor: false,
         pending_tab_switched: false,
         pending_open_git_diff_path: String::new(),
+        pending_open_git_diff_side: 1,
         pending_debug_cmd: String::new(),
         pending_save_doc: false,
+        pending_save_doc_id: 0,
+        pending_save_pane_id: 1,
+        pending_save_rev: 0,
+        close_prompt: ClosePromptState::empty(),
+        settings: StudioSettingsState::defaults(),
+        settings_open: false,
         caps_lock_active: false,
         last_input_ms: 0,
         last_paint_ms: 0,
@@ -746,6 +822,7 @@ pub fn build_studio_app(
         pending_workspace_search: String::new(),
         pending_save_all_docs: false,
         pending_git_toggle_stage_path: String::new(),
+        pending_git_toggle_side: 1,
         pending_git_commit_msg: String::new(),
         dragging_splitter: 0,
         last_applied_cursor_kind: 255,
@@ -1102,6 +1179,225 @@ pub fn StudioWorkbench.find_doc_index(doc_id: u64): usize? {
     return null;
 }
 
+/// Finds index in `self.docs` by normalized `canonical_key` (`D04`).
+pub fn StudioWorkbench.find_doc_by_canonical_key(key: StringView): usize? {
+    if (key.is_empty()) {
+        return null;
+    }
+    for (i in 0..self.docs.len()) {
+        if (self.docs[i].canonical_key.view() == key) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Synchronizes every open `TabItem.dirty` badge strictly from its `EditorDocument.dirty` (`D01`).
+pub mut fn StudioWorkbench.sync_all_tab_dirty_badges() {
+    for (i in 0..self.shell.tabs.len()) {
+        let did = self.shell.tabs[i].doc_id;
+        if let idx = self.find_doc_index(did) {
+            self.docs[idx].sync_dirty_from_buffer();
+            self.shell.tabs[i].dirty = self.docs[idx].dirty;
+        }
+    }
+}
+
+/// Opens an interactive close-confirmation prompt when any open document is dirty (`D03`).
+/// Returns `true` if a prompt was opened (caller should defer closing/switching).
+pub mut fn StudioWorkbench.request_close_prompt(reason: ClosePromptReason): bool {
+    self.close_prompt.dirty_paths.clear();
+    for (i in 0..self.docs.len()) {
+        self.docs[i].sync_dirty_from_buffer();
+        if (self.docs[i].dirty) {
+            self.close_prompt.dirty_paths.push(
+                String::from(self.docs[i].path.view())
+            );
+        }
+    }
+    if (self.close_prompt.dirty_paths.is_empty()) {
+        self.close_prompt.visible = false;
+        self.close_prompt.reason = ClosePromptReason::none;
+        self.close_prompt.choice = 0;
+        return false;
+    }
+    self.close_prompt.visible = true;
+    self.close_prompt.reason = reason;
+    self.close_prompt.choice = 0;
+    self.shell.dialog_open = true;
+    return true;
+}
+
+/// Records the user's choice (`1=save_all, 2=discard, 3=cancel`) on the close confirmation prompt.
+pub mut fn StudioWorkbench.resolve_close_prompt(choice: u8) {
+    self.close_prompt.choice = choice;
+    self.close_prompt.visible = false;
+    self.shell.dialog_open = false;
+    if (choice == 1) {
+        self.pending_save_all_docs = true;
+    } else if (choice == 3) {
+        self.close_prompt.reason = ClosePromptReason::none;
+    }
+}
+
+/// Opens or focuses a document keyed by `canonical_key` without creating duplicate buffers (`D04`).
+/// When `open_in_split == true`, assigns ONLY `self.secondary_view` and leaves `self.primary_view` untouched (`D06`).
+pub mut fn StudioWorkbench.open_or_focus_document(
+    canonical_key: StringView,
+    path: StringView,
+    label: StringView,
+    initial_text: StringView,
+    open_in_split: bool,
+): u64 {
+    var doc_id: u64 = 0;
+    var gen: u64 = 0;
+    if let existing_idx = self.find_doc_by_canonical_key(canonical_key) {
+        doc_id = self.docs[existing_idx].doc_id;
+        gen = self.docs[existing_idx].open_generation;
+    } else {
+        doc_id = self.next_doc_id;
+        self.next_doc_id += 1;
+        gen = self.next_open_gen;
+        self.next_open_gen += 1;
+        var doc = EditorDocument::new(doc_id, gen, path, initial_text);
+        doc.canonical_key = String::from(canonical_key);
+        doc.is_untitled = path.is_empty();
+        self.docs.push(move doc);
+    }
+    if (open_in_split) {
+        if let idx = self.find_doc_index(doc_id) {
+            self.secondary_view.doc_id = doc_id;
+            self.secondary_view.set_caret(&self.docs[idx], 0);
+            self.secondary_view.scroll_line = 0;
+            self.secondary_view.scroll_sub_y = 0.0;
+        }
+        self.shell.split_open = true;
+    } else {
+        if let old_tidx = self.shell.find_tab_index(self.shell.active_tab_id) {
+            self.shell.tabs[old_tidx].saved_caret_byte = self.primary_view.caret_byte;
+            self.shell.tabs[old_tidx].saved_scroll_line = self.primary_view.scroll_line;
+        }
+        if let old_didx = self.find_doc_index(self.primary_view.doc_id) {
+            self.docs[old_didx].break_undo_group();
+        }
+        let tid = self.shell.open_persistent_tab(doc_id, gen, label, path);
+        self.restore_primary_tab_state(tid);
+    }
+    self.sync_all_tab_dirty_badges();
+    self.dirty_canvases = 0xFFFF;
+    self.shell.sync_to_host(&mut self.app.host);
+    return doc_id;
+}
+
+/// Restores `new_tab_id`'s document, saved caret, and saved scroll line into `primary_view` (`D09`).
+mut fn StudioWorkbench.restore_primary_tab_state(new_tab_id: u64) {
+    if let new_tidx = self.shell.find_tab_index(new_tab_id) {
+        let target_doc_id = self.shell.tabs[new_tidx].doc_id;
+        let saved_caret = self.shell.tabs[new_tidx].saved_caret_byte;
+        let saved_scroll = self.shell.tabs[new_tidx].saved_scroll_line;
+        self.shell.active_tab_id = new_tab_id;
+        self.primary_view.doc_id = target_doc_id;
+        if let np = self.find_doc_index(target_doc_id) {
+            self.primary_view.set_caret(&self.docs[np], saved_caret);
+            let max_ln = if (self.docs[np].line_count() > 0) {
+                self.docs[np].line_count() - 1
+            } else {
+                0
+            };
+            self.primary_view.scroll_line = if (saved_scroll > max_ln) {
+                max_ln
+            } else {
+                saved_scroll
+            };
+            self.primary_view.scroll_sub_y = 0.0;
+            self.shell.status.line_ending = self.docs[np].line_ending;
+        }
+    }
+    self.primary_view.hover_query_gen += 1;
+    self.primary_view.completion_query_gen += 1;
+    self.primary_view.hover_tooltip_state.visible = false;
+    self.primary_view.completion_popup.visible = false;
+    self.sync_all_tab_dirty_badges();
+}
+
+/// Switches the primary pane to `new_tab_id`, saving the outgoing tab's caret/scroll and restoring the target's (`D09`).
+pub mut fn StudioWorkbench.switch_primary_tab_to(new_tab_id: u64) {
+    if let old_tidx = self.shell.find_tab_index(self.shell.active_tab_id) {
+        self.shell.tabs[old_tidx].saved_caret_byte = self.primary_view.caret_byte;
+        self.shell.tabs[old_tidx].saved_scroll_line = self.primary_view.scroll_line;
+    }
+    if let old_didx = self.find_doc_index(self.primary_view.doc_id) {
+        self.docs[old_didx].break_undo_group();
+    }
+    self.restore_primary_tab_state(new_tab_id);
+}
+
+/// Resets workspace-scoped documents, tabs, tool lists, and transient editor overlays cleanly (`D09`).
+pub mut fn StudioWorkbench.reset_workspace_state() {
+    self.docs.clear();
+    self.shell.tabs.clear();
+    self.shell.closed_tabs.clear();
+    self.shell.active_tab_id = 0;
+    self.shell.split_open = false;
+    self.shell.diff_open = false;
+    self.left_tool.explorer.clear();
+    self.left_tool.outline.clear();
+    self.left_tool.search_hits.clear();
+    self.left_tool.git_items.clear();
+    self.left_tool.timeline_entries.clear();
+    self.left_tool.packages.clear();
+    self.left_tool.git_error = String::new();
+    self.left_tool.total_staged = 0;
+    self.left_tool.total_unstaged = 0;
+    self.left_tool.total_untracked = 0;
+    self.left_tool.total_conflicts = 0;
+    self.bottom_tool.breakpoints.clear();
+    self.bottom_tool.problems.clear();
+    self.bottom_tool.test_rows.clear();
+    self.bottom_tool.build_lines.clear();
+    self.bottom_tool.output_lines.clear();
+    self.diff_model = DiffDocumentModel::new_virtual("diff", 0);
+    self.primary_view.doc_id = 0;
+    self.primary_view.caret_byte = 0;
+    self.primary_view.sel_anchor_byte = 0;
+    self.primary_view.scroll_line = 0;
+    self.primary_view.syntax_spans.clear();
+    self.primary_view.diag_underlines.clear();
+    self.primary_view.gutter_meta.clear();
+    self.primary_view.inline_pills.clear();
+    self.primary_view.find_bar = FindBarState::empty();
+    self.primary_view.hover_tooltip_state = HoverTooltipState::empty();
+    self.primary_view.completion_popup = CompletionOverlay::empty();
+    self.primary_view.rename_open = false;
+    self.primary_view.goto_line_open = false;
+    self.primary_view.context_menu = ContextMenuState::empty();
+    self.primary_view.hover_query_gen += 1;
+    self.primary_view.completion_query_gen += 1;
+    self.secondary_view.doc_id = 0;
+    self.secondary_view.caret_byte = 0;
+    self.secondary_view.sel_anchor_byte = 0;
+    self.secondary_view.scroll_line = 0;
+    self.secondary_view.syntax_spans.clear();
+    self.secondary_view.diag_underlines.clear();
+    self.secondary_view.gutter_meta.clear();
+    self.secondary_view.inline_pills.clear();
+    self.secondary_view.find_bar = FindBarState::empty();
+    self.secondary_view.hover_tooltip_state = HoverTooltipState::empty();
+    self.secondary_view.completion_popup = CompletionOverlay::empty();
+    self.secondary_view.rename_open = false;
+    self.secondary_view.goto_line_open = false;
+    self.secondary_view.context_menu = ContextMenuState::empty();
+    self.secondary_view.hover_query_gen += 1;
+    self.secondary_view.completion_query_gen += 1;
+    self.close_prompt = ClosePromptState::empty();
+    self.pending_save_doc = false;
+    self.pending_save_doc_id = 0;
+    self.pending_save_pane_id = 1;
+    self.pending_save_rev = 0;
+    self.dirty_canvases = 0xFFFF;
+    self.shell.sync_to_host(&mut self.app.host);
+}
+
 /// Splits the secondary pane to share the same `doc_id` with independent caret/scroll.
 pub mut fn StudioWorkbench.split_secondary_to_doc(doc_id: u64): bool {
     if let idx = self.find_doc_index(doc_id) {
@@ -1216,9 +1512,15 @@ pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
     } else if (action_id == CMD_FILE_SAVE) {
         self.shell.save_intent_count += 1;
         self.pending_save_doc = true;
+        self.pending_save_doc_id = self.primary_view.doc_id;
+        self.pending_save_pane_id = 1;
         if let idx = self.find_doc_index(self.primary_view.doc_id) {
+            self.pending_save_rev = self.docs[idx].revision;
             self.shell.last_saved_revision = self.docs[idx].revision;
+            self.docs[idx].break_undo_group();
         }
+    } else if (action_id == CMD_VIEW_SETTINGS) {
+        self.settings_open = !self.settings_open;
     } else if (action_id == CMD_PALETTE_COMMANDS || action_id == CMD_PALETTE_FILES) {
         self.rebuild_palette_catalog();
         self.palette_model.input.clear();
@@ -1252,6 +1554,11 @@ pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
         if (self.run_menu_open) {
             self.run_menu_open = false;
             self.dirty_canvases = self.dirty_canvases | (1 << 5);
+        } else if (self.close_prompt.visible) {
+            self.resolve_close_prompt(3);
+            self.shell.pop_modal_focus();
+        } else if (self.settings_open) {
+            self.settings_open = false;
         } else if (self.shell.wizard_open) {
             self.shell.wizard_open = false;
             self.shell.pop_modal_focus();
@@ -1291,12 +1598,16 @@ pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
             };
         }
     } else if (action_id == CMD_TAB_RESTORE) {
+        if let old_tidx = self.shell.find_tab_index(self.shell.active_tab_id) {
+            self.shell.tabs[old_tidx].saved_caret_byte = self.primary_view.caret_byte;
+            self.shell.tabs[old_tidx].saved_scroll_line = self.primary_view.scroll_line;
+        }
+        if let old_didx = self.find_doc_index(self.primary_view.doc_id) {
+            self.docs[old_didx].break_undo_group();
+        }
         if let restored_tid = self.shell.restore_closed_tab() {
-            if let tidx = self.shell.find_tab_index(restored_tid) {
-                let doc_id = self.shell.tabs[tidx].doc_id;
-                self.primary_view.doc_id = doc_id;
-                self.shell.focus_region = String::from("editor-primary");
-            }
+            self.restore_primary_tab_state(restored_tid);
+            self.shell.focus_region = String::from("editor-primary");
         }
     }
     self.dirty_canvases = 0xFFFF;
@@ -1379,6 +1690,9 @@ fn parse_bottom_tab(s: StringView): BottomPanelTab {
     }
     if (s == "perf") {
         return BottomPanelTab::perf;
+    }
+    if (s == "output") {
+        return BottomPanelTab::output;
     }
     return BottomPanelTab::problems;
 }
@@ -1716,7 +2030,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             self.execute_action(CMD_PANEL_BOTTOM_TOGGLE);
                         },
                         .settings => {
-                            self.execute_action(CMD_PALETTE_COMMANDS);
+                            self.execute_action(CMD_VIEW_SETTINGS);
                         },
                         .git_branch => {
                             self.shell.left_dock_open = true;
@@ -1774,7 +2088,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             );
                         },
                         .settings => {
-                            self.execute_action(CMD_PALETTE_COMMANDS);
+                            self.execute_action(CMD_VIEW_SETTINGS);
                         },
                         .files => {
                             if (
@@ -1921,16 +2235,12 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             hit.1 < self.shell.tabs.len()
                     ) {
                         let tid = self.shell.tabs[hit.1].tab_id;
-                        discard self.shell.close_tab(tid);
-                        if let tidx = self.shell.find_tab_index(self.shell.active_tab_id) {
-                            self.primary_view.doc_id = self.shell.tabs[tidx].doc_id;
-                            if let np = self.find_doc_index(self.primary_view.doc_id) {
-                                self.primary_view.set_caret(
-                                    &self.docs[np],
-                                    self.primary_view.caret_byte
-                                );
-                            }
+                        if (tid == self.shell.active_tab_id) {
+                            self.shell.tabs[hit.1].saved_caret_byte = self.primary_view.caret_byte;
+                            self.shell.tabs[hit.1].saved_scroll_line = self.primary_view.scroll_line;
                         }
+                        discard self.shell.close_tab(tid);
+                        self.restore_primary_tab_state(self.shell.active_tab_id);
                         self.pending_tab_switched = true;
                         self.dirty_canvases = self.dirty_canvases | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
                         self.shell.sync_to_host(&mut self.app.host);
@@ -1940,14 +2250,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         .activate => {
                             if (hit.1 < self.shell.tabs.len()) {
                                 let tid = self.shell.tabs[hit.1].tab_id;
-                                self.shell.active_tab_id = tid;
-                                self.primary_view.doc_id = self.shell.tabs[hit.1].doc_id;
-                                if let np = self.find_doc_index(self.primary_view.doc_id) {
-                                    self.primary_view.set_caret(
-                                        &self.docs[np],
-                                        self.primary_view.caret_byte
-                                    );
-                                }
+                                self.switch_primary_tab_to(tid);
                                 self.pending_tab_switched = true;
                                 self.dirty_canvases = self.dirty_canvases | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
                                 if (self.primary_canvas.is_valid()) {
@@ -1964,18 +2267,12 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         .close => {
                             if (hit.1 < self.shell.tabs.len()) {
                                 let tid = self.shell.tabs[hit.1].tab_id;
-                                discard self.shell.close_tab(tid);
-                                if let tidx = self.shell.find_tab_index(
-                                    self.shell.active_tab_id
-                                ) {
-                                    self.primary_view.doc_id = self.shell.tabs[tidx].doc_id;
-                                    if let np = self.find_doc_index(self.primary_view.doc_id) {
-                                        self.primary_view.set_caret(
-                                            &self.docs[np],
-                                            self.primary_view.caret_byte
-                                        );
-                                    }
+                                if (tid == self.shell.active_tab_id) {
+                                    self.shell.tabs[hit.1].saved_caret_byte = self.primary_view.caret_byte;
+                                    self.shell.tabs[hit.1].saved_scroll_line = self.primary_view.scroll_line;
                                 }
+                                discard self.shell.close_tab(tid);
+                                self.restore_primary_tab_state(self.shell.active_tab_id);
                                 self.pending_tab_switched = true;
                                 self.dirty_canvases = self.dirty_canvases | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
                                 if (self.primary_canvas.is_valid()) {
@@ -2357,22 +2654,22 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                     if (tidx_m < self.shell.tabs.len()) {
                                         let target_tid = self.shell.tabs[tidx_m].tab_id;
                                         if (ti == 0) {
-                                            discard self.shell.close_tab(target_tid);
-                                            if let new_a = self.shell.find_tab_index(
-                                                self.shell.active_tab_id
-                                            ) {
-                                                self.primary_view.doc_id = self.shell.tabs[new_a].doc_id;
-                                                if let np = self.find_doc_index(
-                                                    self.primary_view.doc_id
-                                                ) {
-                                                    self.primary_view.set_caret(
-                                                        &self.docs[np],
-                                                        self.primary_view.caret_byte
-                                                    );
-                                                }
+                                            if (target_tid == self.shell.active_tab_id) {
+                                                self.shell.tabs[tidx_m].saved_caret_byte = self.primary_view.caret_byte;
+                                                self.shell.tabs[tidx_m].saved_scroll_line = self.primary_view.scroll_line;
                                             }
+                                            discard self.shell.close_tab(target_tid);
+                                            self.restore_primary_tab_state(
+                                                self.shell.active_tab_id
+                                            );
                                             self.pending_tab_switched = true;
                                         } else if (ti == 1) {
+                                            if let old_tidx = self.shell.find_tab_index(
+                                                self.shell.active_tab_id
+                                            ) {
+                                                self.shell.tabs[old_tidx].saved_caret_byte = self.primary_view.caret_byte;
+                                                self.shell.tabs[old_tidx].saved_scroll_line = self.primary_view.scroll_line;
+                                            }
                                             var other_ids = ArrayList<u64>::new();
                                             for (oi in 0..self.shell.tabs.len()) {
                                                 if (self.shell.tabs[oi].tab_id != target_tid) {
@@ -2384,18 +2681,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                             for (oi in 0..other_ids.len()) {
                                                 discard self.shell.close_tab(other_ids[oi]);
                                             }
-                                            self.shell.active_tab_id = target_tid;
-                                            if let new_a = self.shell.find_tab_index(target_tid) {
-                                                self.primary_view.doc_id = self.shell.tabs[new_a].doc_id;
-                                                if let np = self.find_doc_index(
-                                                    self.primary_view.doc_id
-                                                ) {
-                                                    self.primary_view.set_caret(
-                                                        &self.docs[np],
-                                                        self.primary_view.caret_byte
-                                                    );
-                                                }
-                                            }
+                                            self.restore_primary_tab_state(target_tid);
                                             self.pending_tab_switched = true;
                                         } else if (ti == 2) {
                                             self.execute_action(CMD_VIEW_SPLIT);
@@ -2434,7 +2720,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                             "studio.build.release"
                                         );
                                     } else if (ri == 3) {
-                                        self.execute_action(CMD_TEST_RUN_AT_CURSOR);
+                                        self.execute_action(CMD_TEST_RUN_ALL);
                                     } else if (ri == 4) {
                                         self.execute_action("studio.build.check");
                                     } else if (ri == 5) {
@@ -2976,19 +3262,9 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                             cur = tidx;
                                         }
                                         let nxt = (cur + 1) % ntabs;
-                                        self.shell.active_tab_id = self.shell.tabs[nxt].tab_id;
-                                        self.primary_view.doc_id = self.shell.tabs[nxt].doc_id;
-                                        if let np = self.find_doc_index(
-                                            self.primary_view.doc_id
-                                        ) {
-                                            let lim = self.docs[np].byte_len();
-                                            let c = if (self.primary_view.caret_byte > lim) {
-                                                lim
-                                            } else {
-                                                self.primary_view.caret_byte
-                                            };
-                                            self.primary_view.set_caret(&self.docs[np], c);
-                                        }
+                                        self.switch_primary_tab_to(
+                                            self.shell.tabs[nxt].tab_id
+                                        );
                                         self.pending_tab_switched = true;
                                         self.shell.sync_to_host(&mut self.app.host);
                                         if (self.tabbar_canvas.is_valid()) {
@@ -3010,19 +3286,9 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                             cur = tidx;
                                         }
                                         let prv = (cur + ntabs - 1) % ntabs;
-                                        self.shell.active_tab_id = self.shell.tabs[prv].tab_id;
-                                        self.primary_view.doc_id = self.shell.tabs[prv].doc_id;
-                                        if let np = self.find_doc_index(
-                                            self.primary_view.doc_id
-                                        ) {
-                                            let lim = self.docs[np].byte_len();
-                                            let c = if (self.primary_view.caret_byte > lim) {
-                                                lim
-                                            } else {
-                                                self.primary_view.caret_byte
-                                            };
-                                            self.primary_view.set_caret(&self.docs[np], c);
-                                        }
+                                        self.switch_primary_tab_to(
+                                            self.shell.tabs[prv].tab_id
+                                        );
                                         self.pending_tab_switched = true;
                                         self.shell.sync_to_host(&mut self.app.host);
                                         if (self.tabbar_canvas.is_valid()) {
@@ -3238,12 +3504,12 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                     self.shell.sync_to_host(&mut self.app.host);
                                 } else if (ev.key == 0x57) {
                                     let tid = self.shell.active_tab_id;
-                                    discard self.shell.close_tab(tid);
-                                    if let tidx = self.shell.find_tab_index(
-                                        self.shell.active_tab_id
-                                    ) {
-                                        self.primary_view.doc_id = self.shell.tabs[tidx].doc_id;
+                                    if let old_tidx = self.shell.find_tab_index(tid) {
+                                        self.shell.tabs[old_tidx].saved_caret_byte = self.primary_view.caret_byte;
+                                        self.shell.tabs[old_tidx].saved_scroll_line = self.primary_view.scroll_line;
                                     }
+                                    discard self.shell.close_tab(tid);
+                                    self.restore_primary_tab_state(self.shell.active_tab_id);
                                     self.pending_tab_switched = true;
                                     self.shell.sync_to_host(&mut self.app.host);
                                 } else if (ev.key == 0x54 && shift) {
@@ -3756,6 +4022,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         self.primary_view.doc_id,
                         self.docs[pidx].dirty
                     );
+                    self.sync_all_tab_dirty_badges();
                 }
                 if (changed) {
                     if let cur_pidx = self.find_doc_index(self.primary_view.doc_id) {
@@ -3865,7 +4132,12 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                 } else if (ev.key == 0x53 && shift) {
                                     self.pending_save_all_docs = true;
                                 } else if (ev.key == 0x53) {
+                                    self.shell.save_intent_count += 1;
                                     self.pending_save_doc = true;
+                                    self.pending_save_doc_id = self.secondary_view.doc_id;
+                                    self.pending_save_pane_id = 2;
+                                    self.pending_save_rev = self.docs[sidx].revision;
+                                    self.docs[sidx].break_undo_group();
                                 } else if (ev.key == 0x5A) {
                                     let res_ur = if (shift) {
                                         self.docs[sidx].redo_with_caret()
@@ -4077,6 +4349,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         self.secondary_view.doc_id,
                         self.docs[sidx].dirty
                     );
+                    self.sync_all_tab_dirty_badges();
                     if (self.primary_canvas.is_valid()) {
                         self.dirty_canvases = self.dirty_canvases | (1 << 5);
                         self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
@@ -4449,10 +4722,13 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         if let ci = cm_hit {
                             if (is_git_m && row_m < self.left_tool.git_items.len()) {
                                 let gp = self.left_tool.git_items[row_m].path.view();
+                                let gs = self.left_tool.git_items[row_m].side;
                                 if (ci == 0) {
                                     self.pending_git_toggle_stage_path = String::from(gp);
+                                    self.pending_git_toggle_side = gs;
                                 } else if (ci == 1) {
                                     self.pending_open_git_diff_path = String::from(gp);
+                                    self.pending_open_git_diff_side = gs;
                                 } else if (ci == 2) {
                                     self.pending_open_explorer_path = String::from(gp);
                                 }
@@ -4587,8 +4863,7 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                         self.dirty_canvases = self.dirty_canvases | (1 << 9);
                         self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
                     } else if (acc == 2) {
-                        self.left_tool.mode = LeftToolViewMode::git;
-                        self.shell.left_dock_tab = LeftDockTab::git;
+                        self.left_tool.mode = LeftToolViewMode::timeline;
                         self.shell.sync_to_host(&mut self.app.host);
                         self.dirty_canvases = self.dirty_canvases | (1 << 9);
                         self.app.host.scene_mut().mark_canvas_dirty(self.left_tool_canvas);
@@ -4620,14 +4895,17 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                 self.pending_jump_line = self.left_tool.search_hits[row].line;
                             },
                             .git => {
+                                let gs = self.left_tool.git_items[row].side;
                                 if (ev_buf[i].local_x >= lext.0 - 38.0) {
                                     self.pending_git_toggle_stage_path = String::from(
                                         self.left_tool.git_items[row].path.view()
                                     );
+                                    self.pending_git_toggle_side = gs;
                                 } else {
                                     self.pending_open_git_diff_path = String::from(
                                         self.left_tool.git_items[row].path.view()
                                     );
+                                    self.pending_open_git_diff_side = gs;
                                 }
                             },
                             _ => {},
@@ -4682,8 +4960,8 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                             self.shell.bottom_panel_tab = BottomPanelTab::terminal;
                         },
                         .tab_output => {
-                            self.shell.bottom_panel_tab = BottomPanelTab::build;
-                            self.bottom_tool.mode = BottomToolViewMode::build;
+                            self.shell.bottom_panel_tab = BottomPanelTab::output;
+                            self.bottom_tool.mode = BottomToolViewMode::output;
                         },
                         .collapse => {
                             self.shell.bottom_panel_open = false;
@@ -5353,6 +5631,7 @@ pub mut fn StudioWorkbench.drain_shell_events() {
                 .build => BottomToolViewMode::build,
                 .perf => BottomToolViewMode::profiler,
                 .terminal => BottomToolViewMode::debug,
+                .output => BottomToolViewMode::output,
             };
             self.shell.bottom_panel_open = true;
             self.shell.sync_to_host(&mut self.app.host);
@@ -5382,6 +5661,9 @@ pub mut fn StudioWorkbench.drain_shell_events() {
 /// @fails Propagates `SeamError` from `SeamApp.step_frame`.
 pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
     self.last_paint_ms = now_ms;
+    for (di in 0..self.docs.len()) {
+        self.docs[di].set_clock_ms(now_ms);
+    }
     let prev_blink = self.primary_view.caret_visible;
     let next_blink = if (now_ms <= self.last_input_ms + 600) {
         true

@@ -1,0 +1,288 @@
+/// Portable toolchain and user-configuration path resolution (C04 / D09).
+/// Zero hardcoded developer home directories; resolves strictly from explicit
+/// overrides, environment variables, standard OS install locations, and PATH.
+module toolchain_paths;
+
+import file_io;
+import process;
+import std::collection::array_list::ArrayList;
+import std::env;
+import std::fs;
+import std::path::Path;
+import std::path::PathView;
+import std::process::find_program;
+import std::string::String;
+import std::string::StringView;
+
+fn has_nul(bytes: Slice<u8>): bool {
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn trim_ascii_whitespace(bytes: Slice<u8>): String {
+    var start: usize = 0;
+    var end = bytes.len();
+    while (
+        start < end &&
+            (bytes[start] == 32 || bytes[start] == 9 || bytes[start] == 10 || bytes[start] == 13)
+    ) {
+        start += 1;
+    }
+    while (
+        end > start &&
+            (bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 10 ||
+                bytes[end - 1] == 13)
+    ) {
+        end -= 1;
+    }
+    return String::from_utf8_lossy(bytes[start..end]);
+}
+
+fn is_existing_file(path_text: StringView): bool {
+    let b = path_text.bytes();
+    if (b.len() == 0 || has_nul(b)) {
+        return false;
+    }
+    let pv = PathView::new(path_text);
+    match fs::metadata(pv) {
+        ok(meta) => {
+            return meta.is_file();
+        },
+        err(_e) => {
+            return false;
+        },
+    }
+}
+
+fn env_non_empty(name: StringView): String? {
+    match env::var_str(name) {
+        ok(val_opt) => {
+            if let val = move val_opt {
+                let trimmed = trim_ascii_whitespace(val.as_bytes());
+                if (!trimmed.is_empty()) {
+                    return trimmed;
+                }
+            }
+        },
+        err(_e) => {
+            // Unset or non-UTF-8 env var treated as absent so fallback lookup proceeds.
+        },
+    }
+    return null;
+}
+
+fn join_path_str(base: StringView, leaf: StringView): String {
+    let bp = PathView::new(base);
+    let lp = PathView::new(leaf);
+    let joined: Path = bp.join(lp);
+    return file_io::strip_verbatim_prefix(&String::from_utf8_lossy(joined.as_bytes()));
+}
+
+fn first_non_empty_line(bytes: Slice<u8>): String? {
+    var start: usize = 0;
+    let n = bytes.len();
+    for (i in 0..=n) {
+        if (i < n && bytes[i] != 10 && bytes[i] != 13) {
+            continue;
+        }
+        if (i > start) {
+            let line = trim_ascii_whitespace(bytes[start..i]);
+            if (!line.is_empty()) {
+                return line;
+            }
+        }
+        start = i + 1;
+    }
+    return null;
+}
+
+@target::os("windows")
+fn lookup_on_path(program: StringView): String? {
+    let runner = process::ProcessRunner::new();
+    var spec = process::ProcessSpec::new("where.exe");
+    spec.arg(program);
+    spec.timeout_ms = 5000;
+    spec.max_stdout_bytes = 65536;
+    spec.max_stderr_bytes = 4096;
+    let res = runner.run_internal(&spec, null);
+    if (res.succeeded) {
+        var bytes = res.stdout.bytes.as_slice();
+        var start: usize = 0;
+        let n = bytes.len();
+        for (i in 0..=n) {
+            if (i < n && bytes[i] != 10 && bytes[i] != 13) {
+                continue;
+            }
+            if (i > start) {
+                let line = trim_ascii_whitespace(bytes[start..i]);
+                if (is_existing_file(&line)) {
+                    return line;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    match find_program(program) {
+        ok(found_opt) => {
+            if let p = move found_opt {
+                let s = String::from_utf8_lossy(p.as_bytes());
+                if (is_existing_file(&s)) {
+                    return s;
+                }
+            }
+        },
+        err(_e) => {
+            // PATH lookup miss simply returns null so callers continue to next fallback.
+        },
+    }
+    return null;
+}
+
+@target::family("posix")
+fn lookup_on_path(program: StringView): String? {
+    match find_program(program) {
+        ok(found_opt) => {
+            if let p = move found_opt {
+                let s = String::from_utf8_lossy(p.as_bytes());
+                if (is_existing_file(&s)) {
+                    return move s;
+                }
+            }
+        },
+        err(_e) => {},
+    }
+    let runner = process::ProcessRunner::new();
+    var spec = process::ProcessSpec::new("which");
+    spec.arg(program);
+    spec.timeout_ms = 5000;
+    spec.max_stdout_bytes = 65536;
+    spec.max_stderr_bytes = 4096;
+    let res = runner.run_internal(&spec, null);
+    if (res.succeeded) {
+        if let line = first_non_empty_line(res.stdout.bytes.as_slice()) {
+            if (is_existing_file(&line)) {
+                return move line;
+            }
+        }
+    }
+    return null;
+}
+
+fn default_agni_install_candidate(): String? {
+    @target::os("windows") {
+        if let local = env_non_empty("LOCALAPPDATA") {
+            let cand = join_path_str(&local, "agni\\bin\\agni.exe");
+            if (is_existing_file(&cand)) {
+                return cand;
+            }
+        }
+    }
+    @target::family("posix") {
+        if let home = env_non_empty("HOME") {
+            let cand = join_path_str(&home, ".local/bin/agni");
+            if (is_existing_file(&cand)) {
+                return move cand;
+            }
+        }
+    }
+    return null;
+}
+
+fn default_lldb_dap_install_candidate(): String? {
+    @target::os("windows") {
+        if let pf = env_non_empty("ProgramFiles") {
+            let cand = join_path_str(&pf, "LLVM\\bin\\lldb-dap.exe");
+            if (is_existing_file(&cand)) {
+                return cand;
+            }
+        }
+    }
+    @target::family("posix") {
+        let sys_cand = "/usr/bin/lldb-dap";
+        if (is_existing_file(sys_cand)) {
+            return String::from(sys_cand);
+        }
+    }
+    return null;
+}
+
+/// Resolves the `agni` compiler executable portably:
+/// 1. `override_path` if non-empty and exists as a file
+/// 2. `AGNI_BIN` environment variable if set and exists as a file
+/// 3. `%LOCALAPPDATA%\agni\bin\agni.exe` (Windows) or `$HOME/.local/bin/agni` (POSIX)
+/// 4. PATH lookup via `where.exe agni` (Windows) / `find_program`/`which` (POSIX)
+/// 5. Fallback literal `"agni"`
+pub fn resolve_agni_executable(override_path: StringView): String {
+    let ov = trim_ascii_whitespace(override_path.bytes());
+    if (!ov.is_empty() && is_existing_file(&ov)) {
+        return ov;
+    }
+    if let env_bin = env_non_empty("AGNI_BIN") {
+        if (is_existing_file(&env_bin)) {
+            return env_bin;
+        }
+    }
+    if let std_cand = default_agni_install_candidate() {
+        return std_cand;
+    }
+    if let on_path = lookup_on_path("agni") {
+        return on_path;
+    }
+    return String::from("agni");
+}
+
+/// Resolves the `lldb-dap` executable portably:
+/// 1. `override_path` if non-empty and exists as a file
+/// 2. `LLDB_DAP_BIN` environment variable if set and exists as a file
+/// 3. `%ProgramFiles%\LLVM\bin\lldb-dap.exe` (Windows) or `/usr/bin/lldb-dap` (POSIX)
+/// 4. PATH lookup via `where.exe lldb-dap` (Windows) / `find_program`/`which` (POSIX)
+/// Returns empty string when no installed `lldb-dap` binary is found.
+pub fn resolve_lldb_dap_executable(override_path: StringView): String {
+    let ov = trim_ascii_whitespace(override_path.bytes());
+    if (!ov.is_empty() && is_existing_file(&ov)) {
+        return ov;
+    }
+    if let env_bin = env_non_empty("LLDB_DAP_BIN") {
+        if (is_existing_file(&env_bin)) {
+            return env_bin;
+        }
+    }
+    if let std_cand = default_lldb_dap_install_candidate() {
+        return std_cand;
+    }
+    if let on_path = lookup_on_path("lldb-dap") {
+        return on_path;
+    }
+    return String::new();
+}
+
+/// Resolves the user-controlled Alloy configuration directory outside any Git checkout (D09):
+/// Windows: `%LOCALAPPDATA%\Alloy` -> `%APPDATA%\Alloy` -> `%USERPROFILE%\AppData\Local\Alloy`
+/// POSIX:   `$XDG_CONFIG_HOME/alloy` -> `$HOME/.config/alloy`
+pub fn resolve_user_config_dir(): String {
+    @target::os("windows") {
+        if let local = env_non_empty("LOCALAPPDATA") {
+            return join_path_str(&local, "Alloy");
+        }
+        if let roaming = env_non_empty("APPDATA") {
+            return join_path_str(&roaming, "Alloy");
+        }
+        if let profile = env_non_empty("USERPROFILE") {
+            return join_path_str(&profile, "AppData\\Local\\Alloy");
+        }
+        return String::from(".alloy");
+    }
+    @target::family("posix") {
+        if let xdg = env_non_empty("XDG_CONFIG_HOME") {
+            return join_path_str(&xdg, "alloy");
+        }
+        if let home = env_non_empty("HOME") {
+            return join_path_str(&home, ".config/alloy");
+        }
+        return String::from(".alloy");
+    }
+}

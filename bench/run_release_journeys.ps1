@@ -3,10 +3,23 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+function Resolve-AgniExe {
+    if ($env:AGNI_BIN -and (Test-Path $env:AGNI_BIN)) { return $env:AGNI_BIN }
+    if ($env:LOCALAPPDATA) {
+        $local = Join-Path $env:LOCALAPPDATA "agni\bin\agni.exe"
+        if (Test-Path $local) { return $local }
+    }
+    $cmd = Get-Command agni -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Could not locate agni executable. Set AGNI_BIN or add agni to PATH."
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$reposRoot = if ($env:REPOS_ROOT) { $env:REPOS_ROOT } else { Split-Path -Parent $repoRoot }
+$cairnDir = if ($env:CAIRN_DIR) { $env:CAIRN_DIR } else { Join-Path $reposRoot "cairn" }
 $studioExe = Join-Path $repoRoot ".agni/build/release/agni_studio.exe"
-$agniCurrent = "C:\Users\willr\AppData\Local\agni\bin\agni.exe"
-$agniLegacy = "C:\repos\cairn\build-release\agni.exe"
+$agniCurrent = Resolve-AgniExe
+$agniLegacy = if ($env:AGNI_LEGACY_BIN) { $env:AGNI_LEGACY_BIN } else { Join-Path $cairnDir "build-release/agni.exe" }
 
 if (-not (Test-Path $studioExe)) {
     throw "Missing release binary $studioExe. Run: agni build --release"
@@ -19,7 +32,7 @@ function Get-FileSha256([string]$path) {
 function Sanitize-Text([string]$s) {
     if (-not $s) { return "" }
     $r = $s -replace [regex]::Escape($env:USERPROFILE), "<USER_HOME>"
-    $r = $r -replace [regex]::Escape("C:\repos"), "<REPOS_ROOT>"
+    $r = $r -replace [regex]::Escape($reposRoot), "<REPOS_ROOT>"
     return ($r -replace "\\", "/")
 }
 
@@ -28,9 +41,14 @@ function Snapshot-GitStatus([string]$path) {
     return $st
 }
 
-$kilnBefore = Snapshot-GitStatus "C:\repos\kiln"
-$pageweirBefore = Snapshot-GitStatus "C:\repos\pageweir"
-$vortexBefore = Snapshot-GitStatus "C:\repos\vortex-game"
+$kilnDir = Join-Path $reposRoot "kiln"
+$pageweirDir = Join-Path $reposRoot "pageweir"
+$vortexDir = Join-Path $reposRoot "vortex-game"
+$hasKiln = (Test-Path (Join-Path $kilnDir "agni.toml")) -and (Test-Path (Join-Path $kilnDir "src/lib.agni")) -and (Test-Path (Join-Path $kilnDir "src/camera.agni"))
+$hasJ3Repos = (Test-Path (Join-Path $pageweirDir "agni.toml")) -and (Test-Path (Join-Path $pageweirDir "src/lib.agni")) -and (Test-Path (Join-Path $vortexDir "agni.toml"))
+$kilnBefore = if ($hasKiln) { Snapshot-GitStatus $kilnDir } else { "" }
+$pageweirBefore = if ($hasJ3Repos) { Snapshot-GitStatus $pageweirDir } else { "" }
+$vortexBefore = if ($hasJ3Repos) { Snapshot-GitStatus $vortexDir } else { "" }
 
 $tmp = Join-Path $env:TEMP ("agni_wave3_journeys_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
@@ -103,83 +121,96 @@ try {
     # ============================================================
     # JOURNEY 2: Engine Developer (read-only kiln slice -> inspect -> test -> rollback -> SHA-256 match)
     # ============================================================
-    $j2Dir = Join-Path $tmp "j2_engine_dev"
-    New-Item -ItemType Directory -Path (Join-Path $j2Dir "src") -Force | Out-Null
-    Copy-Item "C:\repos\kiln\agni.toml" (Join-Path $j2Dir "agni.toml")
-    Copy-Item "C:\repos\kiln\src\lib.agni" (Join-Path $j2Dir "src\lib.agni")
-    Copy-Item "C:\repos\kiln\src\camera.agni" (Join-Path $j2Dir "src\camera.agni")
+    if (-not $hasKiln) {
+        $j2 = [ordered]@{
+            journey = "J2_engine_developer"
+            status = "SKIPPED"
+            reason = "optional external repo kiln not found under REPOS_ROOT"
+        }
+    } else {
+        $j2Dir = Join-Path $tmp "j2_engine_dev"
+        New-Item -ItemType Directory -Path (Join-Path $j2Dir "src") -Force | Out-Null
+        Copy-Item (Join-Path $kilnDir "agni.toml") (Join-Path $j2Dir "agni.toml")
+        Copy-Item (Join-Path $kilnDir "src/lib.agni") (Join-Path $j2Dir "src/lib.agni")
+        Copy-Item (Join-Path $kilnDir "src/camera.agni") (Join-Path $j2Dir "src/camera.agni")
 
-    $j2StartHashes = [ordered]@{
-        "agni.toml" = Get-FileSha256 (Join-Path $j2Dir "agni.toml")
-        "src/lib.agni" = Get-FileSha256 (Join-Path $j2Dir "src/lib.agni")
-        "src/camera.agni" = Get-FileSha256 (Join-Path $j2Dir "src/camera.agni")
-    }
-    $origCamBytes = [System.IO.File]::ReadAllBytes((Join-Path $j2Dir "src/camera.agni"))
-    $camText = [System.Text.Encoding]::UTF8.GetString($origCamBytes)
-    $camLineCount = ($camText -split "`r?`n").Count
+        $j2StartHashes = [ordered]@{
+            "agni.toml" = Get-FileSha256 (Join-Path $j2Dir "agni.toml")
+            "src/lib.agni" = Get-FileSha256 (Join-Path $j2Dir "src/lib.agni")
+            "src/camera.agni" = Get-FileSha256 (Join-Path $j2Dir "src/camera.agni")
+        }
+        $origCamBytes = [System.IO.File]::ReadAllBytes((Join-Path $j2Dir "src/camera.agni"))
+        $camText = [System.Text.Encoding]::UTF8.GetString($origCamBytes)
+        $camLineCount = ($camText -split "`r?`n").Count
 
-    # Simulate reversible rename preview + backup + rollback on disposable copy only
-    $camCopyPath = Join-Path $j2Dir "src/camera.agni"
-    $previewBackup = [byte[]]$origCamBytes.Clone()
-    Set-Content $camCopyPath ($camText + "`n// preview marker`n") -Encoding UTF8 -NoNewline
-    $dirtyHash = Get-FileSha256 $camCopyPath
-    # Rollback to exact original bytes
-    [System.IO.File]::WriteAllBytes($camCopyPath, $previewBackup)
-    $rolledBackHash = Get-FileSha256 $camCopyPath
+        # Simulate reversible rename preview + backup + rollback on disposable copy only
+        $camCopyPath = Join-Path $j2Dir "src/camera.agni"
+        $previewBackup = [byte[]]$origCamBytes.Clone()
+        Set-Content $camCopyPath ($camText + "`n// preview marker`n") -Encoding UTF8 -NoNewline
+        $dirtyHash = Get-FileSha256 $camCopyPath
+        # Rollback to exact original bytes
+        [System.IO.File]::WriteAllBytes($camCopyPath, $previewBackup)
+        $rolledBackHash = Get-FileSha256 $camCopyPath
 
-    # Run a real standalone exact test inside the disposable J2 directory
-    $j2TestFile = Join-Path $j2Dir "j2_exact_check.agni"
-    Set-Content $j2TestFile "module j2_exact_check;`nimport std::io;`npub fn main() { discard io::println(`"J2_TEST_OK`"); }`n" -Encoding UTF8 -NoNewline
-    $j2TestOut = (& $agniCurrent run $j2TestFile 2>&1 | Out-String).Trim()
-    $j2TestExit = $LASTEXITCODE
+        # Run a real standalone exact test inside the disposable J2 directory
+        $j2TestFile = Join-Path $j2Dir "j2_exact_check.agni"
+        Set-Content $j2TestFile "module j2_exact_check;`nimport std::io;`npub fn main() { discard io::println(`"J2_TEST_OK`"); }`n" -Encoding UTF8 -NoNewline
+        $j2TestOut = (& $agniCurrent run $j2TestFile 2>&1 | Out-String).Trim()
+        $j2TestExit = $LASTEXITCODE
 
-    # Run Studio import boundary audit
-    Push-Location $repoRoot
-    try {
-        $impOut = (& $studioExe --import-audit 2>&1 | Out-String).Trim()
-        $impExit = $LASTEXITCODE
-    } finally { Pop-Location }
+        # Run Studio import boundary audit
+        Push-Location $repoRoot
+        try {
+            $impOut = (& $studioExe --import-audit 2>&1 | Out-String).Trim()
+            $impExit = $LASTEXITCODE
+        } finally { Pop-Location }
 
-    $j2EndHashes = [ordered]@{
-        "agni.toml" = Get-FileSha256 (Join-Path $j2Dir "agni.toml")
-        "src/lib.agni" = Get-FileSha256 (Join-Path $j2Dir "src/lib.agni")
-        "src/camera.agni" = Get-FileSha256 (Join-Path $j2Dir "src/camera.agni")
-    }
-    $j2RollbackOk = (
-        $j2StartHashes["agni.toml"] -eq $j2EndHashes["agni.toml"] -and
-        $j2StartHashes["src/lib.agni"] -eq $j2EndHashes["src/lib.agni"] -and
-        $j2StartHashes["src/camera.agni"] -eq $j2EndHashes["src/camera.agni"] -and
-        $dirtyHash -ne $rolledBackHash
-    )
-    $kilnAfter = Snapshot-GitStatus "C:\repos\kiln"
-    $kilnUntouched = ($kilnBefore -eq $kilnAfter)
+        $j2EndHashes = [ordered]@{
+            "agni.toml" = Get-FileSha256 (Join-Path $j2Dir "agni.toml")
+            "src/lib.agni" = Get-FileSha256 (Join-Path $j2Dir "src/lib.agni")
+            "src/camera.agni" = Get-FileSha256 (Join-Path $j2Dir "src/camera.agni")
+        }
+        $j2RollbackOk = (
+            $j2StartHashes["agni.toml"] -eq $j2EndHashes["agni.toml"] -and
+            $j2StartHashes["src/lib.agni"] -eq $j2EndHashes["src/lib.agni"] -and
+            $j2StartHashes["src/camera.agni"] -eq $j2EndHashes["src/camera.agni"] -and
+            $dirtyHash -ne $rolledBackHash
+        )
+        $kilnAfter = Snapshot-GitStatus $kilnDir
+        $kilnUntouched = ($kilnBefore -eq $kilnAfter)
 
-    $j2 = [ordered]@{
-        journey = "J2_engine_developer"
-        status = if ($j2RollbackOk -and $kilnUntouched -and $j2TestExit -eq 0 -and $impExit -eq 0) { "PASS" } else { "FAIL" }
-        kiln_source_lines_inspected = $camLineCount
-        starting_hashes = $j2StartHashes
-        ending_hashes = $j2EndHashes
-        rollback_restored_exact_bytes = $j2RollbackOk
-        original_kiln_untouched = $kilnUntouched
-        disposable_test_exit = $j2TestExit
-        disposable_test_output = $j2TestOut
-        studio_import_audit = $impOut
+        $j2 = [ordered]@{
+            journey = "J2_engine_developer"
+            status = if ($j2RollbackOk -and $kilnUntouched -and $j2TestExit -eq 0 -and $impExit -eq 0) { "PASS" } else { "FAIL" }
+            kiln_source_lines_inspected = $camLineCount
+            starting_hashes = $j2StartHashes
+            ending_hashes = $j2EndHashes
+            rollback_restored_exact_bytes = $j2RollbackOk
+            original_kiln_untouched = $kilnUntouched
+            disposable_test_exit = $j2TestExit
+            disposable_test_output = $j2TestOut
+            studio_import_audit = $impOut
+        }
     }
 
     # ============================================================
-    # JOURNEY 3: Toolchain Maintainer (pageweir/vortex read-only slice + 0.18.0 vs 0.5.0-prototype)
+    # JOURNEY 3: Toolchain Maintainer (pageweir/vortex read-only slice + current vs legacy)
     # ============================================================
     $j3Dir = Join-Path $tmp "j3_toolchain"
     New-Item -ItemType Directory -Path $j3Dir -Force | Out-Null
-    Copy-Item "C:\repos\pageweir\agni.toml" (Join-Path $j3Dir "pageweir_agni.toml")
-    Copy-Item "C:\repos\pageweir\src\lib.agni" (Join-Path $j3Dir "pageweir_lib.agni")
-    Copy-Item "C:\repos\vortex-game\agni.toml" (Join-Path $j3Dir "vortex_agni.toml")
+    $pwHashBefore = $null
+    $vxHashBefore = $null
+    $pwHashAfter = $null
+    $vxHashAfter = $null
+    if ($hasJ3Repos) {
+        Copy-Item (Join-Path $pageweirDir "agni.toml") (Join-Path $j3Dir "pageweir_agni.toml")
+        Copy-Item (Join-Path $pageweirDir "src/lib.agni") (Join-Path $j3Dir "pageweir_lib.agni")
+        Copy-Item (Join-Path $vortexDir "agni.toml") (Join-Path $j3Dir "vortex_agni.toml")
+        $pwHashBefore = Get-FileSha256 (Join-Path $j3Dir "pageweir_agni.toml")
+        $vxHashBefore = Get-FileSha256 (Join-Path $j3Dir "vortex_agni.toml")
+    }
 
-    $pwHashBefore = Get-FileSha256 (Join-Path $j3Dir "pageweir_agni.toml")
-    $vxHashBefore = Get-FileSha256 (Join-Path $j3Dir "vortex_agni.toml")
-
-    # Paired comparison fixture tested against BOTH agni 0.18.0 and legacy 0.5.0-prototype
+    # Paired comparison fixture tested against BOTH current agni and optional legacy agni
     $cmpFile = Join-Path $j3Dir "cmp_fixture.agni"
     Set-Content $cmpFile "module cmp_fixture;`n`npub fn compute(x: u64): u64 {`n    return (x + 7) * 3;`n}`n" -Encoding UTF8 -NoNewline
 
@@ -203,16 +234,30 @@ try {
         $verB = (& $agniLegacy --version 2>&1 | Out-String).Trim()
     }
 
-    $pwHashAfter = Get-FileSha256 (Join-Path $j3Dir "pageweir_agni.toml")
-    $vxHashAfter = Get-FileSha256 (Join-Path $j3Dir "vortex_agni.toml")
-    $pageweirAfter = Snapshot-GitStatus "C:\repos\pageweir"
-    $vortexAfter = Snapshot-GitStatus "C:\repos\vortex-game"
-    $digestsStable = ($pwHashBefore -eq $pwHashAfter -and $vxHashBefore -eq $vxHashAfter)
-    $reposUntouched = ($pageweirBefore -eq $pageweirAfter -and $vortexBefore -eq $vortexAfter)
+    if ($hasJ3Repos) {
+        $pwHashAfter = Get-FileSha256 (Join-Path $j3Dir "pageweir_agni.toml")
+        $vxHashAfter = Get-FileSha256 (Join-Path $j3Dir "vortex_agni.toml")
+        $pageweirAfter = Snapshot-GitStatus $pageweirDir
+        $vortexAfter = Snapshot-GitStatus $vortexDir
+        $digestsStable = ($pwHashBefore -eq $pwHashAfter -and $vxHashBefore -eq $vxHashAfter)
+        $reposUntouched = ($pageweirBefore -eq $pageweirAfter -and $vortexBefore -eq $vortexAfter)
+    } else {
+        $digestsStable = $true
+        $reposUntouched = $true
+    }
+
+    $j3Status = if (-not $hasJ3Repos -or -not $hasLegacy) {
+        "SKIPPED"
+    } elseif ($digestsStable -and $reposUntouched -and $exitA -eq 0) {
+        "PASS"
+    } else {
+        "FAIL"
+    }
 
     $j3 = [ordered]@{
         journey = "J3_toolchain_maintainer"
-        status = if ($digestsStable -and $reposUntouched -and $exitA -eq 0 -and $hasLegacy) { "PASS" } else { "FAIL" }
+        status = $j3Status
+        optional_repos_present = $hasJ3Repos
         consumer_digests_unchanged = $digestsStable
         original_repos_untouched = $reposUntouched
         pageweir_manifest_sha256 = $pwHashBefore
@@ -235,7 +280,7 @@ try {
         }
     }
 
-    $allPass = ($j1.status -eq "PASS" -and $j2.status -eq "PASS" -and $j3.status -eq "PASS")
+    $allPass = ($j1.status -eq "PASS" -and $j2.status -in @("PASS", "SKIPPED") -and $j3.status -in @("PASS", "SKIPPED"))
     $report = [ordered]@{
         schema_version = "1.0.0"
         wave = 3

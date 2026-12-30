@@ -1,0 +1,352 @@
+/// Partitioned workspace diagnostics (`L07`) and canonical multi-file breakpoint store (`C09`).
+///
+/// Zero cross-provider diagnostic erasure: each `(provider_id, canonical_key)` partition is
+/// replaced independently, and marking `"timeout"`/`"failed"`/`"stale"` never discards items
+/// from this or any other provider. Breakpoints are keyed by `studio_platform::canonical_file_key`
+/// so casing/separator differences never split or lose breakpoints across files.
+module app::diag_store;
+
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import studio_platform::canonical_file_key;
+import studio_workbench::ProblemRow;
+
+fn clone_problem_row(row: &ProblemRow): ProblemRow {
+    return ProblemRow {
+        is_error: row.is_error,
+        code: row.code.clone(),
+        message: row.message.clone(),
+        location: row.location.clone(),
+    };
+}
+
+fn clone_problem_rows(src: &ArrayList<ProblemRow>): ArrayList<ProblemRow> {
+    var out = ArrayList<ProblemRow>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(clone_problem_row(&src[i]));
+        i += 1;
+    }
+    return out;
+}
+
+/// Single diagnostic partition owned by one `(provider_id, canonical_key)` pair.
+struct DiagPartition {
+    provider_id: String;
+    canonical_key: String;
+    revision: u64;
+    status: String;
+    items: ArrayList<ProblemRow>;
+}
+
+/// Partitioned workspace diagnostic store preventing cross-provider erasure (`L07`).
+pub struct WorkspaceDiagStore {
+    partitions: ArrayList<DiagPartition>;
+}
+
+/// Creates an empty `WorkspaceDiagStore`.
+pub fn WorkspaceDiagStore::new(): WorkspaceDiagStore {
+    return WorkspaceDiagStore { partitions: ArrayList<DiagPartition>::new(), };
+}
+
+fn WorkspaceDiagStore.find_partition(
+    provider_id: StringView,
+    canonical_key: StringView
+): usize? {
+    var i: usize = 0;
+    while (i < self.partitions.len()) {
+        let p = &self.partitions[i];
+        if (
+            p.provider_id.view() == provider_id && p.canonical_key.view() == canonical_key
+        ) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Replaces only the matching `(provider_id, canonical_key)` partition.
+/// Passing an empty `items` list cleanly clears that provider's entries for the file
+/// without touching any other provider or file.
+pub mut fn WorkspaceDiagStore.set_partition(
+    provider_id: StringView,
+    canonical_key: StringView,
+    revision: u64,
+    items: ArrayList<ProblemRow>
+) {
+    if let idx = self.find_partition(provider_id, canonical_key) {
+        self.partitions[idx].revision = revision;
+        self.partitions[idx].status = String::from("complete");
+        self.partitions[idx].items = move items;
+        return;
+    }
+    self.partitions.push(
+        DiagPartition {
+            provider_id: String::from(provider_id),
+            canonical_key: String::from(canonical_key),
+            revision: revision,
+            status: String::from("complete"),
+            items: move items,
+        }
+    );
+}
+
+/// Updates partition health status (e.g. `"timeout"`, `"stale"`, `"failed"`) without erasing
+/// existing items from this or any other provider.
+pub mut fn WorkspaceDiagStore.mark_partition_status(
+    provider_id: StringView,
+    canonical_key: StringView,
+    status: StringView
+) {
+    if let idx = self.find_partition(provider_id, canonical_key) {
+        self.partitions[idx].status = String::from(status);
+        return;
+    }
+    self.partitions.push(
+        DiagPartition {
+            provider_id: String::from(provider_id),
+            canonical_key: String::from(canonical_key),
+            revision: 0,
+            status: String::from(status),
+            items: ArrayList<ProblemRow>::new(),
+        }
+    );
+}
+
+/// Removes all diagnostic partitions matching `canonical_key`.
+pub mut fn WorkspaceDiagStore.clear_file(canonical_key: StringView) {
+    var next = ArrayList<DiagPartition>::new();
+    var i: usize = 0;
+    while (i < self.partitions.len()) {
+        if (self.partitions[i].canonical_key.view() != canonical_key) {
+            let p = &self.partitions[i];
+            next.push(
+                DiagPartition {
+                    provider_id: p.provider_id.clone(),
+                    canonical_key: p.canonical_key.clone(),
+                    revision: p.revision,
+                    status: p.status.clone(),
+                    items: clone_problem_rows(&p.items),
+                }
+            );
+        }
+        i += 1;
+    }
+    self.partitions = move next;
+}
+
+/// Removes all diagnostic partitions across all files and providers.
+pub mut fn WorkspaceDiagStore.clear_all() {
+    self.partitions.clear();
+}
+
+/// Returns the recorded status string for `(provider_id, canonical_key)`, or `""` if absent.
+pub fn WorkspaceDiagStore.partition_status(
+    provider_id: StringView,
+    canonical_key: StringView
+): StringView {
+    if let idx = self.find_partition(provider_id, canonical_key) {
+        return self.partitions[idx].status.view();
+    }
+    return "";
+}
+
+/// Aggregates all partitions cleanly for `wb.bottom_tool.problems`.
+pub fn WorkspaceDiagStore.project_problems(): ArrayList<ProblemRow> {
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i < self.partitions.len()) {
+        total += self.partitions[i].items.len();
+        i += 1;
+    }
+    var out = ArrayList<ProblemRow>::with_capacity(total);
+    var pi: usize = 0;
+    while (pi < self.partitions.len()) {
+        let items = &self.partitions[pi].items;
+        var ii: usize = 0;
+        while (ii < items.len()) {
+            out.push(clone_problem_row(&items[ii]));
+            ii += 1;
+        }
+        pi += 1;
+    }
+    return out;
+}
+
+/// Returns `(error_count, warning_count)` across all stored diagnostic partitions.
+pub fn WorkspaceDiagStore.count_errors_and_warnings(): (usize, usize) {
+    var errors: usize = 0;
+    var warnings: usize = 0;
+    var pi: usize = 0;
+    while (pi < self.partitions.len()) {
+        let items = &self.partitions[pi].items;
+        var ii: usize = 0;
+        while (ii < items.len()) {
+            if (items[ii].is_error) {
+                errors += 1;
+            } else {
+                warnings += 1;
+            }
+            ii += 1;
+        }
+        pi += 1;
+    }
+    return (errors, warnings);
+}
+
+// ============================================================================
+// Canonical Multi-File Breakpoint Store (C09)
+// ============================================================================
+
+/// A breakpoint entry uniquely keyed by `(canonical_key, line)`.
+pub struct CanonicalBreakpoint {
+    pub canonical_key: String;
+    pub abs_path: String;
+    pub line: u32;
+    pub verified: bool;
+}
+
+fn clone_bp(bp: &CanonicalBreakpoint): CanonicalBreakpoint {
+    return CanonicalBreakpoint {
+        canonical_key: bp.canonical_key.clone(),
+        abs_path: bp.abs_path.clone(),
+        line: bp.line,
+        verified: bp.verified,
+    };
+}
+
+/// Canonical multi-file breakpoint store (`C09`).
+/// Tracks breakpoints across every source file keyed by `studio_platform::canonical_file_key`
+/// so DAP syncs all files rather than collapsing into a single active document.
+pub struct CanonicalBreakpointStore {
+    entries: ArrayList<CanonicalBreakpoint>;
+}
+
+/// Creates an empty `CanonicalBreakpointStore`.
+pub fn CanonicalBreakpointStore::new(): CanonicalBreakpointStore {
+    return CanonicalBreakpointStore { entries: ArrayList<CanonicalBreakpoint>::new(), };
+}
+
+/// Sets or removes a breakpoint at `(abs_path, line)`.
+pub mut fn CanonicalBreakpointStore.set_breakpoint(
+    abs_path: StringView,
+    line: u32,
+    active: bool
+) {
+    let key = canonical_file_key(abs_path);
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (
+            self.entries[i].canonical_key.view() == key.view() && self.entries[i].line == line
+        ) {
+            if (active) {
+                self.entries[i].abs_path = String::from(abs_path);
+                return;
+            }
+            // Remove entry by rebuilding compactly (preserves deterministic order).
+            var next = ArrayList<CanonicalBreakpoint>::with_capacity(self.entries.len() - 1);
+            var k: usize = 0;
+            while (k < self.entries.len()) {
+                if (k != i) {
+                    next.push(clone_bp(&self.entries[k]));
+                }
+                k += 1;
+            }
+            self.entries = move next;
+            return;
+        }
+        i += 1;
+    }
+    if (active) {
+        self.entries.push(
+            CanonicalBreakpoint {
+                canonical_key: move key,
+                abs_path: String::from(abs_path),
+                line: line,
+                verified: false,
+            }
+        );
+    }
+}
+
+/// Returns all active breakpoint lines for `abs_path` sorted ascending.
+pub fn CanonicalBreakpointStore.lines_for_file(abs_path: StringView): ArrayList<u32> {
+    let key = canonical_file_key(abs_path);
+    var out = ArrayList<u32>::new();
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].canonical_key.view() == key.view()) {
+            out.push(self.entries[i].line);
+        }
+        i += 1;
+    }
+    // Insertion sort ascending.
+    var a: usize = 1;
+    while (a < out.len()) {
+        let v = out[a];
+        var b = a;
+        while (b > 0 && out[b - 1] > v) {
+            out[b] = out[b - 1];
+            b -= 1;
+        }
+        out[b] = v;
+        a += 1;
+    }
+    return out;
+}
+
+/// Returns distinct `abs_path`s that currently have at least one active breakpoint.
+pub fn CanonicalBreakpointStore.all_files(): ArrayList<String> {
+    var seen_keys = ArrayList<String>::new();
+    var out = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        let k = self.entries[i].canonical_key.view();
+        var exists = false;
+        var s: usize = 0;
+        while (s < seen_keys.len()) {
+            if (seen_keys[s].view() == k) {
+                exists = true;
+                break;
+            }
+            s += 1;
+        }
+        if (!exists) {
+            seen_keys.push(self.entries[i].canonical_key.clone());
+            out.push(self.entries[i].abs_path.clone());
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// Borrows the complete slice of stored breakpoint entries.
+pub fn CanonicalBreakpointStore.all_entries(): &ArrayList<CanonicalBreakpoint> {
+    return &self.entries;
+}
+
+/// Marks whether a breakpoint at `(abs_path, line)` has been verified by the debug adapter.
+pub mut fn CanonicalBreakpointStore.mark_verified(
+    abs_path: StringView,
+    line: u32,
+    verified: bool
+) {
+    let key = canonical_file_key(abs_path);
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (
+            self.entries[i].canonical_key.view() == key.view() && self.entries[i].line == line
+        ) {
+            self.entries[i].verified = verified;
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Removes all stored breakpoints across all files.
+pub mut fn CanonicalBreakpointStore.clear() {
+    self.entries.clear();
+}

@@ -198,8 +198,8 @@ pub struct DocumentBuffer {
     anchors: ArrayList<Anchor>;
     next_anchor_id: u64;
     next_tx_id: u64;
-    current_state_id: u64;
-    saved_state_id: u64;
+    cur_state_id: u64;
+    last_saved_state_id: u64;
     next_state_id: u64;
     undo_stack: ArrayList<UndoEntry>;
     redo_stack: ArrayList<UndoEntry>;
@@ -307,8 +307,8 @@ pub fn DocumentBuffer::from_str(key: DocumentKey, text: StringView): DocumentBuf
         anchors: ArrayList<Anchor>::new(),
         next_anchor_id: 1,
         next_tx_id: 1,
-        current_state_id: 0,
-        saved_state_id: 0,
+        cur_state_id: 0,
+        last_saved_state_id: 0,
         next_state_id: 1,
         undo_stack: ArrayList<UndoEntry>::new(),
         redo_stack: ArrayList<UndoEntry>::new(),
@@ -330,12 +330,35 @@ pub fn DocumentBuffer.snapshot_key(): SnapshotKey {
 /// Returns the current monotonically increasing revision.
 pub fn DocumentBuffer.revision(): u64 => self.doc.revision();
 
+/// Returns the current content state identity (monotonic for each distinct committed edit).
+pub fn DocumentBuffer.current_state_id(): u64 => self.cur_state_id;
+
+/// Returns the durable saved content state identity.
+pub fn DocumentBuffer.saved_state_id(): u64 => self.last_saved_state_id;
+
 /// True iff the current content state differs from the last saved history state.
-pub fn DocumentBuffer.is_dirty(): bool => self.current_state_id != self.saved_state_id;
+pub fn DocumentBuffer.is_dirty(): bool => self.cur_state_id != self.last_saved_state_id;
 
 /// Marks the current content state as saved.
 pub mut fn DocumentBuffer.mark_saved() {
-    self.saved_state_id = self.current_state_id;
+    self.last_saved_state_id = self.cur_state_id;
+    self.can_coalesce = false;
+}
+
+/// Records the durable saved state ID even if newer edits already arrived during an async save.
+/// Call `break_undo_group()` when initiating an async save so subsequent edits do not coalesce
+/// into the in-flight saved entry.
+pub mut fn DocumentBuffer.mark_saved_at_state(state_id: u64) {
+    self.last_saved_state_id = state_id;
+    self.can_coalesce = false;
+}
+
+/// Explicitly checkpoints an external disk reload: marks the current buffer clean and clears
+/// pre-reload undo/redo stacks so undo cannot replay stale offsets across reloaded content.
+pub mut fn DocumentBuffer.mark_external_reload_checkpoint() {
+    self.last_saved_state_id = self.cur_state_id;
+    self.undo_stack.clear();
+    self.redo_stack.clear();
     self.can_coalesce = false;
 }
 
@@ -458,7 +481,11 @@ fn DocumentBuffer.validate_and_prepare(
             if (prev.end_byte_exclusive > c.start_byte) {
                 return err(TransactionError::overlapping_changes);
             }
-            if (prev.start_byte == c.start_byte && prev.end_byte_exclusive == c.end_byte_exclusive && prev.start_byte == prev.end_byte_exclusive) {
+            if (
+                prev.start_byte == c.start_byte &&
+                    prev.end_byte_exclusive == c.end_byte_exclusive &&
+                    prev.start_byte == prev.end_byte_exclusive
+            ) {
                 return err(TransactionError::ambiguous_insert);
             }
         }
@@ -534,11 +561,13 @@ mut fn DocumentBuffer.apply_sorted_high_to_low(
                 },
             };
         }
-        applied.push(TextChange {
-            start_byte: c.start_byte,
-            end_byte_exclusive: c.start_byte + ins_len,
-            inserted: move old_text,
-        });
+        applied.push(
+            TextChange {
+                start_byte: c.start_byte,
+                end_byte_exclusive: c.start_byte + ins_len,
+                inserted: move old_text,
+            }
+        );
     }
     return ok(true);
 }
@@ -586,7 +615,10 @@ mut fn DocumentBuffer.remap_anchors(changes: Slice<TextChange>) {
 
 /// Restores exact saved offsets for anchors present in `saved` (avoiding lossy clamp drift on
 /// undo/redo), while falling back to `changes` remapping for any anchor added afterwards.
-mut fn DocumentBuffer.restore_or_remap_anchors(saved: Slice<Anchor>, changes: Slice<TextChange>) {
+mut fn DocumentBuffer.restore_or_remap_anchors(
+    saved: Slice<Anchor>,
+    changes: Slice<TextChange>
+) {
     if (self.anchors.is_empty()) {
         return;
     }
@@ -608,7 +640,9 @@ mut fn DocumentBuffer.restore_or_remap_anchors(saved: Slice<Anchor>, changes: Sl
 }
 
 /// Computes exact inverse changes in post-edit coordinates from the current before-image.
-fn DocumentBuffer.build_inverse_changes(sorted: Slice<TextChange>): ArrayList<TextChange> fails TransactionError {
+fn DocumentBuffer.build_inverse_changes(
+    sorted: Slice<TextChange>
+): ArrayList<TextChange> fails TransactionError {
     var inv = ArrayList<TextChange>::new();
     inv.reserve(sorted.len());
     var shift: i64 = 0;
@@ -629,11 +663,13 @@ fn DocumentBuffer.build_inverse_changes(sorted: Slice<TextChange>): ArrayList<Te
         let ins_len = c.inserted.view().bytes().len();
         let del_len = c.end_byte_exclusive - c.start_byte;
         let post_start = ((c.start_byte as i64) + shift) as usize;
-        inv.push(TextChange {
-            start_byte: post_start,
-            end_byte_exclusive: post_start + ins_len,
-            inserted: move old_text,
-        });
+        inv.push(
+            TextChange {
+                start_byte: post_start,
+                end_byte_exclusive: post_start + ins_len,
+                inserted: move old_text,
+            }
+        );
         shift += (ins_len as i64) - (del_len as i64);
         i += 1;
     }
@@ -656,17 +692,19 @@ mut fn DocumentBuffer.try_coalesce_undo(
         return false;
     }
     let last_idx = self.undo_stack.len() - 1;
-    if (self.undo_stack[last_idx].origin != origin || self.undo_stack[last_idx].changes.len() != 1) {
+    if (
+        self.undo_stack[last_idx].origin != origin || self.undo_stack[last_idx].changes.len() != 1
+    ) {
         return false;
     }
     if (timestamp_ms < self.undo_stack[last_idx].timestamp_ms) {
         return false;
     }
-    if (timestamp_ms - self.undo_stack[last_idx].timestamp_ms > UNDO_GROUP_WINDOW_MS) {
+    if (timestamp_ms - self.undo_stack[last_idx].timestamp_ms >= UNDO_GROUP_WINDOW_MS) {
         return false;
     }
     // Never merge past the saved checkpoint if we want exact dirty-state undo restoration.
-    if (self.undo_stack[last_idx].after_state_id == self.saved_state_id) {
+    if (self.undo_stack[last_idx].after_state_id == self.last_saved_state_id) {
         return false;
     }
 
@@ -772,8 +810,8 @@ pub mut fn DocumentBuffer.apply(tx: Transaction): ChangeEvent fails TransactionE
 
     let after_state_id = self.next_state_id;
     self.next_state_id += 1;
-    let before_state_id = self.current_state_id;
-    self.current_state_id = after_state_id;
+    let before_state_id = self.cur_state_id;
+    self.cur_state_id = after_state_id;
 
     // Clear redo branch on any new committed mutation.
     self.redo_stack.clear();
@@ -786,18 +824,20 @@ pub mut fn DocumentBuffer.apply(tx: Transaction): ChangeEvent fails TransactionE
         after_carets.as_slice(),
         after_state_id
     )) {
-        self.undo_stack.push(UndoEntry {
-            origin: tx.origin,
-            timestamp_ms: tx.timestamp_ms,
-            before_state_id: before_state_id,
-            after_state_id: after_state_id,
-            changes: move sorted,
-            inverse_changes: move inv,
-            before_carets: move before_carets,
-            after_carets: move after_carets,
-            before_anchors: move before_anchors,
-            after_anchors: move after_anchors,
-        });
+        self.undo_stack.push(
+            UndoEntry {
+                origin: tx.origin,
+                timestamp_ms: tx.timestamp_ms,
+                before_state_id: before_state_id,
+                after_state_id: after_state_id,
+                changes: move sorted,
+                inverse_changes: move inv,
+                before_carets: move before_carets,
+                after_carets: move after_carets,
+                before_anchors: move before_anchors,
+                after_anchors: move after_anchors,
+            }
+        );
     }
     self.can_coalesce = tx.origin == .user_typing || tx.origin == .user_delete;
 
@@ -816,6 +856,25 @@ pub mut fn DocumentBuffer.apply(tx: Transaction): ChangeEvent fails TransactionE
     return ok(ev);
 }
 
+/// Validates and applies N non-overlapping edits atomically as ONE undoable transaction.
+/// Ensures operations like Replace All and Rename revert in a single `undo()`.
+pub mut fn DocumentBuffer.apply_multi_changes(
+    changes: ArrayList<TextChange>,
+    origin: EditOrigin,
+    timestamp_ms: u64,
+    before_carets: ArrayList<Caret>,
+    after_carets: ArrayList<Caret>
+): ChangeEvent fails TransactionError {
+    let tx = self.make_tx(
+        origin,
+        move changes,
+        move before_carets,
+        move after_carets,
+        timestamp_ms
+    );
+    return self.apply(move tx);
+}
+
 /// Undoes the latest undo group, producing a fresh increasing revision and returning restored carets.
 pub mut fn DocumentBuffer.undo(): ArrayList<Caret>? {
     if let entry = self.undo_stack.pop() {
@@ -829,7 +888,7 @@ pub mut fn DocumentBuffer.undo(): ArrayList<Caret>? {
                 );
                 let after_rev = before_rev + 1;
                 self.doc.set_revision(after_rev);
-                self.current_state_id = entry.before_state_id;
+                self.cur_state_id = entry.before_state_id;
                 self.can_coalesce = false;
                 let restored = clone_carets(entry.before_carets.as_slice());
                 let tx_id = self.next_tx_id;
@@ -871,7 +930,7 @@ pub mut fn DocumentBuffer.redo(): ArrayList<Caret>? {
                 );
                 let after_rev = before_rev + 1;
                 self.doc.set_revision(after_rev);
-                self.current_state_id = entry.after_state_id;
+                self.cur_state_id = entry.after_state_id;
                 self.can_coalesce = false;
                 let restored = clone_carets(entry.after_carets.as_slice());
                 let tx_id = self.next_tx_id;

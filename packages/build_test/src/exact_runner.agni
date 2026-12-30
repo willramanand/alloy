@@ -8,6 +8,7 @@ module exact_runner;
 
 import std::collection::array_list::ArrayList;
 import std::collection::hash_map::Map;
+import std::ops::Eq;
 import std::string::String;
 import std::string::StringView;
 import std::time::Instant;
@@ -943,4 +944,366 @@ pub fn run_substring_filter(
         i += 1;
     }
     return report;
+}
+
+/// Structured per-test status parsed from `agni test` output (C02).
+pub enum ParsedTestStatus: Eq, Copy {
+    passed,
+    failed,
+    skipped,
+    not_run,
+    aborted,
+}
+
+/// String representation of `ParsedTestStatus`.
+pub fn ParsedTestStatus.as_str(): StringView {
+    return match *self {
+        .passed => "passed",
+        .failed => "failed",
+        .skipped => "skipped",
+        .not_run => "not_run",
+        .aborted => "aborted",
+    };
+}
+
+/// Equality check for `ParsedTestStatus`.
+pub fn ParsedTestStatus.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.passed, .passed) => true,
+        (.failed, .failed) => true,
+        (.skipped, .skipped) => true,
+        (.not_run, .not_run) => true,
+        (.aborted, .aborted) => true,
+        _ => false,
+    };
+}
+
+/// One parsed per-test outcome extracted from `agni test` stdout/stderr.
+pub struct ParsedTestCase {
+    pub name: String;
+    pub status: ParsedTestStatus;
+    pub duration_ms: u64;
+    pub detail: String;
+}
+
+/// Aggregated per-test structured results parsed from `agni test` output.
+pub struct ParsedTestRunOutput {
+    pub cases: ArrayList<ParsedTestCase>;
+    pub passed_count: usize;
+    pub failed_count: usize;
+    pub skipped_count: usize;
+    pub not_run_count: usize;
+    pub aborted_count: usize;
+    pub exit_code: i32;
+    pub truncated_or_aborted: bool;
+}
+
+fn parse_duration_ms_hint(tail: StringView): u64 {
+    let b = tail.bytes();
+    var i: usize = 0;
+    while (i < b.len() && b[i] != b'(') {
+        i += 1;
+    }
+    if (i >= b.len()) {
+        return 0;
+    }
+    i += 1;
+    var whole: u64 = 0;
+    var frac: u64 = 0;
+    var frac_div: u64 = 1;
+    var seen_dot = false;
+    var seen_digit = false;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch >= b'0' && ch <= b'9') {
+            seen_digit = true;
+            let d = (ch - b'0') as u64;
+            if (!seen_dot) {
+                whole = whole * 10 + d;
+            } else if (frac_div < 1000) {
+                frac = frac * 10 + d;
+                frac_div *= 10;
+            }
+            i += 1;
+        } else if (ch == b'.' && !seen_dot) {
+            seen_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if (!seen_digit) {
+        return 0;
+    }
+    // Check unit suffix: "ms", "us", or "s"
+    if (i + 1 < b.len() && b[i] == b'm' && b[i + 1] == b's') {
+        return whole;
+    }
+    if (i + 1 < b.len() && b[i] == b'u' && b[i + 1] == b's') {
+        return 0;
+    }
+    if (i < b.len() && b[i] == b's') {
+        return whole * 1000 + (frac * 1000) / frac_div;
+    }
+    return whole;
+}
+
+fn matches_status_word(t: StringView, word: StringView): bool {
+    if (t == word) {
+        return true;
+    }
+    let tb = t.bytes();
+    let wb = word.bytes();
+    if (tb.len() > wb.len() && t.starts_with(word)) {
+        let next = tb[wb.len()];
+        return next == b' ' || next == b'(' || next == b':';
+    }
+    return false;
+}
+
+fn classify_status_tail(tail: StringView): ParsedTestStatus? {
+    let t = tail.trim();
+    if (
+        matches_status_word(t, "ok") || matches_status_word(t, "pass") ||
+            matches_status_word(t, "passed")
+    ) {
+        return ParsedTestStatus::passed;
+    }
+    if (
+        matches_status_word(t, "FAILED") || matches_status_word(t, "fail") ||
+            matches_status_word(t, "failed")
+    ) {
+        return ParsedTestStatus::failed;
+    }
+    if (
+        matches_status_word(t, "ignored") || matches_status_word(t, "skipped") ||
+            matches_status_word(t, "skip")
+    ) {
+        return ParsedTestStatus::skipped;
+    }
+    if (matches_status_word(t, "not_run") || matches_status_word(t, "not run")) {
+        return ParsedTestStatus::not_run;
+    }
+    if (
+        matches_status_word(t, "aborted") || matches_status_word(t, "cancelled") ||
+            matches_status_word(t, "canceled") || matches_status_word(t, "crash") ||
+            matches_status_word(t, "crashed")
+    ) {
+        return ParsedTestStatus::aborted;
+    }
+    return null;
+}
+
+fn bump_parsed_counts(out: &mut ParsedTestRunOutput, st: ParsedTestStatus) {
+    match st {
+        .passed => {
+            out.passed_count += 1;
+        },
+        .failed => {
+            out.failed_count += 1;
+        },
+        .skipped => {
+            out.skipped_count += 1;
+        },
+        .not_run => {
+            out.not_run_count += 1;
+        },
+        .aborted => {
+            out.aborted_count += 1;
+        },
+    }
+}
+
+fn find_dots_sep(line: StringView): usize? {
+    let b = line.bytes();
+    if (b.len() < 5) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + 4 < b.len()) {
+        if (
+            b[i] == b' ' && b[i + 1] == b'.' && b[i + 2] == b'.' && b[i + 3] == b'.' &&
+                b[i + 4] == b' '
+        ) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Parses `agni test` stdout/stderr (both plain text and JSON report formats) into per-test
+/// structured outcomes so callers reconcile ONLY tests that actually ran and NEVER smear one
+/// exit code across unexecuted, skipped, or passing rows.
+pub fn parse_agni_test_output(
+    stdout: StringView,
+    stderr: StringView,
+    exit_code: i32
+): ParsedTestRunOutput {
+    var out = ParsedTestRunOutput {
+        cases: ArrayList<ParsedTestCase>::new(),
+        passed_count: 0,
+        failed_count: 0,
+        skipped_count: 0,
+        not_run_count: 0,
+        aborted_count: 0,
+        exit_code: exit_code,
+        truncated_or_aborted: false,
+    };
+
+    // Fast path: JSON report format (`--format json`)
+    let trimmed_out = stdout.trim();
+    if (trimmed_out.starts_with("{")) {
+        let rep = reports::parse_agni_report(trimmed_out, stderr, exit_code);
+        if (
+            rep.report_parse_error.len() == 0 &&
+                (rep.test_cases.len() > 0 || rep.programs.len() > 0)
+        ) {
+            let tcs = rep.test_cases.as_slice();
+            var ti: usize = 0;
+            while (ti < tcs.len()) {
+                let sv = tcs[ti].status.view();
+                let st = if (sv == "pass" || sv == "passed") {
+                    ParsedTestStatus::passed
+                } else if (sv == "skip" || sv == "skipped" || sv == "ignored") {
+                    ParsedTestStatus::skipped
+                } else if (sv == "not_run") {
+                    ParsedTestStatus::not_run
+                } else if (sv == "cancelled" || sv == "canceled" || sv == "crash" || sv == "crashed") {
+                    ParsedTestStatus::aborted
+                } else {
+                    ParsedTestStatus::failed
+                };
+                let case_name = if (tcs[ti].qualified_name.len() > 0) {
+                    tcs[ti].qualified_name.clone()
+                } else {
+                    tcs[ti].name.clone()
+                };
+                bump_parsed_counts(&mut out, st);
+                out.cases.push(
+                    ParsedTestCase {
+                        name: move case_name,
+                        status: st,
+                        duration_ms: 0,
+                        detail: tcs[ti].message.clone(),
+                    }
+                );
+                ti += 1;
+            }
+            let progs = rep.programs.as_slice();
+            var pi: usize = 0;
+            while (pi < progs.len()) {
+                let st = if (progs[pi].exit_code == 0) {
+                    ParsedTestStatus::passed
+                } else if (progs[pi].exit_code == 77) {
+                    ParsedTestStatus::skipped
+                } else if (progs[pi].exit_code < 0) {
+                    ParsedTestStatus::aborted
+                } else {
+                    ParsedTestStatus::failed
+                };
+                bump_parsed_counts(&mut out, st);
+                out.cases.push(
+                    ParsedTestCase {
+                        name: discovery::normalize_rel_path(progs[pi].path.view()),
+                        status: st,
+                        duration_ms: 0,
+                        detail: String::new(),
+                    }
+                );
+                pi += 1;
+            }
+            if (
+                exit_code < 0 ||
+                    (exit_code != 0 && out.failed_count == 0 && out.aborted_count == 0)
+            ) {
+                out.truncated_or_aborted = true;
+                if (exit_code != 0 && out.failed_count == 0 && out.aborted_count == 0) {
+                    out.aborted_count += 1;
+                    let detail_src = if (stderr.trim().bytes().len() > 0) {
+                        stderr.trim()
+                    } else {
+                        stdout.trim()
+                    };
+                    out.cases.push(
+                        ParsedTestCase {
+                            name: String::from("<run>"),
+                            status: ParsedTestStatus::aborted,
+                            duration_ms: 0,
+                            detail: String::from(detail_src),
+                        }
+                    );
+                }
+            }
+            return move out;
+        }
+    }
+
+    // Text line parser for `test <name> ... <status>` and `program <path> ... <status>`
+    let sb = stdout.bytes();
+    var pos: usize = 0;
+    while (pos < sb.len()) {
+        var end = pos;
+        while (end < sb.len() && sb[end] != b'\n') {
+            end += 1;
+        }
+        var line_end = end;
+        if (line_end > pos && sb[line_end - 1] == b'\r') {
+            line_end -= 1;
+        }
+        let line = String::from_utf8_lossy(sb[pos..line_end]);
+        let lv = line.view().trim();
+        let is_test_line = lv.starts_with("test ");
+        let is_prog_line = lv.starts_with("program ");
+        if (is_test_line || is_prog_line) {
+            if let sep = find_dots_sep(lv) {
+                let prefix_len: usize = if (is_test_line) { 5 } else { 8 };
+                let name_bytes = lv.bytes()[prefix_len..sep];
+                let tail_bytes = lv.bytes()[sep + 5..lv.bytes().len()];
+                let name_s = String::from_utf8_lossy(name_bytes);
+                let tail_s = String::from_utf8_lossy(tail_bytes);
+                if let st = classify_status_tail(tail_s.view()) {
+                    let dur_ms = parse_duration_ms_hint(tail_s.view());
+                    let norm_name = if (is_prog_line) {
+                        discovery::normalize_rel_path(name_s.view().trim())
+                    } else {
+                        String::from(name_s.view().trim())
+                    };
+                    bump_parsed_counts(&mut out, st);
+                    out.cases.push(
+                        ParsedTestCase {
+                            name: move norm_name,
+                            status: st,
+                            duration_ms: dur_ms,
+                            detail: String::from(tail_s.view().trim()),
+                        }
+                    );
+                }
+            }
+        }
+        pos = if (end < sb.len()) { end + 1 } else { sb.len() };
+    }
+
+    // If process failed/aborted with no failed or aborted test case explaining it, flag aborted explicitly.
+    if (exit_code != 0 && out.failed_count == 0 && out.aborted_count == 0) {
+        out.truncated_or_aborted = true;
+        out.aborted_count += 1;
+        let detail_src = if (stderr.trim().bytes().len() > 0) {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        out.cases.push(
+            ParsedTestCase {
+                name: String::from("<run>"),
+                status: ParsedTestStatus::aborted,
+                duration_ms: 0,
+                detail: String::from(detail_src),
+            }
+        );
+    } else if (exit_code < 0) {
+        out.truncated_or_aborted = true;
+    }
+
+    return move out;
 }

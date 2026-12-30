@@ -1,0 +1,262 @@
+/// Gate 1 audit remediation tests:
+/// - D01: current_state_id / saved_state_id / mark_saved_at_state (async delayed save + undo/redo) /
+///        mark_external_reload_checkpoint
+/// - D08: 499ms coalesces, 500ms & 501ms break, backward clock breaks without panic, break_undo_group
+/// - L01: apply_multi_changes atomic single-undo multi-edit + overlap rejection
+/// - P06: probe_open_mode distinguishing editable, large_editable, read_only_oversize, read_only_binary
+///        (and trailing UTF-8 scalar split across 8 KiB probe boundary)
+module main;
+
+import std::collection::ArrayList;
+import std::fs;
+import std::option;
+import std::path::Path;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import studio_editor_model as em;
+
+fn make_key(id: u64): em::DocumentKey {
+    return em::DocumentKey { workspace_id: 1, file_id: id, open_generation: 1 };
+}
+
+fn chg(s: usize, e: usize, ins: StringView): em::TextChange {
+    return em::TextChange {
+        start_byte: s,
+        end_byte_exclusive: e,
+        inserted: String::from(ins),
+    };
+}
+
+fn apply_one(
+    buf: &mut em::DocumentBuffer,
+    origin: em::EditOrigin,
+    s: usize,
+    e: usize,
+    ins: StringView,
+    ts: u64
+) {
+    var cs = ArrayList<em::TextChange>::new();
+    cs.push(chg(s, e, ins));
+    let tx = buf.make_tx(
+        origin,
+        move cs,
+        ArrayList<em::Caret>::new(),
+        ArrayList<em::Caret>::new(),
+        ts
+    );
+    discard buf.apply(move tx).expect("apply_one");
+}
+
+fn test_d01_saved_state_checkpoints_and_async_save() {
+    var buf = em::DocumentBuffer::from_str(make_key(1), "init");
+    assert(!buf.is_dirty(), "clean initially");
+    assert(
+        buf.current_state_id() == 0 && buf.saved_state_id() == 0,
+        "initial state ids 0"
+    );
+
+    // Edit 1 -> state 1, initiate async save capturing state 1 and breaking undo group.
+    apply_one(&mut buf, .user_typing, 4, 4, "_A", 100);
+    let in_flight_state = buf.current_state_id();
+    buf.break_undo_group();
+    assert(in_flight_state == 1 && buf.is_dirty(), "dirty at state 1");
+
+    // Intervening edit 2 arrives before async save finishes -> state 2.
+    apply_one(&mut buf, .user_typing, 6, 6, "_B", 150);
+    assert(buf.current_state_id() == 2, "state advanced to 2");
+
+    // Async save completes for state 1: buffer must REMAIN dirty at state 2!
+    buf.mark_saved_at_state(in_flight_state);
+    assert(buf.saved_state_id() == 1, "saved_state_id recorded as 1");
+    assert(buf.is_dirty(), "still dirty because cur=2 != saved=1");
+
+    // Undo back to state 1 -> clean!
+    discard buf.undo().expect("undo to saved state 1");
+    assert(buf.doc.text() == "init_A", "restored init_A");
+    assert(buf.current_state_id() == 1 && !buf.is_dirty(), "clean at saved state 1");
+
+    // Redo to state 2 -> dirty again!
+    discard buf.redo().expect("redo to state 2");
+    assert(buf.doc.text() == "init_A_B", "redone init_A_B");
+    assert(buf.current_state_id() == 2 && buf.is_dirty(), "dirty after redo to state 2");
+
+    // External reload checkpoint marks clean and clears undo/redo history.
+    buf.doc = em::StudioDocument::from_str("reloaded_from_disk");
+    buf.mark_external_reload_checkpoint();
+    assert(!buf.is_dirty(), "clean after external reload checkpoint");
+    assert(
+        buf.undo_depth() == 0 && buf.redo_depth() == 0,
+        "undo/redo cleared on external reload"
+    );
+}
+
+fn test_d08_undo_coalescing_window_and_backward_clock() {
+    var buf = em::DocumentBuffer::from_str(make_key(2), "");
+
+    // Base typing at t=1000.
+    apply_one(&mut buf, .user_typing, 0, 0, "a", 1000);
+    assert(buf.undo_depth() == 1, "group 1");
+
+    // +499ms (1499) -> MUST coalesce into group 1.
+    apply_one(&mut buf, .user_typing, 1, 1, "b", 1499);
+    assert(buf.undo_depth() == 1, "499ms coalesced");
+
+    // +500ms (1999) -> MUST break into group 2.
+    apply_one(&mut buf, .user_typing, 2, 2, "c", 1999);
+    assert(buf.undo_depth() == 2, "500ms breaks group");
+
+    // +501ms (2500) -> MUST break into group 3.
+    apply_one(&mut buf, .user_typing, 3, 3, "d", 2500);
+    assert(buf.undo_depth() == 3, "501ms breaks group");
+
+    // Backward clock (2400 < 2500) -> safe, no panic, breaks into group 4.
+    apply_one(&mut buf, .user_typing, 4, 4, "e", 2400);
+    assert(buf.undo_depth() == 4, "backward clock breaks group");
+
+    // Explicit break_undo_group() breaks even at +10ms.
+    buf.break_undo_group();
+    apply_one(&mut buf, .user_typing, 5, 5, "f", 2410);
+    assert(buf.undo_depth() == 5, "break_undo_group breaks even within 500ms");
+    assert(buf.doc.text() == "abcdef", "all edits applied cleanly");
+}
+
+fn test_l01_apply_multi_changes_single_undo() {
+    var buf = em::DocumentBuffer::from_str(make_key(3), "foo + bar + foo + baz + foo");
+
+    // Unsorted non-overlapping multi-edit batch replacing all 3 "foo" -> "qux".
+    var cs = ArrayList<em::TextChange>::new();
+    cs.push(chg(24, 27, "qux"));
+    cs.push(chg(0, 3, "qux"));
+    cs.push(chg(12, 15, "qux"));
+    let ev = buf.apply_multi_changes(
+        move cs,
+        .command,
+        100,
+        ArrayList<em::Caret>::new(),
+        ArrayList<em::Caret>::new()
+    ).expect("apply_multi_changes");
+    assert(ev.before_revision == 0 && ev.after_revision == 1, "single rev increment");
+    assert(buf.undo_depth() == 1, "single undo entry for all 3 edits");
+    assert(buf.doc.text() == "qux + bar + qux + baz + qux", "all 3 replaced atomically");
+
+    // Single undo reverts ALL 3 edits at once!
+    discard buf.undo().expect("single undo");
+    assert(buf.doc.text() == "foo + bar + foo + baz + foo", "all 3 reverted in 1 undo");
+
+    // Overlapping batch fails atomically without mutation.
+    var bad = ArrayList<em::TextChange>::new();
+    bad.push(chg(0, 5, "X"));
+    bad.push(chg(4, 8, "Y"));
+    match buf.apply_multi_changes(
+        move bad,
+        .command,
+        200,
+        ArrayList<em::Caret>::new(),
+        ArrayList<em::Caret>::new()
+    ) {
+        ok(_) => {
+            assert(false, "overlapping batch must fail");
+        },
+        err(e) => {
+            assert(e == .overlapping_changes, "overlapping_changes error");
+        },
+    };
+    assert(
+        buf.doc.text() == "foo + bar + foo + baz + foo",
+        "doc untouched on failed batch"
+    );
+}
+
+fn test_p06_probe_open_mode() {
+    let tmp = fs::TempDir::new().expect("temp dir");
+    let base = tmp.path().to_string_lossy();
+
+    // 1. Normal editable UTF-8 file.
+    var p_norm = Path::from(base.view());
+    p_norm.push("small.agni");
+    {
+        var f = fs::File::create(p_norm.as_path_view()).expect("create small");
+        discard f.write("fn main() {}\n".bytes()).expect("write small");
+    }
+    let pr_norm = em::probe_open_mode(
+        p_norm.as_path_view(),
+        64,
+        1024
+    ).expect("probe small");
+    assert(
+        pr_norm.kind == .editable && !pr_norm.has_nul && pr_norm.valid_utf8_prefix,
+        "normal editable"
+    );
+
+    // 2. Large editable file (size > large_threshold && <= max_editable).
+    var p_large = Path::from(base.view());
+    p_large.push("large.agni");
+    {
+        var f = fs::File::create(p_large.as_path_view()).expect("create large");
+        var i: usize = 0;
+        while (i < 16) {
+            discard f.write("0123456789abcdef".bytes()).expect("write large");
+            i += 1;
+        }
+    }
+    let pr_large = em::probe_open_mode(
+        p_large.as_path_view(),
+        64,
+        1024
+    ).expect("probe large");
+    assert(pr_large.kind == .large_editable, "large editable");
+
+    // 3. Oversize read-only paged file (size > max_editable).
+    let pr_over = em::probe_open_mode(
+        p_large.as_path_view(),
+        64,
+        128
+    ).expect("probe oversize");
+    assert(
+        pr_over.kind == .read_only_oversize && pr_over.sample_bytes == 0,
+        "oversize skips read"
+    );
+
+    // 4. Binary file containing NUL byte.
+    var p_bin = Path::from(base.view());
+    p_bin.push("blob.bin");
+    {
+        var f = fs::File::create(p_bin.as_path_view()).expect("create bin");
+        let bytes: u8[5] = [0x61, 0x62, 0x00, 0x63, 0x64];
+        discard f.write(bytes[0..5]).expect("write bin");
+    }
+    let pr_bin = em::probe_open_mode(p_bin.as_path_view(), 64, 1024).expect("probe bin");
+    assert(pr_bin.kind == .read_only_binary && pr_bin.has_nul, "binary NUL detected");
+
+    // 5. File with 4-byte emoji straddling the 8 KiB probe sample boundary must stay editable!
+    var p_split = Path::from(base.view());
+    p_split.push("split_utf8.agni");
+    {
+        var f = fs::File::create(p_split.as_path_view()).expect("create split");
+        var prefix = String::new();
+        var k: usize = 0;
+        while (k < 8190) {
+            prefix.push_str("a");
+            k += 1;
+        }
+        prefix.push_str("\u{1F600}tail\n");
+        discard f.write(prefix.view().bytes()).expect("write split");
+    }
+    let pr_split = em::probe_open_mode(
+        p_split.as_path_view(),
+        4096,
+        16384
+    ).expect("probe split");
+    assert(
+        pr_split.kind == .large_editable && pr_split.valid_utf8_prefix,
+        "8 KiB split emoji valid"
+    );
+}
+
+fn main() {
+    test_d01_saved_state_checkpoints_and_async_save();
+    test_d08_undo_coalescing_window_and_backward_clock();
+    test_l01_apply_multi_changes_single_undo();
+    test_p06_probe_open_mode();
+}

@@ -660,6 +660,23 @@ pub struct DiagnosticSnapshot {
     pub update_count: u64;
 }
 
+/// Revision-keyed cached response for repeatable read-only LSP point queries
+/// (`hover`, `definition`, `completion`). Invalidated on every document/workspace mutation.
+struct LspQueryCacheEntry {
+    method: String;
+    uri: String;
+    doc_version: i64;
+    generation: u64;
+    toolchain_epoch: u64;
+    graph_revision: u64;
+    options_revision: u64;
+    line: u64;
+    col: u64;
+    response: String;
+}
+
+const LSP_QUERY_CACHE_CAP: usize = 16;
+
 // ------------------------------------------------------------------ LspClient
 
 /// Real stdio client driving a live `agni lsp --stdio` child process.
@@ -692,6 +709,7 @@ pub struct LspClient {
     pub graph_revision: u64;
     pub options_revision: u64;
     pub last_batch_split_count: usize;
+    query_cache: ArrayList<LspQueryCacheEntry>;
     child: Child?;
     stdin: ChildStdin?;
     reader_thread: ArrayList<VoidJoinHandle>;
@@ -775,6 +793,7 @@ pub fn LspClient::spawn_with_args(
         graph_revision: 1,
         options_revision: 1,
         last_batch_split_count: 0,
+        query_cache: ArrayList<LspQueryCacheEntry>::new(),
         child: null,
         stdin: null,
         reader_thread: ArrayList<VoidJoinHandle>::new(),
@@ -841,6 +860,7 @@ mut fn LspClient.spawn_process() fails LspError {
     }
     self.stdin = move child_stdin;
     self.child = move child;
+    self.query_cache.clear();
     self.alive = true;
     return ok();
 }
@@ -945,7 +965,7 @@ mut fn LspClient.pop_frame_timeout(timeout_ms: u64): String? fails LspError {
             }
             let now = Instant::now();
             if (now >= deadline) {
-                return ok(null);
+                return err(lsp_err("timed out waiting for LSP frame"));
             }
             let remain = deadline.duration_since(now);
             let _w = self.notify.get().wait_timeout(&mut g, remain);
@@ -1034,9 +1054,11 @@ mut fn LspClient.handle_notification(raw_json: StringView) {
             self.diagnostics[i].generation = self.generation;
             self.diagnostics[i].diagnostics = move parsed_diags;
             self.diagnostics[i].update_count += 1;
+            self.query_cache.clear();
             return;
         }
     }
+    self.query_cache.clear();
     self.diagnostics.push(
         DiagnosticSnapshot {
             uri: move norm_uri,
@@ -1341,6 +1363,16 @@ pub fn LspClient.get_doc_text(uri: StringView): String? {
     return null;
 }
 
+pub fn LspClient.is_doc_open_on_server(uri: StringView): bool {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.docs.len()) {
+        if (context::str_eq(self.docs[i].uri.view(), norm.view())) {
+            return self.docs[i].open_on_server && !self.docs[i].suspended;
+        }
+    }
+    return false;
+}
+
 pub fn LspClient.get_doc_sent_version(uri: StringView): i64? {
     let norm = context::normalize_uri(uri);
     for (i in 0..self.docs.len()) {
@@ -1396,6 +1428,12 @@ pub mut fn LspClient.did_open(
     var fid: u64 = 0;
     var ogen: u64 = 0;
     if let eidx = existing_opt {
+        if (self.docs[eidx].open_on_server && !self.docs[eidx].suspended) {
+            if (context::str_eq(self.docs[eidx].text.view(), text)) {
+                return ok();
+            }
+            return self.did_change_full(uri, text);
+        }
         fid = self.docs[eidx].file_id;
         ogen = self.docs[eidx].open_generation;
     } else {
@@ -1442,6 +1480,7 @@ pub mut fn LspClient.did_open(
     try self.send_notification("textDocument/didOpen", params.view());
     let akey = self.make_analysis_key(fid, ogen, version);
     self.request_tracker.set_document_key(akey);
+    self.query_cache.clear();
     if let idx = existing_opt {
         self.docs[idx].language_id = String::from(language_id);
         self.docs[idx].text = String::from(text);
@@ -1483,6 +1522,7 @@ pub mut fn LspClient.did_change_full(uri: StringView, new_text: StringView) fail
     self.docs[idx].text = String::from(new_text);
     self.docs[idx].client_version = next_ver;
     self.docs[idx].is_dirty = true;
+    self.query_cache.clear();
 
     let tr = self.limit_enforcer.update_doc_size(fid, new_text.byte_len());
     if (tr.state == .suspended) {
@@ -1558,6 +1598,7 @@ pub mut fn LspClient.did_change_incremental(
     self.docs[idx].text = String::from(updated_full_text);
     self.docs[idx].client_version = next_ver;
     self.docs[idx].is_dirty = true;
+    self.query_cache.clear();
 
     let tr = self.limit_enforcer.update_doc_size(fid, updated_full_text.byte_len());
     if (tr.state == .suspended) {
@@ -1650,6 +1691,7 @@ pub mut fn LspClient.did_change_batch(
     let idx = idx_opt ?? 0;
     let fid = self.docs[idx].file_id;
     let ogen = self.docs[idx].open_generation;
+    self.query_cache.clear();
     let tr = self.limit_enforcer.update_doc_size(fid, updated_full_text.byte_len());
     if (tr.state == .suspended) {
         let reason_str = tr.reason.message();
@@ -1772,6 +1814,7 @@ pub mut fn LspClient.stage_local_edit(uri: StringView, new_text: StringView) fai
     self.docs[idx].text = String::from(new_text);
     self.docs[idx].client_version += 1;
     self.docs[idx].is_dirty = true;
+    self.query_cache.clear();
     self.debouncer.record_edit(uri, Instant::now());
     return ok();
 }
@@ -1783,6 +1826,7 @@ pub mut fn LspClient.flush_debounced_uri(uri: StringView) fails LspError {
     }
     let idx = idx_opt ?? 0;
     if (self.docs[idx].sent_version < self.docs[idx].client_version) {
+        self.query_cache.clear();
         let fid = self.docs[idx].file_id;
         let ogen = self.docs[idx].open_generation;
         let text = self.docs[idx].text.clone();
@@ -1839,6 +1883,7 @@ pub mut fn LspClient.flush_debounced_uri(uri: StringView) fails LspError {
         self.docs[idx].sent_version = next_ver;
         self.docs[idx].suspended = false;
         self.docs[idx].suspended_reason = String::new();
+        self.query_cache.clear();
         self.request_tracker.set_document_key(self.make_analysis_key(fid, ogen, next_ver));
     }
     discard self.debouncer.clear_uri(uri);
@@ -1859,6 +1904,7 @@ pub mut fn LspClient.did_save(uri: StringView) fails LspError {
     discard w.finish();
     let params = json_to_string(move bw);
     try self.send_notification("textDocument/didSave", params.view());
+    self.query_cache.clear();
     if let idx = self.find_doc_mut(uri) {
         self.docs[idx].is_dirty = false;
     }
@@ -1866,6 +1912,7 @@ pub mut fn LspClient.did_save(uri: StringView) fails LspError {
 }
 
 pub mut fn LspClient.did_close(uri: StringView) fails LspError {
+    self.query_cache.clear();
     discard self.debouncer.clear_uri(uri);
     var should_send_close = true;
     var found_idx: usize? = null;
@@ -1981,20 +2028,129 @@ mut fn LspClient.doc_version(uri: StringView): i64 {
     return 0;
 }
 
+fn LspClient.lookup_query_cache(
+    method: StringView,
+    uri: StringView,
+    doc_version: i64,
+    pos: syntax::Point
+): String? {
+    if (!self.alive || doc_version <= 0) {
+        return null;
+    }
+    {
+        var g = self.inbound.get().lock();
+        if (g.get_mut().closed) {
+            return null;
+        }
+    }
+    let norm = context::normalize_uri(uri);
+    let line = pos.line as u64;
+    let col = pos.col as u64;
+    for (i in 0..self.query_cache.len()) {
+        let e = &self.query_cache[i];
+        if (
+            e.doc_version == doc_version && e.generation == self.generation &&
+                e.toolchain_epoch == self.toolchain_epoch &&
+                e.graph_revision == self.graph_revision &&
+                e.options_revision == self.options_revision && e.line == line && e.col == col &&
+                context::str_eq(e.method.view(), method) &&
+                context::str_eq(e.uri.view(), norm.view())
+        ) {
+            return e.response.clone();
+        }
+    }
+    return null;
+}
+
+mut fn LspClient.store_query_cache(
+    method: StringView,
+    uri: StringView,
+    doc_version: i64,
+    pos: syntax::Point,
+    response: StringView
+) {
+    if (doc_version <= 0) {
+        return;
+    }
+    var cacheable = false;
+    match json::parse(response) {
+        ok(doc) => {
+            let no_error = match doc.root().get("error").kind() {
+                .missing => true,
+                .null_value => true,
+                _ => false,
+            };
+            let has_result = match doc.root().get("result").kind() {
+                .missing => false,
+                .null_value => false,
+                _ => true,
+            };
+            cacheable = no_error && has_result;
+        },
+        err(_) => {
+            cacheable = false;
+        },
+    };
+    if (!cacheable) {
+        return;
+    }
+    let norm = context::normalize_uri(uri);
+    let line = pos.line as u64;
+    let col = pos.col as u64;
+    for (i in 0..self.query_cache.len()) {
+        if (
+            self.query_cache[i].line == line && self.query_cache[i].col == col &&
+                context::str_eq(self.query_cache[i].method.view(), method) &&
+                context::str_eq(self.query_cache[i].uri.view(), norm.view())
+        ) {
+            self.query_cache[i].doc_version = doc_version;
+            self.query_cache[i].generation = self.generation;
+            self.query_cache[i].toolchain_epoch = self.toolchain_epoch;
+            self.query_cache[i].graph_revision = self.graph_revision;
+            self.query_cache[i].options_revision = self.options_revision;
+            self.query_cache[i].response = String::from(response);
+            return;
+        }
+    }
+    if (self.query_cache.len() >= LSP_QUERY_CACHE_CAP) {
+        discard self.query_cache.remove(0);
+    }
+    self.query_cache.push(
+        LspQueryCacheEntry {
+            method: String::from(method),
+            uri: move norm,
+            doc_version: doc_version,
+            generation: self.generation,
+            toolchain_epoch: self.toolchain_epoch,
+            graph_revision: self.graph_revision,
+            options_revision: self.options_revision,
+            line: line,
+            col: col,
+            response: String::from(response),
+        }
+    );
+}
+
 pub mut fn LspClient.hover(
     uri: StringView,
     pos: syntax::Point,
     timeout_ms: u64
 ): String fails LspError {
     try self.flush_debounced_uri(uri);
+    let ver = self.doc_version(uri);
+    if let hit = self.lookup_query_cache("textDocument/hover", uri, ver, pos) {
+        return ok(hit);
+    }
     let params = build_pos_params(uri, pos);
-    return self.send_request(
+    let resp = try self.send_request(
         "textDocument/hover",
         uri,
-        self.doc_version(uri),
+        ver,
         params.view(),
         timeout_ms
     );
+    self.store_query_cache("textDocument/hover", uri, ver, pos, resp.view());
+    return ok(resp);
 }
 
 pub mut fn LspClient.definition(
@@ -2003,14 +2159,20 @@ pub mut fn LspClient.definition(
     timeout_ms: u64
 ): String fails LspError {
     try self.flush_debounced_uri(uri);
+    let ver = self.doc_version(uri);
+    if let hit = self.lookup_query_cache("textDocument/definition", uri, ver, pos) {
+        return ok(hit);
+    }
     let params = build_pos_params(uri, pos);
-    return self.send_request(
+    let resp = try self.send_request(
         "textDocument/definition",
         uri,
-        self.doc_version(uri),
+        ver,
         params.view(),
         timeout_ms
     );
+    self.store_query_cache("textDocument/definition", uri, ver, pos, resp.view());
+    return ok(resp);
 }
 
 pub mut fn LspClient.type_definition(
@@ -2035,14 +2197,20 @@ pub mut fn LspClient.completion(
     timeout_ms: u64
 ): String fails LspError {
     try self.flush_debounced_uri(uri);
+    let ver = self.doc_version(uri);
+    if let hit = self.lookup_query_cache("textDocument/completion", uri, ver, pos) {
+        return ok(hit);
+    }
     let params = build_pos_params(uri, pos);
-    return self.send_request(
+    let resp = try self.send_request(
         "textDocument/completion",
         uri,
-        self.doc_version(uri),
+        ver,
         params.view(),
         timeout_ms
     );
+    self.store_query_cache("textDocument/completion", uri, ver, pos, resp.view());
+    return ok(resp);
 }
 
 pub mut fn LspClient.signature_help(
@@ -2566,6 +2734,7 @@ pub mut fn LspClient.force_kill() {
     }
     self.pending.clear();
     self.debouncer.entries.clear();
+    self.query_cache.clear();
     for (i in 0..self.docs.len()) {
         self.docs[i].open_on_server = false;
     }
@@ -2663,6 +2832,7 @@ pub mut fn LspClient.shutdown(timeout_ms: u64) {
     self.join_threads();
     self.pending.clear();
     self.debouncer.entries.clear();
+    self.query_cache.clear();
 }
 
 drop fn LspClient(self: &mut LspClient) {

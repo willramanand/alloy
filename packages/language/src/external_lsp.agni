@@ -1,10 +1,13 @@
 module external_lsp;
 
 import context;
+import ide_lsp_service;
 import lsp_client;
 import multilingual;
 import syntax;
 import std::collection::array_list::ArrayList;
+import std::json;
+import std::json::ValueKind;
 import std::string::String;
 import std::string::StringView;
 
@@ -39,6 +42,76 @@ pub fn lsp_language_id(lang: multilingual::AlloyLangId): StringView {
     };
 }
 
+/// Converts a UTF-8 byte column within `line_text` into a UTF-16 code-unit column.
+pub fn utf8_byte_col_to_utf16(line_text: StringView, utf8_byte_col: usize): usize {
+    return ide_lsp_service::utf8_col_to_utf16(line_text, utf8_byte_col);
+}
+
+/// Converts a UTF-16 code-unit column within `line_text` into a scalar-aligned UTF-8 byte column.
+pub fn utf16_col_to_utf8_byte(line_text: StringView, utf16_col: usize): usize {
+    return ide_lsp_service::utf16_col_to_utf8(line_text, utf16_col);
+}
+
+/// Negotiated capability flags extracted from an external LSP `initialize` response.
+pub struct ExternalLspCapabilities: Copy {
+    pub supports_hover: bool;
+    pub supports_definition: bool;
+    pub supports_completion: bool;
+    pub supports_diagnostics: bool;
+}
+
+pub fn ExternalLspCapabilities::none(): ExternalLspCapabilities {
+    return ExternalLspCapabilities {
+        supports_hover: false,
+        supports_definition: false,
+        supports_completion: false,
+        supports_diagnostics: false,
+    };
+}
+
+fn cap_truthy(v: &json::Value): bool {
+    return match v.kind() {
+        .boolean => v.as_bool() ?? false,
+        .object => true,
+        _ => false,
+    };
+}
+
+fn cap_present(v: &json::Value): bool {
+    return match v.kind() {
+        .missing => false,
+        .null_value => false,
+        _ => true,
+    };
+}
+
+fn parse_capabilities(init_json: StringView): ExternalLspCapabilities {
+    var caps = ExternalLspCapabilities::none();
+    match json::parse(init_json) {
+        ok(doc) => {
+            let c = doc.root().get("result").get("capabilities");
+            let hov = c.get("hoverProvider");
+            let def = c.get("definitionProvider");
+            let comp = c.get("completionProvider");
+            let diag = c.get("diagnosticProvider");
+            let sync = c.get("textDocumentSync");
+            caps.supports_hover = cap_truthy(&hov);
+            caps.supports_definition = cap_truthy(&def);
+            caps.supports_completion = cap_truthy(&comp);
+            caps.supports_diagnostics = cap_truthy(&diag) || cap_present(&sync);
+        },
+        err(_) => {},
+    };
+    return caps;
+}
+
+struct ExternalOpenDoc {
+    uri: String;
+    text: String;
+    version: i64;
+    open_on_server: bool;
+}
+
 /// Generic stdio external LSP client bridge for P1–P3 languages.
 /// Honestly probes host PATH via `multilingual::probe_language_server` and
 /// never crashes or fakes availability when a server is absent.
@@ -47,6 +120,9 @@ pub struct ExternalLspSession {
     pub server_name: String;
     pub status: String;
     pub live: bool;
+    pub capabilities: ExternalLspCapabilities;
+    pub server_generation: u64;
+    open_docs: ArrayList<ExternalOpenDoc>;
     clients: ArrayList<lsp_client::LspClient>;
 }
 
@@ -72,12 +148,17 @@ pub fn ExternalLspSession::start_with_executable(
             } else {
                 String::from(exe_path)
             };
+            let caps = parse_capabilities(c.initialize_response.view());
+            let gen = c.generation;
             clients.push(move c);
             return ExternalLspSession {
                 lang: lang,
                 server_name: move sname,
                 status: String::from("running"),
                 live: true,
+                capabilities: caps,
+                server_generation: gen,
+                open_docs: ArrayList<ExternalOpenDoc>::new(),
                 clients: move clients,
             };
         },
@@ -87,6 +168,9 @@ pub fn ExternalLspSession::start_with_executable(
                 server_name: String::from(exe_path),
                 status: String::from("init_failed"),
                 live: false,
+                capabilities: ExternalLspCapabilities::none(),
+                server_generation: 0,
+                open_docs: ArrayList<ExternalOpenDoc>::new(),
                 clients: move clients,
             };
         },
@@ -106,6 +190,9 @@ pub fn ExternalLspSession::try_start(
             server_name: probe.executable.clone(),
             status: String::from("not_installed"),
             live: false,
+            capabilities: ExternalLspCapabilities::none(),
+            server_generation: 0,
+            open_docs: ArrayList<ExternalOpenDoc>::new(),
             clients: ArrayList<lsp_client::LspClient>::new(),
         };
     }
@@ -121,13 +208,65 @@ pub fn ExternalLspSession.is_live(): bool {
     return self.live && self.clients.len() > 0 && self.clients[0].alive;
 }
 
+fn ExternalLspSession.find_open_doc(uri: StringView): usize? {
+    for (i in 0..self.open_docs.len()) {
+        if (context::str_eq(self.open_docs[i].uri.view(), uri)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+pub fn ExternalLspSession.tracked_doc_version(path: StringView): i64? {
+    let uri = context::path_to_file_uri(path);
+    if let idx = self.find_open_doc(uri.view()) {
+        return self.open_docs[idx].version;
+    }
+    return null;
+}
+
 pub mut fn ExternalLspSession.did_open(path: StringView, text: StringView) {
     if (!self.is_live()) {
         return;
     }
     let uri = context::path_to_file_uri(path);
+    if let idx = self.find_open_doc(uri.view()) {
+        if (
+            self.open_docs[idx].open_on_server &&
+                self.clients[0].is_doc_open_on_server(uri.view())
+        ) {
+            if (context::str_eq(self.open_docs[idx].text.view(), text)) {
+                return;
+            }
+            match self.clients[0].did_change_full(uri.view(), text) {
+                ok() => {
+                    self.open_docs[idx].text = String::from(text);
+                    self.open_docs[idx].version += 1;
+                },
+                err(_) => {
+                    self.status = String::from("did_change_failed");
+                },
+            };
+            return;
+        }
+    }
     match self.clients[0].did_open(uri.view(), lsp_language_id(self.lang), text) {
-        ok() => {},
+        ok() => {
+            if let idx = self.find_open_doc(uri.view()) {
+                self.open_docs[idx].text = String::from(text);
+                self.open_docs[idx].version = 1;
+                self.open_docs[idx].open_on_server = true;
+            } else {
+                self.open_docs.push(
+                    ExternalOpenDoc {
+                        uri: move uri,
+                        text: String::from(text),
+                        version: 1,
+                        open_on_server: true,
+                    }
+                );
+            }
+        },
         err(_) => {
             self.status = String::from("did_open_failed");
         },
@@ -140,10 +279,45 @@ pub mut fn ExternalLspSession.did_change(path: StringView, version: i64, text: S
     }
     discard version;
     let uri = context::path_to_file_uri(path);
+    if (!self.clients[0].is_doc_open_on_server(uri.view())) {
+        self.did_open(path, text);
+        return;
+    }
     match self.clients[0].did_change_full(uri.view(), text) {
-        ok() => {},
+        ok() => {
+            if let idx = self.find_open_doc(uri.view()) {
+                self.open_docs[idx].text = String::from(text);
+                self.open_docs[idx].version += 1;
+                self.open_docs[idx].open_on_server = true;
+            } else {
+                self.open_docs.push(
+                    ExternalOpenDoc {
+                        uri: move uri,
+                        text: String::from(text),
+                        version: 2,
+                        open_on_server: true,
+                    }
+                );
+            }
+        },
         err(_) => {
             self.status = String::from("did_change_failed");
+        },
+    };
+}
+
+pub mut fn ExternalLspSession.did_close(path: StringView) {
+    let uri = context::path_to_file_uri(path);
+    if let idx = self.find_open_doc(uri.view()) {
+        discard self.open_docs.remove(idx);
+    }
+    if (!self.is_live()) {
+        return;
+    }
+    match self.clients[0].did_close(uri.view()) {
+        ok() => {},
+        err(_) => {
+            self.status = String::from("did_close_failed");
         },
     };
 }
@@ -168,7 +342,94 @@ pub mut fn ExternalLspSession.hover(
     };
 }
 
+pub mut fn ExternalLspSession.definition(
+    path: StringView,
+    line: u32,
+    col: u32,
+    timeout_ms: u64
+): String? {
+    if (!self.is_live()) {
+        return null;
+    }
+    let uri = context::path_to_file_uri(path);
+    return match self.clients[0].definition(
+        uri.view(),
+        syntax::Point::new(line, col),
+        timeout_ms
+    ) {
+        ok(resp) => resp,
+        err(_) => null,
+    };
+}
+
+pub mut fn ExternalLspSession.completions(
+    path: StringView,
+    line: u32,
+    col: u32,
+    timeout_ms: u64
+): String? {
+    if (!self.is_live()) {
+        return null;
+    }
+    let uri = context::path_to_file_uri(path);
+    return match self.clients[0].completion(
+        uri.view(),
+        syntax::Point::new(line, col),
+        timeout_ms
+    ) {
+        ok(resp) => resp,
+        err(_) => null,
+    };
+}
+
+pub mut fn ExternalLspSession.poll_diagnostics(
+    path: StringView,
+    timeout_ms: u64
+): ide_lsp_service::DiagPollResult {
+    var out = ArrayList<ide_lsp_service::IdeDiagnostic>::new();
+    if (!self.is_live()) {
+        return ide_lsp_service::DiagPollResult {
+            status: .unavailable,
+            items: move out,
+            error_msg: String::from("external_lsp_not_running"),
+        };
+    }
+    let uri = context::path_to_file_uri(path);
+    let min_ver = self.clients[0].get_doc_sent_version(uri.view()) ?? 1;
+    let raw = match self.clients[0].wait_for_diagnostics(uri.view(), min_ver, timeout_ms) {
+        ok(d) => move d,
+        err(e) => {
+            let is_to = e.message.view().contains("timed out");
+            return ide_lsp_service::DiagPollResult {
+                status: if (is_to) { .timeout } else { .failed },
+                items: move out,
+                error_msg: move e.message,
+            };
+        },
+    };
+    for (i in 0..raw.len()) {
+        let d = &raw[i];
+        out.push(
+            ide_lsp_service::IdeDiagnostic {
+                line: d.line,
+                col: d.character,
+                end_line: d.end_line,
+                end_col: d.end_character,
+                severity: d.severity,
+                code: d.code.clone(),
+                message: d.message.clone(),
+            }
+        );
+    }
+    return ide_lsp_service::DiagPollResult {
+        status: .complete,
+        items: move out,
+        error_msg: String::new(),
+    };
+}
+
 pub mut fn ExternalLspSession.shutdown() {
+    self.open_docs.clear();
     if let c = self.clients.pop() {
         var client = move c;
         client.shutdown(3000);
@@ -181,4 +442,295 @@ drop fn ExternalLspSession(self: &mut ExternalLspSession) {
     if (self.clients.len() > 0) {
         self.shutdown();
     }
+}
+
+// ------------------------------------------------------------------ Multi-session ExternalLspPool
+
+struct PoolSlot {
+    workspace_root: String;
+    lang: multilingual::AlloyLangId;
+    session: ExternalLspSession;
+    last_used_seq: u64;
+}
+
+/// Manages multiple concurrent external LSP sessions keyed by `(workspace_root, AlloyLangId)`
+/// with lazy startup, LRU eviction, capability inspection, and clean per-workspace shutdown.
+pub struct ExternalLspPool {
+    slots: ArrayList<PoolSlot>;
+    pub max_sessions: usize;
+    next_seq: u64;
+}
+
+pub fn ExternalLspPool::new(max_sessions: usize): ExternalLspPool {
+    let cap = if (max_sessions == 0) { 4 } else { max_sessions };
+    return ExternalLspPool {
+        slots: ArrayList<PoolSlot>::new(),
+        max_sessions: cap,
+        next_seq: 1,
+    };
+}
+
+pub fn ExternalLspPool.active_count(): usize {
+    return self.slots.len();
+}
+
+fn ExternalLspPool.find_slot(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId
+): usize? {
+    let code = multilingual::alloy_lang_id_code(lang);
+    for (i in 0..self.slots.len()) {
+        if (
+            context::str_eq(self.slots[i].workspace_root.view(), workspace_root) &&
+                multilingual::alloy_lang_id_code(self.slots[i].lang) == code
+        ) {
+            return i;
+        }
+    }
+    return null;
+}
+
+pub fn ExternalLspPool.has_session(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId
+): bool {
+    return self.find_slot(workspace_root, lang) != null;
+}
+
+pub fn ExternalLspPool.capabilities_for(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId
+): ExternalLspCapabilities? {
+    if let idx = self.find_slot(workspace_root, lang) {
+        return self.slots[idx].session.capabilities;
+    }
+    return null;
+}
+
+pub fn ExternalLspPool.is_live(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId
+): bool {
+    if let idx = self.find_slot(workspace_root, lang) {
+        return self.slots[idx].session.is_live();
+    }
+    return false;
+}
+
+mut fn ExternalLspPool.evict_lru_if_full() {
+    while (self.slots.len() >= self.max_sessions && self.slots.len() > 0) {
+        var victim: usize = 0;
+        var min_seq = self.slots[0].last_used_seq;
+        for (i in 1..self.slots.len()) {
+            if (self.slots[i].last_used_seq < min_seq) {
+                min_seq = self.slots[i].last_used_seq;
+                victim = i;
+            }
+        }
+        var removed = self.slots.remove(victim);
+        removed.session.shutdown();
+    }
+}
+
+pub mut fn ExternalLspPool.ensure_session(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId
+): usize {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        return idx;
+    }
+    self.evict_lru_if_full();
+    let sess = ExternalLspSession::try_start(lang, workspace_root);
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    self.slots.push(
+        PoolSlot {
+            workspace_root: String::from(workspace_root),
+            lang: lang,
+            session: move sess,
+            last_used_seq: seq,
+        }
+    );
+    return self.slots.len() - 1;
+}
+
+pub mut fn ExternalLspPool.register_executable_session(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    exe_path: StringView,
+    args: Slice<String>
+): usize {
+    if let existing = self.find_slot(workspace_root, lang) {
+        self.slots[existing].session.shutdown();
+        self.slots[existing].session = ExternalLspSession::start_with_executable(
+            lang,
+            exe_path,
+            args,
+            workspace_root
+        );
+        self.slots[existing].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        return existing;
+    }
+    self.evict_lru_if_full();
+    let sess = ExternalLspSession::start_with_executable(lang, exe_path, args, workspace_root);
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    self.slots.push(
+        PoolSlot {
+            workspace_root: String::from(workspace_root),
+            lang: lang,
+            session: move sess,
+            last_used_seq: seq,
+        }
+    );
+    return self.slots.len() - 1;
+}
+
+pub mut fn ExternalLspPool.did_open(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView,
+    text: StringView
+) {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        self.slots[idx].session.did_open(path, text);
+    }
+}
+
+pub mut fn ExternalLspPool.did_change(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView,
+    version: i64,
+    text: StringView
+) {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        self.slots[idx].session.did_change(path, version, text);
+    }
+}
+
+pub mut fn ExternalLspPool.did_close(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView
+) {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        self.slots[idx].session.did_close(path);
+    }
+}
+
+pub mut fn ExternalLspPool.hover(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView,
+    line: u32,
+    col: u32,
+    timeout_ms: u64
+): String? {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        return self.slots[idx].session.hover(path, line, col, timeout_ms);
+    }
+    return null;
+}
+
+pub mut fn ExternalLspPool.definition(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView,
+    line: u32,
+    col: u32,
+    timeout_ms: u64
+): String? {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        return self.slots[idx].session.definition(path, line, col, timeout_ms);
+    }
+    return null;
+}
+
+pub mut fn ExternalLspPool.completions(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView,
+    line: u32,
+    col: u32,
+    timeout_ms: u64
+): String? {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        return self.slots[idx].session.completions(path, line, col, timeout_ms);
+    }
+    return null;
+}
+
+pub mut fn ExternalLspPool.poll_diagnostics(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId,
+    path: StringView,
+    timeout_ms: u64
+): ide_lsp_service::DiagPollResult {
+    if let idx = self.find_slot(workspace_root, lang) {
+        self.slots[idx].last_used_seq = self.next_seq;
+        self.next_seq += 1;
+        return self.slots[idx].session.poll_diagnostics(path, timeout_ms);
+    }
+    return ide_lsp_service::DiagPollResult {
+        status: .unavailable,
+        items: ArrayList<ide_lsp_service::IdeDiagnostic>::new(),
+        error_msg: String::from("pool_session_not_found"),
+    };
+}
+
+pub mut fn ExternalLspPool.shutdown_session(
+    workspace_root: StringView,
+    lang: multilingual::AlloyLangId
+): bool {
+    if let idx = self.find_slot(workspace_root, lang) {
+        var removed = self.slots.remove(idx);
+        removed.session.shutdown();
+        return true;
+    }
+    return false;
+}
+
+pub mut fn ExternalLspPool.shutdown_workspace(workspace_root: StringView): usize {
+    var closed: usize = 0;
+    var i: usize = 0;
+    while (i < self.slots.len()) {
+        if (context::str_eq(self.slots[i].workspace_root.view(), workspace_root)) {
+            var removed = self.slots.remove(i);
+            removed.session.shutdown();
+            closed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return closed;
+}
+
+pub mut fn ExternalLspPool.shutdown_all() {
+    while (self.slots.len() > 0) {
+        var removed = self.slots.pop();
+        if let slot = move removed {
+            var s = move slot;
+            s.session.shutdown();
+        }
+    }
+}
+
+drop fn ExternalLspPool(self: &mut ExternalLspPool) {
+    self.shutdown_all();
 }

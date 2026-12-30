@@ -9,6 +9,8 @@ module ide_workflow_controllers;
 
 import git_adapter::DiffScope;
 import git_adapter::FileDiff;
+import git_adapter::GitCommitEntry;
+import git_adapter::GitEntrySide;
 import git_adapter::GitError;
 import git_adapter::GitStatus;
 import git_adapter::GitStatusEntry;
@@ -18,7 +20,10 @@ import git_adapter::VirtualDiff;
 import git_adapter::capture_preview_guard;
 import git_adapter::compute_virtual_diff;
 import git_adapter::diff_base_index;
+import git_adapter::diff_for_side;
 import git_adapter::diff_index_worktree;
+import git_adapter::format_native_status_code;
+import git_adapter::git_file_history;
 import git_adapter::git_status;
 import git_adapter::run_git;
 import git_adapter::stage_hunk_checked;
@@ -71,10 +76,32 @@ pub struct GitPanelEntry {
     pub index_status: u8;
     pub worktree_status: u8;
     pub kind: StatusEntryKind;
+    pub side: GitEntrySide;
+    pub native_status_code: String;
     pub is_submodule: bool;
 }
 
-fn clone_panel_entry(e: &GitStatusEntry): GitPanelEntry {
+/// Immutable paginated snapshot of `GitPanelModel` preserving exact unbounded totals.
+pub struct GitPanelSnapshot {
+    pub is_git_repo: bool;
+    pub refresh_ok: bool;
+    pub refresh_error: String;
+    pub is_detached_head: bool;
+    pub branch_name: String;
+    pub upstream: String;
+    pub ahead: i32;
+    pub behind: i32;
+    pub total_staged: usize;
+    pub total_unstaged: usize;
+    pub total_untracked: usize;
+    pub total_conflicts: usize;
+    pub staged: ArrayList<GitPanelEntry>;
+    pub unstaged: ArrayList<GitPanelEntry>;
+    pub untracked: ArrayList<GitPanelEntry>;
+    pub conflicts: ArrayList<GitPanelEntry>;
+}
+
+fn clone_panel_entry(e: &GitStatusEntry, side: GitEntrySide): GitPanelEntry {
     var pb = ArrayList<u8>::with_capacity(e.path_bytes.len());
     var i: usize = 0;
     while (i < e.path_bytes.len()) {
@@ -88,18 +115,66 @@ fn clone_panel_entry(e: &GitStatusEntry): GitPanelEntry {
         index_status: e.index_status,
         worktree_status: e.worktree_status,
         kind: e.kind,
+        side: side,
+        native_status_code: format_native_status_code(
+            e.kind,
+            e.index_status,
+            e.worktree_status,
+            side
+        ),
         is_submodule: e.is_submodule,
     };
 }
 
+fn clone_panel_entry_copy(e: &GitPanelEntry): GitPanelEntry {
+    var pb = ArrayList<u8>::with_capacity(e.path_bytes.len());
+    var i: usize = 0;
+    while (i < e.path_bytes.len()) {
+        pb.push(e.path_bytes[i]);
+        i += 1;
+    }
+    return GitPanelEntry {
+        path_bytes: move pb,
+        path_display: e.path_display.clone(),
+        orig_path_display: e.orig_path_display.clone(),
+        index_status: e.index_status,
+        worktree_status: e.worktree_status,
+        kind: e.kind,
+        side: e.side,
+        native_status_code: e.native_status_code.clone(),
+        is_submodule: e.is_submodule,
+    };
+}
+
+fn take_entries_capped(
+    src: &ArrayList<GitPanelEntry>,
+    max_items: usize
+): ArrayList<GitPanelEntry> {
+    let limit = if (max_items == 0 || max_items >= src.len()) { src.len() } else { max_items };
+    var out = ArrayList<GitPanelEntry>::with_capacity(limit);
+    var i: usize = 0;
+    while (i < limit) {
+        out.push(clone_panel_entry_copy(&src[i]));
+        i += 1;
+    }
+    return out;
+}
+
 /// Live Git panel view model backed directly by `git_adapter`.
 pub struct GitPanelModel {
+    pub is_git_repo: bool;
+    pub refresh_ok: bool;
+    pub refresh_error: String;
     pub branch_name: String;
     pub upstream: String;
     pub ahead: i32;
     pub behind: i32;
     pub is_detached: bool;
     pub is_initial: bool;
+    pub total_staged: usize;
+    pub total_unstaged: usize;
+    pub total_untracked: usize;
+    pub total_conflicts: usize;
     pub staged: ArrayList<GitPanelEntry>;
     pub unstaged: ArrayList<GitPanelEntry>;
     pub untracked: ArrayList<GitPanelEntry>;
@@ -111,7 +186,30 @@ pub struct GitPanelModel {
     pub active_guard: HunkPreviewGuard?;
 }
 
+fn clear_model_status(model: &mut GitPanelModel, err_msg: StringView, is_repo: bool) {
+    model.is_git_repo = is_repo;
+    model.refresh_ok = false;
+    model.refresh_error = String::from(err_msg);
+    model.branch_name = String::new();
+    model.upstream = String::new();
+    model.ahead = 0;
+    model.behind = 0;
+    model.is_detached = false;
+    model.is_initial = false;
+    model.total_staged = 0;
+    model.total_unstaged = 0;
+    model.total_untracked = 0;
+    model.total_conflicts = 0;
+    model.staged = ArrayList<GitPanelEntry>::new();
+    model.unstaged = ArrayList<GitPanelEntry>::new();
+    model.untracked = ArrayList<GitPanelEntry>::new();
+    model.conflicted = ArrayList<GitPanelEntry>::new();
+}
+
 fn populate_groups(model: &mut GitPanelModel, st: &GitStatus) {
+    model.is_git_repo = true;
+    model.refresh_ok = true;
+    model.refresh_error = String::new();
     model.branch_name = st.branch_head.clone();
     model.upstream = st.branch_upstream.clone();
     model.ahead = st.ahead;
@@ -129,42 +227,53 @@ fn populate_groups(model: &mut GitPanelModel, st: &GitStatus) {
         let e = &st.entries[i];
         match e.kind {
             .unmerged => {
-                model.conflicted.push(clone_panel_entry(e));
+                model.conflicted.push(clone_panel_entry(e, .conflict));
             },
             .untracked => {
-                model.untracked.push(clone_panel_entry(e));
+                model.untracked.push(clone_panel_entry(e, .untracked));
             },
             .ignored => {},
             .ordinary => {
                 if (e.index_status != 46 && e.index_status != 32) {
-                    model.staged.push(clone_panel_entry(e));
+                    model.staged.push(clone_panel_entry(e, .staged));
                 }
                 if (e.worktree_status != 46 && e.worktree_status != 32) {
-                    model.unstaged.push(clone_panel_entry(e));
+                    model.unstaged.push(clone_panel_entry(e, .unstaged));
                 }
             },
             .renamed_or_copied => {
                 if (e.index_status != 46 && e.index_status != 32) {
-                    model.staged.push(clone_panel_entry(e));
+                    model.staged.push(clone_panel_entry(e, .staged));
                 }
                 if (e.worktree_status != 46 && e.worktree_status != 32) {
-                    model.unstaged.push(clone_panel_entry(e));
+                    model.unstaged.push(clone_panel_entry(e, .unstaged));
                 }
             },
         }
         i += 1;
     }
+
+    model.total_staged = model.staged.len();
+    model.total_unstaged = model.unstaged.len();
+    model.total_untracked = model.untracked.len();
+    model.total_conflicts = model.conflicted.len();
 }
 
-/// Opens a live `GitPanelModel` for `repo_dir`.
-pub fn GitPanelModel::open(repo_dir: PathView): GitPanelModel fails GitPanelError {
-    var model = GitPanelModel {
+fn empty_panel_model(): GitPanelModel {
+    return GitPanelModel {
+        is_git_repo: false,
+        refresh_ok: false,
+        refresh_error: String::new(),
         branch_name: String::new(),
         upstream: String::new(),
         ahead: 0,
         behind: 0,
         is_detached: false,
         is_initial: false,
+        total_staged: 0,
+        total_unstaged: 0,
+        total_untracked: 0,
+        total_conflicts: 0,
         staged: ArrayList<GitPanelEntry>::new(),
         unstaged: ArrayList<GitPanelEntry>::new(),
         untracked: ArrayList<GitPanelEntry>::new(),
@@ -175,8 +284,21 @@ pub fn GitPanelModel::open(repo_dir: PathView): GitPanelModel fails GitPanelErro
         active_virtual_diff: null,
         active_guard: null,
     };
+}
+
+/// Opens a live `GitPanelModel` for `repo_dir`.
+pub fn GitPanelModel::open(repo_dir: PathView): GitPanelModel fails GitPanelError {
+    var model = empty_panel_model();
     try model.refresh(repo_dir);
     return ok(model);
+}
+
+/// Non-throwing open that records `is_git_repo`, `refresh_ok`, and `refresh_error` honestly
+/// without ever inventing a fake `"main"` branch on error or non-repo directories.
+pub fn GitPanelModel::open_safe(repo_dir: PathView): GitPanelModel {
+    var model = empty_panel_model();
+    model.refresh_safe(repo_dir);
+    return model;
 }
 
 /// Refreshes grouped status directly from real `git status --porcelain=v2 -z`.
@@ -184,11 +306,103 @@ pub mut fn GitPanelModel.refresh(repo_dir: PathView) fails GitPanelError {
     let st = match git_status(repo_dir) {
         ok(s) => move s,
         err(e) => {
+            clear_model_status(self, "git status failed", false);
             return err(map_git_err(e));
         },
     };
     populate_groups(self, &st);
     return ok();
+}
+
+/// Non-throwing refresh reporting explicit `is_git_repo`, `refresh_ok`, and `refresh_error`.
+pub mut fn GitPanelModel.refresh_safe(repo_dir: PathView) {
+    let check_args: StringView[2] = ["rev-parse", "--is-inside-work-tree"];
+    var is_repo = false;
+    match run_git(repo_dir, check_args[0..2]) {
+        ok(b) => {
+            let s = String::from_utf8_lossy(b.as_slice());
+            is_repo = s.view().trim() == "true";
+        },
+        err(_e) => {
+            is_repo = false;
+        },
+    }
+    if (!is_repo) {
+        clear_model_status(self, "not a git repository", false);
+        return;
+    }
+    match git_status(repo_dir) {
+        ok(st) => {
+            populate_groups(self, &st);
+        },
+        err(_e) => {
+            clear_model_status(self, "git status failed", true);
+        },
+    }
+}
+
+/// Returns a snapshot preserving exact unbounded `total_*` counts even when `max_per_group > 0`.
+pub fn GitPanelModel.snapshot(max_per_group: usize): GitPanelSnapshot {
+    return GitPanelSnapshot {
+        is_git_repo: self.is_git_repo,
+        refresh_ok: self.refresh_ok,
+        refresh_error: self.refresh_error.clone(),
+        is_detached_head: self.is_detached,
+        branch_name: self.branch_name.clone(),
+        upstream: self.upstream.clone(),
+        ahead: self.ahead,
+        behind: self.behind,
+        total_staged: self.total_staged,
+        total_unstaged: self.total_unstaged,
+        total_untracked: self.total_untracked,
+        total_conflicts: self.total_conflicts,
+        staged: take_entries_capped(&self.staged, max_per_group),
+        unstaged: take_entries_capped(&self.unstaged, max_per_group),
+        untracked: take_entries_capped(&self.untracked, max_per_group),
+        conflicts: take_entries_capped(&self.conflicted, max_per_group),
+    };
+}
+
+/// Loads side-aware diff (`staged` -> `--cached`, `unstaged`/`conflict` -> worktree, `untracked` -> added bytes).
+pub mut fn GitPanelModel.select_entry_diff(
+    repo_dir: PathView,
+    rel_path: StringView,
+    side: GitEntrySide
+): FileDiff fails GitPanelError {
+    let scope = match side {
+        .staged => DiffScope::base_index,
+        _ => DiffScope::index_worktree,
+    };
+    let fdiff = match diff_for_side(repo_dir, rel_path, side) {
+        ok(d) => move d,
+        err(e) => {
+            return err(map_git_err(e));
+        },
+    };
+    self.active_guard = null;
+    if (side != GitEntrySide::untracked) {
+        match capture_preview_guard(repo_dir, rel_path) {
+            ok(g) => {
+                self.active_guard = move g;
+            },
+            err(_e) => {},
+        }
+    }
+    self.active_rel_path = String::from(rel_path);
+    self.active_scope = scope;
+    return ok(fdiff);
+}
+
+/// Loads commit history for `rel_path` (newest first) for the Timeline panel.
+pub fn GitPanelModel.file_history(
+    repo_dir: PathView,
+    rel_path: StringView,
+    max_commits: usize
+): ArrayList<GitCommitEntry> fails GitPanelError {
+    return match git_file_history(repo_dir, rel_path, max_commits) {
+        ok(h) => ok(h),
+        err(e) => err(map_git_err(e)),
+    };
 }
 
 fn join_repo_file(repo_dir: PathView, rel_path: StringView): Path {
