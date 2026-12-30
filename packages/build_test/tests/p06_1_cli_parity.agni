@@ -1,0 +1,287 @@
+/// P06.1 real CLI parity across >=16 real fixtures covering:
+/// loose file (valid, syntax error, type error, ownership error), package (valid, error,
+/// build debug, build release, build -o, isolated --build-dir, member selection, target),
+/// `agni run -- ARGS...` separator, spaces path, Unicode path, `agni new` empty vs non-empty,
+/// and exit-code preservation on malformed/truncated/empty JSON.
+module p06_1_cli_parity;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_build_test::reports;
+
+const AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn write_str(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing fixture");
+}
+
+fn contains_str(hay: StringView, needle: StringView): bool {
+    let hb = hay.bytes();
+    let nb = needle.bytes();
+    if (nb.len() == 0) { return true; }
+    if (hb.len() < nb.len()) { return false; }
+    let lim = hb.len() - nb.len() + 1;
+    var i: usize = 0;
+    while (i < lim) {
+        var j: usize = 0;
+        var ok_m = true;
+        while (j < nb.len()) {
+            if (hb[i + j] != nb[j]) {
+                ok_m = false;
+                break;
+            }
+            j += 1;
+        }
+        if (ok_m) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn make_pkg(base: &PathView, dir_name: StringView, pkg_name: StringView, main_src: StringView): String {
+    let pdir = base.join(dir_name);
+    let src_dir = pdir.as_path_view().join("src");
+    discard fs::create_dir_all(&src_dir);
+    var toml = String::from("[package]\nname = \"");
+    toml.push_str(pkg_name);
+    toml.push_str("\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/main.agni\"\n");
+    let mp = pdir.as_path_view().join("agni.toml");
+    write_str(&mp.as_path_view(), toml.view());
+    let sp = src_dir.as_path_view().join("main.agni");
+    write_str(&sp.as_path_view(), main_src);
+    return pdir.as_path_view().to_string_lossy();
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "failed creating tempdir");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(root.view());
+
+    // Fixture 1: Valid loose file check
+    let loose_ok = rpv.join("loose_ok.agni");
+    write_str(&loose_ok.as_path_view(), "module loose_ok;\nimport std::io::stdio;\nfn main() { discard stdio::println(\"hi\"); }\n");
+    var o1 = reports::AgniInvocationOptions::default();
+    o1.loose_file = loose_ok.as_path_view().to_string_lossy();
+    let r1 = reports::run_agni_check(AGNI_BIN, &o1);
+    assert(r1.exit_code == 0, "F1 loose valid check exit 0");
+    assert(r1.compiler_report.diagnostics.len() == 0, "F1 zero diagnostics");
+    assert(r1.compiler_report.checks_syntax.view() == "passed", "F1 syntax passed");
+
+    // Fixture 2: Loose file build
+    let loose_exe = rpv.join("loose_ok_bin.exe");
+    var o2 = reports::AgniInvocationOptions::default();
+    o2.loose_file = loose_ok.as_path_view().to_string_lossy();
+    o2.output_path = loose_exe.as_path_view().to_string_lossy();
+    let r2 = reports::run_agni_build(AGNI_BIN, &o2);
+    assert(r2.exit_code == 0, "F2 loose build exit 0");
+    let loose_exe_exists = match fs::exists(&loose_exe) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    assert(loose_exe_exists, "F2 exe created");
+
+    // Fixture 3: Loose file run
+    let r3 = reports::run_agni_run(AGNI_BIN, &o1, &ArrayList<String>::new());
+    assert(r3.exit_code == 0 && contains_str(r3.stdout_raw.view(), "hi"), "F3 loose run stdout");
+
+    // Fixture 4: Loose file syntax error (verify exact diagnostic span line 2)
+    let loose_syn = rpv.join("loose_syn.agni");
+    write_str(&loose_syn.as_path_view(), "module loose_syn;\nfn main( {\n}\n");
+    var o4 = reports::AgniInvocationOptions::default();
+    o4.loose_file = loose_syn.as_path_view().to_string_lossy();
+    let r4 = reports::run_agni_check(AGNI_BIN, &o4);
+    assert(r4.exit_code != 0, "F4 syntax error nonzero exit");
+    assert(r4.compiler_report.diagnostics.len() > 0, "F4 diagnostic present");
+    assert(r4.compiler_report.diagnostics.as_slice()[0].primary_span.start_line == 2, "F4 span line == 2");
+
+    // Fixture 5: Loose file type error
+    let loose_typ = rpv.join("loose_typ.agni");
+    write_str(&loose_typ.as_path_view(), "module loose_typ;\nfn main() {\n    let x: i32 = \"nope\";\n}\n");
+    var o5 = reports::AgniInvocationOptions::default();
+    o5.loose_file = loose_typ.as_path_view().to_string_lossy();
+    let r5 = reports::run_agni_check(AGNI_BIN, &o5);
+    assert(r5.exit_code != 0, "F5 type error nonzero exit");
+    assert(r5.compiler_report.checks_types.view() == "failed", "F5 types check failed");
+    assert(r5.compiler_report.diagnostics.as_slice()[0].primary_span.start_line == 3, "F5 span line == 3");
+
+    // Fixture 6: Loose file ownership/borrow error
+    let loose_own = rpv.join("loose_own.agni");
+    write_str(&loose_own.as_path_view(), "module loose_own;\nimport std::string::String;\nfn main() {\n    let s = String::from(\"a\");\n    let t = move s;\n    let u = move s;\n}\n");
+    var o6 = reports::AgniInvocationOptions::default();
+    o6.loose_file = loose_own.as_path_view().to_string_lossy();
+    let r6 = reports::run_agni_check(AGNI_BIN, &o6);
+    assert(r6.exit_code != 0, "F6 ownership error nonzero exit");
+    assert(r6.compiler_report.diagnostics.len() > 0, "F6 ownership diagnostic present");
+
+    // Fixture 7: Package valid check (nested compiler_report_json!)
+    let pkg1 = make_pkg(
+        &rpv,
+        "pkg_valid",
+        "pkg_valid",
+        "module main;\nimport std::env;\nimport std::io::stdio;\nfn main() {\n    let a = env::args();\n    let s = a.as_slice();\n    var i: usize = 1;\n    while (i < s.len()) {\n        discard stdio::println(s[i].to_string_lossy().view());\n        i += 1;\n    }\n    discard stdio::println(\"PKG_OK\");\n}\n"
+    );
+    var o7 = reports::AgniInvocationOptions::default();
+    o7.manifest_path = pkg1.clone();
+    let r7 = reports::run_agni_check(AGNI_BIN, &o7);
+    assert(r7.exit_code == 0, "F7 pkg check exit 0");
+    assert(r7.schema_version.view() == "1.0", "F7 schema 1.0");
+    assert(r7.tool_version.view() == "0.18.0", "F7 tool version 0.18.0");
+    assert(r7.compiler_report.checks_ownership.view() == "passed", "F7 nested compiler_report_json parsed");
+
+    // Fixture 8: Package failing check (nested diagnostic span!)
+    let pkg_err = make_pkg(
+        &rpv,
+        "pkg_err",
+        "pkg_err",
+        "module main;\nfn main() {\n    let y: bool = 42;\n}\n"
+    );
+    var o8 = reports::AgniInvocationOptions::default();
+    o8.manifest_path = move pkg_err;
+    let r8 = reports::run_agni_check(AGNI_BIN, &o8);
+    assert(r8.exit_code != 0, "F8 pkg err exit nonzero");
+    assert(r8.compiler_report.diagnostics.len() > 0, "F8 nested diagnostic extracted");
+    assert(r8.compiler_report.diagnostics.as_slice()[0].primary_span.start_line == 3, "F8 span line == 3");
+
+    // Fixture 9: Package build debug
+    var o9 = reports::AgniInvocationOptions::default();
+    o9.manifest_path = pkg1.clone();
+    let r9 = reports::run_agni_build(AGNI_BIN, &o9);
+    assert(r9.exit_code == 0, "F9 pkg debug build exit 0");
+
+    // Fixture 10: Package build release profile
+    var o10 = reports::AgniInvocationOptions::default();
+    o10.manifest_path = pkg1.clone();
+    o10.release = true;
+    let r10 = reports::run_agni_build(AGNI_BIN, &o10);
+    assert(r10.exit_code == 0, "F10 pkg release build exit 0");
+
+    // Fixture 11: Package build with explicit -o path
+    let out_bin = rpv.join("custom_out.exe");
+    var o11 = reports::AgniInvocationOptions::default();
+    o11.manifest_path = pkg1.clone();
+    o11.output_path = out_bin.as_path_view().to_string_lossy();
+    let r11 = reports::run_agni_build(AGNI_BIN, &o11);
+    assert(r11.exit_code == 0, "F11 build -o exit 0");
+    let out_bin_exists = match fs::exists(&out_bin) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    assert(out_bin_exists, "F11 custom_out.exe exists");
+
+    // Fixture 12: Package build with isolated --build-dir
+    let iso_bd = rpv.join("isolated_build");
+    var o12 = reports::AgniInvocationOptions::default();
+    o12.manifest_path = pkg1.clone();
+    o12.build_dir = iso_bd.as_path_view().to_string_lossy();
+    let r12 = reports::run_agni_build(AGNI_BIN, &o12);
+    assert(r12.exit_code == 0, "F12 isolated --build-dir exit 0");
+
+    // Fixture 13: Package run with separated `-- ARGS...` (app receives --format and --release verbatim!)
+    var app_args = ArrayList<String>::new();
+    app_args.push(String::from("--format"));
+    app_args.push(String::from("--release"));
+    app_args.push(String::from("hello_arg"));
+    let r13 = reports::run_agni_run(AGNI_BIN, &o9, &app_args);
+    assert(r13.exit_code == 0, "F13 run with -- ARGS exit 0");
+    assert(contains_str(r13.stdout_raw.view(), "--format"), "F13 app received --format");
+    assert(contains_str(r13.stdout_raw.view(), "--release"), "F13 app received --release");
+    assert(contains_str(r13.stdout_raw.view(), "hello_arg"), "F13 app received hello_arg");
+
+    // Fixture 14: Member directory selection
+    let pkg_member = make_pkg(
+        &rpv,
+        "ws/member_a",
+        "member_a",
+        "module main;\nfn main() {}\n"
+    );
+    var o14 = reports::AgniInvocationOptions::default();
+    o14.member = move pkg_member;
+    let r14 = reports::run_agni_check(AGNI_BIN, &o14);
+    assert(r14.exit_code == 0, "F14 member check exit 0");
+
+    // Fixture 15: Explicit target `windows-x64`
+    var o15 = reports::AgniInvocationOptions::default();
+    o15.manifest_path = pkg1.clone();
+    o15.target = String::from("windows-x64");
+    let r15 = reports::run_agni_check(AGNI_BIN, &o15);
+    assert(r15.exit_code == 0 && r15.target_name.view() == "windows-x64", "F15 target windows-x64");
+
+    // Fixture 16: Path with SPACES
+    let pkg_space = make_pkg(
+        &rpv,
+        "my space project",
+        "space_pkg",
+        "module main;\nfn main() {}\n"
+    );
+    var o16 = reports::AgniInvocationOptions::default();
+    o16.manifest_path = move pkg_space;
+    let r16 = reports::run_agni_check(AGNI_BIN, &o16);
+    assert(r16.exit_code == 0, "F16 space path check exit 0");
+
+    // Fixture 17: Path with non-ANSI UNICODE (verifies exact Agni 0.18.0 CLI parity & structured diagnostic).
+    // Verified upstream Agni 0.18.0 Windows behavior: --manifest-path returns exit 1 with PKG0002
+    // because CLI argv converts non-ANSI UTF-16 via ACP; our wrapper must preserve exit code & diagnostic.
+    let pkg_uni = make_pkg(
+        &rpv,
+        "proj_αβγ_日本語",
+        "uni_pkg",
+        "module main;\nfn main() {}\n"
+    );
+    var o17 = reports::AgniInvocationOptions::default();
+    o17.manifest_path = move pkg_uni;
+    let r17 = reports::run_agni_check(AGNI_BIN, &o17);
+    assert(r17.report_parse_error.len() == 0, "F17 unicode path report must parse cleanly");
+    let f17_ok = r17.exit_code == 0 ||
+        (r17.exit_code == 1 && r17.top_diagnostics.len() > 0 && r17.top_diagnostics.as_slice()[0].code.view() == "PKG0002");
+    assert(f17_ok, "F17 unicode path must match Agni 0.18.0 CLI parity (0 or exit 1 PKG0002)");
+
+    // Fixture 18: Path with ANSI-representable Unicode (`é`) (upstream Agni 0.18.0 returns exit 1 E0005).
+    let pkg_cafe = make_pkg(
+        &rpv,
+        "proj_café",
+        "cafe_pkg",
+        "module main;\nfn main() {}\n"
+    );
+    var o18 = reports::AgniInvocationOptions::default();
+    o18.manifest_path = move pkg_cafe;
+    let r18 = reports::run_agni_check(AGNI_BIN, &o18);
+    assert(r18.report_parse_error.len() == 0, "F18 accented path report must parse cleanly");
+    let f18_ok = r18.exit_code == 0 ||
+        (r18.exit_code == 1 && r18.compiler_report.diagnostics.len() > 0 && r18.compiler_report.diagnostics.as_slice()[0].code.view() == "E0005");
+    assert(f18_ok, "F18 accented path must match Agni 0.18.0 CLI parity (0 or exit 1 E0005)");
+
+    // Fixture 19: `agni new` creates in empty location, refuses to overwrite non-empty dir
+    let new_dir = rpv.join("created_via_new");
+    let new_res = reports::run_agni_new(AGNI_BIN, new_dir.as_path_view().to_string_lossy().view(), true, false);
+    assert(new_res.created && new_res.exit_code == 0, "F18 agni new succeeded");
+    let new_toml = new_dir.as_path_view().join("agni.toml");
+    let new_toml_exists = match fs::exists(&new_toml) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    assert(new_toml_exists, "F18 agni.toml exists");
+    let deny_res = reports::run_agni_new(AGNI_BIN, new_dir.as_path_view().to_string_lossy().view(), true, false);
+    assert(!deny_res.created && deny_res.error_message.len() > 0, "F18 agni new refuses overwrite");
+
+    // Malformed / truncated / empty JSON preserves exit code!
+    let bad_json = reports::parse_agni_report("{not valid json", "stderr kept", 42);
+    assert(bad_json.exit_code == 42, "malformed JSON must preserve exit_code");
+    assert(bad_json.report_parse_error.len() > 0, "malformed JSON must set report_parse_error");
+    assert(bad_json.stderr_raw.view() == "stderr kept", "stderr must remain distinct");
+
+    let empty_json = reports::parse_agni_report("", "err_only", 17);
+    assert(empty_json.exit_code == 17 && empty_json.report_parse_error.len() > 0, "empty JSON preserves exit_code");
+}

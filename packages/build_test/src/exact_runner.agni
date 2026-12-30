@@ -1,0 +1,834 @@
+/// Exact test selector and executor against real `agni 0.18.0`.
+/// Validates every requested ID against the current `studio.test-discovery/1` graph revision
+/// before launching anything. Fails closed with an explicit rejected set on stale, missing,
+/// duplicate, ambiguous, or context-mismatched IDs. Isolates overlapping test names (such as
+/// `storage::open` vs `storage::open_slow`) so unintended siblings NEVER execute, while
+/// keeping compatible substring filter mode explicitly labelled as a group.
+module exact_runner;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+import discovery;
+import discovery::TestDiscovery;
+import discovery::TestKind;
+import reports;
+import reports::AgniInvocationOptions;
+import reports::AgniReport;
+
+/// Whether a test execution was selected by exact stable IDs or compatible substring filter.
+pub enum SelectionMode: Copy {
+    exact_ids,
+    substring_group,
+}
+
+/// Explicit mode label string (`"exact"` vs `"substring-group"`).
+pub fn SelectionMode.label(): StringView {
+    return match *self {
+        .exact_ids => "exact",
+        .substring_group => "substring-group",
+    };
+}
+
+/// Reason a requested test ID was rejected before execution.
+pub enum RejectReason: Copy {
+    stale_revision,
+    context_mismatch,
+    empty_selection,
+    duplicate_id,
+    missing_id,
+    ambiguous_id,
+    cli_isolation_mismatch,
+}
+
+/// String representation of `RejectReason`.
+pub fn RejectReason.as_str(): StringView {
+    return match *self {
+        .stale_revision => "stale_revision",
+        .context_mismatch => "context_mismatch",
+        .empty_selection => "empty_selection",
+        .duplicate_id => "duplicate_id",
+        .missing_id => "missing_id",
+        .ambiguous_id => "ambiguous_id",
+        .cli_isolation_mismatch => "cli_isolation_mismatch",
+    };
+}
+
+/// One entry in the fail-closed rejected set.
+pub struct RejectedId {
+    pub id: String;
+    pub reason: RejectReason;
+    pub detail: String;
+}
+
+/// Distinct execution outcome for a single test attempt (never maps absent results to pass).
+pub enum TestOutcomeKind: Copy {
+    pass,
+    fail,
+    skipped,
+    panic,
+    expected_panic,
+    crash,
+    cancelled,
+    incomplete,
+    infra_error,
+}
+
+/// String representation of `TestOutcomeKind`.
+pub fn TestOutcomeKind.as_str(): StringView {
+    return match *self {
+        .pass => "pass",
+        .fail => "fail",
+        .skipped => "skipped",
+        .panic => "panic",
+        .expected_panic => "expected_panic",
+        .crash => "crash",
+        .cancelled => "cancelled",
+        .incomplete => "incomplete",
+        .infra_error => "infra_error",
+    };
+}
+
+/// Per-test execution record associating test, invocation, and attempt IDs.
+pub struct ExactTestResult {
+    pub test_id: String;
+    pub invocation_id: String;
+    pub attempt_id: String;
+    pub qualified_name: String;
+    pub kind: TestKind;
+    pub outcome: TestOutcomeKind;
+    pub exit_code: i32;
+    pub message: String;
+    pub stdout: String;
+    pub stderr: String;
+    pub duration_ms: f64;
+}
+
+/// Validation result produced before launching any compiler/test process.
+pub struct SelectionValidation {
+    pub valid: bool;
+    pub resolved_indices: ArrayList<usize>;
+    pub rejected: ArrayList<RejectedId>;
+}
+
+/// Full report of an exact or substring-group test run with separate lifecycle counters.
+pub struct ExactRunReport {
+    pub mode: SelectionMode;
+    pub mode_label: String;
+    pub context_id: String;
+    pub revision: String;
+    pub invocation_id: String;
+    pub selected_count: usize;
+    pub started_count: usize;
+    pub finished_count: usize;
+    pub passed_count: usize;
+    pub failed_count: usize;
+    pub skipped_count: usize;
+    pub panicked_count: usize;
+    pub crashed_count: usize;
+    pub cancelled_count: usize;
+    pub incomplete_count: usize;
+    pub omitted_count: usize;
+    pub rejected: ArrayList<RejectedId>;
+    pub results: ArrayList<ExactTestResult>;
+    pub omitted_ids: ArrayList<String>;
+    pub exit_code: i32;
+    pub error_message: String;
+}
+
+/// Filter + exclude arguments computed to isolate exactly one discovered test under `agni test`.
+pub struct IsolatedFilterPlan {
+    pub filter: String;
+    pub excludes: ArrayList<String>;
+    pub exact_isolatable: bool;
+    pub conflict_detail: String;
+}
+
+fn contains_bytes(haystack: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0) {
+        return true;
+    }
+    if (haystack.len() < needle.len()) {
+        return false;
+    }
+    let limit = haystack.len() - needle.len() + 1;
+    var i: usize = 0;
+    while (i < limit) {
+        var j: usize = 0;
+        var ok_m = true;
+        while (j < needle.len()) {
+            if (haystack[i + j] != needle[j]) {
+                ok_m = false;
+                break;
+            }
+            j += 1;
+        }
+        if (ok_m) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn contains_str(list: &ArrayList<String>, needle: StringView): bool {
+    let s = list.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        if (s[i].view() == needle) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Validates context, revision, uniqueness, existence, and ambiguity of every requested test ID
+/// BEFORE launching anything. Fails closed on ANY invalid ID.
+pub fn validate_exact_selection(
+    disc: &TestDiscovery,
+    context_id: StringView,
+    revision: StringView,
+    requested_ids: &ArrayList<String>
+): SelectionValidation {
+    var resolved = ArrayList<usize>::new();
+    var rejected = ArrayList<RejectedId>::new();
+
+    if (context_id != disc.context_id.view()) {
+        rejected.push(RejectedId {
+            id: String::from(context_id),
+            reason: RejectReason::context_mismatch,
+            detail: String::from("requested context does not match active discovery context"),
+        });
+        return SelectionValidation { valid: false, resolved_indices: move resolved, rejected: move rejected };
+    }
+
+    if (revision != disc.revision.view()) {
+        let reqs = requested_ids.as_slice();
+        if (reqs.len() == 0) {
+            rejected.push(RejectedId {
+                id: String::new(),
+                reason: RejectReason::stale_revision,
+                detail: String::from("graph revision is stale"),
+            });
+        } else {
+            var i: usize = 0;
+            while (i < reqs.len()) {
+                var detail = String::from("expected revision ");
+                detail.push_str(disc.revision.view());
+                detail.push_str(", got ");
+                detail.push_str(revision);
+                rejected.push(RejectedId {
+                    id: reqs[i].clone(),
+                    reason: RejectReason::stale_revision,
+                    detail: move detail,
+                });
+                i += 1;
+            }
+        }
+        return SelectionValidation { valid: false, resolved_indices: move resolved, rejected: move rejected };
+    }
+
+    let reqs = requested_ids.as_slice();
+    if (reqs.len() == 0) {
+        rejected.push(RejectedId {
+            id: String::new(),
+            reason: RejectReason::empty_selection,
+            detail: String::from("exact selection requires at least one test ID"),
+        });
+        return SelectionValidation { valid: false, resolved_indices: move resolved, rejected: move rejected };
+    }
+
+    var seen = Map<String, bool>::new();
+    var i: usize = 0;
+    while (i < reqs.len()) {
+        let rid = reqs[i].view();
+        if (seen.contains_str(rid)) {
+            rejected.push(RejectedId {
+                id: reqs[i].clone(),
+                reason: RejectReason::duplicate_id,
+                detail: String::from("duplicate test ID in exact selection request"),
+            });
+            i += 1;
+            continue;
+        }
+        discard seen.insert(reqs[i].clone(), true);
+
+        let hits = disc.find_indices_by_id(rid);
+        if (hits.len() == 0) {
+            rejected.push(RejectedId {
+                id: reqs[i].clone(),
+                reason: RejectReason::missing_id,
+                detail: String::from("test ID not found in current discovery snapshot"),
+            });
+        } else if (hits.len() > 1) {
+            rejected.push(RejectedId {
+                id: reqs[i].clone(),
+                reason: RejectReason::ambiguous_id,
+                detail: String::from("multiple discovered tests share this ID"),
+            });
+        } else {
+            resolved.push(hits.as_slice()[0]);
+        }
+        i += 1;
+    }
+
+    return SelectionValidation {
+        valid: rejected.len() == 0,
+        resolved_indices: move resolved,
+        rejected: move rejected,
+    };
+}
+
+/// Computes the exact `FILTER` + `--exclude` set required so `agni test` matches ONLY
+/// `disc.tests[target_index]` and zero overlapping sibling tests or programs.
+pub fn compute_exact_filter_plan(
+    disc: &TestDiscovery,
+    target_index: usize
+): IsolatedFilterPlan {
+    let ts = disc.tests.as_slice();
+    let target = &ts[target_index];
+    let filter = match target.kind {
+        .inline_test => target.qualified_name.clone(),
+        .program_test => target.name.clone(),
+    };
+    let fb = filter.as_bytes();
+    var excludes = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        if (i == target_index) {
+            i += 1;
+            continue;
+        }
+        let other = &ts[i];
+        let other_match_key = match other.kind {
+            .inline_test => other.qualified_name.view(),
+            .program_test => other.name.view(),
+        };
+        if (contains_bytes(other_match_key.bytes(), fb)) {
+            if (other_match_key == filter.view()) {
+                var detail = String::from("non-isolatable duplicate match key: ");
+                detail.push_str(other_match_key);
+                return IsolatedFilterPlan {
+                    filter: move filter,
+                    excludes: move excludes,
+                    exact_isolatable: false,
+                    conflict_detail: move detail,
+                };
+            }
+            if (!contains_str(&excludes, other_match_key)) {
+                excludes.push(String::from(other_match_key));
+            }
+        }
+        i += 1;
+    }
+    return IsolatedFilterPlan {
+        filter: move filter,
+        excludes: move excludes,
+        exact_isolatable: true,
+        conflict_detail: String::new(),
+    };
+}
+
+fn classify_inline_status(
+    status: StringView,
+    message: StringView,
+    expected_panic: StringView
+): TestOutcomeKind {
+    if (status == "pass") {
+        if (expected_panic.bytes().len() > 0) {
+            return TestOutcomeKind::expected_panic;
+        }
+        return TestOutcomeKind::pass;
+    }
+    if (status == "skipped" || status == "skip") {
+        return TestOutcomeKind::skipped;
+    }
+    if (status == "cancelled" || status == "canceled") {
+        return TestOutcomeKind::cancelled;
+    }
+    if (status == "crash" || status == "crashed") {
+        return TestOutcomeKind::crash;
+    }
+    if (status == "fail") {
+        if (contains_bytes(message.bytes(), b"panicked") || contains_bytes(message.bytes(), b"panic")) {
+            return TestOutcomeKind::panic;
+        }
+        if (contains_bytes(message.bytes(), b"exit code") && !contains_bytes(message.bytes(), b"P0009")) {
+            return TestOutcomeKind::crash;
+        }
+        return TestOutcomeKind::fail;
+    }
+    return TestOutcomeKind::incomplete;
+}
+
+fn classify_program_exit(exit_code: i32, stderr: StringView, has_compile_err: bool): TestOutcomeKind {
+    if (has_compile_err) {
+        return TestOutcomeKind::infra_error;
+    }
+    if (exit_code == 0) {
+        return TestOutcomeKind::pass;
+    }
+    if (exit_code == 77) {
+        return TestOutcomeKind::skipped;
+    }
+    // Windows NTSTATUS crash codes (access violation 0xC0000005 = -1073741819, stack overflow, etc.)
+    // or POSIX negative signal exits.
+    if (exit_code < 0 || exit_code == 139 || exit_code == 134 || exit_code == 137) {
+        return TestOutcomeKind::crash;
+    }
+    if (contains_bytes(stderr.bytes(), b"panicked") || contains_bytes(stderr.bytes(), b"P0009") ||
+        contains_bytes(stderr.bytes(), b"assertion failed")) {
+        return TestOutcomeKind::panic;
+    }
+    return TestOutcomeKind::fail;
+}
+
+fn bump_outcome_counts(report: &mut ExactRunReport, outcome: TestOutcomeKind) {
+    match outcome {
+        .pass => {
+            report.passed_count += 1;
+        },
+        .expected_panic => {
+            report.passed_count += 1;
+            report.panicked_count += 1;
+        },
+        .fail => {
+            report.failed_count += 1;
+        },
+        .skipped => {
+            report.skipped_count += 1;
+        },
+        .panic => {
+            report.failed_count += 1;
+            report.panicked_count += 1;
+        },
+        .crash => {
+            report.failed_count += 1;
+            report.crashed_count += 1;
+        },
+        .cancelled => {
+            report.cancelled_count += 1;
+        },
+        .incomplete => {
+            report.incomplete_count += 1;
+        },
+        .infra_error => {
+            report.failed_count += 1;
+        },
+    }
+}
+
+fn empty_run_report(
+    mode: SelectionMode,
+    context_id: StringView,
+    revision: StringView,
+    invocation_id: StringView
+): ExactRunReport {
+    return ExactRunReport {
+        mode: mode,
+        mode_label: String::from(mode.label()),
+        context_id: String::from(context_id),
+        revision: String::from(revision),
+        invocation_id: String::from(invocation_id),
+        selected_count: 0,
+        started_count: 0,
+        finished_count: 0,
+        passed_count: 0,
+        failed_count: 0,
+        skipped_count: 0,
+        panicked_count: 0,
+        crashed_count: 0,
+        cancelled_count: 0,
+        incomplete_count: 0,
+        omitted_count: 0,
+        rejected: ArrayList<RejectedId>::new(),
+        results: ArrayList<ExactTestResult>::new(),
+        omitted_ids: ArrayList<String>::new(),
+        exit_code: 0,
+        error_message: String::new(),
+    };
+}
+
+/// Validates and executes ONLY the exact requested test IDs against real `agni 0.18.0`.
+/// Fails closed (runs zero tests) if any ID is stale, missing, duplicated, ambiguous, or
+/// cannot be cleanly isolated from sibling tests.
+pub fn run_exact_tests(
+    agni_bin: StringView,
+    disc: &TestDiscovery,
+    context_id: StringView,
+    revision: StringView,
+    requested_ids: &ArrayList<String>,
+    invocation_id: StringView,
+    base_opts: &AgniInvocationOptions
+): ExactRunReport {
+    let validation = validate_exact_selection(disc, context_id, revision, requested_ids);
+    if (!validation.valid) {
+        var r = empty_run_report(SelectionMode::exact_ids, context_id, revision, invocation_id);
+        r.rejected = move validation.rejected;
+        r.exit_code = 2;
+        r.error_message = String::from("exact selection validation failed closed; zero tests executed");
+        return move r;
+    }
+
+    let indices = validation.resolved_indices.as_slice();
+    var plans = ArrayList<IsolatedFilterPlan>::with_capacity(indices.len());
+    var i: usize = 0;
+    while (i < indices.len()) {
+        let plan = compute_exact_filter_plan(disc, indices[i]);
+        if (!plan.exact_isolatable) {
+            var r = empty_run_report(SelectionMode::exact_ids, context_id, revision, invocation_id);
+            r.rejected.push(RejectedId {
+                id: disc.tests.as_slice()[indices[i]].id.clone(),
+                reason: RejectReason::cli_isolation_mismatch,
+                detail: move plan.conflict_detail,
+            });
+            r.exit_code = 2;
+            r.error_message = String::from("exact test cannot be isolated from duplicate match key; zero tests executed");
+            return move r;
+        }
+        plans.push(move plan);
+        i += 1;
+    }
+
+    // Build manifest path once
+    var manifest_s = base_opts.manifest_path.clone();
+    if (manifest_s.len() == 0) {
+        manifest_s = disc.package_root.clone();
+    }
+
+    // Preflight every plan via `agni test --list --format json` BEFORE executing any test
+    let ps = plans.as_slice();
+    i = 0;
+    while (i < indices.len()) {
+        let target = &disc.tests.as_slice()[indices[i]];
+        let pre = discovery::run_cli_test_list(
+            agni_bin,
+            manifest_s.view(),
+            ps[i].filter.view(),
+            &ps[i].excludes,
+            base_opts.build_dir.view()
+        );
+        if (pre.parse_error.len() > 0 || pre.entries.len() != 1) {
+            var r = empty_run_report(SelectionMode::exact_ids, context_id, revision, invocation_id);
+            var detail = String::from("preflight expected exactly 1 match, got ");
+            detail.push_str(discovery::format_usize(pre.entries.len()).view());
+            if (pre.parse_error.len() > 0) {
+                detail.push_str(" (");
+                detail.push_str(pre.parse_error.view());
+                detail.push_str(")");
+            }
+            r.rejected.push(RejectedId {
+                id: target.id.clone(),
+                reason: RejectReason::cli_isolation_mismatch,
+                detail: move detail,
+            });
+            r.exit_code = 2;
+            r.error_message = String::from("preflight CLI isolation check failed closed; zero tests executed");
+            return move r;
+        }
+        let only = &pre.entries.as_slice()[0];
+        let kind_ok = only.kind.eq(target.kind);
+        let name_ok = match target.kind {
+            .inline_test => only.qualified_name.view() == target.qualified_name.view(),
+            .program_test => only.name.view() == target.name.view(),
+        };
+        if (!kind_ok || !name_ok) {
+            var r = empty_run_report(SelectionMode::exact_ids, context_id, revision, invocation_id);
+            r.rejected.push(RejectedId {
+                id: target.id.clone(),
+                reason: RejectReason::cli_isolation_mismatch,
+                detail: String::from("preflight matched unexpected test identity"),
+            });
+            r.exit_code = 2;
+            r.error_message = String::from("preflight identity mismatch; zero tests executed");
+            return r;
+        }
+        i += 1;
+    }
+
+    // Execute each validated, preflight-verified test
+    var report = empty_run_report(SelectionMode::exact_ids, context_id, revision, invocation_id);
+    report.selected_count = indices.len();
+
+    var run_opts = AgniInvocationOptions {
+        manifest_path: move manifest_s,
+        loose_file: String::new(),
+        member: base_opts.member.clone(),
+        profile: base_opts.profile.clone(),
+        target: base_opts.target.clone(),
+        features: clone_strs(&base_opts.features),
+        no_default_features: base_opts.no_default_features,
+        all_features: base_opts.all_features,
+        release: base_opts.release,
+        offline: base_opts.offline,
+        locked: base_opts.locked,
+        build_dir: base_opts.build_dir.clone(),
+        output_path: base_opts.output_path.clone(),
+        cwd: base_opts.cwd.clone(),
+        no_cache: base_opts.no_cache,
+        lint: false,
+        deny_warnings: false,
+        include_tests_in_check: false,
+    };
+
+    i = 0;
+    while (i < indices.len()) {
+        let target = &disc.tests.as_slice()[indices[i]];
+        let plan = &ps[i];
+        var attempt_id = String::from(invocation_id);
+        attempt_id.push_str("#a");
+        attempt_id.push_str(discovery::format_usize(i).view());
+
+        let t0 = Instant::now();
+        report.started_count += 1;
+        let cli_rep = reports::run_agni_test(agni_bin, &run_opts, plan.filter.view(), &plan.excludes);
+        let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let res = extract_single_result(target, invocation_id, attempt_id.view(), &cli_rep, dur_ms);
+        bump_outcome_counts(&mut report, res.outcome);
+        match res.outcome {
+            .incomplete => {},
+            _ => {
+                report.finished_count += 1;
+            },
+        }
+        if (cli_rep.exit_code != 0 && report.exit_code == 0) {
+            report.exit_code = cli_rep.exit_code;
+        }
+        report.results.push(move res);
+        i += 1;
+    }
+
+    return report;
+}
+
+fn clone_strs(src: &ArrayList<String>): ArrayList<String> {
+    var out = ArrayList<String>::with_capacity(src.len());
+    let s = src.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        out.push(s[i].clone());
+        i += 1;
+    }
+    return out;
+}
+
+fn extract_single_result(
+    target: &discovery::DiscoveredTest,
+    invocation_id: StringView,
+    attempt_id: StringView,
+    cli_rep: &AgniReport,
+    dur_ms: f64
+): ExactTestResult {
+    if (cli_rep.report_parse_error.len() > 0) {
+        return ExactTestResult {
+            test_id: target.id.clone(),
+            invocation_id: String::from(invocation_id),
+            attempt_id: String::from(attempt_id),
+            qualified_name: target.qualified_name.clone(),
+            kind: target.kind,
+            outcome: if (cli_rep.exit_code < 0) { TestOutcomeKind::crash } else { TestOutcomeKind::infra_error },
+            exit_code: cli_rep.exit_code,
+            message: cli_rep.report_parse_error.clone(),
+            stdout: cli_rep.stdout_raw.clone(),
+            stderr: cli_rep.stderr_raw.clone(),
+            duration_ms: dur_ms,
+        };
+    }
+
+    match target.kind {
+        .inline_test => {
+            let tcs = cli_rep.test_cases.as_slice();
+            var j: usize = 0;
+            while (j < tcs.len()) {
+                if (tcs[j].qualified_name.view() == target.qualified_name.view()) {
+                    let tc = &tcs[j];
+                    let ep = if (tc.expected_panic.len() > 0) {
+                        tc.expected_panic.view()
+                    } else {
+                        target.expected_panic.view()
+                    };
+                    let outcome = classify_inline_status(tc.status.view(), tc.message.view(), ep);
+                    return ExactTestResult {
+                        test_id: target.id.clone(),
+                        invocation_id: String::from(invocation_id),
+                        attempt_id: String::from(attempt_id),
+                        qualified_name: target.qualified_name.clone(),
+                        kind: target.kind,
+                        outcome: outcome,
+                        exit_code: cli_rep.exit_code,
+                        message: tc.message.clone(),
+                        stdout: tc.stdout.clone(),
+                        stderr: tc.stderr.clone(),
+                        duration_ms: dur_ms,
+                    };
+                }
+                j += 1;
+            }
+            // Absent result is NEVER mapped to pass!
+            return ExactTestResult {
+                test_id: target.id.clone(),
+                invocation_id: String::from(invocation_id),
+                attempt_id: String::from(attempt_id),
+                qualified_name: target.qualified_name.clone(),
+                kind: target.kind,
+                outcome: if (cli_rep.compiler_report.diagnostics.len() > 0) {
+                    TestOutcomeKind::infra_error
+                } else {
+                    TestOutcomeKind::incomplete
+                },
+                exit_code: cli_rep.exit_code,
+                message: String::from("test did not report a result"),
+                stdout: cli_rep.stdout_raw.clone(),
+                stderr: cli_rep.compiler_stderr.clone(),
+                duration_ms: dur_ms,
+            };
+        },
+        .program_test => {
+            let progs = cli_rep.programs.as_slice();
+            var j: usize = 0;
+            while (j < progs.len()) {
+                let norm_p = discovery::normalize_rel_path(progs[j].path.view());
+                if (norm_p.view() == target.rel_path.view()) {
+                    let pr = &progs[j];
+                    let has_comp_err = pr.compiler_report.diagnostics.len() > 0 && pr.exit_code != 0;
+                    let outcome = classify_program_exit(pr.exit_code, pr.stderr.view(), has_comp_err);
+                    return ExactTestResult {
+                        test_id: target.id.clone(),
+                        invocation_id: String::from(invocation_id),
+                        attempt_id: String::from(attempt_id),
+                        qualified_name: target.qualified_name.clone(),
+                        kind: target.kind,
+                        outcome: outcome,
+                        exit_code: pr.exit_code,
+                        message: String::new(),
+                        stdout: pr.stdout.clone(),
+                        stderr: pr.stderr.clone(),
+                        duration_ms: dur_ms,
+                    };
+                }
+                j += 1;
+            }
+            return ExactTestResult {
+                test_id: target.id.clone(),
+                invocation_id: String::from(invocation_id),
+                attempt_id: String::from(attempt_id),
+                qualified_name: target.qualified_name.clone(),
+                kind: target.kind,
+                outcome: TestOutcomeKind::incomplete,
+                exit_code: cli_rep.exit_code,
+                message: String::from("program test did not report a result"),
+                stdout: cli_rep.stdout_raw.clone(),
+                stderr: cli_rep.stderr_raw.clone(),
+                duration_ms: dur_ms,
+            };
+        },
+    }
+}
+
+/// Compatible substring filter mode, explicitly labelled as `SelectionMode::substring_group`
+/// (`"substring-group"`) so callers never confuse it with exact ID execution.
+pub fn run_substring_filter(
+    agni_bin: StringView,
+    disc: &TestDiscovery,
+    filter: StringView,
+    invocation_id: StringView,
+    base_opts: &AgniInvocationOptions
+): ExactRunReport {
+    var report = empty_run_report(
+        SelectionMode::substring_group,
+        disc.context_id.view(),
+        disc.revision.view(),
+        invocation_id
+    );
+    var opts = AgniInvocationOptions {
+        manifest_path: if (base_opts.manifest_path.len() > 0) {
+            base_opts.manifest_path.clone()
+        } else {
+            disc.package_root.clone()
+        },
+        loose_file: String::new(),
+        member: base_opts.member.clone(),
+        profile: base_opts.profile.clone(),
+        target: base_opts.target.clone(),
+        features: clone_strs(&base_opts.features),
+        no_default_features: base_opts.no_default_features,
+        all_features: base_opts.all_features,
+        release: base_opts.release,
+        offline: base_opts.offline,
+        locked: base_opts.locked,
+        build_dir: base_opts.build_dir.clone(),
+        output_path: base_opts.output_path.clone(),
+        cwd: base_opts.cwd.clone(),
+        no_cache: base_opts.no_cache,
+        lint: false,
+        deny_warnings: false,
+        include_tests_in_check: false,
+    };
+    let no_excludes = ArrayList<String>::new();
+    let t0 = Instant::now();
+    let cli_rep = reports::run_agni_test(agni_bin, &opts, filter, &no_excludes);
+    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    report.exit_code = cli_rep.exit_code;
+
+    let tcs = cli_rep.test_cases.as_slice();
+    var i: usize = 0;
+    while (i < tcs.len()) {
+        let tc = &tcs[i];
+        var aid = String::from(invocation_id);
+        aid.push_str("#u");
+        aid.push_str(discovery::format_usize(i).view());
+        let outcome = classify_inline_status(tc.status.view(), tc.message.view(), tc.expected_panic.view());
+        bump_outcome_counts(&mut report, outcome);
+        report.selected_count += 1;
+        report.started_count += 1;
+        report.finished_count += 1;
+        report.results.push(ExactTestResult {
+            test_id: String::new(),
+            invocation_id: String::from(invocation_id),
+            attempt_id: move aid,
+            qualified_name: tc.qualified_name.clone(),
+            kind: TestKind::inline_test,
+            outcome: outcome,
+            exit_code: cli_rep.exit_code,
+            message: tc.message.clone(),
+            stdout: tc.stdout.clone(),
+            stderr: tc.stderr.clone(),
+            duration_ms: dur_ms,
+        });
+        i += 1;
+    }
+
+    let progs = cli_rep.programs.as_slice();
+    i = 0;
+    while (i < progs.len()) {
+        let pr = &progs[i];
+        var aid = String::from(invocation_id);
+        aid.push_str("#p");
+        aid.push_str(discovery::format_usize(i).view());
+        let has_comp_err = pr.compiler_report.diagnostics.len() > 0 && pr.exit_code != 0;
+        let outcome = classify_program_exit(pr.exit_code, pr.stderr.view(), has_comp_err);
+        bump_outcome_counts(&mut report, outcome);
+        report.selected_count += 1;
+        report.started_count += 1;
+        report.finished_count += 1;
+        report.results.push(ExactTestResult {
+            test_id: String::new(),
+            invocation_id: String::from(invocation_id),
+            attempt_id: move aid,
+            qualified_name: discovery::normalize_rel_path(pr.path.view()),
+            kind: TestKind::program_test,
+            outcome: outcome,
+            exit_code: pr.exit_code,
+            message: String::new(),
+            stdout: pr.stdout.clone(),
+            stderr: pr.stderr.clone(),
+            duration_ms: dur_ms,
+        });
+        i += 1;
+    }
+    return report;
+}

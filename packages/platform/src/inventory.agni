@@ -1,0 +1,256 @@
+/// Real host and toolchain probe running `agni --version` and
+/// `agni capabilities --format json` via `ProcessRunner` (P00.1 / P00.2).
+module inventory;
+
+import file_io;
+import process;
+import std::collection::array_list::ArrayList;
+import std::env;
+import std::fs;
+import std::json;
+import std::path::PathView;
+import std::process::find_program;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+
+/// One compiler target reported by `agni capabilities --format json`.
+pub struct TargetInfo {
+    pub name: String;
+    pub os: String;
+    pub arch: String;
+    pub abi: String;
+    pub code_generation: String;
+    pub native_execution: String;
+}
+
+/// Probe result for a native debugger binary on PATH.
+pub struct DebuggerInfo {
+    pub name: String;
+    pub available: bool;
+    pub path: String;
+}
+
+/// Recorded host and toolchain inventory (local paths stay private in shared reports).
+pub struct HostInventory {
+    pub os: String;
+    pub arch: String;
+    pub cpu_count: usize;
+    pub host_exe_path: String;
+    pub agni_exe_path: String;
+    pub agni_version: String;
+    pub capabilities_schema_version: String;
+    pub feature_count: usize;
+    pub targets: ArrayList<TargetInfo>;
+    pub sanitizers: ArrayList<String>;
+    pub debug_info_modes: ArrayList<String>;
+    pub debuggers: ArrayList<DebuggerInfo>;
+    pub git_available: bool;
+    pub git_path: String;
+    pub probe_timestamp_ms: u64;
+    pub probe_errors: ArrayList<String>;
+}
+
+fn current_os_name(): StringView {
+    @target::os("windows") {
+        return "windows";
+    }
+    @target::os("linux") {
+        return "linux";
+    }
+    @target::os("macos") {
+        return "macos";
+    }
+}
+
+fn current_arch_name(): StringView {
+    @target::arch("x86_64") {
+        return "x86_64";
+    }
+    @target::arch("aarch64") {
+        return "aarch64";
+    }
+}
+
+fn trim_ascii(bytes: Slice<u8>): String {
+    var start: usize = 0;
+    var end = bytes.len();
+    while (start < end && (bytes[start] == 32 || bytes[start] == 9 || bytes[start] == 10 || bytes[start] == 13)) {
+        start += 1;
+    }
+    while (end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 10 || bytes[end - 1] == 13)) {
+        end -= 1;
+    }
+    return String::from_utf8_lossy(bytes[start..end]);
+}
+
+fn probe_debugger(name: StringView): DebuggerInfo {
+    match find_program(name) {
+        ok(found_opt) => {
+            if let p = move found_opt {
+                return DebuggerInfo {
+                    name: String::from(name),
+                    available: true,
+                    path: String::from_utf8_lossy(p.as_bytes()),
+                };
+            }
+        },
+        err(_e) => {},
+    }
+    return DebuggerInfo {
+        name: String::from(name),
+        available: false,
+        path: String::new(),
+    };
+}
+
+/// Probes the host environment and the given `agni` executable using `ProcessRunner`.
+pub fn probe_host_and_toolchain(agni_exe: StringView): HostInventory {
+    var errors = ArrayList<String>::new();
+    let runner = process::ProcessRunner::new();
+    let host_exe = match env::current_exe() {
+        ok(p) => String::from_utf8_lossy(p.as_bytes()),
+        err(_e) => String::new(),
+    };
+    let agni_canon = match fs::canonical(PathView::new(agni_exe)) {
+        ok(p) => file_io::strip_verbatim_prefix(&String::from_utf8_lossy(p.as_bytes())),
+        err(_e) => String::from(agni_exe),
+    };
+
+    // 1. Run `agni --version` via separate argv.
+    var ver_spec = process::ProcessSpec::new(agni_exe);
+    ver_spec.arg("--version");
+    ver_spec.timeout_ms = 15000;
+    ver_spec.max_stdout_bytes = 4096;
+    ver_spec.max_stderr_bytes = 4096;
+    let ver_res = runner.run_internal(&ver_spec, null);
+    var version_str = String::new();
+    if (ver_res.succeeded) {
+        version_str = trim_ascii(ver_res.stdout.bytes.as_slice());
+    } else {
+        var msg = String::from("agni --version failed: ");
+        msg.push_str(&ver_res.error_message);
+        errors.push(move msg);
+    }
+
+    // 2. Run `agni capabilities --format json` via separate argv.
+    var cap_spec = process::ProcessSpec::new(agni_exe);
+    cap_spec.arg("capabilities");
+    cap_spec.arg("--format");
+    cap_spec.arg("json");
+    cap_spec.timeout_ms = 20000;
+    cap_spec.max_stdout_bytes = 2097152; // 2 MiB bounded cap
+    cap_spec.max_stderr_bytes = 65536;
+    let cap_res = runner.run_internal(&cap_spec, null);
+    var schema_ver = String::new();
+    var feature_count: usize = 0;
+    var targets = ArrayList<TargetInfo>::new();
+    var sanitizers = ArrayList<String>::new();
+    var debug_info_modes = ArrayList<String>::new();
+    if (cap_res.succeeded && !cap_res.stdout.truncated) {
+        let json_str = String::from_utf8_lossy(cap_res.stdout.bytes.as_slice());
+        match json::parse(&json_str) {
+            ok(doc) => {
+                let root = doc.root();
+                if let sv = root.get("schema_version").as_str() {
+                    schema_ver = String::from(sv);
+                }
+                let feats = root.get("features");
+                feature_count = feats.len();
+                let tarr = root.get("targets");
+                var ti = tarr.items();
+                while (true) {
+                    if let tv = ti.next() {
+                        targets.push(
+                            TargetInfo {
+                                name: String::from(tv.get("name").as_str() ?? ""),
+                                os: String::from(tv.get("os").as_str() ?? ""),
+                                arch: String::from(tv.get("arch").as_str() ?? ""),
+                                abi: String::from(tv.get("abi").as_str() ?? ""),
+                                code_generation: String::from(
+                                    tv.get("code_generation").as_str() ?? ""
+                                ),
+                                native_execution: String::from(
+                                    tv.get("native_execution").as_str() ?? ""
+                                ),
+                            }
+                        );
+                    } else {
+                        break;
+                    }
+                }
+                let sarr = root.get("sanitizers");
+                var si = sarr.items();
+                while (true) {
+                    if let sv = si.next() {
+                        if let s = sv.as_str() {
+                            sanitizers.push(String::from(s));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let darr = root.get("debug_info");
+                var di = darr.items();
+                while (true) {
+                    if let dv = di.next() {
+                        if let s = dv.as_str() {
+                            debug_info_modes.push(String::from(s));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            },
+            err(_e) => {
+                errors.push(String::from("failed parsing agni capabilities JSON"));
+            },
+        }
+    } else {
+        var msg = String::from("agni capabilities failed: ");
+        if (cap_res.stdout.truncated) {
+            msg.push_str(&cap_res.stdout.truncation_label);
+        } else {
+            msg.push_str(&cap_res.error_message);
+        }
+        errors.push(move msg);
+    }
+
+    // 3. Probe available debuggers & git honestly via PATH lookup.
+    var debuggers = ArrayList<DebuggerInfo>::new();
+    debuggers.push(probe_debugger("gdb"));
+    debuggers.push(probe_debugger("lldb"));
+    debuggers.push(probe_debugger("cdb"));
+    debuggers.push(probe_debugger("vsdbg"));
+
+    var git_avail = false;
+    var git_path = String::new();
+    match find_program("git") {
+        ok(found_opt) => {
+            if let gp = move found_opt {
+                git_avail = true;
+                git_path = String::from_utf8_lossy(gp.as_bytes());
+            }
+        },
+        err(_e) => {},
+    }
+
+    return HostInventory {
+        os: String::from(current_os_name()),
+        arch: String::from(current_arch_name()),
+        cpu_count: thread::available_parallelism(),
+        host_exe_path: move host_exe,
+        agni_exe_path: move agni_canon,
+        agni_version: move version_str,
+        capabilities_schema_version: move schema_ver,
+        feature_count: feature_count,
+        targets: move targets,
+        sanitizers: move sanitizers,
+        debug_info_modes: move debug_info_modes,
+        debuggers: move debuggers,
+        git_available: git_avail,
+        git_path: move git_path,
+        probe_timestamp_ms: file_io::now_unix_ms(),
+        probe_errors: move errors,
+    };
+}

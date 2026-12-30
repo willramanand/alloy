@@ -1,0 +1,1157 @@
+/// VT100/ANSI/xterm terminal grid emulator (P12.3):
+/// primary + alternate screen buffers, cursor positioning, SGR colors (16/256/truecolor),
+/// DECSTBM scroll regions, deferred line wrap, combining UTF-8 characters, bracketed paste,
+/// resize reflow, and bounded ring-buffer scrollback with exact eviction accounting.
+module terminal_emu;
+
+import std::collection::array_list::ArrayList;
+import std::ops;
+import std::string::String;
+
+/// Cell style flags.
+pub const FLAG_BOLD: u16 = 1;
+pub const FLAG_DIM: u16 = 2;
+pub const FLAG_ITALIC: u16 = 4;
+pub const FLAG_UNDERLINE: u16 = 8;
+pub const FLAG_BLINK: u16 = 16;
+pub const FLAG_INVERSE: u16 = 32;
+pub const FLAG_HIDDEN: u16 = 64;
+pub const FLAG_STRIKE: u16 = 128;
+
+/// Sentinel color indicating terminal default foreground/background.
+pub const COLOR_DEFAULT: u32 = 0xFF000000;
+/// Maximum combining code points stored per cell (bounds adversarial floods).
+const MAX_COMBINING_PER_CELL: usize = 4;
+/// Maximum CSI parameters parsed per escape sequence.
+const MAX_CSI_PARAMS: usize = 16;
+/// Maximum scrollback ring capacity cap safety.
+const DEFAULT_COMBINING_POOL_CAP: usize = 4096;
+
+/// Compact terminal cell (no per-cell heap allocation).
+pub struct TermCell: Copy, ops::Eq {
+    pub codepoint: u32;
+    pub fg: u32;
+    pub bg: u32;
+    pub flags: u16;
+    pub width: u8; // 1 normal, 2 wide, 0 continuation cell
+    /// Index + 1 into combining pool (0 means no combining marks).
+    pub combining_ref: u32;
+}
+
+/// Packed color encoding:
+/// - `COLOR_DEFAULT` = 0xFF000000
+/// - indexed 0..255  = 0x01000000 | idx
+/// - truecolor RGB   = 0x02000000 | (r<<16) | (g<<8) | b
+pub fn color_indexed(idx: u8): u32 {
+    return 0x01000000 | (idx as u32);
+}
+
+pub fn color_rgb(r: u8, g: u8, b: u8): u32 {
+    return 0x02000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+}
+
+fn blank_cell(fg: u32, bg: u32): TermCell {
+    return TermCell {
+        codepoint: 32,
+        fg: fg,
+        bg: bg,
+        flags: 0,
+        width: 1,
+        combining_ref: 0,
+    };
+}
+
+/// Bounded combining-mark entry stored separately from the dense cell grid.
+struct CombiningEntry {
+    len: u8;
+    marks: u32[4];
+}
+
+struct TermRow {
+    cells: ArrayList<TermCell>;
+    wrapped: bool; // true if row soft-wrapped into the next row
+}
+
+fn make_row(cols: usize, fg: u32, bg: u32): TermRow {
+    var cells = ArrayList<TermCell>::with_capacity(cols);
+    var c: usize = 0;
+    while (c < cols) {
+        cells.push(blank_cell(fg, bg));
+        c += 1;
+    }
+    return TermRow { cells: move cells, wrapped: false };
+}
+
+struct ScreenState {
+    rows: ArrayList<TermRow>;
+    cursor_row: usize;
+    cursor_col: usize;
+    pending_wrap: bool;
+    scroll_top: usize;
+    scroll_bottom: usize;
+    saved_row: usize;
+    saved_col: usize;
+    saved_fg: u32;
+    saved_bg: u32;
+    saved_flags: u16;
+}
+
+fn make_screen(cols: usize, rows: usize): ScreenState {
+    var r_list = ArrayList<TermRow>::with_capacity(rows);
+    var r: usize = 0;
+    while (r < rows) {
+        r_list.push(make_row(cols, COLOR_DEFAULT, COLOR_DEFAULT));
+        r += 1;
+    }
+    return ScreenState {
+        rows: move r_list,
+        cursor_row: 0,
+        cursor_col: 0,
+        pending_wrap: false,
+        scroll_top: 0,
+        scroll_bottom: if (rows > 0) { rows - 1 } else { 0 },
+        saved_row: 0,
+        saved_col: 0,
+        saved_fg: COLOR_DEFAULT,
+        saved_bg: COLOR_DEFAULT,
+        saved_flags: 0,
+    };
+}
+
+enum ParseState {
+    ground,
+    escape,
+    escape_intermediate,
+    csi_entry,
+    csi_param,
+    csi_intermediate,
+    osc_string,
+    osc_escape,
+}
+
+/// Real VT100/ANSI/xterm terminal emulator with bounded scrollback eviction accounting.
+pub struct TerminalEmu {
+    pub cols: usize;
+    pub rows: usize;
+    primary: ScreenState;
+    alternate: ScreenState;
+    pub using_alt_screen: bool;
+    pub bracketed_paste: bool;
+    pub auto_wrap: bool;
+    pub cursor_visible: bool;
+    cur_fg: u32;
+    cur_bg: u32;
+    cur_flags: u16;
+    state: ParseState;
+    csi_private: bool;
+    csi_params: u32[16];
+    csi_param_count: usize;
+    csi_has_digit: bool;
+    csi_interm: u8;
+    // Streaming UTF-8 decoder state.
+    utf8_buf: u8[4];
+    utf8_len: usize;
+    utf8_expected: usize;
+    // Bounded ring-buffer scrollback (stores evicted primary-screen top rows).
+    pub max_scrollback: usize;
+    scrollback: ArrayList<TermRow>;
+    scrollback_head: usize;
+    sb_len: usize;
+    // Exact eviction & accounting counters.
+    pub total_lines_pushed_to_scrollback: u64;
+    pub evicted_lines_total: u64;
+    pub evicted_bytes_total: u64;
+    pub total_bytes_processed: u64;
+    // Bounded combining marks pool (ring-allocated to prevent unbounded growth).
+    combining_pool: ArrayList<CombiningEntry>;
+    combining_cursor: usize;
+}
+
+/// Creates a new terminal emulator with `cols x rows` grid and bounded `max_scrollback` lines.
+pub fn TerminalEmu::new(cols: usize, rows: usize, max_scrollback: usize): TerminalEmu {
+    let safe_cols = if (cols == 0) { 1 } else { cols };
+    let safe_rows = if (rows == 0) { 1 } else { rows };
+    return TerminalEmu {
+        cols: safe_cols,
+        rows: safe_rows,
+        primary: make_screen(safe_cols, safe_rows),
+        alternate: make_screen(safe_cols, safe_rows),
+        using_alt_screen: false,
+        bracketed_paste: false,
+        auto_wrap: true,
+        cursor_visible: true,
+        cur_fg: COLOR_DEFAULT,
+        cur_bg: COLOR_DEFAULT,
+        cur_flags: 0,
+        state: .ground,
+        csi_private: false,
+        csi_params: [0; 16],
+        csi_param_count: 0,
+        csi_has_digit: false,
+        csi_interm: 0,
+        utf8_buf: [0; 4],
+        utf8_len: 0,
+        utf8_expected: 0,
+        max_scrollback: max_scrollback,
+        scrollback: ArrayList<TermRow>::with_capacity(if (max_scrollback > 0 && max_scrollback < 4096) { max_scrollback } else { 0 }),
+        scrollback_head: 0,
+        sb_len: 0,
+        total_lines_pushed_to_scrollback: 0,
+        evicted_lines_total: 0,
+        evicted_bytes_total: 0,
+        total_bytes_processed: 0,
+        combining_pool: ArrayList<CombiningEntry>::new(),
+        combining_cursor: 0,
+    };
+}
+
+/// Number of lines currently retained in the bounded scrollback ring buffer.
+pub fn TerminalEmu.scrollback_len(): usize {
+    return self.sb_len;
+}
+
+/// Verifies the exact scrollback accounting invariant:
+/// `retained + evicted == total_pushed`.
+pub fn TerminalEmu.scrollback_accounting_ok(): bool {
+    return (self.sb_len as u64) + self.evicted_lines_total == self.total_lines_pushed_to_scrollback;
+}
+
+/// Current active cursor row (0-based).
+pub fn TerminalEmu.cursor_row(): usize {
+    return if (self.using_alt_screen) { self.alternate.cursor_row } else { self.primary.cursor_row };
+}
+
+/// Current active cursor column (0-based).
+pub fn TerminalEmu.cursor_col(): usize {
+    return if (self.using_alt_screen) { self.alternate.cursor_col } else { self.primary.cursor_col };
+}
+
+/// Returns a cell from the active screen buffer.
+pub fn TerminalEmu.cell_at(row: usize, col: usize): TermCell {
+    let scr = if (self.using_alt_screen) { &self.alternate } else { &self.primary };
+    if (row >= scr.rows.len() || col >= scr.rows[row].cells.len()) {
+        return blank_cell(COLOR_DEFAULT, COLOR_DEFAULT);
+    }
+    return scr.rows[row].cells[col];
+}
+
+/// Returns combining marks attached to a cell (empty slice copy if none).
+pub fn TerminalEmu.combining_marks(cell: TermCell): ArrayList<u32> {
+    var out = ArrayList<u32>::new();
+    if (cell.combining_ref == 0) {
+        return out;
+    }
+    let idx = (cell.combining_ref - 1) as usize;
+    if (idx < self.combining_pool.len()) {
+        let ent = self.combining_pool[idx];
+        var i: usize = 0;
+        while (i < (ent.len as usize)) {
+            out.push(ent.marks[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/// Extracts a scrollback row as UTF-8 text (0 = oldest retained line).
+pub fn TerminalEmu.scrollback_line_text(logical_index: usize): String {
+    if (logical_index >= self.sb_len || self.max_scrollback == 0) {
+        return String::new();
+    }
+    let phys = (self.scrollback_head + logical_index) % self.max_scrollback;
+    return row_to_string(&self.scrollback[phys], &self.combining_pool);
+}
+
+/// Extracts an active screen row as UTF-8 text (trailing blanks trimmed).
+pub fn TerminalEmu.row_text(row: usize): String {
+    let scr = if (self.using_alt_screen) { &self.alternate } else { &self.primary };
+    if (row >= scr.rows.len()) {
+        return String::new();
+    }
+    return row_to_string(&scr.rows[row], &self.combining_pool);
+}
+
+fn push_utf8_cp(out: &mut String, cp: u32) {
+    if (cp <= 0x7F) {
+        out.push_byte(cp as u8);
+    } else if (cp <= 0x7FF) {
+        out.push_byte((0xC0 | (cp >> 6)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if (cp <= 0xFFFF) {
+        out.push_byte((0xE0 | (cp >> 12)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if (cp <= 0x10FFFF) {
+        out.push_byte((0xF0 | (cp >> 18)) as u8);
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+fn row_to_string(row: &TermRow, pool: &ArrayList<CombiningEntry>): String {
+    var end = row.cells.len();
+    while (end > 0 && row.cells[end - 1].codepoint == 32 && row.cells[end - 1].combining_ref == 0 && row.cells[end - 1].width != 0) {
+        end -= 1;
+    }
+    var out = String::with_capacity(end);
+    var c: usize = 0;
+    while (c < end) {
+        let cell = row.cells[c];
+        if (cell.width != 0) {
+            push_utf8_cp(&mut out, cell.codepoint);
+            if (cell.combining_ref != 0) {
+                let idx = (cell.combining_ref - 1) as usize;
+                if (idx < pool.len()) {
+                    let ent = pool[idx];
+                    var m: usize = 0;
+                    while (m < (ent.len as usize)) {
+                        push_utf8_cp(&mut out, ent.marks[m]);
+                        m += 1;
+                    }
+                }
+            }
+        }
+        c += 1;
+    }
+    return out;
+}
+
+fn row_content_bytes(row: &TermRow): u64 {
+    var end = row.cells.len();
+    while (end > 0 && row.cells[end - 1].codepoint == 32 && row.cells[end - 1].combining_ref == 0) {
+        end -= 1;
+    }
+    var bytes: u64 = 0;
+    var c: usize = 0;
+    while (c < end) {
+        let cp = row.cells[c].codepoint;
+        if (cp <= 0x7F) { bytes += 1; }
+        else if (cp <= 0x7FF) { bytes += 2; }
+        else if (cp <= 0xFFFF) { bytes += 3; }
+        else { bytes += 4; }
+        c += 1;
+    }
+    return bytes;
+}
+
+/// Encodes text for bracketed paste mode (`ESC[200~...ESC[201~`), sanitizing any embedded
+/// end-paste sequence `ESC[201~` so untrusted text cannot escape paste framing.
+pub fn TerminalEmu.encode_paste(bytes: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(bytes.len() + 12);
+    let start_seq: u8[6] = [27, 91, 50, 48, 48, 126];
+    let end_seq: u8[6] = [27, 91, 50, 48, 49, 126];
+    if (self.bracketed_paste) {
+        var i: usize = 0;
+        while (i < 6) { out.push(start_seq[i]); i += 1; }
+    }
+    var p: usize = 0;
+    while (p < bytes.len()) {
+        if (self.bracketed_paste && p + 6 <= bytes.len()) {
+            var matched = true;
+            var k: usize = 0;
+            while (k < 6) {
+                if (bytes[p + k] != end_seq[k]) { matched = false; break; }
+                k += 1;
+            }
+            if (matched) {
+                p += 6;
+                continue;
+            }
+        }
+        out.push(bytes[p]);
+        p += 1;
+    }
+    if (self.bracketed_paste) {
+        var i: usize = 0;
+        while (i < 6) { out.push(end_seq[i]); i += 1; }
+    }
+    return out;
+}
+
+fn is_combining(cp: u32): bool {
+    return (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xFE20 && cp <= 0xFE2F)
+        || cp == 0x200D;
+}
+
+fn char_width(cp: u32): u8 {
+    if (cp == 0 || is_combining(cp)) { return 0; }
+    if ((cp >= 0x1100 && cp <= 0x115F)
+        || (cp >= 0x2E80 && cp <= 0xA4CF)
+        || (cp >= 0xAC00 && cp <= 0xD7A3)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFE10 && cp <= 0xFE19)
+        || (cp >= 0xFE30 && cp <= 0xFE6F)
+        || (cp >= 0xFF00 && cp <= 0xFF60)
+        || (cp >= 0x1F300 && cp <= 0x1FAFF)
+        || (cp >= 0x20000 && cp <= 0x2FFFD)) {
+        return 2;
+    }
+    return 1;
+}
+
+/// Feeds an arbitrary chunk of bytes into the terminal emulator.
+pub mut fn TerminalEmu.feed(bytes: Slice<u8>) {
+    self.total_bytes_processed += bytes.len() as u64;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        self.process_byte(bytes[i]);
+        i += 1;
+    }
+}
+
+mut fn TerminalEmu.process_byte(b: u8) {
+    match self.state {
+        .ground => {
+            if (self.utf8_expected > 0) {
+                if ((b & 0xC0) == 0x80) {
+                    self.utf8_buf[self.utf8_len] = b;
+                    self.utf8_len += 1;
+                    if (self.utf8_len == self.utf8_expected) {
+                        let cp = decode_utf8_buf(&self.utf8_buf, self.utf8_expected);
+                        self.utf8_len = 0;
+                        self.utf8_expected = 0;
+                        self.emit_codepoint(cp);
+                    }
+                    return;
+                } else {
+                    self.utf8_len = 0;
+                    self.utf8_expected = 0;
+                    self.emit_codepoint(0xFFFD);
+                    // Fall through to process current byte `b`.
+                }
+            }
+            if (b == 0x1B) {
+                self.state = .escape;
+            } else if (b < 0x20) {
+                self.handle_control(b);
+            } else if (b < 0x7F) {
+                self.emit_codepoint(b as u32);
+            } else if (b == 0x7F) {
+                // DEL ignored in ground state.
+            } else if ((b & 0xE0) == 0xC0) {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = 2;
+            } else if ((b & 0xF0) == 0xE0) {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = 3;
+            } else if ((b & 0xF8) == 0xF0) {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = 4;
+            } else {
+                self.emit_codepoint(0xFFFD);
+            }
+        },
+        .escape => {
+            if (b == 91) { // '['
+                self.state = .csi_entry;
+                self.csi_private = false;
+                self.csi_params = [0; 16];
+                self.csi_param_count = 0;
+                self.csi_has_digit = false;
+                self.csi_interm = 0;
+            } else if (b == 93) { // ']'
+                self.state = .osc_string;
+            } else if (b == 55) { // '7' DECSC
+                self.save_cursor();
+                self.state = .ground;
+            } else if (b == 56) { // '8' DECRC
+                self.restore_cursor();
+                self.state = .ground;
+            } else if (b == 68) { // 'D' IND
+                self.line_feed();
+                self.state = .ground;
+            } else if (b == 69) { // 'E' NEL
+                self.carriage_return();
+                self.line_feed();
+                self.state = .ground;
+            } else if (b == 77) { // 'M' RI
+                self.reverse_index();
+                self.state = .ground;
+            } else if (b == 99) { // 'c' RIS
+                self.reset_state();
+                self.state = .ground;
+            } else if (b >= 0x20 && b <= 0x2F) {
+                self.state = .escape_intermediate;
+            } else {
+                self.state = .ground;
+            }
+        },
+        .escape_intermediate => {
+            if (b >= 0x30 && b <= 0x7E) {
+                self.state = .ground;
+            }
+        },
+        .csi_entry => {
+            if (b == 63 || b == 62 || b == 60 || b == 61) { // '?', '>', '<', '='
+                self.csi_private = (b == 63);
+                self.state = .csi_param;
+            } else if (b >= 48 && b <= 57) {
+                self.csi_params[0] = (b - 48) as u32;
+                self.csi_has_digit = true;
+                self.state = .csi_param;
+            } else if (b == 59) { // ';'
+                self.csi_params[0] = 0;
+                self.csi_param_count = 1;
+                self.csi_has_digit = false;
+                self.state = .csi_param;
+            } else if (b >= 0x40 && b <= 0x7E) {
+                self.dispatch_csi(b);
+                self.state = .ground;
+            } else if (b == 0x1B) {
+                self.state = .escape;
+            } else {
+                self.state = .csi_param;
+            }
+        },
+        .csi_param => {
+            if (b >= 48 && b <= 57) {
+                let idx = if (self.csi_param_count < MAX_CSI_PARAMS) { self.csi_param_count } else { MAX_CSI_PARAMS - 1 };
+                self.csi_params[idx] = self.csi_params[idx] *% 10 +% ((b - 48) as u32);
+                self.csi_has_digit = true;
+            } else if (b == 59) { // ';'
+                if (self.csi_param_count < MAX_CSI_PARAMS - 1) {
+                    self.csi_param_count += 1;
+                }
+                self.csi_has_digit = false;
+            } else if (b >= 0x20 && b <= 0x2F) {
+                self.csi_interm = b;
+                self.state = .csi_intermediate;
+            } else if (b >= 0x40 && b <= 0x7E) {
+                if (self.csi_has_digit || self.csi_param_count > 0) {
+                    if (self.csi_param_count < MAX_CSI_PARAMS) {
+                        self.csi_param_count += 1;
+                    }
+                }
+                self.dispatch_csi(b);
+                self.state = .ground;
+            } else if (b == 0x1B) {
+                self.state = .escape;
+            }
+        },
+        .csi_intermediate => {
+            if (b >= 0x40 && b <= 0x7E) {
+                self.state = .ground;
+            } else if (b == 0x1B) {
+                self.state = .escape;
+            }
+        },
+        .osc_string => {
+            if (b == 0x07) {
+                self.state = .ground;
+            } else if (b == 0x1B) {
+                self.state = .osc_escape;
+            }
+        },
+        .osc_escape => {
+            if (b == 92) { // '\\' ST
+                self.state = .ground;
+            } else {
+                self.state = .osc_string;
+            }
+        },
+    }
+}
+
+fn decode_utf8_buf(buf: &u8[4], len: usize): u32 {
+    if (len == 2) {
+        return (((buf[0] & 0x1F) as u32) << 6) | ((buf[1] & 0x3F) as u32);
+    }
+    if (len == 3) {
+        return (((buf[0] & 0x0F) as u32) << 12) | (((buf[1] & 0x3F) as u32) << 6) | ((buf[2] & 0x3F) as u32);
+    }
+    if (len == 4) {
+        return (((buf[0] & 0x07) as u32) << 18) | (((buf[1] & 0x3F) as u32) << 12) | (((buf[2] & 0x3F) as u32) << 6) | ((buf[3] & 0x3F) as u32);
+    }
+    return 0xFFFD;
+}
+
+mut fn TerminalEmu.handle_control(b: u8) {
+    if (b == 13) { // CR
+        self.carriage_return();
+    } else if (b == 10 || b == 11 || b == 12) { // LF, VT, FF
+        self.line_feed();
+    } else if (b == 8) { // BS
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        if (scr.cursor_col > 0) {
+            scr.cursor_col -= 1;
+        }
+    } else if (b == 9) { // HT
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        let next_tab = ((scr.cursor_col / 8) + 1) * 8;
+        scr.cursor_col = if (next_tab < self.cols) { next_tab } else { self.cols - 1 };
+    }
+}
+
+mut fn TerminalEmu.carriage_return() {
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    scr.cursor_col = 0;
+    scr.pending_wrap = false;
+}
+
+mut fn TerminalEmu.push_scrollback_row(var row: TermRow) {
+    self.total_lines_pushed_to_scrollback += 1;
+    if (self.max_scrollback == 0) {
+        self.evicted_lines_total += 1;
+        self.evicted_bytes_total += row_content_bytes(&row);
+        return;
+    }
+    if (self.sb_len < self.max_scrollback) {
+        if (self.scrollback.len() < self.max_scrollback) {
+            self.scrollback.push(move row);
+        } else {
+            let idx = (self.scrollback_head + self.sb_len) % self.max_scrollback;
+            self.scrollback[idx] = move row;
+        }
+        self.sb_len += 1;
+    } else {
+        // Evict oldest row and account for EVERY evicted line and its bytes.
+        let evicted_idx = self.scrollback_head;
+        self.evicted_lines_total += 1;
+        self.evicted_bytes_total += row_content_bytes(&self.scrollback[evicted_idx]);
+        self.scrollback[evicted_idx] = move row;
+        self.scrollback_head = (self.scrollback_head + 1) % self.max_scrollback;
+    }
+}
+
+mut fn TerminalEmu.scroll_up_region(top: usize, bot: usize, count: usize) {
+    let is_alt = self.using_alt_screen;
+    var k: usize = 0;
+    while (k < count) {
+        var removed = make_row(self.cols, self.cur_fg, self.cur_bg);
+        if (is_alt) {
+            if (top >= self.alternate.rows.len() || bot >= self.alternate.rows.len() || top > bot) { return; }
+            discard self.alternate.rows.remove(top);
+            self.alternate.rows.insert(bot, move removed);
+        } else {
+            let capture = (top == 0);
+            var old_top = make_row(self.cols, COLOR_DEFAULT, COLOR_DEFAULT);
+            if (top >= self.primary.rows.len() || bot >= self.primary.rows.len() || top > bot) { return; }
+            if (capture) {
+                old_top = self.primary.rows.remove(top);
+                self.primary.rows.insert(bot, move removed);
+                self.push_scrollback_row(move old_top);
+            } else {
+                discard self.primary.rows.remove(top);
+                self.primary.rows.insert(bot, move removed);
+            }
+        }
+        k += 1;
+    }
+}
+
+mut fn TerminalEmu.scroll_down_region(top: usize, bot: usize, count: usize) {
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    if (top >= scr.rows.len() || bot >= scr.rows.len() || top > bot) { return; }
+    var k: usize = 0;
+    while (k < count) {
+        discard scr.rows.remove(bot);
+        scr.rows.insert(top, make_row(self.cols, self.cur_fg, self.cur_bg));
+        k += 1;
+    }
+}
+
+mut fn TerminalEmu.line_feed() {
+    let top = if (self.using_alt_screen) { self.alternate.scroll_top } else { self.primary.scroll_top };
+    let bot = if (self.using_alt_screen) { self.alternate.scroll_bottom } else { self.primary.scroll_bottom };
+    let crow = if (self.using_alt_screen) { self.alternate.cursor_row } else { self.primary.cursor_row };
+    if (self.using_alt_screen) {
+        self.alternate.pending_wrap = false;
+        if (crow == bot) {
+            self.scroll_up_region(top, bot, 1);
+        } else if (crow + 1 < self.rows) {
+            self.alternate.cursor_row += 1;
+        }
+    } else {
+        self.primary.pending_wrap = false;
+        if (crow == bot) {
+            self.scroll_up_region(top, bot, 1);
+        } else if (crow + 1 < self.rows) {
+            self.primary.cursor_row += 1;
+        }
+    }
+}
+
+mut fn TerminalEmu.reverse_index() {
+    let top = if (self.using_alt_screen) { self.alternate.scroll_top } else { self.primary.scroll_top };
+    let bot = if (self.using_alt_screen) { self.alternate.scroll_bottom } else { self.primary.scroll_bottom };
+    let crow = if (self.using_alt_screen) { self.alternate.cursor_row } else { self.primary.cursor_row };
+    if (crow == top) {
+        self.scroll_down_region(top, bot, 1);
+    } else if (crow > 0) {
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.cursor_row -= 1;
+        scr.pending_wrap = false;
+    }
+}
+
+mut fn TerminalEmu.attach_combining(cp: u32) {
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    let r = scr.cursor_row;
+    let mut_col = if (scr.pending_wrap) { scr.cursor_col } else if (scr.cursor_col > 0) { scr.cursor_col - 1 } else { 0 };
+    var target = mut_col;
+    if (target >= self.cols) { target = self.cols - 1; }
+    if (scr.rows[r].cells[target].width == 0 && target > 0) {
+        target -= 1;
+    }
+    let cref = scr.rows[r].cells[target].combining_ref;
+    if (cref == 0) {
+        var ent = CombiningEntry { len: 1, marks: [cp, 0, 0, 0] };
+        if (self.combining_pool.len() < DEFAULT_COMBINING_POOL_CAP) {
+            let new_idx = self.combining_pool.len();
+            self.combining_pool.push(ent);
+            scr.rows[r].cells[target].combining_ref = (new_idx + 1) as u32;
+        } else {
+            let slot = self.combining_cursor % DEFAULT_COMBINING_POOL_CAP;
+            self.combining_cursor += 1;
+            self.combining_pool[slot] = ent;
+            scr.rows[r].cells[target].combining_ref = (slot + 1) as u32;
+        }
+    } else {
+        let idx = (cref - 1) as usize;
+        if (idx < self.combining_pool.len()) {
+            let l = self.combining_pool[idx].len as usize;
+            if (l < MAX_COMBINING_PER_CELL) {
+                self.combining_pool[idx].marks[l] = cp;
+                self.combining_pool[idx].len = (l + 1) as u8;
+            }
+        }
+    }
+}
+
+mut fn TerminalEmu.emit_codepoint(cp: u32) {
+    if (is_combining(cp)) {
+        self.attach_combining(cp);
+        return;
+    }
+    let w = char_width(cp);
+    if (w == 0) { return; }
+
+    let pending = if (self.using_alt_screen) { self.alternate.pending_wrap } else { self.primary.pending_wrap };
+    if (pending && self.auto_wrap) {
+        let scr_w = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr_w.rows[scr_w.cursor_row].wrapped = true;
+        scr_w.cursor_col = 0;
+        scr_w.pending_wrap = false;
+        self.line_feed();
+    }
+
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    let r = scr.cursor_row;
+    let c = scr.cursor_col;
+
+    if (w == 2 && c + 1 >= self.cols) {
+        if (self.auto_wrap && self.cols >= 2) {
+            scr.rows[r].cells[c] = blank_cell(self.cur_fg, self.cur_bg);
+            scr.rows[r].wrapped = true;
+            scr.cursor_col = 0;
+            scr.pending_wrap = false;
+            self.line_feed();
+            self.emit_codepoint(cp);
+            return;
+        }
+    }
+
+    let cur_scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    let cr = cur_scr.cursor_row;
+    let cc = cur_scr.cursor_col;
+    cur_scr.rows[cr].cells[cc] = TermCell {
+        codepoint: cp,
+        fg: self.cur_fg,
+        bg: self.cur_bg,
+        flags: self.cur_flags,
+        width: w,
+        combining_ref: 0,
+    };
+    if (w == 2 && cc + 1 < self.cols) {
+        cur_scr.rows[cr].cells[cc + 1] = TermCell {
+            codepoint: 0,
+            fg: self.cur_fg,
+            bg: self.cur_bg,
+            flags: self.cur_flags,
+            width: 0,
+            combining_ref: 0,
+        };
+    }
+
+    let step = w as usize;
+    if (cc + step >= self.cols) {
+        cur_scr.cursor_col = self.cols - 1;
+        cur_scr.pending_wrap = true;
+    } else {
+        cur_scr.cursor_col = cc + step;
+        cur_scr.pending_wrap = false;
+    }
+}
+
+mut fn TerminalEmu.save_cursor() {
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    scr.saved_row = scr.cursor_row;
+    scr.saved_col = scr.cursor_col;
+    scr.saved_fg = self.cur_fg;
+    scr.saved_bg = self.cur_bg;
+    scr.saved_flags = self.cur_flags;
+}
+
+mut fn TerminalEmu.restore_cursor() {
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    scr.cursor_row = if (scr.saved_row < self.rows) { scr.saved_row } else { self.rows - 1 };
+    scr.cursor_col = if (scr.saved_col < self.cols) { scr.saved_col } else { self.cols - 1 };
+    scr.pending_wrap = false;
+    self.cur_fg = scr.saved_fg;
+    self.cur_bg = scr.saved_bg;
+    self.cur_flags = scr.saved_flags;
+}
+
+mut fn TerminalEmu.reset_state() {
+    self.primary = make_screen(self.cols, self.rows);
+    self.alternate = make_screen(self.cols, self.rows);
+    self.using_alt_screen = false;
+    self.bracketed_paste = false;
+    self.auto_wrap = true;
+    self.cursor_visible = true;
+    self.cur_fg = COLOR_DEFAULT;
+    self.cur_bg = COLOR_DEFAULT;
+    self.cur_flags = 0;
+}
+
+fn param_or(params: &u32[16], count: usize, idx: usize, def_val: u32): u32 {
+    if (idx < count && params[idx] != 0) {
+        return params[idx];
+    }
+    return def_val;
+}
+
+mut fn TerminalEmu.dispatch_csi(final_byte: u8) {
+    if (self.csi_private) {
+        if (final_byte == 104 || final_byte == 108) { // 'h' / 'l'
+            let set_mode = (final_byte == 104);
+            var i: usize = 0;
+            while (i < self.csi_param_count) {
+                let m = self.csi_params[i];
+                if (m == 1049) {
+                    if (set_mode && !self.using_alt_screen) {
+                        self.save_cursor();
+                        self.using_alt_screen = true;
+                        self.alternate = make_screen(self.cols, self.rows);
+                    } else if (!set_mode && self.using_alt_screen) {
+                        self.using_alt_screen = false;
+                        self.restore_cursor();
+                    }
+                } else if (m == 47 || m == 1047) {
+                    self.using_alt_screen = set_mode;
+                } else if (m == 2004) {
+                    self.bracketed_paste = set_mode;
+                } else if (m == 7) {
+                    self.auto_wrap = set_mode;
+                } else if (m == 25) {
+                    self.cursor_visible = set_mode;
+                }
+                i += 1;
+            }
+        }
+        return;
+    }
+
+    let p0 = param_or(&self.csi_params, self.csi_param_count, 0, 1) as usize;
+    let p1 = param_or(&self.csi_params, self.csi_param_count, 1, 1) as usize;
+
+    if (final_byte == 65) { // 'A' CUU
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        scr.cursor_row = if (scr.cursor_row > p0) { scr.cursor_row - p0 } else { 0 };
+    } else if (final_byte == 66) { // 'B' CUD
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        let nr = scr.cursor_row + p0;
+        scr.cursor_row = if (nr < self.rows) { nr } else { self.rows - 1 };
+    } else if (final_byte == 67) { // 'C' CUF
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        let nc = scr.cursor_col + p0;
+        scr.cursor_col = if (nc < self.cols) { nc } else { self.cols - 1 };
+    } else if (final_byte == 68) { // 'D' CUB
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        scr.cursor_col = if (scr.cursor_col > p0) { scr.cursor_col - p0 } else { 0 };
+    } else if (final_byte == 71) { // 'G' CHA
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        let c = if (p0 > 0) { p0 - 1 } else { 0 };
+        scr.cursor_col = if (c < self.cols) { c } else { self.cols - 1 };
+    } else if (final_byte == 72 || final_byte == 102) { // 'H' / 'f' CUP
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        let r = if (p0 > 0) { p0 - 1 } else { 0 };
+        let c = if (p1 > 0) { p1 - 1 } else { 0 };
+        scr.cursor_row = if (r < self.rows) { r } else { self.rows - 1 };
+        scr.cursor_col = if (c < self.cols) { c } else { self.cols - 1 };
+    } else if (final_byte == 100) { // 'd' VPA
+        let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+        scr.pending_wrap = false;
+        let r = if (p0 > 0) { p0 - 1 } else { 0 };
+        scr.cursor_row = if (r < self.rows) { r } else { self.rows - 1 };
+    } else if (final_byte == 74) { // 'J' ED
+        let mode = if (self.csi_param_count > 0) { self.csi_params[0] } else { 0 };
+        self.erase_display(mode);
+    } else if (final_byte == 75) { // 'K' EL
+        let mode = if (self.csi_param_count > 0) { self.csi_params[0] } else { 0 };
+        self.erase_line(mode);
+    } else if (final_byte == 83) { // 'S' SU
+        let top = if (self.using_alt_screen) { self.alternate.scroll_top } else { self.primary.scroll_top };
+        let bot = if (self.using_alt_screen) { self.alternate.scroll_bottom } else { self.primary.scroll_bottom };
+        self.scroll_up_region(top, bot, p0);
+    } else if (final_byte == 84) { // 'T' SD
+        let top = if (self.using_alt_screen) { self.alternate.scroll_top } else { self.primary.scroll_top };
+        let bot = if (self.using_alt_screen) { self.alternate.scroll_bottom } else { self.primary.scroll_bottom };
+        self.scroll_down_region(top, bot, p0);
+    } else if (final_byte == 109) { // 'm' SGR
+        self.apply_sgr();
+    } else if (final_byte == 114) { // 'r' DECSTBM
+        let top = if (self.csi_param_count >= 1 && self.csi_params[0] > 0) { (self.csi_params[0] as usize) - 1 } else { 0 };
+        let bot = if (self.csi_param_count >= 2 && self.csi_params[1] > 0) { (self.csi_params[1] as usize) - 1 } else { self.rows - 1 };
+        let clamped_bot = if (bot < self.rows) { bot } else { self.rows - 1 };
+        if (top < clamped_bot) {
+            let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+            scr.scroll_top = top;
+            scr.scroll_bottom = clamped_bot;
+            scr.cursor_row = 0;
+            scr.cursor_col = 0;
+            scr.pending_wrap = false;
+        }
+    } else if (final_byte == 115) { // 's'
+        self.save_cursor();
+    } else if (final_byte == 117) { // 'u'
+        self.restore_cursor();
+    }
+}
+
+mut fn TerminalEmu.erase_display(mode: u32) {
+    let fg = self.cur_fg;
+    let bg = self.cur_bg;
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    if (mode == 2 || mode == 3) {
+        var r: usize = 0;
+        while (r < self.rows) {
+            var c: usize = 0;
+            while (c < self.cols) { scr.rows[r].cells[c] = blank_cell(fg, bg); c += 1; }
+            scr.rows[r].wrapped = false;
+            r += 1;
+        }
+    } else if (mode == 0) {
+        var c = scr.cursor_col;
+        while (c < self.cols) { scr.rows[scr.cursor_row].cells[c] = blank_cell(fg, bg); c += 1; }
+        var r = scr.cursor_row + 1;
+        while (r < self.rows) {
+            var cc: usize = 0;
+            while (cc < self.cols) { scr.rows[r].cells[cc] = blank_cell(fg, bg); cc += 1; }
+            scr.rows[r].wrapped = false;
+            r += 1;
+        }
+    } else if (mode == 1) {
+        var r: usize = 0;
+        while (r < scr.cursor_row) {
+            var cc: usize = 0;
+            while (cc < self.cols) { scr.rows[r].cells[cc] = blank_cell(fg, bg); cc += 1; }
+            scr.rows[r].wrapped = false;
+            r += 1;
+        }
+        var c: usize = 0;
+        while (c <= scr.cursor_col && c < self.cols) { scr.rows[scr.cursor_row].cells[c] = blank_cell(fg, bg); c += 1; }
+    }
+}
+
+mut fn TerminalEmu.erase_line(mode: u32) {
+    let fg = self.cur_fg;
+    let bg = self.cur_bg;
+    let scr = if (self.using_alt_screen) { &mut self.alternate } else { &mut self.primary };
+    let r = scr.cursor_row;
+    if (mode == 0) {
+        var c = scr.cursor_col;
+        while (c < self.cols) { scr.rows[r].cells[c] = blank_cell(fg, bg); c += 1; }
+    } else if (mode == 1) {
+        var c: usize = 0;
+        while (c <= scr.cursor_col && c < self.cols) { scr.rows[r].cells[c] = blank_cell(fg, bg); c += 1; }
+    } else if (mode == 2) {
+        var c: usize = 0;
+        while (c < self.cols) { scr.rows[r].cells[c] = blank_cell(fg, bg); c += 1; }
+        scr.rows[r].wrapped = false;
+    }
+}
+
+mut fn TerminalEmu.apply_sgr() {
+    if (self.csi_param_count == 0) {
+        self.cur_fg = COLOR_DEFAULT;
+        self.cur_bg = COLOR_DEFAULT;
+        self.cur_flags = 0;
+        return;
+    }
+    var i: usize = 0;
+    while (i < self.csi_param_count) {
+        let p = self.csi_params[i];
+        if (p == 0) {
+            self.cur_fg = COLOR_DEFAULT;
+            self.cur_bg = COLOR_DEFAULT;
+            self.cur_flags = 0;
+        } else if (p == 1) { self.cur_flags = self.cur_flags | FLAG_BOLD; }
+        else if (p == 2) { self.cur_flags = self.cur_flags | FLAG_DIM; }
+        else if (p == 3) { self.cur_flags = self.cur_flags | FLAG_ITALIC; }
+        else if (p == 4) { self.cur_flags = self.cur_flags | FLAG_UNDERLINE; }
+        else if (p == 5) { self.cur_flags = self.cur_flags | FLAG_BLINK; }
+        else if (p == 7) { self.cur_flags = self.cur_flags | FLAG_INVERSE; }
+        else if (p == 8) { self.cur_flags = self.cur_flags | FLAG_HIDDEN; }
+        else if (p == 9) { self.cur_flags = self.cur_flags | FLAG_STRIKE; }
+        else if (p == 22) { self.cur_flags = self.cur_flags & ~(FLAG_BOLD | FLAG_DIM); }
+        else if (p == 23) { self.cur_flags = self.cur_flags & ~FLAG_ITALIC; }
+        else if (p == 24) { self.cur_flags = self.cur_flags & ~FLAG_UNDERLINE; }
+        else if (p == 25) { self.cur_flags = self.cur_flags & ~FLAG_BLINK; }
+        else if (p == 27) { self.cur_flags = self.cur_flags & ~FLAG_INVERSE; }
+        else if (p == 28) { self.cur_flags = self.cur_flags & ~FLAG_HIDDEN; }
+        else if (p == 29) { self.cur_flags = self.cur_flags & ~FLAG_STRIKE; }
+        else if (p >= 30 && p <= 37) { self.cur_fg = color_indexed((p - 30) as u8); }
+        else if (p == 39) { self.cur_fg = COLOR_DEFAULT; }
+        else if (p >= 40 && p <= 47) { self.cur_bg = color_indexed((p - 40) as u8); }
+        else if (p == 49) { self.cur_bg = COLOR_DEFAULT; }
+        else if (p >= 90 && p <= 97) { self.cur_fg = color_indexed((p - 90 + 8) as u8); }
+        else if (p >= 100 && p <= 107) { self.cur_bg = color_indexed((p - 100 + 8) as u8); }
+        else if (p == 38 || p == 48) {
+            let is_fg = (p == 38);
+            if (i + 1 < self.csi_param_count && self.csi_params[i + 1] == 5 && i + 2 < self.csi_param_count) {
+                let col = color_indexed(self.csi_params[i + 2] as u8);
+                if (is_fg) { self.cur_fg = col; } else { self.cur_bg = col; }
+                i += 2;
+            } else if (i + 1 < self.csi_param_count && self.csi_params[i + 1] == 2 && i + 4 < self.csi_param_count) {
+                let col = color_rgb(self.csi_params[i + 2] as u8, self.csi_params[i + 3] as u8, self.csi_params[i + 4] as u8);
+                if (is_fg) { self.cur_fg = col; } else { self.cur_bg = col; }
+                i += 4;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Resizes the terminal grid, reflowing soft-wrapped logical lines on the primary screen
+/// and pushing overflow lines into the bounded scrollback (accounting for every eviction).
+pub mut fn TerminalEmu.resize(new_cols: usize, new_rows: usize) {
+    let nc = if (new_cols == 0) { 1 } else { new_cols };
+    let nr = if (new_rows == 0) { 1 } else { new_rows };
+
+    // Reflow primary screen logical lines.
+    var reflowed = ArrayList<TermRow>::new();
+    var r: usize = 0;
+    while (r < self.primary.rows.len()) {
+        var logical = ArrayList<TermCell>::new();
+        var end_r = r;
+        while (end_r < self.primary.rows.len()) {
+            let row_ref = &self.primary.rows[end_r];
+            var trim_len = row_ref.cells.len();
+            if (!row_ref.wrapped) {
+                while (trim_len > 0 && row_ref.cells[trim_len - 1].codepoint == 32 && row_ref.cells[trim_len - 1].combining_ref == 0 && row_ref.cells[trim_len - 1].width != 0) {
+                    trim_len -= 1;
+                }
+            }
+            var c: usize = 0;
+            while (c < trim_len) {
+                if (row_ref.cells[c].width != 0) {
+                    logical.push(row_ref.cells[c]);
+                }
+                c += 1;
+            }
+            if (!row_ref.wrapped) { break; }
+            end_r += 1;
+        }
+        if (logical.len() == 0) {
+            reflowed.push(make_row(nc, COLOR_DEFAULT, COLOR_DEFAULT));
+        } else {
+            var pos: usize = 0;
+            var cur_row = make_row(nc, COLOR_DEFAULT, COLOR_DEFAULT);
+            var col: usize = 0;
+            while (pos < logical.len()) {
+                let cell = logical[pos];
+                let w: usize = if (cell.width == 2) { 2 } else { 1 };
+                if (col + w > nc && col > 0) {
+                    cur_row.wrapped = true;
+                    reflowed.push(move cur_row);
+                    cur_row = make_row(nc, COLOR_DEFAULT, COLOR_DEFAULT);
+                    col = 0;
+                }
+                if (col < nc) {
+                    cur_row.cells[col] = cell;
+                    if (w == 2 && col + 1 < nc) {
+                        cur_row.cells[col + 1] = TermCell {
+                            codepoint: 0, fg: cell.fg, bg: cell.bg, flags: cell.flags, width: 0, combining_ref: 0,
+                        };
+                    }
+                    col += w;
+                }
+                pos += 1;
+            }
+            reflowed.push(move cur_row);
+        }
+        r = end_r + 1;
+    }
+
+    // Drop trailing blank non-wrapped rows first before pushing real content to scrollback.
+    while (reflowed.len() > nr) {
+        let last_idx = reflowed.len() - 1;
+        let last_row = &reflowed[last_idx];
+        var is_blank = !last_row.wrapped;
+        if (is_blank) {
+            var ci: usize = 0;
+            while (ci < last_row.cells.len()) {
+                let cp = last_row.cells[ci].codepoint;
+                if (cp != 32 || last_row.cells[ci].combining_ref != 0) {
+                    is_blank = false;
+                    break;
+                }
+                ci += 1;
+            }
+        }
+        if (is_blank) {
+            discard reflowed.pop();
+        } else {
+            let top_row = reflowed.remove(0);
+            self.push_scrollback_row(move top_row);
+        }
+    }
+    while (reflowed.len() < nr) {
+        reflowed.push(make_row(nc, COLOR_DEFAULT, COLOR_DEFAULT));
+    }
+
+    self.primary.rows = move reflowed;
+    self.primary.scroll_top = 0;
+    self.primary.scroll_bottom = nr - 1;
+    self.primary.cursor_row = if (self.primary.cursor_row < nr) { self.primary.cursor_row } else { nr - 1 };
+    self.primary.cursor_col = if (self.primary.cursor_col < nc) { self.primary.cursor_col } else { nc - 1 };
+    self.primary.pending_wrap = false;
+
+    // Alternate screen resizes without reflow.
+    var alt_new = make_screen(nc, nr);
+    let copy_r = if (self.alternate.rows.len() < nr) { self.alternate.rows.len() } else { nr };
+    let copy_c = if (self.cols < nc) { self.cols } else { nc };
+    var ar: usize = 0;
+    while (ar < copy_r) {
+        var ac: usize = 0;
+        while (ac < copy_c) {
+            alt_new.rows[ar].cells[ac] = self.alternate.rows[ar].cells[ac];
+            ac += 1;
+        }
+        ar += 1;
+    }
+    alt_new.cursor_row = if (self.alternate.cursor_row < nr) { self.alternate.cursor_row } else { nr - 1 };
+    alt_new.cursor_col = if (self.alternate.cursor_col < nc) { self.alternate.cursor_col } else { nc - 1 };
+    self.alternate = move alt_new;
+
+    self.cols = nc;
+    self.rows = nr;
+}

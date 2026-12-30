@@ -1,0 +1,861 @@
+module dap;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::io::buffered::ByteWriter;
+import std::json;
+import std::ops;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+
+/// Default initial expansion cap for DAP variables (spec P07.3).
+pub const MAX_INITIAL_VARIABLES: usize = 100;
+
+pub enum DapError: Eq, Copy {
+    none,
+    invalid_json,
+    missing_field,
+    unknown_type,
+    unknown_command,
+    stale_stop_generation,
+    invalid_handle,
+    not_stopped,
+    encode_failed,
+    unsupported_capability,
+}
+
+fn dap_err_code(e: DapError): u32 {
+    return match e {
+        .none => 0,
+        .invalid_json => 1,
+        .missing_field => 2,
+        .unknown_type => 3,
+        .unknown_command => 4,
+        .stale_stop_generation => 5,
+        .invalid_handle => 6,
+        .not_stopped => 7,
+        .encode_failed => 8,
+        .unsupported_capability => 9,
+    };
+}
+
+pub fn DapError.eq(other: &Self): bool {
+    return dap_err_code(*self) == dap_err_code(*other);
+}
+
+pub enum DapMessageKind: Eq, Copy {
+    request,
+    response,
+    event,
+}
+
+fn dap_kind_code(k: DapMessageKind): u32 {
+    return match k {
+        .request => 0,
+        .response => 1,
+        .event => 2,
+    };
+}
+
+pub fn DapMessageKind.eq(other: &Self): bool {
+    return dap_kind_code(*self) == dap_kind_code(*other);
+}
+
+/// Supported DAP commands and events (spec P07).
+pub enum DapCommand: Eq, Copy {
+    initialize,
+    launch,
+    attach,
+    initialized,
+    set_breakpoints,
+    configuration_done,
+    stopped,
+    continued,
+    threads,
+    stack_trace,
+    scopes,
+    variables,
+    evaluate,
+    disconnect,
+    terminated,
+    exited,
+    unknown,
+}
+
+fn dap_cmd_code(c: DapCommand): u32 {
+    return match c {
+        .initialize => 0,
+        .launch => 1,
+        .attach => 2,
+        .initialized => 3,
+        .set_breakpoints => 4,
+        .configuration_done => 5,
+        .stopped => 6,
+        .continued => 7,
+        .threads => 8,
+        .stack_trace => 9,
+        .scopes => 10,
+        .variables => 11,
+        .evaluate => 12,
+        .disconnect => 13,
+        .terminated => 14,
+        .exited => 15,
+        .unknown => 255,
+    };
+}
+
+pub fn DapCommand.eq(other: &Self): bool {
+    return dap_cmd_code(*self) == dap_cmd_code(*other);
+}
+
+pub fn DapCommand.as_str(): StringView {
+    return match *self {
+        .initialize => "initialize",
+        .launch => "launch",
+        .attach => "attach",
+        .initialized => "initialized",
+        .set_breakpoints => "setBreakpoints",
+        .configuration_done => "configurationDone",
+        .stopped => "stopped",
+        .continued => "continued",
+        .threads => "threads",
+        .stack_trace => "stackTrace",
+        .scopes => "scopes",
+        .variables => "variables",
+        .evaluate => "evaluate",
+        .disconnect => "disconnect",
+        .terminated => "terminated",
+        .exited => "exited",
+        .unknown => "unknown",
+    };
+}
+
+pub fn dap_command_from_str(name: StringView): DapCommand {
+    if (name == "initialize") { return .initialize; }
+    if (name == "launch") { return .launch; }
+    if (name == "attach") { return .attach; }
+    if (name == "initialized") { return .initialized; }
+    if (name == "setBreakpoints") { return .set_breakpoints; }
+    if (name == "configurationDone") { return .configuration_done; }
+    if (name == "stopped") { return .stopped; }
+    if (name == "continued") { return .continued; }
+    if (name == "threads") { return .threads; }
+    if (name == "stackTrace") { return .stack_trace; }
+    if (name == "scopes") { return .scopes; }
+    if (name == "variables") { return .variables; }
+    if (name == "evaluate") { return .evaluate; }
+    if (name == "disconnect") { return .disconnect; }
+    if (name == "terminated") { return .terminated; }
+    if (name == "exited") { return .exited; }
+    return .unknown;
+}
+
+pub struct DapCapabilities: Copy {
+    pub supports_configuration_done_request: bool;
+    pub supports_conditional_breakpoints: bool;
+    pub supports_hit_conditional_breakpoints: bool;
+    pub supports_log_points: bool;
+    pub supports_evaluate_for_hovers: bool;
+    pub supports_data_breakpoints: bool;
+    pub supports_read_memory_request: bool;
+    pub supports_disassemble_request: bool;
+    pub supports_terminate_request: bool;
+}
+
+pub fn DapCapabilities::none(): Self {
+    return DapCapabilities {
+        supports_configuration_done_request: false,
+        supports_conditional_breakpoints: false,
+        supports_hit_conditional_breakpoints: false,
+        supports_log_points: false,
+        supports_evaluate_for_hovers: false,
+        supports_data_breakpoints: false,
+        supports_read_memory_request: false,
+        supports_disassemble_request: false,
+        supports_terminate_request: false,
+    };
+}
+
+/// Stop-generation-scoped handle for stack frames and variable references.
+/// Any handle created under an older `stop_generation` is invalidated on resume.
+pub struct DapHandle: Eq, Copy {
+    pub raw_id: u64;
+    pub stop_generation: u64;
+}
+
+pub fn DapHandle::new(raw_id: u64, stop_generation: u64): Self {
+    return DapHandle { raw_id: raw_id, stop_generation: stop_generation };
+}
+
+pub fn DapHandle.eq(other: &Self): bool {
+    return self.raw_id == other.raw_id && self.stop_generation == other.stop_generation;
+}
+
+pub struct DapBreakpoint {
+    pub id: u64;
+    pub source_path: String;
+    pub line: usize;
+    pub verified: bool;
+    pub message: String;
+}
+
+pub struct DapThread {
+    pub id: u64;
+    pub name: String;
+}
+
+pub struct DapStackFrame {
+    pub handle: DapHandle;
+    pub name: String;
+    pub source_path: String;
+    pub line: usize;
+    pub column: usize;
+}
+
+pub struct DapScope {
+    pub name: String;
+    pub variables_handle: DapHandle;
+    pub expensive: bool;
+}
+
+pub struct DapVariable {
+    pub name: String;
+    pub value: String;
+    pub type_name: String;
+    pub variables_handle: DapHandle;
+    pub unavailable: bool;
+}
+
+pub struct DapMessage {
+    pub seq: u64;
+    pub kind: DapMessageKind;
+    pub command: DapCommand;
+    pub request_seq: u64;
+    pub success: bool;
+    pub message: String;
+    pub thread_id: u64;
+    pub stop_reason: String;
+    pub all_threads_continued: bool;
+    pub capabilities: DapCapabilities;
+    pub exit_code: i64;
+}
+
+pub fn DapMessage::empty(seq: u64, kind: DapMessageKind, command: DapCommand): Self {
+    return DapMessage {
+        seq: seq,
+        kind: kind,
+        command: command,
+        request_seq: 0,
+        success: true,
+        message: String::new(),
+        thread_id: 0,
+        stop_reason: String::new(),
+        all_threads_continued: true,
+        capabilities: DapCapabilities::none(),
+        exit_code: 0,
+    };
+}
+
+/// Decodes a DAP JSON message envelope into a typed `DapMessage`.
+pub fn decode_dap_message(json_bytes: Slice<u8>): DapMessage fails DapError {
+    let opts = json::Options::default();
+    let doc = match json::parse_bytes(json_bytes, &opts) {
+        ok(d) => move d,
+        err(_) => { return err(.invalid_json); },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        return err(.invalid_json);
+    }
+
+    let seq_val = root.get("seq");
+    let seq = seq_val.as_u64() ?? 0;
+    let type_str = root.get("type").as_str();
+    if (type_str == null) {
+        return err(.missing_field);
+    }
+    let type_view = type_str ?? "";
+
+    var kind: DapMessageKind = .request;
+    var cmd: DapCommand = .unknown;
+    if (type_view == "request") {
+        kind = .request;
+        let c = root.get("command").as_str();
+        if (c == null) { return err(.missing_field); }
+        cmd = dap_command_from_str(c ?? "");
+    } else if (type_view == "response") {
+        kind = .response;
+        let c = root.get("command").as_str();
+        if (c == null) { return err(.missing_field); }
+        cmd = dap_command_from_str(c ?? "");
+    } else if (type_view == "event") {
+        kind = .event;
+        let c = root.get("event").as_str();
+        if (c == null) { return err(.missing_field); }
+        cmd = dap_command_from_str(c ?? "");
+    } else {
+        return err(.unknown_type);
+    }
+
+    var msg = DapMessage::empty(seq, kind, cmd);
+    if (kind == .response) {
+        msg.request_seq = root.get("request_seq").as_u64() ?? 0;
+        msg.success = root.get("success").as_bool() ?? false;
+        if let m = root.get("message").as_str() {
+            msg.message = String::from(m);
+        }
+        if (cmd == .initialize) {
+            let body = root.get("body");
+            if (body.kind() == .object) {
+                msg.capabilities.supports_configuration_done_request =
+                    body.get("supportsConfigurationDoneRequest").as_bool() ?? false;
+                msg.capabilities.supports_conditional_breakpoints =
+                    body.get("supportsConditionalBreakpoints").as_bool() ?? false;
+                msg.capabilities.supports_hit_conditional_breakpoints =
+                    body.get("supportsHitConditionalBreakpoints").as_bool() ?? false;
+                msg.capabilities.supports_log_points =
+                    body.get("supportsLogPoints").as_bool() ?? false;
+                msg.capabilities.supports_evaluate_for_hovers =
+                    body.get("supportsEvaluateForHovers").as_bool() ?? false;
+                msg.capabilities.supports_data_breakpoints =
+                    body.get("supportsDataBreakpoints").as_bool() ?? false;
+                msg.capabilities.supports_read_memory_request =
+                    body.get("supportsReadMemoryRequest").as_bool() ?? false;
+                msg.capabilities.supports_disassemble_request =
+                    body.get("supportsDisassembleRequest").as_bool() ?? false;
+                msg.capabilities.supports_terminate_request =
+                    body.get("supportsTerminateRequest").as_bool() ?? false;
+            }
+        }
+    } else if (kind == .event) {
+        let body = root.get("body");
+        if (body.kind() == .object) {
+            if (cmd == .stopped) {
+                msg.thread_id = body.get("threadId").as_u64() ?? 0;
+                if let r = body.get("reason").as_str() {
+                    msg.stop_reason = String::from(r);
+                }
+            } else if (cmd == .continued) {
+                msg.thread_id = body.get("threadId").as_u64() ?? 0;
+                msg.all_threads_continued = body.get("allThreadsContinued").as_bool() ?? true;
+            } else if (cmd == .exited) {
+                msg.exit_code = body.get("exitCode").as_i64() ?? 0;
+            }
+        }
+    }
+
+    return ok(msg);
+}
+
+/// Encodes a DAP `initialize` request.
+pub fn encode_initialize_request(seq: u64, adapter_id: StringView): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("initialize") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("adapterID") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(adapter_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("linesStartAt1") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(true) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("columnsStartAt1") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(true) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+fn finish_dap_json(sink: ByteWriter): String fails DapError {
+    match String::from_utf8((move sink).into_bytes()) {
+        ok(s) => { return ok(s); },
+        err(_) => { return err(.encode_failed); },
+    }
+}
+
+/// Encodes a DAP `launch` request with separate program path and argv array.
+pub fn encode_launch_request(
+    seq: u64,
+    program: StringView,
+    args: Slice<StringView>,
+    stop_on_entry: bool
+): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("launch") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("program") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(program) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("args") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < args.len()) {
+            match w.string_view(args[i]) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("stopOnEntry") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(stop_on_entry) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `attach` request (opt-in, never terminates independently owned target on disconnect).
+pub fn encode_attach_request(seq: u64, pid: u64): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("attach") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("pid") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(pid) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `setBreakpoints` request for one source file.
+pub fn encode_set_breakpoints_request(
+    seq: u64,
+    source_path: StringView,
+    lines: Slice<usize>
+): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("setBreakpoints") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("source") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("path") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(source_path) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("breakpoints") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        var i: usize = 0;
+        while (i < lines.len()) {
+            match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.key("line") { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.uint(lines[i] as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+            match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+            i += 1;
+        }
+        match w.end_array() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `variables` request with explicit pagination cap (P07.3).
+pub fn encode_variables_request(
+    seq: u64,
+    variables_reference: u64,
+    start: usize,
+    count: usize
+): String fails DapError {
+    let bounded_count = if (count == 0 || count > MAX_INITIAL_VARIABLES) {
+        MAX_INITIAL_VARIABLES
+    } else {
+        count
+    };
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("variables") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("variablesReference") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(variables_reference) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("start") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(start as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("count") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(bounded_count as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a simple command request (`configurationDone`, `threads`, `disconnect`, etc.).
+pub fn encode_simple_request(seq: u64, command: DapCommand): String fails DapError {
+    let cmd_str = command.as_str();
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(cmd_str) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `stackTrace` request for `thread_id`.
+pub fn encode_stack_trace_request(
+    seq: u64,
+    thread_id: u64,
+    start_frame: usize,
+    levels: usize
+): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("stackTrace") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("threadId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(thread_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("startFrame") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(start_frame as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("levels") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(levels as u64) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `scopes` request for a frame handle.
+pub fn encode_scopes_request(seq: u64, frame_id: u64): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("scopes") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("frameId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(frame_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `disconnect` request with explicit `terminateDebuggee` control (P07).
+/// Pass `terminate_debuggee = false` when detaching from an independently owned process.
+pub fn encode_disconnect_request(seq: u64, terminate_debuggee: bool): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("disconnect") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("terminateDebuggee") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.boolean(terminate_debuggee) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+/// Encodes a DAP `evaluate` request (explicitly gated by user action for effectful watches).
+pub fn encode_evaluate_request(
+    seq: u64,
+    expression: StringView,
+    frame_id: u64,
+    context: StringView
+): String fails DapError {
+    var sink = ByteWriter::new();
+    {
+        var w = json::Writer::new(&mut sink, json::Format::compact());
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("seq") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(seq) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("type") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("request") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("command") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string("evaluate") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("arguments") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.begin_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("expression") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(expression) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("frameId") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.uint(frame_id) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.key("context") { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.string_view(context) { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.end_object() { ok() => {}, err(_) => { return err(.encode_failed); } }
+        match w.finish() { ok() => {}, err(_) => { return err(.encode_failed); } }
+    }
+    return finish_dap_json(move sink);
+}
+
+pub enum DapSessionState: Eq, Copy {
+    uninitialized,
+    initializing,
+    launching,
+    configuring,
+    running,
+    stopped,
+    terminated,
+}
+
+fn dap_state_code(s: DapSessionState): u32 {
+    return match s {
+        .uninitialized => 0,
+        .initializing => 1,
+        .launching => 2,
+        .configuring => 3,
+        .running => 4,
+        .stopped => 5,
+        .terminated => 6,
+    };
+}
+
+pub fn DapSessionState.eq(other: &Self): bool {
+    return dap_state_code(*self) == dap_state_code(*other);
+}
+
+/// Stateful DAP protocol coordinator supporting event reordering (`initialized` before
+/// `launch` response) and strict stop-generation handle invalidation (spec P07).
+pub struct DapSession {
+    next_seq: u64;
+    stop_gen: u64;
+    session_state: DapSessionState;
+    capabilities: DapCapabilities;
+    got_initialized: bool;
+    got_launch_response: bool;
+    configuration_done_sent: bool;
+    active_thread_id: u64;
+    pending_requests: Map<u64, DapCommand>;
+    active_frames: Map<u64, u64>;
+    active_vars: Map<u64, u64>;
+    stale_rejected: u64;
+}
+
+pub fn DapSession::new(): Self {
+    return DapSession {
+        next_seq: 1,
+        stop_gen: 0,
+        session_state: .uninitialized,
+        capabilities: DapCapabilities::none(),
+        got_initialized: false,
+        got_launch_response: false,
+        configuration_done_sent: false,
+        active_thread_id: 0,
+        pending_requests: Map<u64, DapCommand>::new(),
+        active_frames: Map<u64, u64>::new(),
+        active_vars: Map<u64, u64>::new(),
+        stale_rejected: 0,
+    };
+}
+
+pub fn DapSession.state(): DapSessionState {
+    return self.session_state;
+}
+
+pub fn DapSession.stop_generation(): u64 {
+    return self.stop_gen;
+}
+
+pub fn DapSession.should_configure(): bool {
+    return self.got_initialized && !self.configuration_done_sent;
+}
+
+pub fn DapSession.initialized_received(): bool {
+    return self.got_initialized;
+}
+
+pub fn DapSession.launch_response_received(): bool {
+    return self.got_launch_response;
+}
+
+pub fn DapSession.stale_handles_rejected(): u64 {
+    return self.stale_rejected;
+}
+
+pub fn DapSession.active_frame_count(): usize {
+    return self.active_frames.len();
+}
+
+pub fn DapSession.active_var_count(): usize {
+    return self.active_vars.len();
+}
+
+pub mut fn DapSession.next_request_seq(command: DapCommand): u64 {
+    let seq = self.next_seq;
+    self.next_seq += 1;
+    self.pending_requests.insert(seq, command);
+    if (command == .initialize) {
+        self.session_state = .initializing;
+    } else if (command == .launch || command == .attach) {
+        self.session_state = .launching;
+    } else if (command == .configuration_done) {
+        self.configuration_done_sent = true;
+    }
+    return seq;
+}
+
+/// Registers a frame handle scoped to the current stop generation.
+pub mut fn DapSession.register_frame(raw_frame_id: u64): DapHandle fails DapError {
+    if (self.session_state != .stopped) {
+        return err(.not_stopped);
+    }
+    self.active_frames.insert(raw_frame_id, self.stop_gen);
+    return ok(DapHandle::new(raw_frame_id, self.stop_gen));
+}
+
+/// Registers a variable reference handle scoped to the current stop generation.
+pub mut fn DapSession.register_var_ref(raw_var_ref: u64): DapHandle fails DapError {
+    if (self.session_state != .stopped) {
+        return err(.not_stopped);
+    }
+    self.active_vars.insert(raw_var_ref, self.stop_gen);
+    return ok(DapHandle::new(raw_var_ref, self.stop_gen));
+}
+
+/// Validates a frame handle against the active stop generation.
+pub mut fn DapSession.validate_frame_handle(handle: DapHandle): bool {
+    if (self.session_state != .stopped || handle.stop_generation != self.stop_gen) {
+        self.stale_rejected += 1;
+        return false;
+    }
+    if let gen = self.active_frames.get(&handle.raw_id) {
+        if (*gen == self.stop_gen) {
+            return true;
+        }
+    }
+    self.stale_rejected += 1;
+    return false;
+}
+
+/// Validates a variable reference handle against the active stop generation.
+pub mut fn DapSession.validate_var_handle(handle: DapHandle): bool {
+    if (self.session_state != .stopped || handle.stop_generation != self.stop_gen) {
+        self.stale_rejected += 1;
+        return false;
+    }
+    if let gen = self.active_vars.get(&handle.raw_id) {
+        if (*gen == self.stop_gen) {
+            return true;
+        }
+    }
+    self.stale_rejected += 1;
+    return false;
+}
+
+mut fn DapSession.invalidate_stop_handles() {
+    self.active_frames.clear();
+    self.active_vars.clear();
+    self.stop_gen += 1;
+}
+
+/// Processes an incoming decoded DAP response or event.
+/// Handles `initialized` arriving BEFORE `launch` response without blocking configuration.
+pub mut fn DapSession.handle_message(msg: &DapMessage) {
+    if (msg.kind == .response) {
+        self.pending_requests.remove(&msg.request_seq);
+        if (msg.command == .initialize && msg.success) {
+            self.capabilities = msg.capabilities;
+        } else if (msg.command == .launch || msg.command == .attach) {
+            self.got_launch_response = true;
+            if (!msg.success) {
+                self.invalidate_stop_handles();
+                self.session_state = .terminated;
+            } else if (self.configuration_done_sent && self.session_state == .configuring) {
+                self.session_state = .running;
+            }
+        } else if (msg.command == .configuration_done && msg.success) {
+            if (self.session_state == .configuring) {
+                self.session_state = .running;
+            }
+        } else if (msg.command == .disconnect) {
+            self.invalidate_stop_handles();
+            self.session_state = .terminated;
+        }
+        return;
+    }
+
+    if (msg.kind == .event) {
+        if (msg.command == .initialized) {
+            self.got_initialized = true;
+            // Transition immediately even if launch response has not arrived yet!
+            if (self.session_state != .stopped && self.session_state != .terminated) {
+                self.session_state = .configuring;
+            }
+        } else if (msg.command == .stopped) {
+            self.active_frames.clear();
+            self.active_vars.clear();
+            self.stop_gen += 1;
+            self.active_thread_id = msg.thread_id;
+            self.session_state = .stopped;
+        } else if (msg.command == .continued) {
+            self.invalidate_stop_handles();
+            self.session_state = .running;
+        } else if (msg.command == .terminated || msg.command == .exited) {
+            self.invalidate_stop_handles();
+            self.session_state = .terminated;
+        }
+    }
+}

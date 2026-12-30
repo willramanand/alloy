@@ -1,0 +1,616 @@
+/// Build/test job state machine, single-writer build-dir locks, stale-launch cancellation,
+/// and process-group termination + drain + reap.
+module jobs;
+
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::fs::OpenOptions;
+import std::path::PathView;
+import std::process::Child;
+import std::process::Command;
+import std::process::ResourceLimits;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::thread;
+import std::time::Duration;
+import std::time::Instant;
+import reports::LogSpool;
+
+/// Strict lifecycle state of a build or test job.
+pub enum JobState: Copy {
+    queued,
+    starting,
+    running,
+    cancelling,
+    succeeded,
+    failed,
+    cancelled,
+    unavailable,
+}
+
+/// String representation of `JobState`.
+pub fn JobState.as_str(): StringView {
+    return match *self {
+        .queued => "queued",
+        .starting => "starting",
+        .running => "running",
+        .cancelling => "cancelling",
+        .succeeded => "succeeded",
+        .failed => "failed",
+        .cancelled => "cancelled",
+        .unavailable => "unavailable",
+    };
+}
+
+/// True when `self` is a terminal state (no further transitions allowed).
+pub fn JobState.is_terminal(): bool {
+    return match *self {
+        .succeeded => true,
+        .failed => true,
+        .cancelled => true,
+        .unavailable => true,
+        _ => false,
+    };
+}
+
+/// Checks whether transition `from -> to` is legal in the job state machine.
+pub fn is_valid_transition(from: JobState, to: JobState): bool {
+    return match from {
+        .queued => match to {
+            .starting => true,
+            .cancelled => true,
+            .unavailable => true,
+            _ => false,
+        },
+        .starting => match to {
+            .running => true,
+            .cancelling => true,
+            .cancelled => true,
+            .failed => true,
+            .unavailable => true,
+            _ => false,
+        },
+        .running => match to {
+            .cancelling => true,
+            .succeeded => true,
+            .failed => true,
+            .cancelled => true,
+            .unavailable => true,
+            _ => false,
+        },
+        .cancelling => match to {
+            .cancelled => true,
+            .succeeded => true,
+            .failed => true,
+            .unavailable => true,
+            _ => false,
+        },
+        _ => false,
+    };
+}
+
+/// Monotonic timestamps and derived latencies for a job execution.
+pub struct JobTimings: Copy {
+    pub queue_to_launch_ms: f64;
+    pub first_result_ms: f64;
+    pub cancel_ack_ms: f64;
+    pub cleanup_ms: f64;
+    pub total_ms: f64;
+    pub has_first_result: bool;
+    pub has_cancel_ack: bool;
+}
+
+/// Tracked job state record enforcing single terminal publication.
+pub struct JobRecord {
+    pub job_id: String;
+    pub state: JobState;
+    pub history: ArrayList<JobState>;
+    pub exit_code: i32;
+    pub reason: String;
+    pub timings: JobTimings;
+    pub stdout_bytes: usize;
+    pub stderr_bytes: usize;
+    pub stdout_truncated: bool;
+    pub stderr_truncated: bool;
+    pub terminal_publications: usize;
+    pub child_pid: u32;
+}
+
+/// Creates a fresh job record starting in `JobState::queued`.
+pub fn JobRecord::new(job_id: StringView): JobRecord {
+    var hist = ArrayList<JobState>::new();
+    hist.push(JobState::queued);
+    return JobRecord {
+        job_id: String::from(job_id),
+        state: JobState::queued,
+        history: move hist,
+        exit_code: -1,
+        reason: String::new(),
+        timings: JobTimings {
+            queue_to_launch_ms: 0.0,
+            first_result_ms: 0.0,
+            cancel_ack_ms: 0.0,
+            cleanup_ms: 0.0,
+            total_ms: 0.0,
+            has_first_result: false,
+            has_cancel_ack: false,
+        },
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        terminal_publications: 0,
+        child_pid: 0,
+    };
+}
+
+/// Attempts a validated state transition; returns false on illegal edge or double terminal.
+pub mut fn JobRecord.transition(next: JobState): bool {
+    if (!is_valid_transition(self.state, next)) {
+        return false;
+    }
+    self.state = next;
+    self.history.push(next);
+    if (next.is_terminal()) {
+        self.terminal_publications += 1;
+    }
+    return true;
+}
+
+/// Thread-safe cooperative cancellation token recording monotonic request timestamp.
+pub struct CancelToken {
+    flag: AtomicShared<Atomic<u64>>;
+    epoch: Instant;
+    cancelled_at_us: AtomicShared<Atomic<u64>>;
+}
+
+/// Creates an uncancelled token anchored to the current monotonic clock.
+pub fn CancelToken::new(): CancelToken {
+    return CancelToken {
+        flag: AtomicShared::new(Atomic<u64>::new(0)),
+        epoch: Instant::now(),
+        cancelled_at_us: AtomicShared::new(Atomic<u64>::new(0)),
+    };
+}
+
+/// Clones the shared handle to the same cancellation flag and epoch.
+pub fn CancelToken.clone(): CancelToken {
+    return CancelToken {
+        flag: self.flag.clone(),
+        epoch: self.epoch,
+        cancelled_at_us: self.cancelled_at_us.clone(),
+    };
+}
+
+/// Signals cancellation and records request timestamp (elapsed micros from epoch + 1).
+pub fn CancelToken.cancel() {
+    let ts_us = Instant::now().duration_since(self.epoch).as_micros() + 1;
+    // Preserve earliest cancel request timestamp if called more than once.
+    if (self.cancelled_at_us.get().load_explicit(.acquire) == 0) {
+        self.cancelled_at_us.get().store_explicit(ts_us, .release);
+    }
+    self.flag.get().store_explicit(1, .release);
+}
+
+/// Returns true once `cancel()` has been called.
+pub fn CancelToken.is_cancelled(): bool {
+    return self.flag.get().load_explicit(.acquire) != 0;
+}
+
+/// Returns elapsed milliseconds since `cancel()` was requested, or `0.0` if not cancelled.
+pub fn CancelToken.elapsed_since_cancel_ms(): f64 {
+    let req_us = self.cancelled_at_us.get().load_explicit(.acquire);
+    if (req_us == 0) {
+        return 0.0;
+    }
+    let now_us = Instant::now().duration_since(self.epoch).as_micros() + 1;
+    if (now_us <= req_us) {
+        return 0.0;
+    }
+    return ((now_us - req_us) as f64) / 1000.0;
+}
+
+/// Normalizes a build directory path to a canonical lock key.
+pub fn normalize_lock_key(build_dir: StringView): String {
+    let raw = match fs::canonical(build_dir) {
+        ok(p) => p.as_path_view().to_string_lossy(),
+        err(_) => match fs::absolute(build_dir) {
+            ok(p) => p.as_path_view().to_string_lossy(),
+            err(_) => String::from(build_dir),
+        },
+    };
+    let bytes = raw.as_bytes();
+    var out = String::with_capacity(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        var b = bytes[i];
+        if (b == b'\\') {
+            b = b'/';
+        }
+        // Case-fold ASCII drive/path for Windows consistency
+        if (b >= b'A' && b <= b'Z') {
+            b = b + 32;
+        }
+        out.push_byte(b);
+        i += 1;
+    }
+    // Trim trailing slashes
+    while (out.len() > 1 && out.as_bytes()[out.len() - 1] == b'/') {
+        out.truncate(out.len() - 1);
+    }
+    return out;
+}
+
+/// Single-writer lock manager per build directory (in-process registry + OS advisory file lock).
+/// Independent isolated build directories acquire locks concurrently without contention.
+pub struct BuildDirLockManager {
+    active: AtomicShared<Mutex<Map<String, bool>>>;
+}
+
+/// Active exclusive lock guard for one build directory (releases on explicit `release()`).
+pub struct BuildDirLockGuard {
+    key: String;
+    registry: AtomicShared<Mutex<Map<String, bool>>>;
+    lock_file: fs::File?;
+    released: bool;
+}
+
+/// Creates a new `BuildDirLockManager`.
+pub fn BuildDirLockManager::new(): BuildDirLockManager {
+    return BuildDirLockManager {
+        active: AtomicShared::new(Mutex::new(Map<String, bool>::new())),
+    };
+}
+
+/// Clones a shared handle to the same lock manager.
+pub fn BuildDirLockManager.clone(): BuildDirLockManager {
+    return BuildDirLockManager { active: self.active.clone() };
+}
+
+/// Attempts a non-blocking exclusive writer lock for `build_dir`.
+/// Returns `null` if another writer currently holds the same build directory.
+pub fn BuildDirLockManager.try_acquire(build_dir: StringView): BuildDirLockGuard? {
+    let key = normalize_lock_key(build_dir);
+    // In-process check
+    let acquired_mem = self.active.get().with(fn(m: &mut Map<String, bool>): bool {
+        if (m.contains_str(key.view())) {
+            return false;
+        }
+        discard m.insert(key.clone(), true);
+        return true;
+    });
+    if (!acquired_mem) {
+        return null;
+    }
+    // Cross-process advisory OS lock file inside build_dir (best effort create dir)
+    discard fs::create_dir_all(build_dir);
+    let lock_path = PathView::new(build_dir).join(".studio-build.lock");
+    var opts = OpenOptions::new();
+    opts.read = true;
+    opts.write = true;
+    opts.create = true;
+    opts.lock_exclusive = true;
+    var f_opt: fs::File? = null;
+    match fs::File::open_with(&lock_path, &opts) {
+        ok(f) => {
+            f_opt = move f;
+        },
+        err(e) => {
+            var is_busy = false;
+            match e.kind {
+                .busy => {
+                    is_busy = true;
+                },
+                _ => {},
+            }
+            if (is_busy) {
+                self.active.get().with(fn(m: &mut Map<String, bool>) {
+                    discard m.remove_str(key.view());
+                });
+                return null;
+            }
+            // Non-lock error (e.g. read-only dir): keep in-process lock, leave f_opt null
+        },
+    }
+    return BuildDirLockGuard {
+        key: move key,
+        registry: self.active.clone(),
+        lock_file: move f_opt,
+        released: false,
+    };
+}
+
+/// Releases the build-directory lock explicitly (idempotent).
+pub mut fn BuildDirLockGuard.release() {
+    if (self.released) {
+        return;
+    }
+    self.released = true;
+    if let f = &mut self.lock_file {
+        discard f.unlock();
+    }
+    self.lock_file = null;
+    let k = self.key.view();
+    self.registry.get().with(fn(m: &mut Map<String, bool>) {
+        discard m.remove_str(k);
+    });
+}
+
+drop fn BuildDirLockGuard(self: &mut BuildDirLockGuard) {
+    self.release();
+}
+
+/// Specification for running a managed child job.
+pub struct JobSpec {
+    pub job_id: String;
+    pub build_dir: String;
+    pub expected_revision: String;
+    pub program: String;
+    pub args: ArrayList<String>;
+    pub cwd: String;
+    pub env_keys: ArrayList<String>;
+    pub env_vals: ArrayList<String>;
+    pub stdout_spool_path: String;
+    pub stderr_spool_path: String;
+    pub display_limit_bytes: usize;
+    pub retention_limit_bytes: usize;
+    pub cancel_grace_ms: u64;
+}
+
+/// Executes a job through the full state machine:
+/// `Queued -> Starting -> Running -> [Cancelling] -> Succeeded|Failed|Cancelled|Unavailable`.
+/// - Checks stale input revision BEFORE launch (`current_revision != expected_revision` -> cancelled).
+/// - Acquires exclusive single-writer build-dir lock (isolated dirs run concurrently).
+/// - Attaches `ResourceLimits::none().with_kill_on_drop(true)` (Win32 Job Object tree kill).
+/// - Drains stdout and stderr into `LogSpool` (UTF-8 boundary-safe, bounded display, searchable disk).
+/// - Reaps child and guarantees exactly one terminal outcome publication.
+pub fn run_job(
+    spec: &JobSpec,
+    current_revision: StringView,
+    cancel: &CancelToken,
+    lock_mgr: &BuildDirLockManager
+): JobRecord {
+    let t_queued = Instant::now();
+    var rec = JobRecord::new(spec.job_id.view());
+
+    // Pre-launch cancellation check
+    if (cancel.is_cancelled()) {
+        discard rec.transition(JobState::cancelled);
+        rec.reason = String::from("cancelled_before_start");
+        rec.timings.total_ms = t_queued.elapsed().as_secs_f64() * 1000.0;
+        return move rec;
+    }
+
+    // Stale-launch check BEFORE acquiring/spawning
+    if (spec.expected_revision.len() > 0 && current_revision != spec.expected_revision.view()) {
+        discard rec.transition(JobState::cancelled);
+        rec.reason = String::from("stale_inputs");
+        rec.timings.total_ms = t_queued.elapsed().as_secs_f64() * 1000.0;
+        return move rec;
+    }
+
+    // Single-writer lock per build directory
+    var lock_guard: BuildDirLockGuard? = null;
+    if (spec.build_dir.len() > 0) {
+        let g_opt = lock_mgr.try_acquire(spec.build_dir.view());
+        if (g_opt == null) {
+            discard rec.transition(JobState::unavailable);
+            rec.reason = String::from("build_dir_locked");
+            rec.timings.total_ms = t_queued.elapsed().as_secs_f64() * 1000.0;
+            return move rec;
+        }
+        lock_guard = move g_opt;
+    }
+
+    // Transition Queued -> Starting
+    discard rec.transition(JobState::starting);
+
+    // Build command with process-group / Job Object ownership registered before launch
+    var cmd = Command::new(spec.program.view());
+    let args = spec.args.as_slice();
+    var i: usize = 0;
+    while (i < args.len()) {
+        let c1 = (move cmd).arg(args[i].view());
+        cmd = move c1;
+        i += 1;
+    }
+    if (spec.cwd.len() > 0) {
+        let c1 = (move cmd).cwd(spec.cwd.view());
+        cmd = move c1;
+    }
+    let eks = spec.env_keys.as_slice();
+    let evs = spec.env_vals.as_slice();
+    i = 0;
+    while (i < eks.len() && i < evs.len()) {
+        let c1 = (move cmd).env(eks[i].view(), evs[i].view());
+        cmd = move c1;
+        i += 1;
+    }
+    let cmd_p = (move cmd).stdout(.piped).stderr(.piped);
+    cmd = move cmd_p;
+    let limits = ResourceLimits::none().with_kill_on_drop(true);
+    discard cmd.with_resource_limits(limits);
+
+    var child_opt: Child? = null;
+    match cmd.start() {
+        ok(c) => {
+            child_opt = move c;
+        },
+        err(_) => {},
+    }
+    var child_box = if let c0 = move child_opt {
+        move c0
+    } else {
+        if let g = &mut lock_guard {
+            g.release();
+        }
+        discard rec.transition(JobState::unavailable);
+        rec.reason = String::from("spawn_failed");
+        rec.timings.total_ms = t_queued.elapsed().as_secs_f64() * 1000.0;
+        return move rec;
+    };
+    var child = move child_box;
+    let t_launched = Instant::now();
+    rec.timings.queue_to_launch_ms = t_launched.duration_since(t_queued).as_secs_f64() * 1000.0;
+    rec.child_pid = child.id();
+    discard rec.transition(JobState::running);
+
+    let out_pipe = child.take_stdout();
+    let err_pipe = child.take_stderr();
+    let out_path = spec.stdout_spool_path.clone();
+    let err_path = spec.stderr_spool_path.clone();
+    let disp_lim = spec.display_limit_bytes;
+    let ret_lim = spec.retention_limit_bytes;
+
+    // Drain stdout & stderr on dedicated threads to prevent pipe deadlocks even on 50+ MiB streams
+    let out_bytes_cnt = AtomicShared::new(Atomic<u64>::new(0));
+    let out_trunc_flag = AtomicShared::new(Atomic<u64>::new(0));
+    let first_res_ns = AtomicShared::new(Atomic<u64>::new(0));
+    let out_bytes_t = out_bytes_cnt.clone();
+    let out_trunc_t = out_trunc_flag.clone();
+    let first_res_t = first_res_ns.clone();
+
+    let err_bytes_cnt = AtomicShared::new(Atomic<u64>::new(0));
+    let err_trunc_flag = AtomicShared::new(Atomic<u64>::new(0));
+    let err_bytes_t = err_bytes_cnt.clone();
+    let err_trunc_t = err_trunc_flag.clone();
+
+    let out_thread = thread::start_void(fn [
+        move out_path,
+        move out_pipe,
+        move out_bytes_t,
+        move out_trunc_t,
+        move first_res_t,
+        move disp_lim,
+        move ret_lim,
+        move t_launched
+    ]() {
+        var spool = LogSpool::create(out_path.view(), disp_lim, ret_lim);
+        if let p0 = move out_pipe {
+            var p = move p0;
+            var buf: u8[32768] = [0; 32768];
+            while (true) {
+                var n: usize = 0;
+                var read_ok = false;
+                match p.read((&mut buf)[0..32768]) {
+                    ok(k) => {
+                        n = k;
+                        read_ok = true;
+                    },
+                    err(_) => {},
+                }
+                if (!read_ok || n == 0) {
+                    break;
+                }
+                if (first_res_t.get().load_explicit(.acquire) == 0) {
+                    first_res_t.get().store_explicit(
+                        Instant::now().duration_since(t_launched).as_micros() + 1,
+                        .release
+                    );
+                }
+                spool.append_bytes((&buf)[0..n]);
+            }
+        }
+        spool.finish();
+        out_bytes_t.get().store_explicit(spool.total_bytes_written as u64, .release);
+        out_trunc_t.get().store_explicit(if (spool.display_truncated) { 1 } else { 0 }, .release);
+    });
+
+    let err_thread = thread::start_void(fn [
+        move err_path,
+        move err_pipe,
+        move err_bytes_t,
+        move err_trunc_t,
+        move disp_lim,
+        move ret_lim
+    ]() {
+        var spool = LogSpool::create(err_path.view(), disp_lim, ret_lim);
+        if let p0 = move err_pipe {
+            var p = move p0;
+            var buf: u8[32768] = [0; 32768];
+            while (true) {
+                var n: usize = 0;
+                var read_ok = false;
+                match p.read((&mut buf)[0..32768]) {
+                    ok(k) => {
+                        n = k;
+                        read_ok = true;
+                    },
+                    err(_) => {},
+                }
+                if (!read_ok || n == 0) {
+                    break;
+                }
+                spool.append_bytes((&buf)[0..n]);
+            }
+        }
+        spool.finish();
+        err_bytes_t.get().store_explicit(spool.total_bytes_written as u64, .release);
+        err_trunc_t.get().store_explicit(if (spool.display_truncated) { 1 } else { 0 }, .release);
+    });
+
+    // Monitor child exit & cooperative cancellation
+    var was_cancelled = false;
+    var exit_code: i32 = -1;
+    while (true) {
+        if (!was_cancelled && cancel.is_cancelled()) {
+            was_cancelled = true;
+            discard rec.transition(JobState::cancelling);
+            rec.timings.cancel_ack_ms = cancel.elapsed_since_cancel_ms();
+            rec.timings.has_cancel_ack = true;
+            // Terminate entire process group / Win32 Job Object tree
+            discard child.kill();
+        }
+        match child.try_wait() {
+            ok(status_opt) => {
+                if let st = status_opt {
+                    exit_code = st.code() ?? -1;
+                    break;
+                }
+            },
+            err(_) => {
+                break;
+            },
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Drain pipe reader threads and reap
+    let t_cleanup = Instant::now();
+    discard (move out_thread).join();
+    discard (move err_thread).join();
+    if (was_cancelled) {
+        rec.timings.cleanup_ms = t_cleanup.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    if let g = &mut lock_guard {
+        g.release();
+    }
+
+    let first_us = first_res_ns.get().load_explicit(.acquire);
+    if (first_us > 0) {
+        rec.timings.first_result_ms = ((first_us - 1) as f64) / 1000.0;
+        rec.timings.has_first_result = true;
+    }
+    rec.stdout_bytes = out_bytes_cnt.get().load_explicit(.acquire) as usize;
+    rec.stderr_bytes = err_bytes_cnt.get().load_explicit(.acquire) as usize;
+    rec.stdout_truncated = out_trunc_flag.get().load_explicit(.acquire) != 0;
+    rec.stderr_truncated = err_trunc_flag.get().load_explicit(.acquire) != 0;
+    rec.exit_code = exit_code;
+    rec.timings.total_ms = t_queued.elapsed().as_secs_f64() * 1000.0;
+
+    if (was_cancelled) {
+        discard rec.transition(JobState::cancelled);
+        rec.reason = String::from("cancelled_by_request");
+    } else if (exit_code == 0) {
+        discard rec.transition(JobState::succeeded);
+    } else {
+        discard rec.transition(JobState::failed);
+        rec.reason = String::from("nonzero_exit");
+    }
+    return rec;
+}

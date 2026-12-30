@@ -1,0 +1,253 @@
+/// View-local IME preedit composition state (single commit transaction or no-op cancel)
+/// and native text accessibility provider snapshots for custom code canvas views.
+module ime_a11y;
+
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import surface::EditorDocument;
+import surface::EditorViewport;
+import surface::slice_bounded_line_window;
+import veyl::NodeId;
+import veyl::a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
+import veyl::SceneHost;
+import veyl::TextBackend;
+
+/// Recorded transaction produced when an active IME composition commits.
+pub struct ImeCommitTransaction {
+    pub tx_id: u64;
+    pub pane_id: u64;
+    pub anchor_byte: usize;
+    pub committed_len: usize;
+    pub before_revision: u64;
+    pub after_revision: u64;
+}
+
+/// View-local IME composition state kept strictly outside `EditorDocument` until commit.
+pub struct ImeCompositionState {
+    pub active: bool;
+    pub pane_id: u64;
+    pub anchor_byte: usize;
+    pub preedit: String;
+    pub cursor_in_preedit: usize;
+    pub next_tx_id: u64;
+    pub commit_count: u64;
+    pub cancel_count: u64;
+}
+
+/// Creates an inactive IME composition state for `pane_id`.
+pub fn ImeCompositionState::new(pane_id: u64): ImeCompositionState {
+    return ImeCompositionState {
+        active: false,
+        pane_id: pane_id,
+        anchor_byte: 0,
+        preedit: String::new(),
+        cursor_in_preedit: 0,
+        next_tx_id: 1,
+        commit_count: 0,
+        cancel_count: 0,
+    };
+}
+
+/// Starts a new composition anchored at `anchor_byte` without modifying the document.
+pub mut fn ImeCompositionState.start(anchor_byte: usize) {
+    self.active = true;
+    self.anchor_byte = anchor_byte;
+    self.preedit.clear();
+    self.cursor_in_preedit = 0;
+}
+
+/// Updates provisional preedit text (view-local only; zero document mutation).
+pub mut fn ImeCompositionState.update(preedit: StringView, cursor_in_preedit: usize) {
+    if (!self.active) {
+        self.active = true;
+    }
+    self.preedit = String::from(preedit);
+    let max_c = self.preedit.view().bytes().len();
+    self.cursor_in_preedit = if (cursor_in_preedit > max_c) { max_c } else { cursor_in_preedit };
+}
+
+/// Returns `true` when global keyboard shortcuts must be suppressed during composition.
+pub fn ImeCompositionState.should_suppress_shortcuts(): bool => self.active;
+
+/// Commits `committed_text` as ONE transaction on `doc` (single revision increment).
+/// If `committed_text` is empty, cancels cleanly as a no-op.
+pub mut fn ImeCompositionState.commit(
+    doc: &mut EditorDocument,
+    vp: &mut EditorViewport,
+    committed_text: StringView,
+): ImeCommitTransaction? {
+    let was_active = self.active;
+    let anchor = if (was_active) { self.anchor_byte } else { vp.caret_byte };
+    self.active = false;
+    self.preedit.clear();
+    self.cursor_in_preedit = 0;
+
+    if (committed_text.bytes().is_empty()) {
+        if (was_active) {
+            self.cancel_count += 1;
+        }
+        return null;
+    }
+
+    let before_rev = doc.revision;
+    let clamped_anchor = if (anchor > doc.byte_len()) { doc.byte_len() } else { anchor };
+    vp.set_caret(doc, clamped_anchor);
+    if (!vp.commit_insert(doc, committed_text)) {
+        return null;
+    }
+    let tx_id = self.next_tx_id;
+    self.next_tx_id += 1;
+    self.commit_count += 1;
+    return ImeCommitTransaction {
+        tx_id: tx_id,
+        pane_id: self.pane_id,
+        anchor_byte: clamped_anchor,
+        committed_len: committed_text.bytes().len(),
+        before_revision: before_rev,
+        after_revision: doc.revision,
+    };
+}
+
+/// Cancels the active composition as a pure no-op on the backing `EditorDocument`.
+pub mut fn ImeCompositionState.cancel(): bool {
+    if (!self.active) {
+        return false;
+    }
+    self.active = false;
+    self.preedit.clear();
+    self.cursor_in_preedit = 0;
+    self.cancel_count += 1;
+    return true;
+}
+
+/// Visible line entry exposed in `EditorA11ySnapshot` (bounded; never full doc).
+pub struct A11yLineSpan {
+    pub line_index: usize;
+    pub byte_start: usize;
+    pub byte_end: usize;
+    pub text: String;
+}
+
+/// Native accessibility text provider snapshot for a custom code canvas pane.
+pub struct EditorA11ySnapshot {
+    pub pane_id: u64;
+    pub role: u16;
+    pub document_name: String;
+    pub doc_revision: u64;
+    pub read_only: bool;
+    pub focused: bool;
+    pub composing: bool;
+    pub preedit_text: String;
+    pub total_lines: usize;
+    pub visible_line_start: usize;
+    pub visible_line_end: usize;
+    pub visible_byte_start: usize;
+    pub visible_byte_end: usize;
+    pub caret_byte: usize;
+    pub caret_line: usize;
+    pub caret_col: usize;
+    pub sel_start_byte: usize;
+    pub sel_end_byte: usize;
+    pub visible_lines: ArrayList<A11yLineSpan>;
+}
+
+/// Builds a bounded native accessibility snapshot covering ONLY visible lines.
+pub fn build_a11y_snapshot(
+    doc_name: StringView,
+    doc: &EditorDocument,
+    vp: &EditorViewport,
+    ime: &ImeCompositionState,
+    focused: bool,
+    read_only: bool,
+): EditorA11ySnapshot {
+    let lc_total = doc.line_count();
+    let vis_range = vp.visible_range_with_overscan(doc);
+    var lines = ArrayList<A11yLineSpan>::new();
+    var vis_b_start: usize = doc.byte_len();
+    var vis_b_end: usize = 0;
+
+    for (var line = vis_range[0]; line < vis_range[1]; line += 1) {
+        let win = slice_bounded_line_window(doc, line, vp.caret_byte, vp.max_line_window_bytes);
+        if (line == vis_range[0]) {
+            vis_b_start = win.window_start_byte;
+        }
+        vis_b_end = win.window_end_byte;
+        lines.push(
+            A11yLineSpan {
+                line_index: line,
+                byte_start: win.window_start_byte,
+                byte_end: win.window_end_byte,
+                text: move win.text,
+            },
+        );
+    }
+    if (lines.is_empty()) {
+        vis_b_start = 0;
+        vis_b_end = 0;
+    }
+
+    let caret_lc = doc.doc.byte_to_line_col(vp.caret_byte);
+    let sel = vp.selected_range();
+    return EditorA11ySnapshot {
+        pane_id: vp.pane_id,
+        role: ROLE_MULTILINE_TEXT_INPUT,
+        document_name: String::from(doc_name),
+        doc_revision: doc.revision,
+        read_only: read_only,
+        focused: focused,
+        composing: ime.active,
+        preedit_text: String::from(ime.preedit.view()),
+        total_lines: lc_total,
+        visible_line_start: vis_range[0],
+        visible_line_end: vis_range[1],
+        visible_byte_start: vis_b_start,
+        visible_byte_end: vis_b_end,
+        caret_byte: vp.caret_byte,
+        caret_line: caret_lc[0],
+        caret_col: caret_lc[1],
+        sel_start_byte: sel[0],
+        sel_end_byte: sel[1],
+        visible_lines: move lines,
+    };
+}
+
+/// Computes target line index for accessibility line navigation relative to `caret_line`.
+pub fn EditorA11ySnapshot.navigate_line(delta: i64): usize {
+    if (self.total_lines == 0) {
+        return 0;
+    }
+    var target = (self.caret_line as i64) + delta;
+    if (target < 0) {
+        target = 0;
+    }
+    if (target >= (self.total_lines as i64)) {
+        target = (self.total_lines as i64) - 1;
+    }
+    return target as usize;
+}
+
+/// Delegates accessibility hit-testing directly to the owning `EditorViewport`.
+pub fn a11y_hit_test<B: TextBackend>(
+    doc: &EditorDocument,
+    vp: &mut EditorViewport,
+    local_x: f32,
+    local_y: f32,
+    backend: &mut B,
+): usize {
+    return vp.hit_test_point<B>(doc, local_x, local_y, backend);
+}
+
+/// Syncs accessible role and document label onto a mounted Veyl `<canvas>` node.
+pub fn sync_a11y_to_scene(
+    scene: &mut SceneHost,
+    canvas_node: NodeId,
+    snapshot: &EditorA11ySnapshot,
+) {
+    if (!canvas_node.is_valid()) {
+        return;
+    }
+    var label = String::from("Code Editor: ");
+    label.push_str(snapshot.document_name.view());
+    scene.set_canvas_a11y(canvas_node, label.view(), snapshot.role);
+}

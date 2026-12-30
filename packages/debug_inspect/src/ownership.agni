@@ -1,0 +1,1397 @@
+/// P09 Ownership, Borrowing, and CFG Explanation Model + Real Compiler Query Extractor.
+/// Never invents linear ordering at CFG joins; preserves branch grouping and distinguishes
+/// lexical scope, last observed use, and compiler-proven loan end.
+module ownership;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json::document as json;
+import std::ops::Eq;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+
+pub const DEFAULT_DISPLAY_EVENT_LIMIT: usize = 200;
+
+/// Place identity with optional field projection path (handles partial moves & aggregates).
+pub struct PlaceId {
+    pub symbol: String;
+    pub binding_id: u64;
+    pub projections: ArrayList<String>;
+}
+
+pub fn PlaceId::new(symbol: StringView, binding_id: u64): PlaceId {
+    return PlaceId {
+        symbol: String::from(symbol),
+        binding_id: binding_id,
+        projections: ArrayList<String>::new(),
+    };
+}
+
+pub fn PlaceId::with_field(symbol: StringView, binding_id: u64, field: StringView): PlaceId {
+    var projs = ArrayList<String>::new();
+    projs.push(String::from(field));
+    return PlaceId {
+        symbol: String::from(symbol),
+        binding_id: binding_id,
+        projections: move projs,
+    };
+}
+
+pub fn PlaceId.display(): String {
+    var out = self.symbol.clone();
+    for (i in 0..self.projections.len()) {
+        out.push_str(".");
+        out.push_str(self.projections[i].view());
+    }
+    return out;
+}
+
+/// Source span matching compiler diagnostic spans (1-based line/col, byte offsets).
+pub struct SourceRange {
+    pub file: String;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub start_line: u32;
+    pub start_col: u32;
+    pub end_line: u32;
+    pub end_col: u32;
+}
+
+pub fn SourceRange::empty(file: StringView): SourceRange {
+    return SourceRange {
+        file: String::from(file),
+        start_byte: 0,
+        end_byte: 0,
+        start_line: 0,
+        start_col: 0,
+        end_line: 0,
+        end_col: 0,
+    };
+}
+
+/// Ownership / borrow event classification matching P09 spec.
+pub enum OwnershipEventKind: Copy, Eq {
+    creation,
+    read,
+    move_op,
+    shared_loan,
+    exclusive_loan,
+    reborrow,
+    last_use,
+    invalidation,
+    cfg_join,
+    potential_drop,
+    error_conflict,
+}
+
+fn event_kind_code(k: OwnershipEventKind): u8 {
+    return match k {
+        .creation => 0,
+        .read => 1,
+        .move_op => 2,
+        .shared_loan => 3,
+        .exclusive_loan => 4,
+        .reborrow => 5,
+        .last_use => 6,
+        .invalidation => 7,
+        .cfg_join => 8,
+        .potential_drop => 9,
+        .error_conflict => 10,
+    };
+}
+
+pub fn OwnershipEventKind::Eq.eq(other: &Self): bool {
+    return event_kind_code(*self) == event_kind_code(*other);
+}
+
+pub fn event_kind_label(k: OwnershipEventKind): StringView {
+    return match k {
+        .creation => "creation",
+        .read => "read",
+        .move_op => "move",
+        .shared_loan => "shared_loan",
+        .exclusive_loan => "exclusive_loan",
+        .reborrow => "reborrow",
+        .last_use => "last_use",
+        .invalidation => "invalidation",
+        .cfg_join => "cfg_join",
+        .potential_drop => "potential_drop",
+        .error_conflict => "error_conflict",
+    };
+}
+
+/// Provenance of an ownership fact. Never conflates source heuristics with compiler proofs.
+pub enum EvidenceSource: Copy, Eq {
+    compiler_diag_v12,
+    compiler_diag_v11,
+    compiler_inlay,
+    source_analysis,
+    unavailable,
+}
+
+fn evidence_source_code(e: EvidenceSource): u8 {
+    return match e {
+        .compiler_diag_v12 => 0,
+        .compiler_diag_v11 => 1,
+        .compiler_inlay => 2,
+        .source_analysis => 3,
+        .unavailable => 4,
+    };
+}
+
+pub fn EvidenceSource::Eq.eq(other: &Self): bool {
+    return evidence_source_code(*self) == evidence_source_code(*other);
+}
+
+pub fn evidence_source_label(e: EvidenceSource): StringView {
+    return match e {
+        .compiler_diag_v12 => "compiler_diag_v12",
+        .compiler_diag_v11 => "compiler_diag_v11",
+        .compiler_inlay => "compiler_inlay",
+        .source_analysis => "source_analysis",
+        .unavailable => "unavailable",
+    };
+}
+
+/// Confidence level attached to an ownership fact.
+pub enum Confidence: Copy, Eq {
+    proven,
+    conservative,
+    structural_only,
+    unknown,
+}
+
+fn confidence_code(c: Confidence): u8 {
+    return match c {
+        .proven => 0,
+        .conservative => 1,
+        .structural_only => 2,
+        .unknown => 3,
+    };
+}
+
+pub fn Confidence::Eq.eq(other: &Self): bool {
+    return confidence_code(*self) == confidence_code(*other);
+}
+
+pub fn confidence_label(c: Confidence): StringView {
+    return match c {
+        .proven => "proven",
+        .conservative => "conservative",
+        .structural_only => "structural_only",
+        .unknown => "unknown",
+    };
+}
+
+/// Distinguishes lexical scope end, last observed read/use, and compiler-proven loan end.
+pub enum LoanEndKind: Copy, Eq {
+    lexical_scope,
+    last_observed_use,
+    proven_loan_end,
+    unknown,
+}
+
+fn loan_end_code(l: LoanEndKind): u8 {
+    return match l {
+        .lexical_scope => 0,
+        .last_observed_use => 1,
+        .proven_loan_end => 2,
+        .unknown => 3,
+    };
+}
+
+pub fn LoanEndKind::Eq.eq(other: &Self): bool {
+    return loan_end_code(*self) == loan_end_code(*other);
+}
+
+/// Relationship between two ownership events (partial order — never forced linear).
+pub enum RelationKind: Copy, Eq {
+    conflicts_with,
+    origin_loan,
+    reborrows_from,
+    moves_from,
+    invalidated_by,
+    partial_field_of,
+    branch_alternative,
+    loop_back_edge,
+    depends_on,
+}
+
+fn relation_kind_code(r: RelationKind): u8 {
+    return match r {
+        .conflicts_with => 0,
+        .origin_loan => 1,
+        .reborrows_from => 2,
+        .moves_from => 3,
+        .invalidated_by => 4,
+        .partial_field_of => 5,
+        .branch_alternative => 6,
+        .loop_back_edge => 7,
+        .depends_on => 8,
+    };
+}
+
+pub fn RelationKind::Eq.eq(other: &Self): bool {
+    return relation_kind_code(*self) == relation_kind_code(*other);
+}
+
+/// One typed ownership or borrow event.
+pub struct OwnershipEvent {
+    pub event_id: u64;
+    pub place: PlaceId;
+    pub range: SourceRange;
+    pub cfg_block_id: u32;
+    pub kind: OwnershipEventKind;
+    pub path_condition: String;
+    pub evidence: EvidenceSource;
+    pub confidence: Confidence;
+    pub loan_end_kind: LoanEndKind;
+    pub message: String;
+    pub rule: String;
+    pub branch_group_id: i32;
+    pub loop_id: i32;
+}
+
+/// Directed edge between two ownership events.
+pub struct OwnershipRelation {
+    pub from_event_id: u64;
+    pub to_event_id: u64;
+    pub kind: RelationKind;
+    pub note: String;
+}
+
+/// Path-dependent branch group. Explicitly preserves partial order at CFG joins
+/// (`is_partial_order = true`, `has_invented_join_order = false`).
+pub struct BranchGroup {
+    pub group_id: u32;
+    pub path_condition: String;
+    pub entry_block: u32;
+    pub join_block: i32;
+    pub event_ids: ArrayList<u64>;
+    pub is_partial_order: bool;
+    pub has_invented_join_order: bool;
+}
+
+/// Loop summary with expandable back-edge provenance.
+pub struct LoopSummary {
+    pub loop_id: u32;
+    pub header_block: u32;
+    pub body_start_line: u32;
+    pub body_end_line: u32;
+    pub back_edge_from_block: u32;
+    pub back_edge_to_block: u32;
+    pub expandable: bool;
+    pub event_ids: ArrayList<u64>;
+    pub summary: String;
+}
+
+/// Compiler ownership/borrow diagnostic preserved verbatim from `agni check --format json`.
+pub struct OwnershipDiagnostic {
+    pub code: String;
+    pub severity: String;
+    pub message: String;
+    pub rule: String;
+    pub kind: String;
+    pub attempted_operation: String;
+    pub attempted_place: String;
+    pub migration_id: String;
+    pub primary_span: SourceRange;
+    pub notes: ArrayList<String>;
+}
+
+/// Full P09 ownership report keyed by analysis identity, digest, and target.
+pub struct OwnershipReport {
+    pub source_path: String;
+    pub source_digest: String;
+    pub target_triple: String;
+    pub compiler_version: String;
+    pub ownership_check_status: String;
+    pub stale: bool;
+    pub stale_reason: String;
+    pub cancelled: bool;
+    pub events: ArrayList<OwnershipEvent>;
+    pub relations: ArrayList<OwnershipRelation>;
+    pub branch_groups: ArrayList<BranchGroup>;
+    pub loop_summaries: ArrayList<LoopSummary>;
+    pub diagnostics: ArrayList<OwnershipDiagnostic>;
+    pub display_limit: usize;
+    pub truncated_count: usize;
+    pub has_more: bool;
+    pub has_compiler_proven_data: bool;
+}
+
+/// Immediately marks an existing ownership report stale after a source edit.
+pub mut fn OwnershipReport.mark_stale_on_edit(new_digest: StringView) {
+    if (self.source_digest.view() != new_digest) {
+        self.stale = true;
+        self.stale_reason = String::from("source edited");
+    }
+}
+
+/// Immediately marks an existing ownership report stale after a target change.
+pub mut fn OwnershipReport.mark_stale_on_target_change(new_target: StringView) {
+    if (self.target_triple.view() != new_target) {
+        self.stale = true;
+        self.stale_reason = String::from("target changed");
+    }
+}
+
+/// Returns a bounded page of events (`offset..min(offset+limit, total)`), capping `limit`
+/// to `DEFAULT_DISPLAY_EVENT_LIMIT` (200) per P09.3.
+pub fn OwnershipReport.page_events(offset: usize, limit: usize): (ArrayList<OwnershipEvent>, bool) {
+    var eff_limit = limit;
+    if (eff_limit == 0 || eff_limit > DEFAULT_DISPLAY_EVENT_LIMIT) {
+        eff_limit = DEFAULT_DISPLAY_EVENT_LIMIT;
+    }
+    var out = ArrayList<OwnershipEvent>::new();
+    let total = self.events.len();
+    if (offset >= total) {
+        return (move out, false);
+    }
+    var end = offset + eff_limit;
+    if (end > total) {
+        end = total;
+    }
+    for (i in offset..end) {
+        let ev = &self.events[i];
+        var projs = ArrayList<String>::new();
+        for (j in 0..ev.place.projections.len()) {
+            projs.push(ev.place.projections[j].clone());
+        }
+        out.push(OwnershipEvent {
+            event_id: ev.event_id,
+            place: PlaceId {
+                symbol: ev.place.symbol.clone(),
+                binding_id: ev.place.binding_id,
+                projections: move projs,
+            },
+            range: SourceRange {
+                file: ev.range.file.clone(),
+                start_byte: ev.range.start_byte,
+                end_byte: ev.range.end_byte,
+                start_line: ev.range.start_line,
+                start_col: ev.range.start_col,
+                end_line: ev.range.end_line,
+                end_col: ev.range.end_col,
+            },
+            cfg_block_id: ev.cfg_block_id,
+            kind: ev.kind,
+            path_condition: ev.path_condition.clone(),
+            evidence: ev.evidence,
+            confidence: ev.confidence,
+            loan_end_kind: ev.loan_end_kind,
+            message: ev.message.clone(),
+            rule: ev.rule.clone(),
+            branch_group_id: ev.branch_group_id,
+            loop_id: ev.loop_id,
+        });
+    }
+    return (move out, end < total);
+}
+
+fn json_str_or_empty(val: json::Value): String {
+    if let s = val.as_str() {
+        return String::from(s);
+    }
+    return String::new();
+}
+
+fn json_u32_or_zero(val: json::Value): u32 {
+    if let n = val.as_u64() {
+        return n as u32;
+    }
+    return 0;
+}
+
+fn json_usize_or_zero(val: json::Value): usize {
+    if let n = val.as_u64() {
+        return n as usize;
+    }
+    return 0;
+}
+
+fn parse_json_span(span_val: json::Value, fallback_file: StringView): SourceRange {
+    var f = String::from(fallback_file);
+    if let file_s = span_val.get("file").as_str() {
+        f = String::from(file_s);
+    }
+    return SourceRange {
+        file: move f,
+        start_byte: json_usize_or_zero(span_val.get("start_byte")),
+        end_byte: json_usize_or_zero(span_val.get("end_byte")),
+        start_line: json_u32_or_zero(span_val.get("start_line")),
+        start_col: json_u32_or_zero(span_val.get("start_column")),
+        end_line: json_u32_or_zero(span_val.get("end_line")),
+        end_col: json_u32_or_zero(span_val.get("end_column")),
+    };
+}
+
+fn split_place_and_projection(raw: StringView): PlaceId {
+    if let dot = raw.find(".") {
+        let base = raw.slice(0, dot).trim();
+        let proj = raw.slice(dot + 1, raw.byte_len()).trim();
+        return PlaceId::with_field(base, 0, proj);
+    }
+    return PlaceId::new(raw.trim(), 0);
+}
+
+fn classify_operation(op: StringView, rule: StringView): OwnershipEventKind {
+    if (rule.contains("move") || op.contains("move")) {
+        return .move_op;
+    }
+    if (rule.contains("exclusive") || op.contains("exclusive") || op.contains("mut")) {
+        return .exclusive_loan;
+    }
+    if (rule.contains("shared") || op.contains("shared") || op.contains("loan")) {
+        return .shared_loan;
+    }
+    if (op.contains("read")) {
+        return .read;
+    }
+    return .error_conflict;
+}
+
+struct BranchFrame {
+    group_id: u32;
+    exit_depth: i32;
+    header_event_id: u64;
+    chain_id: u32;
+    path_cond: String;
+}
+
+struct LoopFrame {
+    loop_id: u32;
+    header_block: u32;
+    header_event_id: u64;
+    exit_depth: i32;
+}
+
+fn extract_place_token(after: StringView): StringView {
+    var s = after.trim();
+    if (s.starts_with("*")) {
+        s = s.slice(1, s.byte_len()).trim();
+    }
+    var tok_end: usize = 0;
+    while (tok_end < s.byte_len()) {
+        let ch = s.byte(tok_end);
+        if ((ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') ||
+            (ch >= b'0' && ch <= b'9') || ch == b'_' || ch == b'.') {
+            tok_end += 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(0, tok_end);
+}
+
+fn extract_borrow_place(line: StringView, is_mut: bool, fallback_id: u64): PlaceId {
+    var marker: StringView = "&";
+    if (is_mut) {
+        marker = "&mut ";
+    }
+    if let idx = line.find(marker) {
+        var after = line.slice(idx + marker.byte_len(), line.byte_len()).trim();
+        if (after.starts_with("*")) {
+            after = after.slice(1, after.byte_len()).trim();
+        }
+        let tok = extract_place_token(after);
+        if (!tok.is_empty()) {
+            return split_place_and_projection(tok);
+        }
+    }
+    if (is_mut) {
+        return PlaceId::new("borrowed_mut", fallback_id);
+    }
+    return PlaceId::new("borrowed_shared", fallback_id);
+}
+
+fn record_scope_membership(
+    branch_stack: &ArrayList<BranchFrame>,
+    loop_stack: &ArrayList<LoopFrame>,
+    branch_groups: &mut ArrayList<BranchGroup>,
+    loop_summaries: &mut ArrayList<LoopSummary>,
+    eid: u64
+) {
+    if (branch_stack.len() > 0) {
+        let top = &branch_stack[branch_stack.len() - 1];
+        let bi = (top.group_id - 1) as usize;
+        if (bi < branch_groups.len()) {
+            branch_groups[bi].event_ids.push(eid);
+        }
+    }
+    if (loop_stack.len() > 0) {
+        let top = &loop_stack[loop_stack.len() - 1];
+        let li = (top.loop_id - 1) as usize;
+        if (li < loop_summaries.len()) {
+            loop_summaries[li].event_ids.push(eid);
+        }
+    }
+}
+
+/// Scans source lines for structural CFG hints (branches, loops, early exits, reborrows,
+/// field projections, calls). Uses explicit branch/loop stacks so nested constructs and
+/// `} else {` preserve sibling partial-order joins and real loop back-edges.
+/// Explicitly labeled `EvidenceSource::source_analysis` / `Confidence::structural_only`.
+fn collect_source_structure(
+    source_path: StringView,
+    source_text: StringView,
+    events: &mut ArrayList<OwnershipEvent>,
+    relations: &mut ArrayList<OwnershipRelation>,
+    branch_groups: &mut ArrayList<BranchGroup>,
+    loop_summaries: &mut ArrayList<LoopSummary>,
+    next_event_id: &mut u64,
+    cancelled: bool
+) {
+    if (cancelled) {
+        return;
+    }
+    var pos: usize = 0;
+    let total = source_text.byte_len();
+    var line_no: u32 = 1;
+    var block_id: u32 = 0;
+    var next_branch_id: u32 = 1;
+    var next_chain_id: u32 = 1;
+    var next_loop_id: u32 = 1;
+    var brace_depth: i32 = 0;
+
+    var branch_stack = ArrayList<BranchFrame>::new();
+    var loop_stack = ArrayList<LoopFrame>::new();
+    var last_closed_branch_chain: u32 = 0;
+    var last_closed_branch_depth: i32 = -1;
+    var last_closed_branch_join_block: i32 = -1;
+    var last_closed_branch_header_eid: u64 = 0;
+    var last_closed_branch_group_id: u32 = 0;
+
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && source_text.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let raw_line = source_text.slice(pos, line_end);
+        let line = raw_line.trim();
+        let line_start_byte = pos;
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+
+        if (!line.starts_with("//") && !line.is_empty()) {
+            // Process leading `}` BEFORE checking `else` / `else if` so `} else {` closes
+            // the preceding `if` branch at the exact right brace depth!
+            var scan_start: usize = 0;
+            var closed_for_else = false;
+            while (scan_start < line.byte_len() && line.byte(scan_start) == b'}') {
+                brace_depth -= 1;
+                scan_start += 1;
+                // Close any loop ending at this depth.
+                while (loop_stack.len() > 0 && brace_depth == loop_stack[loop_stack.len() - 1].exit_depth) {
+                    let lf = loop_stack.pop();
+                    if let lframe = lf {
+                        let li = (lframe.loop_id - 1) as usize;
+                        if (li < loop_summaries.len()) {
+                            block_id += 1;
+                            loop_summaries[li].body_end_line = line_no;
+                            loop_summaries[li].back_edge_from_block = block_id;
+                            let eid = *next_event_id;
+                            *next_event_id += 1;
+                            events.push(OwnershipEvent {
+                                event_id: eid,
+                                place: PlaceId::new("loop_back_edge", eid),
+                                range: SourceRange {
+                                    file: String::from(source_path),
+                                    start_byte: line_start_byte,
+                                    end_byte: line_end,
+                                    start_line: line_no,
+                                    start_col: 1,
+                                    end_line: line_no,
+                                    end_col: 2,
+                                },
+                                cfg_block_id: block_id,
+                                kind: .cfg_join,
+                                path_condition: String::from("loop_back_edge"),
+                                evidence: .source_analysis,
+                                confidence: .structural_only,
+                                loan_end_kind: .unknown,
+                                message: String::from("loop back-edge to header (partial order)"),
+                                rule: String::new(),
+                                branch_group_id: if (branch_stack.len() > 0) { branch_stack[branch_stack.len() - 1].group_id as i32 } else { -1 },
+                                loop_id: lframe.loop_id as i32,
+                            });
+                            loop_summaries[li].event_ids.push(eid);
+                            // Link back-edge to the loop HEADER event (never a self-loop!).
+                            relations.push(OwnershipRelation {
+                                from_event_id: eid,
+                                to_event_id: lframe.header_event_id,
+                                kind: .loop_back_edge,
+                                note: String::from("back-edge to loop header"),
+                            });
+                        }
+                    }
+                }
+                // Close any branch ending at this depth.
+                while (branch_stack.len() > 0 && brace_depth == branch_stack[branch_stack.len() - 1].exit_depth) {
+                    let bf = branch_stack.pop();
+                    if let bframe = move bf {
+                        let bi = (bframe.group_id - 1) as usize;
+                        if (bi < branch_groups.len()) {
+                            var jblock = branch_groups[bi].join_block;
+                            if (jblock < 0) {
+                                block_id += 1;
+                                jblock = block_id as i32;
+                                branch_groups[bi].join_block = jblock;
+                                let eid = *next_event_id;
+                                *next_event_id += 1;
+                                events.push(OwnershipEvent {
+                                    event_id: eid,
+                                    place: PlaceId::new("cfg_join", eid),
+                                    range: SourceRange {
+                                        file: String::from(source_path),
+                                        start_byte: line_start_byte,
+                                        end_byte: line_end,
+                                        start_line: line_no,
+                                        start_col: 1,
+                                        end_line: line_no,
+                                        end_col: 2,
+                                    },
+                                    cfg_block_id: jblock as u32,
+                                    kind: .cfg_join,
+                                    path_condition: String::from("branch_join_partial_order"),
+                                    evidence: .source_analysis,
+                                    confidence: .structural_only,
+                                    loan_end_kind: .unknown,
+                                    message: String::from("CFG join (no invented linear ordering across branches)"),
+                                    rule: String::new(),
+                                    branch_group_id: bframe.group_id as i32,
+                                    loop_id: if (loop_stack.len() > 0) { loop_stack[loop_stack.len() - 1].loop_id as i32 } else { -1 },
+                                });
+                                branch_groups[bi].event_ids.push(eid);
+                            }
+                            last_closed_branch_chain = bframe.chain_id;
+                            last_closed_branch_depth = bframe.exit_depth;
+                            last_closed_branch_join_block = jblock;
+                            last_closed_branch_header_eid = bframe.header_event_id;
+                            last_closed_branch_group_id = bframe.group_id;
+                            closed_for_else = true;
+                        }
+                    }
+                }
+            }
+
+            let stmt = line.slice(scan_start, line.byte_len()).trim();
+            var cur_path_cond = String::from("entry");
+            if (branch_stack.len() > 0) {
+                cur_path_cond = branch_stack[branch_stack.len() - 1].path_cond.clone();
+            }
+            var cur_branch_id: i32 = -1;
+            if (branch_stack.len() > 0) {
+                cur_branch_id = branch_stack[branch_stack.len() - 1].group_id as i32;
+            }
+            var cur_loop_id: i32 = -1;
+            if (loop_stack.len() > 0) {
+                cur_loop_id = loop_stack[loop_stack.len() - 1].loop_id as i32;
+            }
+
+            let is_else = stmt.starts_with("else if") || stmt.starts_with("else ") || stmt == "else" || stmt.starts_with("else{");
+            let is_if_or_match = stmt.starts_with("if ") || stmt.starts_with("if(") || stmt.starts_with("match ");
+            if (is_else || is_if_or_match) {
+                block_id += 1;
+                let gid = next_branch_id;
+                next_branch_id += 1;
+                var cond_s = String::from(stmt);
+                if (cond_s.len() > 80) {
+                    cond_s.truncate(80);
+                }
+                let hdr_eid = *next_event_id;
+                *next_event_id += 1;
+                events.push(OwnershipEvent {
+                    event_id: hdr_eid,
+                    place: PlaceId::new("branch_header", gid as u64),
+                    range: SourceRange {
+                        file: String::from(source_path),
+                        start_byte: line_start_byte,
+                        end_byte: line_end,
+                        start_line: line_no,
+                        start_col: 1,
+                        end_line: line_no,
+                        end_col: (raw_line.byte_len() as u32) + 1,
+                    },
+                    cfg_block_id: block_id,
+                    kind: .cfg_join,
+                    path_condition: cond_s.clone(),
+                    evidence: .source_analysis,
+                    confidence: .structural_only,
+                    loan_end_kind: .unknown,
+                    message: String::from("branch arm entry (partial order)"),
+                    rule: String::new(),
+                    branch_group_id: gid as i32,
+                    loop_id: cur_loop_id,
+                });
+
+                var chain_id = next_chain_id;
+                var shared_join: i32 = -1;
+                if (is_else && (closed_for_else || last_closed_branch_depth == brace_depth) && last_closed_branch_chain > 0) {
+                    chain_id = last_closed_branch_chain;
+                    shared_join = last_closed_branch_join_block;
+                    // Emit sibling `branch_alternative` edge (partial order, never linear across arms).
+                    relations.push(OwnershipRelation {
+                        from_event_id: last_closed_branch_header_eid,
+                        to_event_id: hdr_eid,
+                        kind: .branch_alternative,
+                        note: String::from("sibling branch alternative (no invented linear order)"),
+                    });
+                    if (last_closed_branch_group_id > 0) {
+                        let prev_bi = (last_closed_branch_group_id - 1) as usize;
+                        if (prev_bi < branch_groups.len() && branch_groups[prev_bi].join_block >= 0) {
+                            shared_join = branch_groups[prev_bi].join_block;
+                        }
+                    }
+                } else {
+                    next_chain_id += 1;
+                }
+
+                var g_ev = ArrayList<u64>::new();
+                g_ev.push(hdr_eid);
+                branch_groups.push(BranchGroup {
+                    group_id: gid,
+                    path_condition: cond_s.clone(),
+                    entry_block: block_id,
+                    join_block: shared_join,
+                    event_ids: move g_ev,
+                    is_partial_order: true,
+                    has_invented_join_order: false,
+                });
+                branch_stack.push(BranchFrame {
+                    group_id: gid,
+                    exit_depth: brace_depth,
+                    header_event_id: hdr_eid,
+                    chain_id: chain_id,
+                    path_cond: move cond_s,
+                });
+                cur_branch_id = gid as i32;
+                cur_path_cond = branch_stack[branch_stack.len() - 1].path_cond.clone();
+            }
+
+            if (stmt.starts_with("while ") || stmt.starts_with("while(") ||
+                stmt.starts_with("for ") || stmt.starts_with("for(") ||
+                stmt.starts_with("loop ") || stmt.starts_with("loop{")) {
+                block_id += 1;
+                let lid = next_loop_id;
+                next_loop_id += 1;
+                let hdr_eid = *next_event_id;
+                *next_event_id += 1;
+                events.push(OwnershipEvent {
+                    event_id: hdr_eid,
+                    place: PlaceId::new("loop_header", lid as u64),
+                    range: SourceRange {
+                        file: String::from(source_path),
+                        start_byte: line_start_byte,
+                        end_byte: line_end,
+                        start_line: line_no,
+                        start_col: 1,
+                        end_line: line_no,
+                        end_col: (raw_line.byte_len() as u32) + 1,
+                    },
+                    cfg_block_id: block_id,
+                    kind: .cfg_join,
+                    path_condition: String::from(stmt),
+                    evidence: .source_analysis,
+                    confidence: .structural_only,
+                    loan_end_kind: .unknown,
+                    message: String::from("loop header"),
+                    rule: String::new(),
+                    branch_group_id: cur_branch_id,
+                    loop_id: lid as i32,
+                });
+                var l_ev = ArrayList<u64>::new();
+                l_ev.push(hdr_eid);
+                loop_summaries.push(LoopSummary {
+                    loop_id: lid,
+                    header_block: block_id,
+                    body_start_line: line_no,
+                    body_end_line: line_no,
+                    back_edge_from_block: block_id,
+                    back_edge_to_block: block_id,
+                    expandable: true,
+                    event_ids: move l_ev,
+                    summary: String::from(stmt),
+                });
+                loop_stack.push(LoopFrame {
+                    loop_id: lid,
+                    header_block: block_id,
+                    header_event_id: hdr_eid,
+                    exit_depth: brace_depth,
+                });
+                cur_loop_id = lid as i32;
+            }
+
+            if (stmt.contains("move ")) {
+                let eid = *next_event_id;
+                *next_event_id += 1;
+                var place = PlaceId::new("move_operand", eid);
+                if let mp = stmt.find("move ") {
+                    let tok = extract_place_token(stmt.slice(mp + 5, stmt.byte_len()));
+                    if (!tok.is_empty()) {
+                        place = split_place_and_projection(tok);
+                    }
+                }
+                events.push(OwnershipEvent {
+                    event_id: eid,
+                    place: move place,
+                    range: SourceRange {
+                        file: String::from(source_path),
+                        start_byte: line_start_byte,
+                        end_byte: line_end,
+                        start_line: line_no,
+                        start_col: 1,
+                        end_line: line_no,
+                        end_col: (raw_line.byte_len() as u32) + 1,
+                    },
+                    cfg_block_id: block_id,
+                    kind: .move_op,
+                    path_condition: cur_path_cond.clone(),
+                    evidence: .source_analysis,
+                    confidence: .structural_only,
+                    loan_end_kind: .unknown,
+                    message: String::from("source move expression (structural hint)"),
+                    rule: String::new(),
+                    branch_group_id: cur_branch_id,
+                    loop_id: cur_loop_id,
+                });
+                record_scope_membership(&branch_stack, &loop_stack, branch_groups, loop_summaries, eid);
+            }
+
+            if (stmt.contains("&mut ")) {
+                let eid = *next_event_id;
+                *next_event_id += 1;
+                var kind: OwnershipEventKind = .exclusive_loan;
+                if (stmt.contains("&mut *")) {
+                    kind = .reborrow;
+                }
+                events.push(OwnershipEvent {
+                    event_id: eid,
+                    place: extract_borrow_place(stmt, true, eid),
+                    range: SourceRange {
+                        file: String::from(source_path),
+                        start_byte: line_start_byte,
+                        end_byte: line_end,
+                        start_line: line_no,
+                        start_col: 1,
+                        end_line: line_no,
+                        end_col: (raw_line.byte_len() as u32) + 1,
+                    },
+                    cfg_block_id: block_id,
+                    kind: kind,
+                    path_condition: cur_path_cond.clone(),
+                    evidence: .source_analysis,
+                    confidence: .structural_only,
+                    loan_end_kind: .lexical_scope,
+                    message: String::from("exclusive borrow/reborrow site (lexical hint, not proven loan end)"),
+                    rule: String::new(),
+                    branch_group_id: cur_branch_id,
+                    loop_id: cur_loop_id,
+                });
+                record_scope_membership(&branch_stack, &loop_stack, branch_groups, loop_summaries, eid);
+            } else if (stmt.contains("&") && !stmt.contains("&&")) {
+                let eid = *next_event_id;
+                *next_event_id += 1;
+                var kind: OwnershipEventKind = .shared_loan;
+                if (stmt.contains("&*")) {
+                    kind = .reborrow;
+                }
+                events.push(OwnershipEvent {
+                    event_id: eid,
+                    place: extract_borrow_place(stmt, false, eid),
+                    range: SourceRange {
+                        file: String::from(source_path),
+                        start_byte: line_start_byte,
+                        end_byte: line_end,
+                        start_line: line_no,
+                        start_col: 1,
+                        end_line: line_no,
+                        end_col: (raw_line.byte_len() as u32) + 1,
+                    },
+                    cfg_block_id: block_id,
+                    kind: kind,
+                    path_condition: cur_path_cond.clone(),
+                    evidence: .source_analysis,
+                    confidence: .structural_only,
+                    loan_end_kind: .lexical_scope,
+                    message: String::from("shared borrow/reborrow site (lexical hint, not proven loan end)"),
+                    rule: String::new(),
+                    branch_group_id: cur_branch_id,
+                    loop_id: cur_loop_id,
+                });
+                record_scope_membership(&branch_stack, &loop_stack, branch_groups, loop_summaries, eid);
+            }
+
+            if (stmt.starts_with("return") || stmt.starts_with("break") || stmt.starts_with("continue")) {
+                let eid = *next_event_id;
+                *next_event_id += 1;
+                events.push(OwnershipEvent {
+                    event_id: eid,
+                    place: PlaceId::new("scope_exit", eid),
+                    range: SourceRange {
+                        file: String::from(source_path),
+                        start_byte: line_start_byte,
+                        end_byte: line_end,
+                        start_line: line_no,
+                        start_col: 1,
+                        end_line: line_no,
+                        end_col: (raw_line.byte_len() as u32) + 1,
+                    },
+                    cfg_block_id: block_id,
+                    kind: .potential_drop,
+                    path_condition: cur_path_cond.clone(),
+                    evidence: .source_analysis,
+                    confidence: .structural_only,
+                    loan_end_kind: .lexical_scope,
+                    message: String::from("control-flow exit; potential scope destruction"),
+                    rule: String::new(),
+                    branch_group_id: cur_branch_id,
+                    loop_id: cur_loop_id,
+                });
+                record_scope_membership(&branch_stack, &loop_stack, branch_groups, loop_summaries, eid);
+            }
+
+            // Update brace depth for remaining characters on the line (skipping already-processed leading `}`).
+            for (ci in scan_start..line.byte_len()) {
+                let ch = line.byte(ci);
+                if (ch == b'{') {
+                    brace_depth += 1;
+                } else if (ch == b'}') {
+                    brace_depth -= 1;
+                    while (loop_stack.len() > 0 && brace_depth == loop_stack[loop_stack.len() - 1].exit_depth) {
+                        let lf = loop_stack.pop();
+                        if let lframe = lf {
+                            let li = (lframe.loop_id - 1) as usize;
+                            if (li < loop_summaries.len()) {
+                                block_id += 1;
+                                loop_summaries[li].body_end_line = line_no;
+                                loop_summaries[li].back_edge_from_block = block_id;
+                                let eid = *next_event_id;
+                                *next_event_id += 1;
+                                events.push(OwnershipEvent {
+                                    event_id: eid,
+                                    place: PlaceId::new("loop_back_edge", eid),
+                                    range: SourceRange {
+                                        file: String::from(source_path),
+                                        start_byte: line_start_byte,
+                                        end_byte: line_end,
+                                        start_line: line_no,
+                                        start_col: 1,
+                                        end_line: line_no,
+                                        end_col: 2,
+                                    },
+                                    cfg_block_id: block_id,
+                                    kind: .cfg_join,
+                                    path_condition: String::from("loop_back_edge"),
+                                    evidence: .source_analysis,
+                                    confidence: .structural_only,
+                                    loan_end_kind: .unknown,
+                                    message: String::from("loop back-edge to header (partial order)"),
+                                    rule: String::new(),
+                                    branch_group_id: if (branch_stack.len() > 0) { branch_stack[branch_stack.len() - 1].group_id as i32 } else { -1 },
+                                    loop_id: lframe.loop_id as i32,
+                                });
+                                loop_summaries[li].event_ids.push(eid);
+                                relations.push(OwnershipRelation {
+                                    from_event_id: eid,
+                                    to_event_id: lframe.header_event_id,
+                                    kind: .loop_back_edge,
+                                    note: String::from("back-edge to loop header"),
+                                });
+                            }
+                        }
+                    }
+                    while (branch_stack.len() > 0 && brace_depth == branch_stack[branch_stack.len() - 1].exit_depth) {
+                        let bf = branch_stack.pop();
+                        if let bframe = move bf {
+                            let bi = (bframe.group_id - 1) as usize;
+                            if (bi < branch_groups.len()) {
+                                var jblock = branch_groups[bi].join_block;
+                                if (jblock < 0) {
+                                    block_id += 1;
+                                    jblock = block_id as i32;
+                                    branch_groups[bi].join_block = jblock;
+                                    let eid = *next_event_id;
+                                    *next_event_id += 1;
+                                    events.push(OwnershipEvent {
+                                        event_id: eid,
+                                        place: PlaceId::new("cfg_join", eid),
+                                        range: SourceRange {
+                                            file: String::from(source_path),
+                                            start_byte: line_start_byte,
+                                            end_byte: line_end,
+                                            start_line: line_no,
+                                            start_col: 1,
+                                            end_line: line_no,
+                                            end_col: 2,
+                                        },
+                                        cfg_block_id: jblock as u32,
+                                        kind: .cfg_join,
+                                        path_condition: String::from("branch_join_partial_order"),
+                                        evidence: .source_analysis,
+                                        confidence: .structural_only,
+                                        loan_end_kind: .unknown,
+                                        message: String::from("CFG join (no invented linear ordering across branches)"),
+                                        rule: String::new(),
+                                        branch_group_id: bframe.group_id as i32,
+                                        loop_id: if (loop_stack.len() > 0) { loop_stack[loop_stack.len() - 1].loop_id as i32 } else { -1 },
+                                    });
+                                    branch_groups[bi].event_ids.push(eid);
+                                }
+                                last_closed_branch_chain = bframe.chain_id;
+                                last_closed_branch_depth = bframe.exit_depth;
+                                last_closed_branch_join_block = jblock;
+                                last_closed_branch_header_eid = bframe.header_event_id;
+                                last_closed_branch_group_id = bframe.group_id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        line_no += 1;
+    }
+}
+
+/// Parses real `agni check --format json --diagnostics-version 1.2` (or `1.1`) output
+/// into an `OwnershipReport`.
+pub fn parse_compiler_ownership_json(
+    json_text: StringView,
+    source_path: StringView,
+    source_digest: StringView,
+    source_text: StringView,
+    fallback_target: StringView,
+    cancelled: bool
+): OwnershipReport fails String {
+    if (cancelled) {
+        return ok(OwnershipReport {
+            source_path: String::from(source_path),
+            source_digest: String::from(source_digest),
+            target_triple: String::from(fallback_target),
+            compiler_version: String::new(),
+            ownership_check_status: String::from("cancelled"),
+            stale: false,
+            stale_reason: String::new(),
+            cancelled: true,
+            events: ArrayList<OwnershipEvent>::new(),
+            relations: ArrayList<OwnershipRelation>::new(),
+            branch_groups: ArrayList<BranchGroup>::new(),
+            loop_summaries: ArrayList<LoopSummary>::new(),
+            diagnostics: ArrayList<OwnershipDiagnostic>::new(),
+            display_limit: DEFAULT_DISPLAY_EVENT_LIMIT,
+            truncated_count: 0,
+            has_more: false,
+            has_compiler_proven_data: false,
+        });
+    }
+
+    let doc = match json::parse(json_text) {
+        ok(d) => move d,
+        err(_e) => { return err(String::from("failed to parse agni check JSON diagnostics")); },
+    };
+    let root = doc.root();
+    let schema_ver = json_str_or_empty(root.get("schema_version"));
+    var ev_src: EvidenceSource = .compiler_diag_v11;
+    if (schema_ver.view() == "1.2") {
+        ev_src = .compiler_diag_v12;
+    }
+    let comp_ver = json_str_or_empty(root.get("compiler_version"));
+    var target_s = json_str_or_empty(root.get("target"));
+    if (target_s.is_empty()) {
+        target_s = String::from(fallback_target);
+    }
+    let own_status = json_str_or_empty(root.get("checks").get("ownership"));
+
+    var events = ArrayList<OwnershipEvent>::new();
+    var relations = ArrayList<OwnershipRelation>::new();
+    var branch_groups = ArrayList<BranchGroup>::new();
+    var loop_summaries = ArrayList<LoopSummary>::new();
+    var diagnostics = ArrayList<OwnershipDiagnostic>::new();
+    var next_eid: u64 = 1;
+    var has_proven = false;
+
+    let diags_val = root.get("diagnostics");
+    if (diags_val.kind() == .array) {
+        var it = diags_val.items();
+        while (true) {
+            if let d = it.next() {
+                let code = json_str_or_empty(d.get("code"));
+                let severity = json_str_or_empty(d.get("severity"));
+                let message = json_str_or_empty(d.get("message"));
+                let kind_s = json_str_or_empty(d.get("kind"));
+                let rule_s = json_str_or_empty(d.get("rule"));
+                let migration_id = json_str_or_empty(d.get("migration_id"));
+                let primary_span = parse_json_span(d.get("primary_span"), source_path);
+
+                let attempted_val = d.get("attempted");
+                let att_op = json_str_or_empty(attempted_val.get("operation"));
+                let att_place = json_str_or_empty(attempted_val.get("place"));
+
+                var notes = ArrayList<String>::new();
+                let notes_val = d.get("notes");
+                if (notes_val.kind() == .array) {
+                    var nit = notes_val.items();
+                    while (true) {
+                        if let nv = nit.next() {
+                            notes.push(json_str_or_empty(nv));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                var conf: Confidence = .conservative;
+                var loan_end: LoanEndKind = .unknown;
+                if (code.view() == "E0902") {
+                    conf = .conservative;
+                    loan_end = .unknown;
+                } else if (kind_s.view() == "proven") {
+                    conf = .proven;
+                    loan_end = .proven_loan_end;
+                    has_proven = true;
+                }
+
+                var place = PlaceId::new("diagnostic_site", next_eid);
+                if (!att_place.is_empty()) {
+                    place = split_place_and_projection(att_place.view());
+                }
+
+                let primary_eid = next_eid;
+                next_eid += 1;
+                events.push(OwnershipEvent {
+                    event_id: primary_eid,
+                    place: move place,
+                    range: SourceRange {
+                        file: primary_span.file.clone(),
+                        start_byte: primary_span.start_byte,
+                        end_byte: primary_span.end_byte,
+                        start_line: primary_span.start_line,
+                        start_col: primary_span.start_col,
+                        end_line: primary_span.end_line,
+                        end_col: primary_span.end_col,
+                    },
+                    cfg_block_id: 0,
+                    kind: .error_conflict,
+                    path_condition: String::from("compiler_diagnostic"),
+                    evidence: ev_src,
+                    confidence: conf,
+                    loan_end_kind: loan_end,
+                    message: message.clone(),
+                    rule: rule_s.clone(),
+                    branch_group_id: -1,
+                    loop_id: -1,
+                });
+
+                let origin_val = d.get("origin");
+                if (origin_val.kind() == .array) {
+                    var oit = origin_val.items();
+                    while (true) {
+                        if let ov = oit.next() {
+                            let role = json_str_or_empty(ov.get("role"));
+                            let omsg = json_str_or_empty(ov.get("message"));
+                            let ospan = parse_json_span(ov.get("span"), source_path);
+                            let oeid = next_eid;
+                            next_eid += 1;
+                            var okind: OwnershipEventKind = .shared_loan;
+                            if (role.view().contains("move")) {
+                                okind = .move_op;
+                            } else if (omsg.view().contains("exclusive")) {
+                                okind = .exclusive_loan;
+                            }
+                            var oplace = PlaceId::new("origin_loan", oeid);
+                            if (!att_place.is_empty()) {
+                                oplace = split_place_and_projection(att_place.view());
+                            }
+                            events.push(OwnershipEvent {
+                                event_id: oeid,
+                                place: move oplace,
+                                range: move ospan,
+                                cfg_block_id: 0,
+                                kind: okind,
+                                path_condition: String::from("compiler_origin"),
+                                evidence: ev_src,
+                                confidence: conf,
+                                loan_end_kind: loan_end,
+                                message: move omsg,
+                                rule: rule_s.clone(),
+                                branch_group_id: -1,
+                                loop_id: -1,
+                            });
+                            relations.push(OwnershipRelation {
+                                from_event_id: primary_eid,
+                                to_event_id: oeid,
+                                kind: .origin_loan,
+                                note: move role,
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    let rel_val = d.get("related");
+                    if (rel_val.kind() == .array) {
+                        var rit = rel_val.items();
+                        while (true) {
+                            if let rv = rit.next() {
+                                let rmsg = json_str_or_empty(rv.get("message"));
+                                let rspan = parse_json_span(rv.get("span"), source_path);
+                                let reid = next_eid;
+                                next_eid += 1;
+                                events.push(OwnershipEvent {
+                                    event_id: reid,
+                                    place: PlaceId::new("related_site", reid),
+                                    range: move rspan,
+                                    cfg_block_id: 0,
+                                    kind: classify_operation(att_op.view(), rule_s.view()),
+                                    path_condition: String::from("compiler_related"),
+                                    evidence: ev_src,
+                                    confidence: conf,
+                                    loan_end_kind: loan_end,
+                                    message: move rmsg,
+                                    rule: rule_s.clone(),
+                                    branch_group_id: -1,
+                                    loop_id: -1,
+                                });
+                                relations.push(OwnershipRelation {
+                                    from_event_id: primary_eid,
+                                    to_event_id: reid,
+                                    kind: .conflicts_with,
+                                    note: String::from("related diagnostic span"),
+                                });
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                diagnostics.push(OwnershipDiagnostic {
+                    code: move code,
+                    severity: move severity,
+                    message: move message,
+                    rule: move rule_s,
+                    kind: move kind_s,
+                    attempted_operation: move att_op,
+                    attempted_place: move att_place,
+                    migration_id: move migration_id,
+                    primary_span: move primary_span,
+                    notes: move notes,
+                });
+            } else {
+                break;
+            }
+        }
+    }
+
+    collect_source_structure(
+        source_path,
+        source_text,
+        &mut events,
+        &mut relations,
+        &mut branch_groups,
+        &mut loop_summaries,
+        &mut next_eid,
+        cancelled
+    );
+
+    let total = events.len();
+    var trunc: usize = 0;
+    if (total > DEFAULT_DISPLAY_EVENT_LIMIT) {
+        trunc = total - DEFAULT_DISPLAY_EVENT_LIMIT;
+    }
+
+    return ok(OwnershipReport {
+        source_path: String::from(source_path),
+        source_digest: String::from(source_digest),
+        target_triple: move target_s,
+        compiler_version: move comp_ver,
+        ownership_check_status: move own_status,
+        stale: false,
+        stale_reason: String::new(),
+        cancelled: false,
+        events: move events,
+        relations: move relations,
+        branch_groups: move branch_groups,
+        loop_summaries: move loop_summaries,
+        diagnostics: move diagnostics,
+        display_limit: DEFAULT_DISPLAY_EVENT_LIMIT,
+        truncated_count: trunc,
+        has_more: trunc > 0,
+        has_compiler_proven_data: has_proven,
+    });
+}
+
+/// Runs REAL `agni check <source_path> --format json --diagnostics-version 1.2`
+/// and produces an `OwnershipReport`. Falls back to 1.1 only if 1.2 fails to parse.
+pub fn extract_ownership_report(
+    agni_exe: StringView,
+    source_path: StringView,
+    target_triple: StringView,
+    source_digest: StringView,
+    cancelled: bool
+): OwnershipReport fails String {
+    if (cancelled) {
+        return parse_compiler_ownership_json("{}", source_path, source_digest, "", target_triple, true);
+    }
+    let source_text = match fs::read_to_string(source_path) {
+        ok(s) => move s,
+        err(_e) => { return err(String::from("failed to read source file for ownership inspection")); },
+    };
+
+    let out_v12 = match Command::new(agni_exe)
+        .arg("check")
+        .arg(source_path)
+        .arg("--format")
+        .arg("json")
+        .arg("--diagnostics-version")
+        .arg("1.2")
+        .stdout(.piped)
+        .stderr(.piped)
+        .output() {
+        ok(o) => move o,
+        err(_e) => { return err(String::from("failed to spawn agni check")); },
+    };
+
+    let stdout_v12 = String::from_utf8_lossy(out_v12.stdout.as_slice());
+    if (!stdout_v12.is_empty()) {
+        match parse_compiler_ownership_json(
+            stdout_v12.view(),
+            source_path,
+            source_digest,
+            source_text.view(),
+            target_triple,
+            cancelled
+        ) {
+            ok(r) => { return ok(r); },
+            err(_e) => {},
+        }
+    }
+
+    let out_v11 = match Command::new(agni_exe)
+        .arg("check")
+        .arg(source_path)
+        .arg("--format")
+        .arg("json")
+        .arg("--diagnostics-version")
+        .arg("1.1")
+        .stdout(.piped)
+        .stderr(.piped)
+        .output() {
+        ok(o) => move o,
+        err(_e) => { return err(String::from("failed to spawn agni check (v1.1 fallback)")); },
+    };
+    let stdout_v11 = String::from_utf8_lossy(out_v11.stdout.as_slice());
+    return parse_compiler_ownership_json(
+        stdout_v11.view(),
+        source_path,
+        source_digest,
+        source_text.view(),
+        target_triple,
+        cancelled
+    );
+}

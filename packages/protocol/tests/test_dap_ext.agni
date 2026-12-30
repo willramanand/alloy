@@ -1,0 +1,236 @@
+module test_dap_ext;
+
+import std::collection::hash_set::Set;
+import std::string::String;
+import std::string::StringView;
+import studio_protocol::dap::{
+    DapSession,
+    MAX_INITIAL_VARIABLES,
+    decode_dap_message,
+    encode_attach_request,
+    encode_disconnect_request,
+    encode_evaluate_request,
+    encode_initialize_request,
+    encode_launch_request,
+    encode_scopes_request,
+    encode_set_breakpoints_request,
+    encode_simple_request,
+    encode_stack_trace_request,
+    encode_variables_request,
+};
+import studio_protocol::ext_proto::{
+    EXT_QUARANTINE_THRESHOLD,
+    ExtMessageGuard,
+    ExtProtocolVersion,
+    check_ext_compat,
+    decode_ext_manifest,
+    is_valid_extension_id,
+    validate_ext_manifest,
+};
+
+fn main() {
+    // 1. DAP request encoders produce valid decodable JSON envelopes
+    var sess = DapSession::new();
+    let init_seq = sess.next_request_seq(.initialize);
+    let init_json = match encode_initialize_request(init_seq, "lldb-dap") {
+        ok(s) => move s, err(_) => { assert(false, "encode init failed"); return; },
+    };
+    let init_req = match decode_dap_message(init_json.view().bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode init failed"); return; },
+    };
+    assert(init_req.kind == .request && init_req.command == .initialize && init_req.seq == init_seq, "init roundtrip mismatch");
+
+    let launch_args: StringView[2] = ["--exact", "storage::open"];
+    let launch_seq = sess.next_request_seq(.launch);
+    let launch_json = match encode_launch_request(launch_seq, "target/app.exe", launch_args[0..2], false) {
+        ok(s) => move s, err(_) => { assert(false, "encode launch failed"); return; },
+    };
+    let launch_req = match decode_dap_message(launch_json.view().bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode launch failed"); return; },
+    };
+    assert(launch_req.command == .launch, "launch decode mismatch");
+
+    let attach_json = match encode_attach_request(9, 1234) {
+        ok(s) => move s, err(_) => { assert(false, "encode attach failed"); return; },
+    };
+    assert(!attach_json.is_empty(), "attach json must be non-empty");
+
+    let bp_lines: usize[2] = [12, 42];
+    let bp_json = match encode_set_breakpoints_request(10, "src/main.agni", bp_lines[0..2]) {
+        ok(s) => move s, err(_) => { assert(false, "encode bp failed"); return; },
+    };
+    assert(!bp_json.is_empty(), "setBreakpoints json must be non-empty");
+
+    let st_json = match encode_stack_trace_request(11, 1, 0, 20) {
+        ok(s) => move s, err(_) => { assert(false, "encode stackTrace failed"); return; },
+    };
+    let sc_json = match encode_scopes_request(12, 100) {
+        ok(s) => move s, err(_) => { assert(false, "encode scopes failed"); return; },
+    };
+    let vars_json = match encode_variables_request(13, 200, 0, 500) {
+        ok(s) => move s, err(_) => { assert(false, "encode variables failed"); return; },
+    };
+    let eval_json = match encode_evaluate_request(14, "x + 1", 100, "watch") {
+        ok(s) => move s, err(_) => { assert(false, "encode evaluate failed"); return; },
+    };
+    assert(!st_json.is_empty() && !sc_json.is_empty() && !eval_json.is_empty(), "DAP encoders must succeed");
+    assert(vars_json.view().contains("\"count\":100"), "variables request must clamp count to MAX_INITIAL_VARIABLES (100)");
+
+    // 2. DAP initialize response capability parsing
+    let init_resp_raw = "{\"seq\":1,\"type\":\"response\",\"request_seq\":1,\"success\":true,\"command\":\"initialize\",\"body\":{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsEvaluateForHovers\":true}}";
+    let init_resp = match decode_dap_message(init_resp_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode init resp failed"); return; },
+    };
+    sess.handle_message(&init_resp);
+
+    // 3. DAP event reordering: `initialized` arrives BEFORE `launch` response!
+    let initialized_ev_raw = "{\"seq\":2,\"type\":\"event\",\"event\":\"initialized\"}";
+    let initialized_ev = match decode_dap_message(initialized_ev_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode initialized failed"); return; },
+    };
+    sess.handle_message(&initialized_ev);
+    assert(sess.initialized_received(), "initialized flag must be set");
+    assert(!sess.launch_response_received(), "launch response has NOT arrived yet");
+    assert(sess.state() == .configuring, "must enter configuring even before launch response");
+    assert(sess.should_configure(), "must immediately allow setBreakpoints + configurationDone");
+
+    let cfg_seq = sess.next_request_seq(.configuration_done);
+    let cfg_json = match encode_simple_request(cfg_seq, .configuration_done) {
+        ok(s) => move s, err(_) => { assert(false, "encode configurationDone failed"); return; },
+    };
+    assert(!cfg_json.is_empty() && !sess.should_configure(), "configurationDone sent must clear should_configure");
+
+    // Launch response arrives AFTER initialized and configurationDone!
+    let launch_resp_raw = "{\"seq\":3,\"type\":\"response\",\"request_seq\":2,\"success\":true,\"command\":\"launch\"}";
+    let launch_resp = match decode_dap_message(launch_resp_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode launch resp failed"); return; },
+    };
+    sess.handle_message(&launch_resp);
+    assert(sess.launch_response_received(), "launch response flag must be set");
+    assert(sess.state() == .running, "must transition to running after deferred launch response");
+
+    // 4. Stop-generation handle invalidation (P07)
+    let stopped_raw = "{\"seq\":4,\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\",\"threadId\":7}}";
+    let stopped_ev = match decode_dap_message(stopped_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode stopped failed"); return; },
+    };
+    sess.handle_message(&stopped_ev);
+    assert(sess.state() == .stopped, "session must be stopped");
+    let gen1 = sess.stop_generation();
+
+    let f_handle = match sess.register_frame(101) {
+        ok(h) => h, err(_) => { assert(false, "register_frame failed"); return; },
+    };
+    let v_handle = match sess.register_var_ref(201) {
+        ok(h) => h, err(_) => { assert(false, "register_var_ref failed"); return; },
+    };
+    assert(sess.validate_frame_handle(f_handle), "frame handle must be valid in its stop gen");
+    assert(sess.validate_var_handle(v_handle), "var handle must be valid in its stop gen");
+
+    // Resume via `continued` event -> invalidates handles immediately
+    let cont_raw = "{\"seq\":5,\"type\":\"event\",\"event\":\"continued\",\"body\":{\"threadId\":7,\"allThreadsContinued\":true}}";
+    let cont_ev = match decode_dap_message(cont_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode continued failed"); return; },
+    };
+    sess.handle_message(&cont_ev);
+    assert(sess.state() == .running, "session must be running after continued");
+    assert(sess.stop_generation() > gen1, "stop_generation must increment on resume");
+    assert(!sess.validate_frame_handle(f_handle), "old frame handle must be rejected while running");
+    assert(!sess.validate_var_handle(v_handle), "old var handle must be rejected while running");
+
+    // Second stop -> old handles remain invalid even while stopped again!
+    sess.handle_message(&stopped_ev);
+    assert(sess.state() == .stopped, "session must be stopped on hit 2");
+    assert(!sess.validate_frame_handle(f_handle), "gen1 frame handle must NEVER be valid in gen2");
+    assert(!sess.validate_var_handle(v_handle), "gen1 var handle must NEVER be valid in gen2");
+
+    let f_handle2 = match sess.register_frame(101) {
+        ok(h) => h, err(_) => { assert(false, "register_frame gen2 failed"); return; },
+    };
+    assert(sess.validate_frame_handle(f_handle2), "fresh gen2 handle must be valid");
+
+    // Terminate -> clears everything
+    let term_raw = "{\"seq\":6,\"type\":\"event\",\"event\":\"terminated\"}";
+    let term_ev = match decode_dap_message(term_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode terminated failed"); return; },
+    };
+    sess.handle_message(&term_ev);
+    assert(sess.state() == .terminated, "session must be terminated");
+    assert(!sess.validate_frame_handle(f_handle2), "terminated session must reject handles");
+    assert(sess.stale_handles_rejected() == 5, "stale reject counter must equal 5");
+
+    // Verify explicit disconnect terminateDebuggee control (attach/detach safety)
+    let disc_detach = match encode_disconnect_request(20, false) {
+        ok(s) => move s, err(_) => { assert(false, "encode disconnect false failed"); return; },
+    };
+    let disc_kill = match encode_disconnect_request(21, true) {
+        ok(s) => move s, err(_) => { assert(false, "encode disconnect true failed"); return; },
+    };
+    assert(disc_detach.view().contains("\"terminateDebuggee\":false"), "detach must set terminateDebuggee:false");
+    assert(disc_kill.view().contains("\"terminateDebuggee\":true"), "stop must set terminateDebuggee:true");
+
+    // Failed launch/attach response must transition to .terminated and invalidate handles
+    var fail_sess = DapSession::new();
+    let _fl = fail_sess.next_request_seq(.launch);
+    let fail_launch_raw = "{\"seq\":1,\"type\":\"response\",\"request_seq\":1,\"success\":false,\"command\":\"launch\",\"message\":\"exec not found\"}";
+    let fail_launch_msg = match decode_dap_message(fail_launch_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode fail launch failed"); return; },
+    };
+    fail_sess.handle_message(&fail_launch_msg);
+    assert(fail_sess.state() == .terminated, "failed launch response must transition to terminated");
+
+    var fail_attach_sess = DapSession::new();
+    let _fa = fail_attach_sess.next_request_seq(.attach);
+    let fail_attach_raw = "{\"seq\":1,\"type\":\"response\",\"request_seq\":1,\"success\":false,\"command\":\"attach\",\"message\":\"ptrace denied\"}";
+    let fail_attach_msg = match decode_dap_message(fail_attach_raw.bytes()) {
+        ok(m) => move m, err(_) => { assert(false, "decode fail attach failed"); return; },
+    };
+    fail_attach_sess.handle_message(&fail_attach_msg);
+    assert(fail_attach_sess.state() == .terminated, "failed attach response must transition to terminated");
+
+    // 5. Extension protocol P14: version compat, manifest validation, rate guard & quarantine
+    let host_v = ExtProtocolVersion::new(1, 3);
+    assert(check_ext_compat(host_v, ExtProtocolVersion::new(1, 3)) == .compatible, "exact version compatible");
+    assert(check_ext_compat(host_v, ExtProtocolVersion::new(1, 1)) == .compatible_older_minor, "older minor compatible");
+    assert(check_ext_compat(host_v, ExtProtocolVersion::new(1, 4)) == .requires_newer_host_minor, "newer minor rejected");
+    assert(check_ext_compat(host_v, ExtProtocolVersion::new(2, 0)) == .incompatible_major, "major mismatch rejected");
+
+    assert(is_valid_extension_id("agni.dark-theme"), "valid namespaced id");
+    assert(!is_valid_extension_id("invalid"), "missing dot rejected");
+    assert(!is_valid_extension_id("Agni.Theme"), "uppercase rejected");
+    assert(!is_valid_extension_id("a.b.c"), "multiple dots rejected");
+
+    let manifest_json = "{\"id\":\"agni.theme-pack\",\"name\":\"Agni Theme Pack\",\"version\":\"1.0.0\",\"protocolVersion\":{\"major\":1,\"minor\":2},\"minHostApi\":{\"major\":1,\"minor\":0},\"permissions\":[\"read_workspace\"],\"contributions\":[\"theme\",\"keymap\"],\"maxMsgBytes\":65536,\"maxMsgsPerSec\":60,\"maxViewDepth\":8}";
+    let manifest = match decode_ext_manifest(manifest_json) {
+        ok(mf) => move mf, err(_) => { assert(false, "decode manifest failed"); return; },
+    };
+    assert(manifest.contributions.len() == 2, "must parse contributions array");
+    var existing = Set<String>::new();
+    let val_ok = validate_ext_manifest(&manifest, host_v, &existing, false);
+    assert(val_ok.ok && val_ok.compat == .compatible_older_minor, "valid older-minor manifest must pass");
+
+    existing.insert(String::from("agni.theme-pack"));
+    let val_dup = validate_ext_manifest(&manifest, host_v, &existing, false);
+    assert(!val_dup.ok && val_dup.error == .duplicate_id, "duplicate ID must fail");
+
+    let priv_json = "{\"id\":\"evil.runner\",\"name\":\"Evil\",\"version\":\"1.0.0\",\"protocolVersion\":{\"major\":1,\"minor\":0},\"permissions\":[\"process_exec\"]}";
+    let priv_mf = match decode_ext_manifest(priv_json) {
+        ok(mf) => move mf, err(_) => { assert(false, "decode priv manifest failed"); return; },
+    };
+    let val_priv = validate_ext_manifest(&priv_mf, host_v, &existing, false);
+    assert(!val_priv.ok && val_priv.error == .ungranted_permission, "privileged perm must fail in declarative mode");
+
+    // Rate limiter, session rotation, and quarantine after 3 violations
+    var guard = ExtMessageGuard::new(42, 1024, 2);
+    assert(guard.validate_incoming(42, 512, 1000) == .none, "msg 1 ok");
+    assert(guard.validate_incoming(42, 512, 1200) == .none, "msg 2 ok");
+    assert(guard.validate_incoming(42, 512, 1300) == .rate_limited, "msg 3 rate limited (v=1)");
+    assert(guard.validate_incoming(42, 2048, 2500) == .limit_exceeded, "oversized msg rejected (v=2)");
+    assert(!guard.is_quarantined(), "not quarantined before threshold");
+    guard.rotate_session(99);
+    assert(guard.validate_incoming(42, 64, 3000) == .invalid_session, "old session rejected (v=3)");
+    assert(guard.is_quarantined(), "must quarantine after EXT_QUARANTINE_THRESHOLD violations");
+    assert(guard.validate_incoming(99, 64, 4000) == .quarantined, "quarantined guard blocks all calls");
+    assert(guard.violations() == EXT_QUARANTINE_THRESHOLD, "violation count mismatch");
+    assert(MAX_INITIAL_VARIABLES == 100, "sanity check MAX_INITIAL_VARIABLES");
+}

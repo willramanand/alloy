@@ -1,0 +1,2064 @@
+module lsp_client;
+
+import context;
+import syntax;
+import std::collection::array_list::ArrayList;
+import std::io::buffered::ByteWriter;
+import std::io::error::IoError;
+import std::io::stream::Read;
+import std::io::stream::Write;
+import std::json;
+import std::json::writer::Format;
+import std::json::writer::Writer;
+import std::process::Child;
+import std::process::ChildStderr;
+import std::process::ChildStdin;
+import std::process::ChildStdout;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Condvar;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::thread::VoidJoinHandle;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+// Server bounds mirroring Agni 0.18.0 (`src/lsp/Bounds.hpp`).
+pub const LSP_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const LSP_MAX_HEADER_BYTES: usize = 8192;
+pub const LSP_MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+pub const LSP_MAX_OPEN_DOCUMENTS: usize = 256;
+pub const LSP_MAX_OPEN_BYTES: usize = 64 * 1024 * 1024;
+pub const LSP_MAX_CONTENT_CHANGES: usize = 1024;
+pub const LSP_MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+pub const DEFAULT_DEBOUNCE_MS: u64 = 80;
+pub const DEFAULT_MAX_RESTARTS: u32 = 1;
+
+pub struct LspError {
+    pub message: String;
+}
+
+fn lsp_err(msg: StringView): LspError {
+    return LspError { message: String::from(msg) };
+}
+
+fn lsp_err_owned(msg: String): LspError {
+    return LspError { message: move msg };
+}
+
+pub enum LspEncoding: Copy {
+    utf8,
+    utf16,
+}
+
+pub fn encoding_wire_name(enc: LspEncoding): StringView {
+    return match enc {
+        .utf8 => "utf-8",
+        .utf16 => "utf-16",
+    };
+}
+
+/// Content-Length byte-counted framing encoder.
+pub fn encode_lsp_frame(body: StringView): ArrayList<u8> {
+    let body_bytes = body.bytes();
+    var out = ArrayList<u8>::with_capacity(body_bytes.len() + 32);
+    out.extend_from_slice("Content-Length: ".bytes());
+    let len_str = format_usize(body_bytes.len());
+    out.extend_from_slice(len_str.as_bytes());
+    out.extend_from_slice("\r\n\r\n".bytes());
+    out.extend_from_slice(body_bytes);
+    return out;
+}
+
+fn format_usize(n: usize): String {
+    var v = n;
+    if (v == 0) {
+        return String::from("0");
+    }
+    var rev = ArrayList<u8>::new();
+    while (v > 0) {
+        rev.push(b'0' + ((v % 10) as u8));
+        v /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::from("0"),
+    };
+}
+
+fn format_i64(n: i64): String {
+    if (n >= 0) {
+        return format_usize(n as usize);
+    }
+    var out = String::from("-");
+    let mag = (0 - n) as usize;
+    out.push_str(format_usize(mag).view());
+    return out;
+}
+
+fn write_all_stdin(stdin: &mut ChildStdin, bytes: Slice<u8>) fails LspError {
+    var written: usize = 0;
+    while (written < bytes.len()) {
+        match stdin.write(bytes[written..bytes.len()]) {
+            ok(n) => {
+                if (n == 0) {
+                    return err(lsp_err("broken pipe writing to agni lsp stdin"));
+                }
+                written += n;
+            },
+            err(_) => {
+                return err(lsp_err("io error writing to agni lsp stdin"));
+            },
+        }
+    }
+    return ok();
+}
+
+// ------------------------------------------------------------------ JSON helpers
+
+fn json_to_string(bw: ByteWriter): String {
+    let bytes = (move bw).into_bytes();
+    return match String::from_utf8(move bytes) {
+        ok(s) => s,
+        err(_) => String::from("{}"),
+    };
+}
+
+fn find_header_end(buf: Slice<u8>): usize? {
+    if (buf.len() < 4) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + 3 < buf.len()) {
+        if (buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n') {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn ascii_lower(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + 32;
+    }
+    return b;
+}
+
+fn trim_ows(bytes: Slice<u8>): Slice<u8> {
+    var s: usize = 0;
+    var e = bytes.len();
+    while (s < e && (bytes[s] == b' ' || bytes[s] == b'\t')) {
+        s += 1;
+    }
+    while (e > s && (bytes[e - 1] == b' ' || bytes[e - 1] == b'\t')) {
+        e -= 1;
+    }
+    return bytes[s..e];
+}
+
+fn slice_eq_ci(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    for (i in 0..a.len()) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parse_content_length(headers: Slice<u8>): usize fails LspError {
+    var found = false;
+    var value: usize = 0;
+    var pos: usize = 0;
+    let target = "content-length".bytes();
+    while (pos < headers.len()) {
+        var end = pos;
+        while (end < headers.len()) {
+            if (end + 1 < headers.len() && headers[end] == b'\r' && headers[end + 1] == b'\n') {
+                break;
+            }
+            end += 1;
+        }
+        let line = headers[pos..end];
+        pos = if (end + 2 <= headers.len()) { end + 2 } else { headers.len() };
+        var colon: usize? = null;
+        for (i in 0..line.len()) {
+            if (line[i] == b':') {
+                colon = i;
+                break;
+            }
+        }
+        if let ci = colon {
+            if (ci == 0) {
+                return err(lsp_err("malformed LSP header line"));
+            }
+            let name = trim_ows(line[0..ci]);
+            let val_raw = trim_ows(line[(ci + 1)..line.len()]);
+            if (slice_eq_ci(name, target)) {
+                if (found) {
+                    return err(lsp_err("duplicate Content-Length header"));
+                }
+                if (val_raw.len() == 0 || val_raw.len() > 12) {
+                    return err(lsp_err("invalid Content-Length value"));
+                }
+                var parsed: usize = 0;
+                for (i in 0..val_raw.len()) {
+                    let ch = val_raw[i];
+                    if (ch < b'0' || ch > b'9') {
+                        return err(lsp_err("non-digit in Content-Length header"));
+                    }
+                    parsed = parsed * 10 + ((ch - b'0') as usize);
+                }
+                if (parsed > LSP_MAX_MESSAGE_BYTES) {
+                    return err(lsp_err("Content-Length exceeds 16 MiB message limit"));
+                }
+                value = parsed;
+                found = true;
+            }
+        } else {
+            return err(lsp_err("missing colon in LSP header line"));
+        }
+    }
+    if (!found) {
+        return err(lsp_err("missing Content-Length header"));
+    }
+    return ok(value);
+}
+
+// ------------------------------------------------------------------ background IO queues
+
+struct StderrState {
+    tail: ArrayList<u8>;
+    total_bytes: usize;
+}
+
+struct InboundQueue {
+    frames: ArrayList<String>;
+    closed: bool;
+    read_error: String;
+}
+
+fn spawn_stderr_drain(stderr_pipe: ChildStderr, state: AtomicShared<Mutex<StderrState>>): VoidJoinHandle {
+    var pipe = move stderr_pipe;
+    return thread::start_void(fn [move pipe, move state]() {
+        var buf: u8[4096] = [0; 4096];
+        while (true) {
+            match pipe.read(&mut buf) {
+                ok(n) => {
+                    if (n == 0) {
+                        break;
+                    }
+                    var g = state.get().lock();
+                    let st = g.get_mut();
+                    st.total_bytes += n;
+                    if (st.tail.len() + n > LSP_MAX_STDERR_TAIL_BYTES) {
+                        let drop_n = (st.tail.len() + n) - LSP_MAX_STDERR_TAIL_BYTES;
+                        if (drop_n >= st.tail.len()) {
+                            st.tail.clear();
+                        } else {
+                            var keep = ArrayList<u8>::with_capacity(st.tail.len() - drop_n + n);
+                            let tslice = st.tail.as_slice();
+                            keep.extend_from_slice(tslice[drop_n..tslice.len()]);
+                            st.tail = move keep;
+                        }
+                    }
+                    if (n > LSP_MAX_STDERR_TAIL_BYTES) {
+                        st.tail.extend_from_slice(buf[(n - LSP_MAX_STDERR_TAIL_BYTES)..n]);
+                    } else {
+                        st.tail.extend_from_slice(buf[0..n]);
+                    }
+                },
+                err(_) => {
+                    break;
+                },
+            }
+        }
+    });
+}
+
+fn spawn_stdout_reader(
+    stdout_pipe: ChildStdout,
+    queue: AtomicShared<Mutex<InboundQueue>>,
+    notify: AtomicShared<Condvar>
+): VoidJoinHandle {
+    var pipe = move stdout_pipe;
+    return thread::start_void(fn [move pipe, move queue, move notify]() {
+        var raw = ArrayList<u8>::with_capacity(16384);
+        var chunk: u8[8192] = [0; 8192];
+        var err_msg = String::new();
+        while (true) {
+            // Drain all complete frames currently buffered in `raw`.
+            var made_progress = true;
+            while (made_progress) {
+                made_progress = false;
+                if let hend = find_header_end(raw.as_slice()) {
+                    if (hend > LSP_MAX_HEADER_BYTES) {
+                        err_msg = String::from("header section exceeds 8192 bytes");
+                        break;
+                    }
+                    let rslice = raw.as_slice();
+                    var body_len: usize = 0;
+                    var len_ok = false;
+                    match parse_content_length(rslice[0..hend]) {
+                        ok(len) => {
+                            body_len = len;
+                            len_ok = true;
+                        },
+                        err(e) => {
+                            err_msg = move e.message;
+                        },
+                    };
+                    if (!len_ok) {
+                        break;
+                    }
+                    let frame_end = hend + 4 + body_len;
+                    if (raw.len() >= frame_end) {
+                        var body_vec = ArrayList<u8>::with_capacity(body_len);
+                        body_vec.extend_from_slice(rslice[(hend + 4)..frame_end]);
+                        let body_str = String::from_utf8_lossy(body_vec.as_slice());
+                        var rem = ArrayList<u8>::with_capacity(raw.len() - frame_end);
+                        if (frame_end < raw.len()) {
+                            rem.extend_from_slice(rslice[frame_end..rslice.len()]);
+                        }
+                        raw = move rem;
+                        {
+                            var g = queue.get().lock();
+                            g.get_mut().frames.push(move body_str);
+                        }
+                        notify.get().notify_all();
+                        made_progress = true;
+                    }
+                } else if (raw.len() > LSP_MAX_HEADER_BYTES) {
+                    err_msg = String::from("unterminated header exceeds 8192 bytes");
+                    break;
+                }
+            }
+            if (!err_msg.is_empty()) {
+                break;
+            }
+            match pipe.read(&mut chunk) {
+                ok(n) => {
+                    if (n == 0) {
+                        break;
+                    }
+                    raw.extend_from_slice(chunk[0..n]);
+                },
+                err(_) => {
+                    break;
+                },
+            }
+        }
+        {
+            var g = queue.get().lock();
+            let q = g.get_mut();
+            q.closed = true;
+            if (!err_msg.is_empty()) {
+                q.read_error = move err_msg;
+            }
+        }
+        notify.get().notify_all();
+    });
+}
+
+// ------------------------------------------------------------------ state models
+
+/// Shadow state of an open document tracked by the client.
+pub struct ShadowDoc {
+    pub uri: String;
+    pub language_id: String;
+    pub text: String;
+    pub client_version: i64;
+    pub sent_version: i64;
+    pub open_on_server: bool;
+    pub is_dirty: bool;
+    pub suspended_reason: String;
+}
+
+pub struct PendingRequest {
+    pub id: i64;
+    pub uri: String;
+    pub doc_version: i64;
+    pub generation: u64;
+    pub method: String;
+    pub cancelled: bool;
+}
+
+/// Trailing debounce entry coalescing rapid edits per URI (default 80 ms).
+pub struct DebounceEntry {
+    pub uri: String;
+    pub dirty_since: Instant;
+    pub last_edit: Instant;
+    pub pending_edits: u64;
+}
+
+pub struct DebounceScheduler {
+    pub debounce_ms: u64;
+    pub entries: ArrayList<DebounceEntry>;
+}
+
+pub fn DebounceScheduler::new(debounce_ms: u64): DebounceScheduler {
+    return DebounceScheduler {
+        debounce_ms: debounce_ms,
+        entries: ArrayList<DebounceEntry>::new(),
+    };
+}
+
+pub mut fn DebounceScheduler.record_edit(uri: StringView, now: Instant) {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.entries.len()) {
+        if (context::str_eq(self.entries[i].uri.view(), norm.view())) {
+            self.entries[i].last_edit = now;
+            self.entries[i].pending_edits += 1;
+            return;
+        }
+    }
+    self.entries.push(DebounceEntry {
+        uri: move norm,
+        dirty_since: now,
+        last_edit: now,
+        pending_edits: 1,
+    });
+}
+
+pub mut fn DebounceScheduler.take_due(now: Instant): ArrayList<String> {
+    var ready = ArrayList<String>::new();
+    var keep = ArrayList<DebounceEntry>::new();
+    for (i in 0..self.entries.len()) {
+        let elapsed = now.duration_since(self.entries[i].last_edit).as_millis();
+        if (elapsed >= self.debounce_ms) {
+            ready.push(self.entries[i].uri.clone());
+        } else {
+            keep.push(DebounceEntry {
+                uri: self.entries[i].uri.clone(),
+                dirty_since: self.entries[i].dirty_since,
+                last_edit: self.entries[i].last_edit,
+                pending_edits: self.entries[i].pending_edits,
+            });
+        }
+    }
+    self.entries = move keep;
+    return ready;
+}
+
+pub mut fn DebounceScheduler.clear_uri(uri: StringView): bool {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.entries.len()) {
+        if (context::str_eq(self.entries[i].uri.view(), norm.view())) {
+            let _r = self.entries.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Normalized diagnostic record for clean-vs-incremental & CLI oracle comparisons.
+pub struct NormalizedDiagnostic {
+    pub line: u32;
+    pub character: u32;
+    pub end_line: u32;
+    pub end_character: u32;
+    pub severity: u32;
+    pub code: String;
+    pub message: String;
+}
+
+pub fn NormalizedDiagnostic.eq(other: &NormalizedDiagnostic): bool {
+    return self.line == other.line &&
+        self.character == other.character &&
+        self.end_line == other.end_line &&
+        self.end_character == other.end_character &&
+        self.severity == other.severity &&
+        context::str_eq(self.code.view(), other.code.view()) &&
+        context::str_eq(self.message.view(), other.message.view());
+}
+
+fn diag_lt(a: &NormalizedDiagnostic, b: &NormalizedDiagnostic): bool {
+    if (a.line != b.line) { return a.line < b.line; }
+    if (a.character != b.character) { return a.character < b.character; }
+    if (a.severity != b.severity) { return a.severity < b.severity; }
+    if (!context::str_eq(a.code.view(), b.code.view())) {
+        return context::str_lt(a.code.view(), b.code.view());
+    }
+    return context::str_lt(a.message.view(), b.message.view());
+}
+
+pub fn sort_diagnostics(items: &mut ArrayList<NormalizedDiagnostic>) {
+    let n = items.len();
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && diag_lt(&items[j], &items[j - 1])) {
+            let tmp = NormalizedDiagnostic {
+                line: items[j].line,
+                character: items[j].character,
+                end_line: items[j].end_line,
+                end_character: items[j].end_character,
+                severity: items[j].severity,
+                code: items[j].code.clone(),
+                message: items[j].message.clone(),
+            };
+            items[j] = NormalizedDiagnostic {
+                line: items[j - 1].line,
+                character: items[j - 1].character,
+                end_line: items[j - 1].end_line,
+                end_character: items[j - 1].end_character,
+                severity: items[j - 1].severity,
+                code: items[j - 1].code.clone(),
+                message: items[j - 1].message.clone(),
+            };
+            items[j - 1] = move tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn diagnostics_equal(a: &ArrayList<NormalizedDiagnostic>, b: &ArrayList<NormalizedDiagnostic>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    for (i in 0..a.len()) {
+        if (!a[i].eq(&b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Normalized symbol record for clean-vs-incremental oracle comparisons.
+pub struct NormalizedSymbol {
+    pub name: String;
+    pub kind: u32;
+    pub start_line: u32;
+    pub start_character: u32;
+    pub end_line: u32;
+    pub end_character: u32;
+}
+
+pub fn NormalizedSymbol.eq(other: &NormalizedSymbol): bool {
+    return self.kind == other.kind &&
+        self.start_line == other.start_line &&
+        self.start_character == other.start_character &&
+        self.end_line == other.end_line &&
+        self.end_character == other.end_character &&
+        context::str_eq(self.name.view(), other.name.view());
+}
+
+fn sym_lt(a: &NormalizedSymbol, b: &NormalizedSymbol): bool {
+    if (a.start_line != b.start_line) { return a.start_line < b.start_line; }
+    if (a.start_character != b.start_character) { return a.start_character < b.start_character; }
+    if (a.kind != b.kind) { return a.kind < b.kind; }
+    return context::str_lt(a.name.view(), b.name.view());
+}
+
+pub fn sort_symbols(items: &mut ArrayList<NormalizedSymbol>) {
+    let n = items.len();
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && sym_lt(&items[j], &items[j - 1])) {
+            let tmp = NormalizedSymbol {
+                name: items[j].name.clone(),
+                kind: items[j].kind,
+                start_line: items[j].start_line,
+                start_character: items[j].start_character,
+                end_line: items[j].end_line,
+                end_character: items[j].end_character,
+            };
+            items[j] = NormalizedSymbol {
+                name: items[j - 1].name.clone(),
+                kind: items[j - 1].kind,
+                start_line: items[j - 1].start_line,
+                start_character: items[j - 1].start_character,
+                end_line: items[j - 1].end_line,
+                end_character: items[j - 1].end_character,
+            };
+            items[j - 1] = move tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn symbols_equal(a: &ArrayList<NormalizedSymbol>, b: &ArrayList<NormalizedSymbol>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    for (i in 0..a.len()) {
+        if (!a[i].eq(&b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Stored `publishDiagnostics` snapshot per URI.
+pub struct DiagnosticSnapshot {
+    pub uri: String;
+    pub version: i64;
+    pub has_version: bool;
+    pub generation: u64;
+    pub diagnostics: ArrayList<NormalizedDiagnostic>;
+    pub update_count: u64;
+}
+
+// ------------------------------------------------------------------ LspClient
+
+/// Real stdio client driving a live `agni lsp --stdio` child process.
+pub struct LspClient {
+    pub agni_path: String;
+    pub root_uri: String;
+    pub encoding: LspEncoding;
+    pub negotiated_encoding: String;
+    pub server_name: String;
+    pub server_version: String;
+    pub generation: u64;
+    pub restart_count: u32;
+    pub max_restarts: u32;
+    pub dropped_stale_replies: u64;
+    pub replayed_docs_on_restart: u64;
+    pub alive: bool;
+    pub next_request_id: i64;
+    pub docs: ArrayList<ShadowDoc>;
+    pub pending: ArrayList<PendingRequest>;
+    pub diagnostics: ArrayList<DiagnosticSnapshot>;
+    pub debouncer: DebounceScheduler;
+    pub initialize_response: String;
+    child: Child?;
+    stdin: ChildStdin?;
+    reader_thread: ArrayList<VoidJoinHandle>;
+    stderr_thread: ArrayList<VoidJoinHandle>;
+    inbound: AtomicShared<Mutex<InboundQueue>>;
+    notify: AtomicShared<Condvar>;
+    stderr_state: AtomicShared<Mutex<StderrState>>;
+}
+
+fn new_inbound(): AtomicShared<Mutex<InboundQueue>> {
+    return AtomicShared::new(Mutex::new(InboundQueue {
+        frames: ArrayList<String>::new(),
+        closed: false,
+        read_error: String::new(),
+    }));
+}
+
+fn new_notify(): AtomicShared<Condvar> {
+    return AtomicShared::new(Condvar::new());
+}
+
+fn new_stderr(): AtomicShared<Mutex<StderrState>> {
+    return AtomicShared::new(Mutex::new(StderrState {
+        tail: ArrayList<u8>::new(),
+        total_bytes: 0,
+    }));
+}
+
+/// Spawns a real `agni lsp --stdio` child process and attaches independent stdout/stderr threads.
+pub fn LspClient::spawn(
+    agni_path: StringView,
+    root_uri: StringView,
+    encoding: LspEncoding
+): LspClient fails LspError {
+    var client = LspClient {
+        agni_path: String::from(agni_path),
+        root_uri: String::from(root_uri),
+        encoding: encoding,
+        negotiated_encoding: String::new(),
+        server_name: String::new(),
+        server_version: String::new(),
+        generation: 1,
+        restart_count: 0,
+        max_restarts: DEFAULT_MAX_RESTARTS,
+        dropped_stale_replies: 0,
+        replayed_docs_on_restart: 0,
+        alive: false,
+        next_request_id: 1,
+        docs: ArrayList<ShadowDoc>::new(),
+        pending: ArrayList<PendingRequest>::new(),
+        diagnostics: ArrayList<DiagnosticSnapshot>::new(),
+        debouncer: DebounceScheduler::new(DEFAULT_DEBOUNCE_MS),
+        initialize_response: String::new(),
+        child: null,
+        stdin: null,
+        reader_thread: ArrayList<VoidJoinHandle>::new(),
+        stderr_thread: ArrayList<VoidJoinHandle>::new(),
+        inbound: new_inbound(),
+        notify: new_notify(),
+        stderr_state: new_stderr(),
+    };
+    try client.spawn_process();
+    return ok(client);
+}
+
+mut fn LspClient.spawn_process() fails LspError {
+    let cmd = Command::new(self.agni_path.view())
+        .arg("lsp")
+        .arg("--stdio")
+        .stdin(.piped)
+        .stdout(.piped)
+        .stderr(.piped);
+    var child = match cmd.start() {
+        ok(c) => move c,
+        err(_) => {
+            return err(lsp_err("failed to spawn agni lsp --stdio"));
+        },
+    };
+    let child_stdin = child.take_stdin();
+    let child_stdout = child.take_stdout();
+    let child_stderr = child.take_stderr();
+    if (child_stdin == null || child_stdout == null || child_stderr == null) {
+        discard child.kill();
+        discard child.wait();
+        return err(lsp_err("failed to capture agni lsp stdio pipes"));
+    }
+    self.inbound = new_inbound();
+    self.notify = new_notify();
+    self.stderr_state = new_stderr();
+    if let so = move child_stdout {
+        self.reader_thread.push(spawn_stdout_reader(move so, self.inbound.clone(), self.notify.clone()));
+    }
+    if let se = move child_stderr {
+        self.stderr_thread.push(spawn_stderr_drain(move se, self.stderr_state.clone()));
+    }
+    self.stdin = move child_stdin;
+    self.child = move child;
+    self.alive = true;
+    return ok();
+}
+
+pub fn LspClient.stderr_tail(): String {
+    var g = self.stderr_state.get().lock();
+    return String::from_utf8_lossy(g.get_mut().tail.as_slice());
+}
+
+pub fn LspClient.server_pid(): u32 {
+    if let c = &self.child {
+        return c.id();
+    }
+    return 0;
+}
+
+mut fn LspClient.send_raw(body: StringView) fails LspError {
+    if (!self.alive) {
+        return err(lsp_err("agni lsp process is not alive"));
+    }
+    if (body.byte_len() > LSP_MAX_MESSAGE_BYTES) {
+        return err(lsp_err("outbound LSP message exceeds 16 MiB limit"));
+    }
+    let frame = encode_lsp_frame(body);
+    if let s = &mut self.stdin {
+        try write_all_stdin(s, frame.as_slice());
+        return ok();
+    }
+    return err(lsp_err("agni lsp stdin pipe closed"));
+}
+
+fn LspClient.total_open_bytes(): usize {
+    var total: usize = 0;
+    for (i in 0..self.docs.len()) {
+        total += self.docs[i].text.len();
+    }
+    return total;
+}
+
+mut fn LspClient.drop_pending(id: i64) {
+    for (i in 0..self.pending.len()) {
+        if (self.pending[i].id == id) {
+            discard self.pending.remove(i);
+            return;
+        }
+    }
+}
+
+mut fn LspClient.pop_frame_timeout(timeout_ms: u64): String? fails LspError {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while (true) {
+        {
+            var g = self.inbound.get().lock();
+            if (g.get_mut().frames.len() > 0) {
+                return ok(g.get_mut().frames.remove(0));
+            }
+            if (g.get_mut().closed) {
+                if (!g.get_mut().read_error.is_empty()) {
+                    return err(lsp_err_owned(g.get_mut().read_error.clone()));
+                }
+                return ok(null);
+            }
+            let now = Instant::now();
+            if (now >= deadline) {
+                return ok(null);
+            }
+            let remain = deadline.duration_since(now);
+            let _w = self.notify.get().wait_timeout(&mut g, remain);
+        }
+    }
+    return ok(null);
+}
+
+fn parse_normalized_diagnostics(doc: &json::Document): ArrayList<NormalizedDiagnostic> {
+    var out = ArrayList<NormalizedDiagnostic>::new();
+    let diags = doc.root().get("params").get("diagnostics");
+    var it = diags.items();
+    while (true) {
+        if let d = it.next() {
+            let r = d.get("range");
+            let st = r.get("start");
+            let en = r.get("end");
+            let line = (st.get("line").as_u64() ?? 0) as u32;
+            let ch = (st.get("character").as_u64() ?? 0) as u32;
+            let eline = (en.get("line").as_u64() ?? 0) as u32;
+            let ech = (en.get("character").as_u64() ?? 0) as u32;
+            let sev = (d.get("severity").as_u64() ?? 0) as u32;
+            let code = if let cs = d.get("code").as_str() {
+                String::from(cs)
+            } else if let ci = d.get("code").as_i64() {
+                format_i64(ci)
+            } else {
+                String::new()
+            };
+            let msg = if let ms = d.get("message").as_str() {
+                String::from(ms)
+            } else {
+                String::new()
+            };
+            out.push(NormalizedDiagnostic {
+                line: line,
+                character: ch,
+                end_line: eline,
+                end_character: ech,
+                severity: sev,
+                code: move code,
+                message: move msg,
+            });
+        } else {
+            break;
+        }
+    }
+    sort_diagnostics(&mut out);
+    return out;
+}
+
+mut fn LspClient.handle_notification(raw_json: StringView) {
+    let doc = match json::parse(raw_json) {
+        ok(d) => move d,
+        err(_) => { return; },
+    };
+    let method = doc.root().get("method").as_str() ?? "";
+    if (!context::str_eq(method, "textDocument/publishDiagnostics")) {
+        return;
+    }
+    let params = doc.root().get("params");
+    let uri_raw = params.get("uri").as_str() ?? "";
+    if (uri_raw.is_empty()) {
+        return;
+    }
+    let norm_uri = context::normalize_uri(uri_raw);
+    let has_ver = params.get("version").as_i64() != null;
+    let ver = params.get("version").as_i64() ?? -1;
+    let parsed_diags = parse_normalized_diagnostics(&doc);
+
+    for (i in 0..self.diagnostics.len()) {
+        if (context::str_eq(self.diagnostics[i].uri.view(), norm_uri.view())) {
+            // Reject stale diagnostic versions on the same generation.
+            if (self.diagnostics[i].generation == self.generation &&
+                has_ver && self.diagnostics[i].has_version &&
+                ver < self.diagnostics[i].version) {
+                return;
+            }
+            self.diagnostics[i].version = ver;
+            self.diagnostics[i].has_version = has_ver;
+            self.diagnostics[i].generation = self.generation;
+            self.diagnostics[i].diagnostics = move parsed_diags;
+            self.diagnostics[i].update_count += 1;
+            return;
+        }
+    }
+    self.diagnostics.push(DiagnosticSnapshot {
+        uri: move norm_uri,
+        version: ver,
+        has_version: has_ver,
+        generation: self.generation,
+        diagnostics: move parsed_diags,
+        update_count: 1,
+    });
+}
+
+mut fn LspClient.is_response_valid(id: i64): bool {
+    for (i in 0..self.pending.len()) {
+        if (self.pending[i].id == id) {
+            let valid = !self.pending[i].cancelled &&
+                self.pending[i].generation == self.generation;
+            let _r = self.pending.remove(i);
+            if (!valid) {
+                self.dropped_stale_replies += 1;
+            }
+            return valid;
+        }
+    }
+    self.dropped_stale_replies += 1;
+    return false;
+}
+
+/// Sends a JSON-RPC request and waits up to `timeout_ms` for its matching response,
+/// processing any interleaved server notifications (e.g. `publishDiagnostics`).
+mut fn LspClient.send_request(
+    method: StringView,
+    uri: StringView,
+    doc_version: i64,
+    params_json: StringView,
+    timeout_ms: u64
+): String fails LspError {
+    let req_id = self.next_request_id;
+    self.next_request_id += 1;
+
+    var body = String::from("{\"jsonrpc\":\"2.0\",\"id\":");
+    body.push_str(format_i64(req_id).view());
+    body.push_str(",\"method\":\"");
+    body.push_str(method);
+    body.push_str("\",\"params\":");
+    body.push_str(params_json);
+    body.push_str("}");
+
+    self.pending.push(PendingRequest {
+        id: req_id,
+        uri: context::normalize_uri(uri),
+        doc_version: doc_version,
+        generation: self.generation,
+        method: String::from(method),
+        cancelled: false,
+    });
+    match self.send_raw(body.view()) {
+        ok() => {},
+        err(e) => {
+            self.drop_pending(req_id);
+            return err(e);
+        },
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while (true) {
+        let now = Instant::now();
+        if (now >= deadline) {
+            self.drop_pending(req_id);
+            return err(lsp_err("timed out waiting for agni lsp response"));
+        }
+        let remain_ms = deadline.duration_since(now).as_millis();
+        let frame_opt = match self.pop_frame_timeout(if (remain_ms == 0) { 1 } else { remain_ms }) {
+            ok(f) => move f,
+            err(e) => {
+                self.drop_pending(req_id);
+                return err(e);
+            },
+        };
+        if let frame = move frame_opt {
+            var id_val: i64? = null;
+            var parse_ok = false;
+            match json::parse(frame.view()) {
+                ok(doc) => {
+                    id_val = doc.root().get("id").as_i64();
+                    parse_ok = true;
+                },
+                err(_) => {},
+            };
+            if (!parse_ok) {
+                continue;
+            }
+            if let rid = id_val {
+                if (rid == req_id) {
+                    if (!self.is_response_valid(rid)) {
+                        return err(lsp_err("dropped stale or cancelled LSP reply"));
+                    }
+                    return ok(move frame);
+                }
+                let _ignored = self.is_response_valid(rid);
+            } else {
+                self.handle_notification(frame.view());
+            }
+        } else {
+            self.drop_pending(req_id);
+            return err(lsp_err("agni lsp closed stdout before responding"));
+        }
+    }
+    return err(lsp_err("unreachable"));
+}
+
+mut fn LspClient.send_notification(method: StringView, params_json: StringView) fails LspError {
+    var body = String::from("{\"jsonrpc\":\"2.0\",\"method\":\"");
+    body.push_str(method);
+    body.push_str("\",\"params\":");
+    body.push_str(params_json);
+    body.push_str("}");
+    try self.send_raw(body.view());
+    return ok();
+}
+
+/// Sends `$/cancelRequest` and marks the local pending request cancelled.
+pub mut fn LspClient.cancel_request(req_id: i64) fails LspError {
+    for (i in 0..self.pending.len()) {
+        if (self.pending[i].id == req_id) {
+            self.pending[i].cancelled = true;
+            break;
+        }
+    }
+    var params = String::from("{\"id\":");
+    params.push_str(format_i64(req_id).view());
+    params.push_str("}");
+    try self.send_notification("$/cancelRequest", params.view());
+    return ok();
+}
+
+fn build_initialize_params(root_uri: StringView, enc: LspEncoding): String {
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("processId");
+    discard w.null_value();
+    discard w.key("rootUri");
+    if (root_uri.is_empty()) {
+        discard w.null_value();
+    } else {
+        discard w.string_view(root_uri);
+    }
+    discard w.key("capabilities");
+    discard w.begin_object();
+    discard w.key("general");
+    discard w.begin_object();
+    discard w.key("positionEncodings");
+    discard w.begin_array();
+    discard w.string_view(encoding_wire_name(enc));
+    discard w.end_array();
+    discard w.end_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("synchronization");
+    discard w.begin_object();
+    discard w.key("didSave");
+    discard w.boolean(true);
+    discard w.end_object();
+    discard w.key("semanticTokens");
+    discard w.begin_object();
+    discard w.key("requests");
+    discard w.begin_object();
+    discard w.key("full");
+    discard w.begin_object();
+    discard w.key("delta");
+    discard w.boolean(true);
+    discard w.end_object();
+    discard w.key("range");
+    discard w.boolean(true);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.end_object();
+    discard w.end_object();
+    if (!root_uri.is_empty()) {
+        discard w.key("workspaceFolders");
+        discard w.begin_array();
+        discard w.begin_object();
+        discard w.key("uri");
+        discard w.string_view(root_uri);
+        discard w.key("name");
+        discard w.string("workspace");
+        discard w.end_object();
+        discard w.end_array();
+    }
+    discard w.end_object();
+    discard w.finish();
+    return json_to_string(move bw);
+}
+
+pub mut fn LspClient.initialize(timeout_ms: u64) fails LspError {
+    let params = build_initialize_params(self.root_uri.view(), self.encoding);
+    let resp = try self.send_request("initialize", "", 0, params.view(), timeout_ms);
+    match json::parse(resp.view()) {
+        ok(doc) => {
+            let res = doc.root().get("result");
+            let caps = res.get("capabilities");
+            if let pe = caps.get("positionEncoding").as_str() {
+                self.negotiated_encoding = String::from(pe);
+            }
+            let info = res.get("serverInfo");
+            if let sn = info.get("name").as_str() {
+                self.server_name = String::from(sn);
+            }
+            if let sv = info.get("version").as_str() {
+                self.server_version = String::from(sv);
+            }
+        },
+        err(_) => {},
+    };
+    self.initialize_response = move resp;
+    try self.send_notification("initialized", "{}");
+    return ok();
+}
+
+mut fn LspClient.find_doc_mut(uri: StringView): usize? {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.docs.len()) {
+        if (context::str_eq(self.docs[i].uri.view(), norm.view())) {
+            return i;
+        }
+    }
+    return null;
+}
+
+pub fn LspClient.doc_count(): usize {
+    return self.docs.len();
+}
+
+pub fn LspClient.get_doc_text(uri: StringView): String? {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.docs.len()) {
+        if (context::str_eq(self.docs[i].uri.view(), norm.view())) {
+            return self.docs[i].text.clone();
+        }
+    }
+    return null;
+}
+
+pub fn LspClient.get_doc_sent_version(uri: StringView): i64? {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.docs.len()) {
+        if (context::str_eq(self.docs[i].uri.view(), norm.view())) {
+            return self.docs[i].sent_version;
+        }
+    }
+    return null;
+}
+
+fn build_did_open_params(uri: StringView, lang: StringView, version: i64, text: StringView): String {
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.key("languageId");
+    discard w.string_view(lang);
+    discard w.key("version");
+    discard w.int(version);
+    discard w.key("text");
+    discard w.string_view(text);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    return json_to_string(move bw);
+}
+
+pub mut fn LspClient.did_open(uri: StringView, language_id: StringView, text: StringView) fails LspError {
+    if (text.byte_len() > LSP_MAX_DOCUMENT_BYTES) {
+        return err(lsp_err("document exceeds 4 MiB LSP limit"));
+    }
+    if (self.docs.len() >= LSP_MAX_OPEN_DOCUMENTS) {
+        return err(lsp_err("open document count exceeds 256 LSP limit"));
+    }
+    let existing_opt = self.find_doc_mut(uri);
+    let replacing_bytes: usize = if let eidx = existing_opt { self.docs[eidx].text.len() } else { 0 };
+    if (self.total_open_bytes() - replacing_bytes + text.byte_len() > LSP_MAX_OPEN_BYTES) {
+        return err(lsp_err("total open documents exceed 64 MiB LSP limit"));
+    }
+    let version: i64 = 1;
+    let params = build_did_open_params(uri, language_id, version, text);
+    try self.send_notification("textDocument/didOpen", params.view());
+    let norm = context::normalize_uri(uri);
+    if let idx = self.find_doc_mut(norm.view()) {
+        self.docs[idx].language_id = String::from(language_id);
+        self.docs[idx].text = String::from(text);
+        self.docs[idx].client_version = version;
+        self.docs[idx].sent_version = version;
+        self.docs[idx].open_on_server = true;
+        self.docs[idx].is_dirty = false;
+        self.docs[idx].suspended_reason = String::new();
+    } else {
+        self.docs.push(ShadowDoc {
+            uri: move norm,
+            language_id: String::from(language_id),
+            text: String::from(text),
+            client_version: version,
+            sent_version: version,
+            open_on_server: true,
+            is_dirty: false,
+            suspended_reason: String::new(),
+        });
+    }
+    return ok();
+}
+
+pub mut fn LspClient.did_change_full(uri: StringView, new_text: StringView) fails LspError {
+    if (new_text.byte_len() > LSP_MAX_DOCUMENT_BYTES) {
+        return err(lsp_err("document exceeds 4 MiB LSP limit"));
+    }
+    let idx_opt = self.find_doc_mut(uri);
+    if (idx_opt == null) {
+        return err(lsp_err("document not open for didChange"));
+    }
+    let idx = idx_opt ?? 0;
+    if (self.total_open_bytes() - self.docs[idx].text.len() + new_text.byte_len() > LSP_MAX_OPEN_BYTES) {
+        return err(lsp_err("total open documents exceed 64 MiB LSP limit"));
+    }
+    let next_ver = self.docs[idx].client_version + 1;
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.key("version");
+    discard w.int(next_ver);
+    discard w.end_object();
+    discard w.key("contentChanges");
+    discard w.begin_array();
+    discard w.begin_object();
+    discard w.key("text");
+    discard w.string_view(new_text);
+    discard w.end_object();
+    discard w.end_array();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    self.docs[idx].text = String::from(new_text);
+    self.docs[idx].client_version = next_ver;
+    self.docs[idx].is_dirty = true;
+    try self.send_notification("textDocument/didChange", params.view());
+    self.docs[idx].sent_version = next_ver;
+    return ok();
+}
+
+pub mut fn LspClient.did_change_incremental(
+    uri: StringView,
+    start: syntax::Point,
+    end: syntax::Point,
+    replacement: StringView,
+    updated_full_text: StringView
+) fails LspError {
+    if (updated_full_text.byte_len() > LSP_MAX_DOCUMENT_BYTES) {
+        return err(lsp_err("document exceeds 4 MiB LSP limit"));
+    }
+    let idx_opt = self.find_doc_mut(uri);
+    if (idx_opt == null) {
+        return err(lsp_err("document not open for incremental didChange"));
+    }
+    let idx = idx_opt ?? 0;
+    if (self.total_open_bytes() - self.docs[idx].text.len() + updated_full_text.byte_len() > LSP_MAX_OPEN_BYTES) {
+        return err(lsp_err("total open documents exceed 64 MiB LSP limit"));
+    }
+    let next_ver = self.docs[idx].client_version + 1;
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.key("version");
+    discard w.int(next_ver);
+    discard w.end_object();
+    discard w.key("contentChanges");
+    discard w.begin_array();
+    discard w.begin_object();
+    discard w.key("range");
+    discard w.begin_object();
+    discard w.key("start");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(start.line as u64);
+    discard w.key("character");
+    discard w.uint(start.col as u64);
+    discard w.end_object();
+    discard w.key("end");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(end.line as u64);
+    discard w.key("character");
+    discard w.uint(end.col as u64);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.key("text");
+    discard w.string_view(replacement);
+    discard w.end_object();
+    discard w.end_array();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    self.docs[idx].text = String::from(updated_full_text);
+    self.docs[idx].client_version = next_ver;
+    self.docs[idx].is_dirty = true;
+    try self.send_notification("textDocument/didChange", params.view());
+    self.docs[idx].sent_version = next_ver;
+    return ok();
+}
+
+/// Records an unsaved edit locally in the shadow buffer without immediately sending it
+/// (used for testing mid-unsaved-edit crash/restart replay and debounce scheduling).
+pub mut fn LspClient.stage_local_edit(uri: StringView, new_text: StringView) fails LspError {
+    let idx_opt = self.find_doc_mut(uri);
+    if (idx_opt == null) {
+        return err(lsp_err("document not open for staged edit"));
+    }
+    let idx = idx_opt ?? 0;
+    self.docs[idx].text = String::from(new_text);
+    self.docs[idx].client_version += 1;
+    self.docs[idx].is_dirty = true;
+    self.debouncer.record_edit(uri, Instant::now());
+    return ok();
+}
+
+pub mut fn LspClient.flush_debounced_uri(uri: StringView) fails LspError {
+    let idx_opt = self.find_doc_mut(uri);
+    if (idx_opt == null) {
+        return ok();
+    }
+    let idx = idx_opt ?? 0;
+    if (self.docs[idx].sent_version < self.docs[idx].client_version) {
+        let text = self.docs[idx].text.clone();
+        let next_ver = self.docs[idx].client_version;
+        var bw = ByteWriter::new();
+        var w = Writer::new(&mut bw, Format::compact());
+        discard w.begin_object();
+        discard w.key("textDocument");
+        discard w.begin_object();
+        discard w.key("uri");
+        discard w.string_view(uri);
+        discard w.key("version");
+        discard w.int(next_ver);
+        discard w.end_object();
+        discard w.key("contentChanges");
+        discard w.begin_array();
+        discard w.begin_object();
+        discard w.key("text");
+        discard w.string_view(text.view());
+        discard w.end_object();
+        discard w.end_array();
+        discard w.end_object();
+        discard w.finish();
+        let params = json_to_string(move bw);
+        try self.send_notification("textDocument/didChange", params.view());
+        self.docs[idx].sent_version = next_ver;
+    }
+    let _c = self.debouncer.clear_uri(uri);
+    return ok();
+}
+
+pub mut fn LspClient.did_save(uri: StringView) fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    try self.send_notification("textDocument/didSave", params.view());
+    if let idx = self.find_doc_mut(uri) {
+        self.docs[idx].is_dirty = false;
+    }
+    return ok();
+}
+
+pub mut fn LspClient.did_close(uri: StringView) fails LspError {
+    let _c = self.debouncer.clear_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    try self.send_notification("textDocument/didClose", params.view());
+    if let idx = self.find_doc_mut(uri) {
+        let _r = self.docs.remove(idx);
+    }
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.diagnostics.len()) {
+        if (context::str_eq(self.diagnostics[i].uri.view(), norm.view())) {
+            let _rd = self.diagnostics.remove(i);
+            break;
+        }
+    }
+    return ok();
+}
+
+// ------------------------------------------------------------------ LSP requests
+
+fn build_doc_params(uri: StringView): String {
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    return json_to_string(move bw);
+}
+
+fn build_pos_params(uri: StringView, pos: syntax::Point): String {
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("position");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(pos.line as u64);
+    discard w.key("character");
+    discard w.uint(pos.col as u64);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    return json_to_string(move bw);
+}
+
+fn build_range_params(uri: StringView, start: syntax::Point, end: syntax::Point): String {
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("range");
+    discard w.begin_object();
+    discard w.key("start");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(start.line as u64);
+    discard w.key("character");
+    discard w.uint(start.col as u64);
+    discard w.end_object();
+    discard w.key("end");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(end.line as u64);
+    discard w.key("character");
+    discard w.uint(end.col as u64);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    return json_to_string(move bw);
+}
+
+mut fn LspClient.doc_version(uri: StringView): i64 {
+    if let idx = self.find_doc_mut(uri) {
+        return self.docs[idx].sent_version;
+    }
+    return 0;
+}
+
+pub mut fn LspClient.hover(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/hover", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.definition(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/definition", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.type_definition(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/typeDefinition", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.completion(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/completion", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.signature_help(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/signatureHelp", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.document_symbol(uri: StringView, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_doc_params(uri);
+    return self.send_request("textDocument/documentSymbol", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.folding_range(uri: StringView, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_doc_params(uri);
+    return self.send_request("textDocument/foldingRange", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.selection_range(
+    uri: StringView,
+    positions: &ArrayList<syntax::Point>,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("positions");
+    discard w.begin_array();
+    for (i in 0..positions.len()) {
+        discard w.begin_object();
+        discard w.key("line");
+        discard w.uint(positions[i].line as u64);
+        discard w.key("character");
+        discard w.uint(positions[i].col as u64);
+        discard w.end_object();
+    }
+    discard w.end_array();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    return self.send_request("textDocument/selectionRange", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.semantic_tokens_full(uri: StringView, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_doc_params(uri);
+    return self.send_request("textDocument/semanticTokens/full", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.semantic_tokens_range(
+    uri: StringView,
+    start: syntax::Point,
+    end: syntax::Point,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_range_params(uri, start, end);
+    return self.send_request("textDocument/semanticTokens/range", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.inlay_hint(
+    uri: StringView,
+    start: syntax::Point,
+    end: syntax::Point,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_range_params(uri, start, end);
+    return self.send_request("textDocument/inlayHint", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.references(
+    uri: StringView,
+    pos: syntax::Point,
+    include_declaration: bool,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("position");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(pos.line as u64);
+    discard w.key("character");
+    discard w.uint(pos.col as u64);
+    discard w.end_object();
+    discard w.key("context");
+    discard w.begin_object();
+    discard w.key("includeDeclaration");
+    discard w.boolean(include_declaration);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    return self.send_request("textDocument/references", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.document_highlight(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/documentHighlight", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.prepare_rename(uri: StringView, pos: syntax::Point, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    let params = build_pos_params(uri, pos);
+    return self.send_request("textDocument/prepareRename", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.rename(
+    uri: StringView,
+    pos: syntax::Point,
+    new_name: StringView,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("position");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(pos.line as u64);
+    discard w.key("character");
+    discard w.uint(pos.col as u64);
+    discard w.end_object();
+    discard w.key("newName");
+    discard w.string_view(new_name);
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    return self.send_request("textDocument/rename", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.code_action(
+    uri: StringView,
+    start: syntax::Point,
+    end: syntax::Point,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("range");
+    discard w.begin_object();
+    discard w.key("start");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(start.line as u64);
+    discard w.key("character");
+    discard w.uint(start.col as u64);
+    discard w.end_object();
+    discard w.key("end");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(end.line as u64);
+    discard w.key("character");
+    discard w.uint(end.col as u64);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.key("context");
+    discard w.begin_object();
+    discard w.key("diagnostics");
+    discard w.begin_array();
+    discard w.end_array();
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    return self.send_request("textDocument/codeAction", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.formatting(uri: StringView, timeout_ms: u64): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("options");
+    discard w.begin_object();
+    discard w.key("tabSize");
+    discard w.uint(4);
+    discard w.key("insertSpaces");
+    discard w.boolean(true);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    return self.send_request("textDocument/formatting", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+pub mut fn LspClient.range_formatting(
+    uri: StringView,
+    start: syntax::Point,
+    end: syntax::Point,
+    timeout_ms: u64
+): String fails LspError {
+    try self.flush_debounced_uri(uri);
+    var bw = ByteWriter::new();
+    var w = Writer::new(&mut bw, Format::compact());
+    discard w.begin_object();
+    discard w.key("textDocument");
+    discard w.begin_object();
+    discard w.key("uri");
+    discard w.string_view(uri);
+    discard w.end_object();
+    discard w.key("range");
+    discard w.begin_object();
+    discard w.key("start");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(start.line as u64);
+    discard w.key("character");
+    discard w.uint(start.col as u64);
+    discard w.end_object();
+    discard w.key("end");
+    discard w.begin_object();
+    discard w.key("line");
+    discard w.uint(end.line as u64);
+    discard w.key("character");
+    discard w.uint(end.col as u64);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.key("options");
+    discard w.begin_object();
+    discard w.key("tabSize");
+    discard w.uint(4);
+    discard w.key("insertSpaces");
+    discard w.boolean(true);
+    discard w.end_object();
+    discard w.end_object();
+    discard w.finish();
+    let params = json_to_string(move bw);
+    return self.send_request("textDocument/rangeFormatting", uri, self.doc_version(uri), params.view(), timeout_ms);
+}
+
+/// Pumps inbound notifications until `publishDiagnostics` arrives for `uri`
+/// matching the current generation and at least `min_version` (when versioned).
+pub mut fn LspClient.wait_for_diagnostics(
+    uri: StringView,
+    min_version: i64,
+    timeout_ms: u64
+): ArrayList<NormalizedDiagnostic> fails LspError {
+    let norm = context::normalize_uri(uri);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while (true) {
+        for (i in 0..self.diagnostics.len()) {
+            let snap = &self.diagnostics[i];
+            if (context::str_eq(snap.uri.view(), norm.view()) &&
+                snap.generation == self.generation &&
+                (min_version <= 0 || (snap.has_version && snap.version >= min_version)) &&
+                snap.update_count > 0) {
+                var out = ArrayList<NormalizedDiagnostic>::with_capacity(snap.diagnostics.len());
+                for (k in 0..snap.diagnostics.len()) {
+                    out.push(NormalizedDiagnostic {
+                        line: snap.diagnostics[k].line,
+                        character: snap.diagnostics[k].character,
+                        end_line: snap.diagnostics[k].end_line,
+                        end_character: snap.diagnostics[k].end_character,
+                        severity: snap.diagnostics[k].severity,
+                        code: snap.diagnostics[k].code.clone(),
+                        message: snap.diagnostics[k].message.clone(),
+                    });
+                }
+                return ok(out);
+            }
+        }
+        let now = Instant::now();
+        if (now >= deadline) {
+            return err(lsp_err("timed out waiting for publishDiagnostics"));
+        }
+        let remain_ms = deadline.duration_since(now).as_millis();
+        let frame_opt = try self.pop_frame_timeout(if (remain_ms == 0) { 1 } else { remain_ms });
+        if let frame = move frame_opt {
+            var id_val: i64? = null;
+            var parse_ok = false;
+            match json::parse(frame.view()) {
+                ok(doc) => {
+                    id_val = doc.root().get("id").as_i64();
+                    parse_ok = true;
+                },
+                err(_) => {},
+            };
+            if (!parse_ok) {
+                continue;
+            }
+            if let rid = id_val {
+                discard self.is_response_valid(rid);
+            } else {
+                self.handle_notification(frame.view());
+            }
+        } else {
+            return err(lsp_err("agni lsp closed stdout while waiting for diagnostics"));
+        }
+    }
+    return err(lsp_err("unreachable"));
+}
+
+/// Resets cached diagnostics for `uri` so the next `wait_for_diagnostics` awaits a fresh publish.
+pub mut fn LspClient.reset_diagnostic_marker(uri: StringView) {
+    let norm = context::normalize_uri(uri);
+    for (i in 0..self.diagnostics.len()) {
+        if (context::str_eq(self.diagnostics[i].uri.view(), norm.view())) {
+            self.diagnostics[i].update_count = 0;
+            return;
+        }
+    }
+}
+
+/// Extracts normalized symbols from a `textDocument/documentSymbol` JSON response.
+pub fn extract_symbols_from_response(response_json: StringView): ArrayList<NormalizedSymbol> {
+    var out = ArrayList<NormalizedSymbol>::new();
+    let doc = match json::parse(response_json) {
+        ok(d) => move d,
+        err(_) => { return out; },
+    };
+    let result = doc.root().get("result");
+    var it = result.items();
+    while (true) {
+        if let item = it.next() {
+            collect_symbol_item(item, &mut out);
+        } else {
+            break;
+        }
+    }
+    sort_symbols(&mut out);
+    return out;
+}
+
+fn collect_symbol_item(item: json::Value, out: &mut ArrayList<NormalizedSymbol>) {
+    if let name = item.get("name").as_str() {
+        let kind = (item.get("kind").as_u64() ?? 0) as u32;
+        let range = if (item.get("selectionRange").get("start").get("line").as_u64() != null) {
+            item.get("selectionRange")
+        } else {
+            item.get("range")
+        };
+        let st = range.get("start");
+        let en = range.get("end");
+        out.push(NormalizedSymbol {
+            name: String::from(name),
+            kind: kind,
+            start_line: (st.get("line").as_u64() ?? 0) as u32,
+            start_character: (st.get("character").as_u64() ?? 0) as u32,
+            end_line: (en.get("line").as_u64() ?? 0) as u32,
+            end_character: (en.get("character").as_u64() ?? 0) as u32,
+        });
+    }
+    var children = item.get("children").items();
+    while (true) {
+        if let ch = children.next() {
+            collect_symbol_item(ch, out);
+        } else {
+            break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ lifecycle & recovery
+
+mut fn LspClient.join_threads() {
+    if let rt = self.reader_thread.pop() {
+        (move rt).join();
+    }
+    if let st = self.stderr_thread.pop() {
+        (move st).join();
+    }
+}
+
+/// Forcefully kills the live `agni lsp` process mid-session and reaps handles/threads.
+pub mut fn LspClient.force_kill() {
+    self.alive = false;
+    self.stdin = null;
+    if let c = &mut self.child {
+        discard c.kill();
+        discard c.wait();
+    }
+    self.child = null;
+    self.join_threads();
+    for (i in 0..self.pending.len()) {
+        self.pending[i].cancelled = true;
+    }
+    self.pending.clear();
+    self.debouncer.entries.clear();
+    for (i in 0..self.docs.len()) {
+        self.docs[i].open_on_server = false;
+    }
+}
+
+/// Bounded restart after crash/kill: spawns a fresh `agni lsp --stdio`, re-initializes,
+/// increments `generation`, clears stale diagnostics, and replays every open shadow document's
+/// exact current (including unsaved dirty) buffer.
+pub mut fn LspClient.restart_and_replay(timeout_ms: u64) fails LspError {
+    if (self.restart_count >= self.max_restarts) {
+        return err(lsp_err("bounded restart limit exceeded for agni lsp"));
+    }
+    if (self.alive || self.child != null) {
+        self.force_kill();
+    }
+    self.restart_count += 1;
+    self.generation += 1;
+    self.diagnostics.clear();
+    self.pending.clear();
+
+    try self.spawn_process();
+    try self.initialize(timeout_ms);
+
+    var replayed: u64 = 0;
+    for (i in 0..self.docs.len()) {
+        let uri = self.docs[i].uri.clone();
+        let lang = self.docs[i].language_id.clone();
+        let text = self.docs[i].text.clone();
+        let ver = self.docs[i].client_version;
+        if (text.len() > LSP_MAX_DOCUMENT_BYTES) {
+            self.docs[i].suspended_reason = String::from("document exceeds 4 MiB limit");
+            self.docs[i].open_on_server = false;
+            continue;
+        }
+        let params = build_did_open_params(uri.view(), lang.view(), ver, text.view());
+        try self.send_notification("textDocument/didOpen", params.view());
+        self.docs[i].sent_version = ver;
+        self.docs[i].open_on_server = true;
+        replayed += 1;
+    }
+    self.replayed_docs_on_restart = replayed;
+    return ok();
+}
+
+/// Clean LSP shutdown (`shutdown` -> `exit`), closing stdin, reaping child, joining threads.
+pub mut fn LspClient.shutdown(timeout_ms: u64) {
+    if (self.alive) {
+        discard self.send_request("shutdown", "", 0, "null", timeout_ms);
+        discard self.send_notification("exit", "null");
+    }
+    self.alive = false;
+    self.stdin = null;
+    if let c = &mut self.child {
+        let grace_ms = if (timeout_ms > 2000) { 2000 } else { timeout_ms };
+        let deadline = Instant::now() + Duration::from_millis(grace_ms);
+        var exited = false;
+        while (true) {
+            match c.try_wait() {
+                ok(st_opt) => {
+                    if (st_opt != null) {
+                        exited = true;
+                        break;
+                    }
+                },
+                err(_) => {
+                    break;
+                },
+            };
+            if (Instant::now() >= deadline) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if (!exited) {
+            discard c.kill();
+            discard c.wait();
+        }
+    }
+    self.child = null;
+    self.join_threads();
+    self.pending.clear();
+    self.debouncer.entries.clear();
+}
+
+drop fn LspClient(self: &mut LspClient) {
+    if (self.alive || self.child != null) {
+        self.force_kill();
+    }
+}
+
+/// Runs real `agni check --format json <file_path>` and returns normalized diagnostics
+/// for cross-checking LSP semantic agreement with the CLI (P05.4).
+pub fn run_agni_check_json(
+    agni_path: StringView,
+    file_path: StringView
+): ArrayList<NormalizedDiagnostic> fails LspError {
+    let out = match Command::new(agni_path)
+        .arg("check")
+        .arg("--format")
+        .arg("json")
+        .arg(file_path)
+        .output() {
+        ok(o) => move o,
+        err(_) => {
+            return err(lsp_err("failed to invoke agni check --format json"));
+        },
+    };
+    let stdout_str = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_str = String::from_utf8_lossy(out.stderr.as_slice());
+    let payload = if (!stdout_str.is_empty()) { stdout_str.view() } else { stderr_str.view() };
+    var diags = ArrayList<NormalizedDiagnostic>::new();
+    let doc = match json::parse(payload) {
+        ok(d) => move d,
+        err(_) => { return err(lsp_err("agni check --format json emitted invalid JSON")); },
+    };
+    let arr = doc.root().get("diagnostics");
+    var it = arr.items();
+    while (true) {
+        if let d = it.next() {
+            let sev_str = d.get("severity").as_str() ?? "error";
+            let sev: u32 = if (context::str_eq(sev_str, "warning")) { 2 }
+                else if (context::str_eq(sev_str, "info") || context::str_eq(sev_str, "note")) { 3 }
+                else { 1 };
+            let code = if let cs = d.get("code").as_str() { String::from(cs) } else { String::new() };
+            let msg = if let ms = d.get("message").as_str() { String::from(ms) } else { String::new() };
+            let span = d.get("primary_span");
+            let line_1 = span.get("start_line").as_u64() ?? d.get("span").get("line").as_u64() ?? d.get("line").as_u64() ?? 1;
+            let col_1 = span.get("start_column").as_u64() ?? d.get("span").get("column").as_u64() ?? d.get("column").as_u64() ?? 1;
+            let eline_1 = span.get("end_line").as_u64() ?? line_1;
+            let ecol_1 = span.get("end_column").as_u64() ?? col_1;
+            let line = if (line_1 > 0) { (line_1 - 1) as u32 } else { 0 };
+            let ch = if (col_1 > 0) { (col_1 - 1) as u32 } else { 0 };
+            let eline = if (eline_1 > 0) { (eline_1 - 1) as u32 } else { 0 };
+            let ech = if (ecol_1 > 0) { (ecol_1 - 1) as u32 } else { 0 };
+            diags.push(NormalizedDiagnostic {
+                line: line,
+                character: ch,
+                end_line: eline,
+                end_character: ech,
+                severity: sev,
+                code: move code,
+                message: move msg,
+            });
+        } else {
+            break;
+        }
+    }
+    if (!out.status.success() && diags.len() == 0) {
+        return err(lsp_err("agni check failed without structured diagnostics"));
+    }
+    sort_diagnostics(&mut diags);
+    return ok(diags);
+}

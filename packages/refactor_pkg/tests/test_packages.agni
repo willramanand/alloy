@@ -1,0 +1,177 @@
+/// P10.1 + P10.2 tests: real `agni.toml`/`agni.lock` graph parsing, CLI agreement, offline zero-fetch guard,
+/// isolated preview-apply-undo, concurrent lock edit abort, and failed resolution byte-for-byte preservation.
+module test_packages;
+
+import packages;
+import std::fs;
+import std::string::String;
+import std::string::StringView;
+import toolchain;
+import tx_journal;
+
+fn join_p(base: StringView, child: StringView): String {
+    var out = String::from(base);
+    if (!base.ends_with("/") && !base.ends_with("\\")) {
+        out.push('/');
+    }
+    out.push_str(child);
+    return out;
+}
+
+fn read_str_or_empty(path: StringView): String {
+    match fs::read_to_string(path) {
+        ok(s) => { return move s; },
+        err(_) => { return String::new(); },
+    }
+}
+
+fn read_sha_or_empty(path: StringView): String {
+    match fs::read_bytes(path) {
+        ok(b) => { return tx_journal::sha256_hex(b.as_slice()); },
+        err(_) => { return String::new(); },
+    }
+}
+
+fn test_parse_graph_fixtures() {
+    let manifest_txt = "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n";
+    let lock_txt = "format_version = 3\nroot = 'p_root'\n\n[[packages]]\nid = 'p_root'\nname = 'app'\nversion = '1.0.0'\nsource = 'path'\npath = '.'\n\n[packages.dependencies]\nlib_a = 'p_a'\n\n[[packages]]\nid = 'p_a'\nname = 'lib_a'\nversion = '0.2.0'\nsource = 'git'\nurl = 'https://example.invalid/lib_a.git'\nrev = 'abc123'\n\n[packages.dependencies]\nlib_b = 'p_b'\n\n[[packages]]\nid = 'p_b'\nname = 'lib_b'\nversion = '0.4.0'\nsource = 'registry'\nregistry = 'default'\n\n[packages.dependencies]\n";
+
+    let manifest = packages::parse_manifest(manifest_txt);
+    assert(manifest.name.view() == "app", "manifest name");
+    assert(manifest.dep_names.len() == 1, "one direct dep");
+
+    let graph = packages::parse_lockfile(lock_txt, &manifest);
+    assert(graph.nodes.len() == 3, "expected 3 nodes (root + direct + transitive)");
+    assert(graph.lock_state == .valid, "no conflict");
+    assert(graph.nodes[1].source == .git, "lib_a is git");
+    assert(graph.nodes[1].git_rev.view() == "abc123", "pinned git rev preserved");
+    assert(graph.nodes[2].source == .registry, "lib_b is registry");
+    assert(graph.nodes[2].why_included.view() == "app -> lib_a -> lib_b", "exact transitive why_included path");
+
+    // Conflicting versions fixture
+    let conflict_lock = "format_version = 3\nroot = 'p_root'\n\n[[packages]]\nid = 'p_root'\nname = 'app'\nversion = '1.0.0'\nsource = 'path'\n\n[[packages]]\nid = 'p_x1'\nname = 'dup_dep'\nversion = '1.0.0'\nsource = 'registry'\n\n[[packages]]\nid = 'p_x2'\nname = 'dup_dep'\nversion = '2.0.0'\nsource = 'registry'\n";
+    let cgraph = packages::parse_lockfile(conflict_lock, &manifest);
+    assert(cgraph.lock_state == .conflict, "conflict state must be detected");
+    assert(cgraph.conflicts.len() == 1, "one version conflict reported");
+}
+
+fn test_real_cli_offline_plan() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_) => { assert(false, "tmpdir failed"); return; } };
+    let root = tmp.path().to_string_lossy();
+    let src_dir = join_p(root.view(), "src");
+    discard fs::create_dir_all(src_dir.view());
+    discard fs::write_atomic_durable(
+        join_p(root.view(), "agni.toml").view(),
+        "[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n".bytes()
+    );
+    discard fs::write_atomic_durable(
+        join_p(src_dir.view(), "lib.agni").view(),
+        "module lib;\npub const ID: i64 = 1;\n".bytes()
+    );
+
+    // First inspect with real CLI plan/context (--offline --locked) and verify zero fetches!
+    let graph = packages::inspect_project(toolchain::DEFAULT_AGNI_018_PATH, root.view(), true, false);
+    assert(graph.external_fetch_count == 0, "offline inspection must initiate zero external fetches");
+    assert(graph.toolchain_version.view() == "0.18.0", "real CLI toolchain version reported");
+    assert(graph.target.view() == "windows-x64", "real CLI target reported");
+
+    // Verify `cli_matches_lock` against real `studio_refactor_pkg` package!
+    let self_graph = packages::inspect_project(toolchain::DEFAULT_AGNI_018_PATH, ".", true, true);
+    assert(self_graph.cli_matches_lock, "cli_matches_lock must pass against real agni.lock");
+    assert(self_graph.external_fetch_count == 0, "zero fetches on locked offline check");
+
+    // Verify offline zero-fetch guard blocks git & registry adds!
+    let git_blk = packages::preview_add_git_dep(toolchain::DEFAULT_AGNI_018_PATH, root.view(), "gdep", "https://example.invalid/g.git", "abc123", true);
+    assert(!git_blk.ok && git_blk.blocked_offline && git_blk.requires_network, "offline must block git fetch");
+    let reg_blk = packages::preview_add_registry_dep(toolchain::DEFAULT_AGNI_018_PATH, root.view(), "some_pkg@1.0.0", true);
+    assert(!reg_blk.ok && reg_blk.blocked_offline && reg_blk.requires_network, "offline must block registry fetch");
+}
+
+fn test_preview_apply_undo_and_conflict() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_) => { assert(false, "tmpdir failed"); return; } };
+    let root = tmp.path().to_string_lossy();
+    let app_dir = join_p(root.view(), "app");
+    let dep_dir = join_p(root.view(), "math_lib");
+    discard fs::create_dir_all(join_p(app_dir.view(), "src").view());
+    discard fs::create_dir_all(join_p(dep_dir.view(), "src").view());
+
+    let app_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n";
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "agni.toml").view(), app_manifest.bytes());
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "src/lib.agni").view(), "module lib;\n".bytes());
+    discard fs::write_atomic_durable(
+        join_p(dep_dir.view(), "agni.toml").view(),
+        "[package]\nname = \"math_lib\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n".bytes()
+    );
+    discard fs::write_atomic_durable(join_p(dep_dir.view(), "src/lib.agni").view(), "module lib;\npub const PI: i64 = 3;\n".bytes());
+
+    let orig_manifest_sha = tx_journal::sha256_text(app_manifest);
+
+    // 1. Failed resolution (nonexistent dep path) MUST preserve original files byte-for-byte!
+    let bad_plan = packages::preview_add_path_dep(
+        toolchain::DEFAULT_AGNI_018_PATH,
+        app_dir.view(),
+        "missing_lib",
+        join_p(root.view(), "does_not_exist").view(),
+        true
+    );
+    assert(!bad_plan.ok, "nonexistent path dep resolution must fail");
+    let after_fail_sha = read_sha_or_empty(join_p(app_dir.view(), "agni.toml").view());
+    assert(after_fail_sha.view() == orig_manifest_sha.view(), "failed resolution must preserve manifest byte-for-byte");
+
+    // 2. Valid path dep preview in isolated workspace (original app still untouched!).
+    let good_plan = packages::preview_add_path_dep(
+        toolchain::DEFAULT_AGNI_018_PATH,
+        app_dir.view(),
+        "math_lib",
+        dep_dir.view(),
+        true
+    );
+    assert(good_plan.ok, "real agni add --path preview must succeed");
+    assert(good_plan.manifest_after.view().contains("math_lib"), "preview manifest contains math_lib");
+    let pre_apply_sha = read_sha_or_empty(join_p(app_dir.view(), "agni.toml").view());
+    assert(pre_apply_sha.view() == orig_manifest_sha.view(), "preview must not touch original manifest");
+
+    // 3. Concurrent edit abort check: mutate manifest after preview, verify apply aborts safely!
+    let concurrent_txt = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n# user edit\n";
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "agni.toml").view(), concurrent_txt.bytes());
+    let abort_res = packages::apply_package_plan(&good_plan, "pkg_concurrent");
+    assert(abort_res.state != .cleaned && abort_res.state != .committed, "concurrent edit must abort apply safely");
+    let after_abort = read_str_or_empty(join_p(app_dir.view(), "agni.toml").view());
+    assert(after_abort.view() == concurrent_txt, "concurrent edit preserved byte-for-byte");
+
+    // Restore original manifest -> apply cleanly -> undo restores byte-for-byte!
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "agni.toml").view(), app_manifest.bytes());
+    let apply_res = packages::apply_package_plan(&good_plan, "pkg_apply");
+    assert(apply_res.state == .cleaned, "apply must succeed cleanly via tx_journal");
+    let applied_manifest = read_str_or_empty(join_p(app_dir.view(), "agni.toml").view());
+    assert(applied_manifest.view().contains("math_lib"), "applied manifest has math_lib");
+
+    let undo_res = tx_journal::undo_group(&apply_res.undo_groups[0], "pkg_undo");
+    assert(undo_res.state == .cleaned, "undo package change must succeed");
+    let undone_sha = read_sha_or_empty(join_p(app_dir.view(), "agni.toml").view());
+    assert(undone_sha.view() == orig_manifest_sha.view(), "undo must restore original manifest byte-for-byte");
+
+    // 4. Concurrently created `agni.lock` abort check!
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "agni.lock").view(), "# concurrent lock\n".bytes());
+    let lock_abort = packages::apply_package_plan(&good_plan, "pkg_lock_race");
+    assert(lock_abort.state != .cleaned && lock_abort.state != .committed, "concurrently created lock must abort apply");
+    let lock_now = read_str_or_empty(join_p(app_dir.view(), "agni.lock").view());
+    assert(lock_now.view() == "# concurrent lock\n", "concurrent lock edit preserved byte-for-byte");
+    discard fs::remove_file(join_p(app_dir.view(), "agni.lock").view());
+
+    // 5. Re-apply cleanly, preview update, then preview remove + missing-alias refusal!
+    let apply2 = packages::apply_package_plan(&good_plan, "pkg_apply2");
+    assert(apply2.state == .cleaned, "re-apply succeeds");
+    let upd_plan = packages::preview_update_dep(toolchain::DEFAULT_AGNI_018_PATH, app_dir.view(), "math_lib", true);
+    assert(upd_plan.ok, "offline update preview succeeds");
+    let rem_bad = packages::preview_remove_dep(toolchain::DEFAULT_AGNI_018_PATH, app_dir.view(), "does_not_exist");
+    assert(!rem_bad.ok, "remove missing alias refused");
+    let rem_ok = packages::preview_remove_dep(toolchain::DEFAULT_AGNI_018_PATH, app_dir.view(), "math_lib");
+    assert(rem_ok.ok && !rem_ok.manifest_after.view().contains("math_lib"), "remove preview removes math_lib");
+}
+
+fn main() {
+    test_parse_graph_fixtures();
+    test_real_cli_offline_plan();
+    test_preview_apply_undo_and_conflict();
+}

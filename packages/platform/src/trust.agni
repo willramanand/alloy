@@ -1,0 +1,669 @@
+/// Single WorkspaceTrustService governing every action across workbench, palette,
+/// links, extensions, and AI (Sections 2.5 and 6.4).
+///
+/// Untrusted default: local read, edit, syntax highlight, search within selected root,
+/// and recovery checkpoint only.
+/// Workspace settings can NEVER self-grant trust, process launch, path switch, native load,
+/// network, AI, or dependency installation.
+/// Grants are stored ONLY in user-controlled storage outside the workspace.
+module trust;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json;
+import std::path::Path;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+
+/// Every action governed by `WorkspaceTrustService`.
+pub enum TrustAction: Copy {
+    // Always allowed locally (untrusted & trusted).
+    read_source,
+    local_edit,
+    syntax_highlight,
+    search_local,
+    recovery_checkpoint,
+    // Requires explicit workspace trust grant.
+    launch_lsp,
+    run_build,
+    run_debugger,
+    open_terminal,
+    run_git,
+    run_package_tool,
+    switch_toolchain_path,
+    load_native_code,
+    preview_uix,
+    install_dependency,
+    // Requires BOTH explicit workspace trust AND separate explicit user consent.
+    ai_provider,
+    extension_enable,
+    network_access,
+}
+
+/// Human-readable label for `TrustAction`.
+pub fn TrustAction.label(): StringView {
+    return match self {
+        .read_source => "read_source",
+        .local_edit => "local_edit",
+        .syntax_highlight => "syntax_highlight",
+        .search_local => "search_local",
+        .recovery_checkpoint => "recovery_checkpoint",
+        .launch_lsp => "launch_lsp",
+        .run_build => "run_build",
+        .run_debugger => "run_debugger",
+        .open_terminal => "open_terminal",
+        .run_git => "run_git",
+        .run_package_tool => "run_package_tool",
+        .switch_toolchain_path => "switch_toolchain_path",
+        .load_native_code => "load_native_code",
+        .preview_uix => "preview_uix",
+        .install_dependency => "install_dependency",
+        .ai_provider => "ai_provider",
+        .extension_enable => "extension_enable",
+        .network_access => "network_access",
+    };
+}
+
+/// Authorization outcome returned by `WorkspaceTrustService.authorize`.
+pub enum TrustDecision {
+    allowed,
+    denied_untrusted { pub action: TrustAction, pub reason: String, },
+    denied_requires_explicit_consent { pub action: TrustAction, pub reason: String, },
+    denied_workspace_cannot_self_grant { pub action: TrustAction, pub reason: String, },
+}
+
+/// True iff `TrustDecision` permits execution.
+pub fn TrustDecision.is_allowed(): bool {
+    return match self {
+        .allowed => true,
+        _ => false,
+    };
+}
+
+/// Explicit user-controlled consent flags (project trust alone grants NONE of these).
+pub struct UserConsent: Copy {
+    pub allow_ai: bool;
+    pub allow_network: bool;
+    pub allow_extensions: bool;
+}
+
+/// Default deny-all consent state.
+pub fn UserConsent::none(): Self {
+    return UserConsent {
+        allow_ai: false,
+        allow_network: false,
+        allow_extensions: false,
+    };
+}
+
+/// One explicit root trust grant stored in user-controlled storage.
+pub struct TrustGrant {
+    pub canonical_root: String;
+    pub grant_id: u64;
+    pub granted_at_ms: u64;
+    pub revoked: bool;
+    pub revoked_at_ms: u64;
+}
+
+/// Tracked child service/process owned under a workspace root so mid-session revocation
+/// can report and terminate every owned optional service cleanly.
+pub struct OwnedServiceEntry {
+    pub canonical_root: String;
+    pub pid: u32;
+    pub label: String;
+    pub grant_epoch: u64;
+}
+
+/// Result of validating workspace-supplied display settings JSON.
+/// Any privilege-escalating key is strictly rejected and recorded here.
+pub struct WorkspaceSettingsAudit {
+    pub accepted_theme: String?;
+    pub accepted_font_size: i64?;
+    pub accepted_tab_width: i64?;
+    pub rejected_privilege_keys: ArrayList<String>;
+}
+
+/// Result of revoking trust mid-session.
+pub struct RevocationResult {
+    pub canonical_root: String;
+    pub revoked_count: usize;
+    pub new_trust_epoch: u64;
+    pub owned_services_to_stop: ArrayList<OwnedServiceEntry>;
+}
+
+fn push_json_escaped(out: &mut String, s: StringView) {
+    out.push_byte(34); // '"'
+    let b = s.bytes();
+    for (i in 0..b.len()) {
+        let ch = b[i];
+        if (ch == 34) {
+            out.push_str("\\\"");
+        } else if (ch == 92) {
+            out.push_str("\\\\");
+        } else if (ch == 10) {
+            out.push_str("\\n");
+        } else if (ch == 13) {
+            out.push_str("\\r");
+        } else if (ch == 9) {
+            out.push_str("\\t");
+        } else if (ch < 32) {
+            out.push_str("\\u00");
+            let hex: Slice<u8> = "0123456789abcdef".bytes();
+            out.push_byte(hex[(ch >> 4) as usize]);
+            out.push_byte(hex[(ch & 0x0F) as usize]);
+        } else {
+            out.push_byte(ch);
+        }
+    }
+    out.push_byte(34); // '"'
+}
+
+fn bool_str(v: bool): StringView {
+    return if (v) { "true" } else { "false" };
+}
+
+fn has_traversal_or_nul(bytes: Slice<u8>): bool {
+    var seg_start: usize = 0;
+    let n = bytes.len();
+    for (i in 0..=n) {
+        if (i < n && bytes[i] == 0) {
+            return true;
+        }
+        let is_sep = i < n && (bytes[i] == 47 || bytes[i] == 92);
+        if (i < n && !is_sep) {
+            continue;
+        }
+        let seg = bytes[seg_start..i];
+        if (seg.len() == 2 && seg[0] == 46 && seg[1] == 46) {
+            return true;
+        }
+        seg_start = i + 1;
+    }
+    return false;
+}
+
+/// Canonicalizes `path` strictly: rejects empty, NUL, and `..` segments; for non-existent
+/// leaves, canonicalizes the deepest existing ancestor and re-appends validated leaf names.
+/// Returns `null` if no ancestor exists or canonicalization fails (fail closed!).
+fn canonicalize_strict(path: PathView): String? {
+    let raw = path.as_bytes();
+    if (raw.is_empty() || has_traversal_or_nul(raw)) {
+        return null;
+    }
+    match fs::canonical(path) {
+        ok(p) => {
+            return file_io::strip_verbatim_prefix(&String::from_utf8_lossy(p.as_bytes()));
+        },
+        err(_e) => {},
+    }
+    // Walk upward to the deepest existing ancestor, collecting leaf names.
+    var leaves = ArrayList<String>::new();
+    var cur = path.to_path();
+    var steps: usize = 0;
+    while (steps < 64) {
+        steps += 1;
+        var leaf_s: String? = null;
+        var parent_opt: Path? = null;
+        {
+            let cv = cur.view();
+            if let lf = cv.file_name() {
+                leaf_s = String::from_utf8_lossy(lf.as_bytes());
+            }
+            if let pr = cv.parent() {
+                let pr_p = pr.to_path();
+                if (!file_io::bytes_eq(pr_p.as_bytes(), cv.as_bytes())) {
+                    parent_opt = move pr_p;
+                }
+            }
+        }
+        if let ls = move leaf_s {
+            leaves.push(move ls);
+        }
+        if let par = move parent_opt {
+            match fs::canonical(par.view()) {
+                ok(cp) => {
+                    var joined = move cp;
+                    var idx = leaves.len();
+                    while (idx > 0) {
+                        idx -= 1;
+                        let part = &leaves[idx];
+                        let next_j = joined.view().join(PathView::new(part));
+                        joined = move next_j;
+                    }
+                    return file_io::strip_verbatim_prefix(
+                        &String::from_utf8_lossy(joined.as_bytes())
+                    );
+                },
+                err(_e) => {
+                    cur = move par;
+                },
+            }
+        } else {
+            break;
+        }
+    }
+    return null;
+}
+
+fn is_always_local(action: TrustAction): bool {
+    return match action {
+        .read_source => true,
+        .local_edit => true,
+        .syntax_highlight => true,
+        .search_local => true,
+        .recovery_checkpoint => true,
+        _ => false,
+    };
+}
+
+fn is_cloud_or_ext(action: TrustAction): bool {
+    return match action {
+        .ai_provider => true,
+        .extension_enable => true,
+        .network_access => true,
+        _ => false,
+    };
+}
+
+fn is_allowed_display_key(key: StringView): bool {
+    let k = key.bytes();
+    return file_io::bytes_eq(k, "theme".bytes()) ||
+        file_io::bytes_eq(k, "font_size".bytes()) ||
+        file_io::bytes_eq(k, "tab_width".bytes());
+}
+
+/// Central workspace trust policy engine backed by user-controlled storage.
+pub struct WorkspaceTrustService {
+    store_path: Path;
+    epoch: u64;
+    next_grant_id: u64;
+    consent: UserConsent;
+    grants: ArrayList<TrustGrant>;
+    owned_services: ArrayList<OwnedServiceEntry>;
+    blocked_self_grants: u64;
+}
+
+/// Opens or initializes `WorkspaceTrustService` backed by `user_store_path`
+/// (must reside in user-controlled storage, never inside an untrusted workspace).
+pub fn WorkspaceTrustService::open(
+    user_store_path: PathView
+): Self fails file_io::PlatformError {
+    var svc = WorkspaceTrustService {
+        store_path: user_store_path.to_path(),
+        epoch: 1,
+        next_grant_id: 1,
+        consent: UserConsent::none(),
+        grants: ArrayList<TrustGrant>::new(),
+        owned_services: ArrayList<OwnedServiceEntry>::new(),
+        blocked_self_grants: 0,
+    };
+    let store_exists = match fs::exists(user_store_path) {
+        ok(v) => v,
+        err(_e) => false,
+    };
+    if (store_exists) {
+        match fs::read_to_string(user_store_path) {
+            ok(text) => {
+                svc.load_from_json(&text);
+            },
+            err(_e) => {},
+        }
+    }
+    return ok(svc);
+}
+
+mut fn WorkspaceTrustService.load_from_json(text: StringView) {
+    let doc = match json::parse(text) {
+        ok(d) => move d,
+        err(_e) => {
+            return;
+        },
+    };
+    let root = doc.root();
+    if let ep = root.get("trust_epoch").as_u64() {
+        if (ep > 0) {
+            self.epoch = ep;
+        }
+    }
+    if let nid = root.get("next_grant_id").as_u64() {
+        if (nid > 0) {
+            self.next_grant_id = nid;
+        }
+    }
+    let c = root.get("consent");
+    if let v = c.get("allow_ai").as_bool() {
+        self.consent.allow_ai = v;
+    }
+    if let v = c.get("allow_network").as_bool() {
+        self.consent.allow_network = v;
+    }
+    if let v = c.get("allow_extensions").as_bool() {
+        self.consent.allow_extensions = v;
+    }
+    let g_arr = root.get("grants");
+    var it = g_arr.items();
+    while (true) {
+        if let item = it.next() {
+            if let r = item.get("canonical_root").as_str() {
+                let gid = item.get("grant_id").as_u64() ?? 0;
+                let gts = item.get("granted_at_ms").as_u64() ?? 0;
+                let rev = item.get("revoked").as_bool() ?? false;
+                let rts = item.get("revoked_at_ms").as_u64() ?? 0;
+                self.grants.push(
+                    TrustGrant {
+                        canonical_root: String::from(r),
+                        grant_id: gid,
+                        granted_at_ms: gts,
+                        revoked: rev,
+                        revoked_at_ms: rts,
+                    }
+                );
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Persists grants and explicit user consent atomically to user-controlled storage.
+pub fn WorkspaceTrustService.save() fails file_io::PlatformError {
+    let store_view = self.store_path.view();
+    if let parent = store_view.parent() {
+        discard fs::create_dir_all(parent);
+    }
+    var out = String::new();
+    out.push_str("{\"schema_version\":1,\"trust_epoch\":");
+    out.push_str(&file_io::format_u64(self.epoch));
+    out.push_str(",\"next_grant_id\":");
+    out.push_str(&file_io::format_u64(self.next_grant_id));
+    out.push_str(",\"consent\":{\"allow_ai\":");
+    out.push_str(bool_str(self.consent.allow_ai));
+    out.push_str(",\"allow_network\":");
+    out.push_str(bool_str(self.consent.allow_network));
+    out.push_str(",\"allow_extensions\":");
+    out.push_str(bool_str(self.consent.allow_extensions));
+    out.push_str("},\"grants\":[");
+    for (i in 0..self.grants.len()) {
+        if (i > 0) {
+            out.push_byte(44);
+        }
+        let g = &self.grants[i];
+        out.push_str("{\"canonical_root\":");
+        push_json_escaped(&mut out, &g.canonical_root);
+        out.push_str(",\"grant_id\":");
+        out.push_str(&file_io::format_u64(g.grant_id));
+        out.push_str(",\"granted_at_ms\":");
+        out.push_str(&file_io::format_u64(g.granted_at_ms));
+        out.push_str(",\"revoked\":");
+        out.push_str(bool_str(g.revoked));
+        out.push_str(",\"revoked_at_ms\":");
+        out.push_str(&file_io::format_u64(g.revoked_at_ms));
+        out.push_byte(125);
+    }
+    out.push_str("]}\n");
+    match fs::write_atomic_durable(self.store_path.view(), out.as_bytes()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+}
+
+/// Current monotonic trust epoch (incremented on every grant/revoke).
+pub fn WorkspaceTrustService.trust_epoch(): u64 {
+    return self.epoch;
+}
+
+/// Number of blocked workspace self-grant attempts observed.
+pub fn WorkspaceTrustService.self_grant_attempts(): u64 {
+    return self.blocked_self_grants;
+}
+
+/// True when `path` is strictly within an active, non-revoked trusted root grant.
+/// Fails closed on traversal (`..`), NUL bytes, or unresolvable ancestors.
+pub fn WorkspaceTrustService.is_trusted(path: PathView): bool {
+    let target_canon = if let tc = canonicalize_strict(path) {
+        move tc
+    } else {
+        return false;
+    };
+    for (i in 0..self.grants.len()) {
+        let g = &self.grants[i];
+        if (!g.revoked && file_io::path_is_within_root(&g.canonical_root, &target_canon)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Single central authorization gate for every action in Studio.
+pub fn WorkspaceTrustService.authorize(
+    path: PathView,
+    action: TrustAction
+): TrustDecision {
+    if (is_always_local(action)) {
+        return .allowed;
+    }
+    if (!self.is_trusted(path)) {
+        return .denied_untrusted {
+            action: action,
+            reason: String::from("workspace is untrusted; explicit user root grant required"),
+        };
+    }
+    if (is_cloud_or_ext(action)) {
+        let ok_consent = match action {
+            .ai_provider => self.consent.allow_ai,
+            .network_access => self.consent.allow_network,
+            .extension_enable => self.consent.allow_extensions,
+            _ => false,
+        };
+        if (!ok_consent) {
+            return .denied_requires_explicit_consent {
+                action: action,
+                reason: String::from(
+                    "project trust alone grants no cloud/network/extension consent"
+                ),
+            };
+        }
+    }
+    return .allowed;
+}
+
+/// Explicitly grants trust to `root` (ONLY callable from explicit user action, never workspace settings).
+pub mut fn WorkspaceTrustService.grant_root(
+    root: PathView
+): u64 fails file_io::PlatformError {
+    let canon = if let c = canonicalize_strict(root) {
+        move c
+    } else {
+        return err(
+            file_io::PlatformError::new(-1, "cannot grant trust to invalid or traversal root path")
+        );
+    };
+    // Reject placing trust store itself inside the untrusted workspace.
+    let store_canon = if let sc = canonicalize_strict(self.store_path.view()) {
+        move sc
+    } else {
+        return err(
+            file_io::PlatformError::new(-1, "trust store path is invalid or unresolvable")
+        );
+    };
+    if (file_io::path_is_within_root(&canon, &store_canon)) {
+        return err(
+            file_io::PlatformError::new(
+                -1,
+                "trust store must reside in user-controlled storage outside the workspace root"
+            )
+        );
+    }
+    let gid = self.next_grant_id;
+    self.next_grant_id += 1;
+    self.epoch += 1;
+    // Deactivate any previous grant for the exact same root first.
+    for (i in 0..self.grants.len()) {
+        let g = &mut self.grants[i];
+        if (
+            !g.revoked && file_io::path_is_within_root(&g.canonical_root, &canon) &&
+                file_io::path_is_within_root(&canon, &g.canonical_root)
+        ) {
+            g.revoked = true;
+            g.revoked_at_ms = file_io::now_unix_ms();
+        }
+    }
+    self.grants.push(
+        TrustGrant {
+            canonical_root: move canon,
+            grant_id: gid,
+            granted_at_ms: file_io::now_unix_ms(),
+            revoked: false,
+            revoked_at_ms: 0,
+        }
+    );
+    try self.save();
+    return ok(gid);
+}
+
+/// Updates explicit user consent flags stored outside the workspace.
+pub mut fn WorkspaceTrustService.set_user_consent(
+    consent: UserConsent
+) fails file_io::PlatformError {
+    self.consent = consent;
+    self.epoch += 1;
+    try self.save();
+    return ok();
+}
+
+/// Registers an owned child process/service tied to `root` so revocation can stop it.
+pub mut fn WorkspaceTrustService.register_owned_service(
+    root: PathView,
+    pid: u32,
+    label: StringView
+) {
+    let canon = if let c = canonicalize_strict(root) {
+        move c
+    } else {
+        file_io::strip_verbatim_prefix(&String::from_utf8_lossy(root.as_bytes()))
+    };
+    self.owned_services.push(
+        OwnedServiceEntry {
+            canonical_root: move canon,
+            pid: pid,
+            label: String::from(label),
+            grant_epoch: self.epoch,
+        }
+    );
+}
+
+/// Removes an owned service entry once exited/cleaned up.
+pub mut fn WorkspaceTrustService.unregister_owned_service(pid: u32) {
+    var i: usize = 0;
+    while (i < self.owned_services.len()) {
+        if (self.owned_services[i].pid == pid) {
+            discard self.owned_services.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Revokes trust mid-session for `root` (and any grant covering/under `root`), bumps
+/// `trust_epoch`, persists immediately, and returns all owned services to terminate.
+pub mut fn WorkspaceTrustService.revoke_root(
+    root: PathView
+): RevocationResult fails file_io::PlatformError {
+    let canon = if let c = canonicalize_strict(root) {
+        move c
+    } else {
+        return err(file_io::PlatformError::new(-1, "invalid root path for revocation"));
+    };
+    let now = file_io::now_unix_ms();
+    var count: usize = 0;
+    for (i in 0..self.grants.len()) {
+        let g = &mut self.grants[i];
+        if (
+            !g.revoked && (file_io::path_is_within_root(&canon, &g.canonical_root) ||
+                file_io::path_is_within_root(&g.canonical_root, &canon))
+        ) {
+            g.revoked = true;
+            g.revoked_at_ms = now;
+            count += 1;
+        }
+    }
+    self.epoch += 1;
+    var to_stop = ArrayList<OwnedServiceEntry>::new();
+    var i: usize = 0;
+    while (i < self.owned_services.len()) {
+        if (file_io::path_is_within_root(&canon, &self.owned_services[i].canonical_root)) {
+            to_stop.push(self.owned_services.remove(i));
+            continue;
+        }
+        i += 1;
+    }
+    try self.save();
+    return ok(
+        RevocationResult {
+            canonical_root: move canon,
+            revoked_count: count,
+            new_trust_epoch: self.epoch,
+            owned_services_to_stop: move to_stop,
+        }
+    );
+}
+
+/// Validates workspace-supplied settings JSON. Allows bounded display preferences only;
+/// STRICTLY blocks any attempt to self-grant trust, process launch, toolchain switching,
+/// native code loading, network, AI, extensions, or dependency installation.
+pub mut fn WorkspaceTrustService.apply_workspace_settings(
+    json_text: StringView
+): WorkspaceSettingsAudit {
+    var audit = WorkspaceSettingsAudit {
+        accepted_theme: null,
+        accepted_font_size: null,
+        accepted_tab_width: null,
+        rejected_privilege_keys: ArrayList<String>::new(),
+    };
+    let doc = match json::parse(json_text) {
+        ok(d) => move d,
+        err(_e) => {
+            return audit;
+        },
+    };
+    let root = doc.root();
+    var members = root.members();
+    while (true) {
+        if let m = members.next() {
+            let key = m.key;
+            if (!is_allowed_display_key(key)) {
+                self.blocked_self_grants += 1;
+                audit.rejected_privilege_keys.push(String::from(key));
+                continue;
+            }
+            if (file_io::bytes_eq(key.bytes(), "theme".bytes())) {
+                if let s = m.value.as_str() {
+                    if (s.byte_len() <= 64) {
+                        audit.accepted_theme = String::from(s);
+                    }
+                }
+            } else if (file_io::bytes_eq(key.bytes(), "font_size".bytes())) {
+                if let n = m.value.as_i64() {
+                    if (n >= 6 && n <= 96) {
+                        audit.accepted_font_size = n;
+                    }
+                }
+            } else if (file_io::bytes_eq(key.bytes(), "tab_width".bytes())) {
+                if let n = m.value.as_i64() {
+                    if (n >= 1 && n <= 16) {
+                        audit.accepted_tab_width = n;
+                    }
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    return audit;
+}

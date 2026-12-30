@@ -1,0 +1,1469 @@
+/// P10.1 / P10.2 real Agni manifest/lockfile parser, CLI package adapter, and P08-journaled writes.
+module packages;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json::document::Document;
+import std::json::error::Options;
+import std::ops;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import tx_journal;
+
+/// Dependency source kind.
+pub enum DepSourceKind: Copy, ops::Eq {
+    path,
+    git,
+    registry,
+    unknown,
+}
+
+/// Equality for `DepSourceKind`.
+pub fn DepSourceKind.eq(other: &Self): bool {
+    return self.code() == other.code();
+}
+
+/// Numeric code for `DepSourceKind`.
+pub fn DepSourceKind.code(): u32 {
+    return match *self {
+        .path => 0,
+        .git => 1,
+        .registry => 2,
+        .unknown => 3,
+    };
+}
+
+/// Label for `DepSourceKind`.
+pub fn DepSourceKind.label(): StringView {
+    return match *self {
+        .path => "path",
+        .git => "git",
+        .registry => "registry",
+        .unknown => "unknown",
+    };
+}
+
+/// Lockfile validation state.
+pub enum LockState: Copy, ops::Eq {
+    valid,
+    stale,
+    missing,
+    conflict,
+    unknown,
+}
+
+/// Equality for `LockState`.
+pub fn LockState.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.valid, .valid) => true,
+        (.stale, .stale) => true,
+        (.missing, .missing) => true,
+        (.conflict, .conflict) => true,
+        (.unknown, .unknown) => true,
+        _ => false,
+    };
+}
+
+/// Label for `LockState`.
+pub fn LockState.label(): StringView {
+    return match *self {
+        .valid => "valid",
+        .stale => "stale",
+        .missing => "missing",
+        .conflict => "conflict",
+        .unknown => "unknown",
+    };
+}
+
+/// One node in the resolved dependency graph.
+pub struct DepNode {
+    /// Lockfile package id (e.g., `p_...`).
+    pub id: String;
+    /// Package name.
+    pub name: String;
+    /// Resolved version string.
+    pub version: String;
+    /// Declared version constraint (from `agni.toml` if direct).
+    pub declared_version: String;
+    /// Source kind (path, git, registry).
+    pub source: DepSourceKind;
+    /// Relative or absolute path (for path source).
+    pub path: String;
+    /// Git repository URL (for git source).
+    pub git_url: String;
+    /// Pinned git revision (for git source).
+    pub git_rev: String;
+    /// Registry name or URL (for registry source).
+    pub registry: String;
+    /// Active feature flags.
+    pub features: ArrayList<String>;
+    /// Direct dependency edge labels (`alias -> id`).
+    pub dep_targets: ArrayList<String>;
+    /// True if this node is the workspace root package.
+    pub is_root: bool;
+    /// True if declared directly in root `agni.toml`.
+    pub is_direct: bool;
+    /// Inclusion explanation path (e.g. `root -> foo -> bar`).
+    pub why_included: String;
+    /// Lock status for this package node.
+    pub lock_status: LockState;
+}
+
+/// Complete resolved dependency graph for a project.
+pub struct PackageGraph {
+    /// Root package id.
+    pub root_id: String;
+    /// Root package name.
+    pub root_name: String;
+    /// Root package version.
+    pub root_version: String;
+    /// Manifest file path.
+    pub manifest_path: String;
+    /// Lockfile path.
+    pub lock_path: String;
+    /// Overall lockfile state.
+    pub lock_state: LockState;
+    /// Compiler version that produced the graph.
+    pub toolchain_version: String;
+    /// Active target profile name (e.g. `windows-x64`).
+    pub target: String;
+    /// True if offline mode was enforced.
+    pub offline: bool;
+    /// True if locked mode was enforced.
+    pub locked: bool;
+    /// Number of external network fetches initiated (MUST be 0 when `offline`).
+    pub external_fetch_count: usize;
+    /// True if CLI `plan` agreed with local lockfile nodes.
+    pub cli_matches_lock: bool;
+    /// Missing cached artifacts reported by CLI or lock inspection.
+    pub missing_cache: ArrayList<String>;
+    /// Detected version conflicts or stale lock errors.
+    pub conflicts: ArrayList<String>;
+    /// Resolved package nodes.
+    pub nodes: ArrayList<DepNode>;
+    /// Error message when inspection failed.
+    pub error_message: String;
+}
+
+/// Proposed manifest/lockfile mutation ready to preview, apply via P08, and undo.
+pub struct PackageChangePlan {
+    /// Operation label (`add`, `upgrade`, `remove`).
+    pub operation: String;
+    /// Package alias or name targeted.
+    pub target_name: String;
+    /// True if preview resolution succeeded.
+    pub ok: bool;
+    /// True if network fetch would be required (blocked in offline mode!).
+    pub requires_network: bool;
+    /// True if offline policy blocked the operation.
+    pub blocked_offline: bool;
+    /// Project root directory.
+    pub project_dir: String;
+    /// Expected SHA-256 of `agni.toml` before apply.
+    pub manifest_before_sha256: String;
+    /// Expected SHA-256 of `agni.lock` before apply (empty if absent).
+    pub lock_before_sha256: String;
+    /// Original `agni.toml` content.
+    pub manifest_before: String;
+    /// Proposed `agni.toml` content.
+    pub manifest_after: String;
+    /// Original `agni.lock` content.
+    pub lock_before: String;
+    /// Proposed `agni.lock` content.
+    pub lock_after: String;
+    /// Whether `agni.lock` existed prior to preview.
+    pub lock_existed_before: bool;
+    /// Diagnostic / error message from CLI or guard.
+    pub message: String;
+}
+
+/// Strips surrounding matching single or double quotes from a TOML value token.
+fn unquote_toml(raw: StringView): String {
+    let t = raw.trim();
+    let b = t.bytes();
+    if (b.len() >= 2 && ((b[0] == 39 && b[b.len() - 1] == 39) || (b[0] == 34 && b[b.len() - 1] == 34))) {
+        return String::from_utf8_lossy(b[1..b.len() - 1]);
+    }
+    return String::from(t);
+}
+
+/// Splits text by newline `\n`, trimming trailing `\r`.
+fn split_lines(text: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let b = text.bytes();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= b.len()) {
+        if (i == b.len() || b[i] == 10) {
+            var end = i;
+            if (end > start && b[end - 1] == 13) {
+                end = end - 1;
+            }
+            out.push(String::from_utf8_lossy(b[start..end]));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Parses a `DepSourceKind` from string.
+fn parse_source_kind(s: StringView): DepSourceKind {
+    if (s == "path") {
+        return .path;
+    }
+    if (s == "git") {
+        return .git;
+    }
+    if (s == "registry") {
+        return .registry;
+    }
+    return .unknown;
+}
+
+/// Parses key = value on a single TOML line (outside inline tables).
+fn parse_kv(line: StringView): (String, String)? {
+    if let eq_idx = line.find("=") {
+        let k = line.slice(0, eq_idx).trim();
+        let v = line.slice(eq_idx + 1, line.byte_len()).trim();
+        if (!k.is_empty()) {
+            return (String::from(k), unquote_toml(v));
+        }
+    }
+    return null;
+}
+
+/// Extracts a quoted value for `key = "..."` inside a TOML inline table string.
+fn extract_inline_field(table_text: StringView, key: StringView): String {
+    var pat = String::from(key);
+    pat.push_str(" =");
+    var idx_opt = table_text.find(pat.view());
+    var offset: usize = pat.len();
+    if (idx_opt == null) {
+        var pat2 = String::from(key);
+        pat2.push('=');
+        idx_opt = table_text.find(pat2.view());
+        offset = pat2.len();
+    }
+    var idx: usize = 0;
+    if let found = idx_opt {
+        idx = found;
+    } else {
+        return String::new();
+    }
+    let rest = table_text.slice(idx + offset, table_text.byte_len()).trim();
+    if (rest.is_empty()) {
+        return String::new();
+    }
+    let rb = rest.bytes();
+    if (rb[0] == 34 || rb[0] == 39) {
+        let quote = rb[0];
+        var j: usize = 1;
+        while (j < rb.len() && rb[j] != quote) {
+            j = j + 1;
+        }
+        return String::from_utf8_lossy(rb[1..j]);
+    }
+    var j: usize = 0;
+    while (j < rb.len() && rb[j] != 44 && rb[j] != 125 && rb[j] != 32) {
+        j = j + 1;
+    }
+    return String::from_utf8_lossy(rb[0..j]);
+}
+
+/// Parses direct dependency names and specs from an `agni.toml` string.
+pub struct ManifestInfo {
+    /// Package name.
+    pub name: String;
+    /// Package version.
+    pub version: String;
+    /// Direct dependency names.
+    pub dep_names: ArrayList<String>;
+    /// Direct dependency declared versions or source descriptions.
+    pub dep_specs: ArrayList<String>;
+    /// Declared features.
+    pub features: ArrayList<String>;
+}
+
+/// Parses `agni.toml` content into `ManifestInfo`.
+pub fn parse_manifest(toml_text: StringView): ManifestInfo {
+    var info = ManifestInfo {
+        name: String::new(),
+        version: String::new(),
+        dep_names: ArrayList<String>::new(),
+        dep_specs: ArrayList<String>::new(),
+        features: ArrayList<String>::new(),
+    };
+
+    var section = String::new();
+    let lines = split_lines(toml_text);
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let lv = lines[i].view().trim();
+        if (lv.is_empty() || lv.starts_with("#")) {
+            i = i + 1;
+            continue;
+        }
+        if (lv.starts_with("[") && lv.ends_with("]")) {
+            section = String::from(lv.slice(1, lv.byte_len() - 1).trim());
+            i = i + 1;
+            continue;
+        }
+        if let kv = parse_kv(lv) {
+            let (k, v) = move kv;
+            if (section.view() == "package") {
+                if (k.view() == "name") {
+                    info.name = move v;
+                } else if (k.view() == "version") {
+                    info.version = move v;
+                }
+            } else if (section.view() == "dependencies") {
+                info.dep_names.push(move k);
+                info.dep_specs.push(move v);
+            } else if (section.view() == "features") {
+                info.features.push(move k);
+            }
+        }
+        i = i + 1;
+    }
+    return info;
+}
+
+/// Parses `agni.lock` (format_version = 3) into a `PackageGraph`.
+pub fn parse_lockfile(lock_text: StringView, manifest: &ManifestInfo): PackageGraph {
+    var graph = PackageGraph {
+        root_id: String::new(),
+        root_name: manifest.name.clone(),
+        root_version: manifest.version.clone(),
+        manifest_path: String::new(),
+        lock_path: String::new(),
+        lock_state: .valid,
+        toolchain_version: String::new(),
+        target: String::new(),
+        offline: false,
+        locked: false,
+        external_fetch_count: 0,
+        cli_matches_lock: false,
+        missing_cache: ArrayList<String>::new(),
+        conflicts: ArrayList<String>::new(),
+        nodes: ArrayList<DepNode>::new(),
+        error_message: String::new(),
+    };
+
+    var section = String::new();
+    var has_current = false;
+    var cur = DepNode {
+        id: String::new(),
+        name: String::new(),
+        version: String::new(),
+        declared_version: String::new(),
+        source: .unknown,
+        path: String::new(),
+        git_url: String::new(),
+        git_rev: String::new(),
+        registry: String::new(),
+        features: ArrayList<String>::new(),
+        dep_targets: ArrayList<String>::new(),
+        is_root: false,
+        is_direct: false,
+        why_included: String::new(),
+        lock_status: .valid,
+    };
+
+    let lines = split_lines(lock_text);
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let lv = lines[i].view().trim();
+        if (lv.is_empty() || lv.starts_with("#")) {
+            i = i + 1;
+            continue;
+        }
+        if (lv == "[[packages]]") {
+            if (has_current) {
+                cur.is_root = cur.id.view() == graph.root_id.view();
+                graph.nodes.push(move cur);
+                cur = DepNode {
+                    id: String::new(),
+                    name: String::new(),
+                    version: String::new(),
+                    declared_version: String::new(),
+                    source: .unknown,
+                    path: String::new(),
+                    git_url: String::new(),
+                    git_rev: String::new(),
+                    registry: String::new(),
+                    features: ArrayList<String>::new(),
+                    dep_targets: ArrayList<String>::new(),
+                    is_root: false,
+                    is_direct: false,
+                    why_included: String::new(),
+                    lock_status: .valid,
+                };
+            }
+            has_current = true;
+            section = String::from("packages");
+            i = i + 1;
+            continue;
+        }
+        if (lv.starts_with("[") && lv.ends_with("]")) {
+            section = String::from(lv.slice(1, lv.byte_len() - 1).trim());
+            i = i + 1;
+            continue;
+        }
+
+        if let kv = parse_kv(lv) {
+            let (k, v) = move kv;
+            if (section.is_empty()) {
+                if (k.view() == "root") {
+                    graph.root_id = move v;
+                }
+            } else if (section.view() == "packages" && has_current) {
+                if (k.view() == "id") {
+                    cur.id = move v;
+                } else if (k.view() == "name") {
+                    cur.name = move v;
+                } else if (k.view() == "version") {
+                    cur.version = move v;
+                } else if (k.view() == "source") {
+                    cur.source = parse_source_kind(v.view());
+                } else if (k.view() == "path") {
+                    cur.path = move v;
+                } else if (k.view() == "git" || k.view() == "url") {
+                    cur.git_url = move v;
+                } else if (k.view() == "rev" || k.view() == "revision") {
+                    cur.git_rev = move v;
+                } else if (k.view() == "registry") {
+                    cur.registry = move v;
+                } else if (k.view() == "features") {
+                    // Parse TOML array literal e.g. ['a', 'b'] or ["a", "b"].
+                    let fv = v.view().trim();
+                    if (fv.starts_with("[") && fv.ends_with("]")) {
+                        let inner = fv.slice(1, fv.byte_len() - 1);
+                        let ib = inner.bytes();
+                        var p: usize = 0;
+                        while (p <= ib.len()) {
+                            let s = p;
+                            while (p < ib.len() && ib[p] != 44) { p = p + 1; }
+                            if (p > s) {
+                                let item = unquote_toml(String::from_utf8_lossy(ib[s..p]).view());
+                                if (!item.is_empty()) {
+                                    cur.features.push(move item);
+                                }
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+            } else if (section.view() == "packages.dependencies" && has_current) {
+                var target_id = v.clone();
+                if (v.view().starts_with("{")) {
+                    let inner_id = extract_inline_field(v.view(), "id");
+                    if (!inner_id.is_empty()) {
+                        target_id = move inner_id;
+                    }
+                }
+                cur.dep_targets.push(move target_id);
+            }
+        }
+        i = i + 1;
+    }
+
+    if (has_current) {
+        cur.is_root = cur.id.view() == graph.root_id.view();
+        graph.nodes.push(move cur);
+    }
+
+    // Mark direct dependencies and build `why_included` chains from root!
+    compute_why_included(&mut graph, manifest);
+    detect_version_conflicts(&mut graph);
+    return graph;
+}
+
+/// Computes `is_direct` and `why_included` paths starting from `root_id`.
+fn compute_why_included(graph: &mut PackageGraph, manifest: &ManifestInfo) {
+    var root_idx: usize = 0;
+    var found_root = false;
+    var i: usize = 0;
+    while (i < graph.nodes.len()) {
+        if (graph.nodes[i].id.view() == graph.root_id.view()) {
+            root_idx = i;
+            found_root = true;
+            graph.nodes[i].is_root = true;
+            graph.nodes[i].why_included = graph.nodes[i].name.clone();
+        }
+        // Attach declared constraint from manifest.
+        var m: usize = 0;
+        while (m < manifest.dep_names.len()) {
+            if (manifest.dep_names[m].view() == graph.nodes[i].name.view()) {
+                graph.nodes[i].is_direct = true;
+                graph.nodes[i].declared_version = manifest.dep_specs[m].clone();
+            }
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+
+    if (!found_root) {
+        return;
+    }
+
+    // Simple BFS over dependency edges to populate shortest `why_included` chain.
+    var queue = ArrayList<usize>::new();
+    queue.push(root_idx);
+    var head: usize = 0;
+    while (head < queue.len()) {
+        let cur_idx = queue[head];
+        head = head + 1;
+        let cur_why = graph.nodes[cur_idx].why_included.clone();
+        let target_count = graph.nodes[cur_idx].dep_targets.len();
+        var t: usize = 0;
+        while (t < target_count) {
+            let tid = graph.nodes[cur_idx].dep_targets[t].clone();
+            var n: usize = 0;
+            while (n < graph.nodes.len()) {
+                if (graph.nodes[n].id.view() == tid.view() && graph.nodes[n].why_included.is_empty()) {
+                    var chain = cur_why.clone();
+                    chain.push_str(" -> ");
+                    chain.push_str(graph.nodes[n].name.view());
+                    graph.nodes[n].why_included = move chain;
+                    if (cur_idx == root_idx) {
+                        graph.nodes[n].is_direct = true;
+                    }
+                    queue.push(n);
+                }
+                n = n + 1;
+            }
+            t = t + 1;
+        }
+    }
+}
+
+/// Detects duplicate package names with conflicting resolved versions.
+fn detect_version_conflicts(graph: &mut PackageGraph) {
+    var i: usize = 0;
+    while (i < graph.nodes.len()) {
+        var j = i + 1;
+        while (j < graph.nodes.len()) {
+            if (graph.nodes[i].name.view() == graph.nodes[j].name.view()
+                && graph.nodes[i].version.view() != graph.nodes[j].version.view()) {
+                var msg = String::from("version conflict for ");
+                msg.push_str(graph.nodes[i].name.view());
+                msg.push_str(": ");
+                msg.push_str(graph.nodes[i].version.view());
+                msg.push_str(" vs ");
+                msg.push_str(graph.nodes[j].version.view());
+                graph.conflicts.push(move msg);
+                graph.nodes[i].lock_status = .conflict;
+                graph.nodes[j].lock_status = .conflict;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (graph.conflicts.len() > 0) {
+        graph.lock_state = .conflict;
+    }
+}
+
+/// Joins path segments with `/`.
+fn join_p(base: StringView, child: StringView): String {
+    var out = String::from(base);
+    if (!base.ends_with("/") && !base.ends_with("\\")) {
+        out.push('/');
+    }
+    out.push_str(child);
+    return out;
+}
+
+/// Inspects a project directory using real `agni plan --format json` and `agni context --format json`.
+/// Strictly enforces zero external fetches when `offline = true`.
+pub fn inspect_project(
+    agni_exe: StringView,
+    project_dir: StringView,
+    offline: bool,
+    locked: bool
+): PackageGraph {
+    let manifest_path = join_p(project_dir, "agni.toml");
+    let lock_path = join_p(project_dir, "agni.lock");
+
+    let manifest_text = match fs::read_to_string(manifest_path.view()) {
+        ok(s) => move s,
+        err(e) => {
+            return PackageGraph {
+                root_id: String::new(),
+                root_name: String::new(),
+                root_version: String::new(),
+                manifest_path: move manifest_path,
+                lock_path: move lock_path,
+                lock_state: .missing,
+                toolchain_version: String::new(),
+                target: String::new(),
+                offline: offline,
+                locked: locked,
+                external_fetch_count: 0,
+                cli_matches_lock: false,
+                missing_cache: ArrayList<String>::new(),
+                conflicts: ArrayList<String>::new(),
+                nodes: ArrayList<DepNode>::new(),
+                error_message: String::from(e.description()),
+            };
+        },
+    };
+    let manifest = parse_manifest(manifest_text.view());
+
+    let lock_exists = match fs::exists(lock_path.view()) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    var graph = parse_lockfile("", &manifest);
+    if (lock_exists) {
+        match fs::read_to_string(lock_path.view()) {
+            ok(lt) => { graph = parse_lockfile(lt.view(), &manifest); },
+            err(_) => {},
+        }
+    } else {
+        graph.lock_state = .missing;
+    }
+    graph.manifest_path = move manifest_path;
+    graph.lock_path = move lock_path;
+    graph.offline = offline;
+    graph.locked = locked;
+    graph.external_fetch_count = 0; // plan & context never fetch externally!
+
+    // Run real `agni plan --format json` (with `--offline` / `--locked` flags as requested).
+    let plan_res = if (offline && locked) {
+        Command::new(agni_exe).cwd(project_dir).arg("plan").arg("--format").arg("json").arg("--offline").arg("--locked").output()
+    } else if (offline) {
+        Command::new(agni_exe).cwd(project_dir).arg("plan").arg("--format").arg("json").arg("--offline").output()
+    } else if (locked) {
+        Command::new(agni_exe).cwd(project_dir).arg("plan").arg("--format").arg("json").arg("--locked").output()
+    } else {
+        Command::new(agni_exe).cwd(project_dir).arg("plan").arg("--format").arg("json").output()
+    };
+
+    match move plan_res {
+        ok(out) => {
+            if (out.stdout.len() > 0) {
+                let opts = Options::default();
+                match Document::from_bytes(move out.stdout, &opts) {
+                    ok(doc) => {
+                        let root = doc.root();
+                        if let tv = root.get("tool_version").as_str() {
+                            graph.toolchain_version = String::from(tv);
+                        }
+                        if let tgt = root.pointer("/target_model/name").as_str() {
+                            graph.target = String::from(tgt);
+                        }
+                        let pkgs = root.get("packages");
+                        if (out.status.success()) {
+                            var matched: usize = 0;
+                            let cli_count = pkgs.len();
+                            var pi: usize = 0;
+                            while (pi < cli_count) {
+                                let pkg = pkgs.at(pi);
+                                var pid: StringView = "";
+                                if let pid_v = pkg.get("id").as_str() {
+                                    pid = pid_v;
+                                }
+                                var pver: StringView = "";
+                                if let pv = pkg.get("version").as_str() {
+                                    pver = pv;
+                                }
+                                var psrc: StringView = "";
+                                if let ps = pkg.get("source").as_str() {
+                                    psrc = ps;
+                                }
+                                var ni: usize = 0;
+                                while (ni < graph.nodes.len()) {
+                                    let node = &graph.nodes[ni];
+                                    let id_ok = node.id.view() == pid;
+                                    let ver_ok = pver.is_empty() || node.version.view() == pver;
+                                    let src_ok = psrc.is_empty() || node.source.label() == psrc;
+                                    if (id_ok && ver_ok && src_ok) {
+                                        matched = matched + 1;
+                                        break;
+                                    }
+                                    ni = ni + 1;
+                                }
+                                pi = pi + 1;
+                            }
+                            graph.cli_matches_lock = (cli_count == graph.nodes.len() && matched == cli_count)
+                                || (graph.nodes.len() == 0 && cli_count == 0);
+                        } else {
+                            let err_s = String::from_utf8_lossy(out.stderr.as_slice());
+                            graph.error_message = err_s.clone();
+                            if (err_s.view().contains("stale") || err_s.view().contains("lock")) {
+                                graph.lock_state = .stale;
+                            }
+                            if (err_s.view().contains("missing") || err_s.view().contains("not found")
+                                || err_s.view().contains("offline")) {
+                                graph.missing_cache.push(String::from("dependency artifact unavailable offline"));
+                            }
+                            graph.cli_matches_lock = false;
+                        }
+                    },
+                    err(_) => {
+                        graph.error_message = String::from_utf8_lossy(out.stderr.as_slice());
+                    },
+                }
+            } else if (!out.status.success()) {
+                graph.error_message = String::from_utf8_lossy(out.stderr.as_slice());
+                graph.cli_matches_lock = false;
+            }
+        },
+        err(e) => {
+            graph.error_message = String::from(e.description());
+        },
+    }
+
+    // Run real `agni context --format json` (with `--offline`/`--locked`) to read authoritative lock_state.
+    let ctx_res = if (offline && locked) {
+        Command::new(agni_exe).cwd(project_dir).arg("context").arg("--offline").arg("--locked").arg("--format").arg("json").output()
+    } else if (offline) {
+        Command::new(agni_exe).cwd(project_dir).arg("context").arg("--offline").arg("--format").arg("json").output()
+    } else if (locked) {
+        Command::new(agni_exe).cwd(project_dir).arg("context").arg("--locked").arg("--format").arg("json").output()
+    } else {
+        Command::new(agni_exe).cwd(project_dir).arg("context").arg("--format").arg("json").output()
+    };
+    match move ctx_res {
+        ok(out) => {
+            if (out.status.success() && out.stdout.len() > 0) {
+                let opts = Options::default();
+                match Document::from_bytes(move out.stdout, &opts) {
+                    ok(doc) => {
+                        if let ls = doc.root().pointer("/data/workspace/lock_state").as_str() {
+                            if (ls == "valid" && graph.conflicts.len() == 0) {
+                                graph.lock_state = .valid;
+                            } else if (ls == "missing") {
+                                graph.lock_state = .missing;
+                            } else if (ls == "stale" || ls == "invalid") {
+                                graph.lock_state = .stale;
+                            }
+                        }
+                        if (graph.toolchain_version.is_empty()) {
+                            if let tv = doc.root().pointer("/toolchain/version").as_str() {
+                                graph.toolchain_version = String::from(tv);
+                            }
+                        }
+                    },
+                    err(_) => {},
+                }
+            }
+        },
+        err(_) => {},
+    }
+
+    return graph;
+}
+
+/// Checks if adding a dependency requires network access.
+fn dep_requires_network(source: DepSourceKind): bool {
+    return match source {
+        .path => false,
+        .git => true,
+        .registry => true,
+        .unknown => true,
+    };
+}
+
+/// Snapshots `agni.toml` and `agni.lock` inside `project_dir` into an isolated preview directory,
+/// runs real `agni add` / `agni update`, and computes the exact proposed diff WITHOUT modifying
+/// the original project directory!
+fn run_isolated_preview(
+    agni_exe: StringView,
+    project_dir: StringView,
+    operation: StringView,
+    target_name: StringView,
+    args: &ArrayList<String>,
+    source: DepSourceKind,
+    offline: bool
+): PackageChangePlan {
+    let manifest_path = join_p(project_dir, "agni.toml");
+    let lock_path = join_p(project_dir, "agni.lock");
+
+    let manifest_before = match fs::read_to_string(manifest_path.view()) {
+        ok(s) => move s,
+        err(e) => {
+            return PackageChangePlan {
+                operation: String::from(operation),
+                target_name: String::from(target_name),
+                ok: false,
+                requires_network: false,
+                blocked_offline: false,
+                project_dir: String::from(project_dir),
+                manifest_before_sha256: String::new(),
+                lock_before_sha256: String::new(),
+                manifest_before: String::new(),
+                manifest_after: String::new(),
+                lock_before: String::new(),
+                lock_after: String::new(),
+                lock_existed_before: false,
+                message: String::from(e.description()),
+            };
+        },
+    };
+    let manifest_sha = tx_journal::sha256_text(manifest_before.view());
+
+    let lock_existed = match fs::exists(lock_path.view()) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    var lock_before = String::new();
+    if (lock_existed) {
+        match fs::read_to_string(lock_path.view()) {
+            ok(s) => { lock_before = move s; },
+            err(_) => {},
+        }
+    }
+    var lock_sha = String::new();
+    if (lock_existed) {
+        lock_sha = tx_journal::sha256_text(lock_before.view());
+    }
+
+    // Enforce offline zero-fetch guard!
+    let needs_net = dep_requires_network(source);
+    if (offline && needs_net && operation == "add") {
+        return PackageChangePlan {
+            operation: String::from(operation),
+            target_name: String::from(target_name),
+            ok: false,
+            requires_network: true,
+            blocked_offline: true,
+            project_dir: String::from(project_dir),
+            manifest_before_sha256: move manifest_sha,
+            lock_before_sha256: move lock_sha,
+            manifest_before: move manifest_before,
+            manifest_after: String::new(),
+            lock_before: move lock_before,
+            lock_after: String::new(),
+            lock_existed_before: lock_existed,
+            message: String::from("offline mode refuses external network fetch"),
+        };
+    }
+
+    // Create isolated preview workspace (preserving relative paths via sibling/temp dir).
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(e) => {
+            return PackageChangePlan {
+                operation: String::from(operation),
+                target_name: String::from(target_name),
+                ok: false,
+                requires_network: needs_net,
+                blocked_offline: false,
+                project_dir: String::from(project_dir),
+                manifest_before_sha256: move manifest_sha,
+                lock_before_sha256: move lock_sha,
+                manifest_before: move manifest_before,
+                manifest_after: String::new(),
+                lock_before: move lock_before,
+                lock_after: String::new(),
+                lock_existed_before: lock_existed,
+                message: String::from(e.description()),
+            };
+        },
+    };
+    let iso_dir = tmp.path().to_string_lossy();
+    let iso_manifest = join_p(iso_dir.view(), "agni.toml");
+    let iso_lock = join_p(iso_dir.view(), "agni.lock");
+    let iso_src = join_p(iso_dir.view(), "src");
+
+    // Rewrite relative path deps (`./...` or `../...`) in both manifest AND lockfile copies
+    // to absolute paths for isolated CLI resolution, recording pairs so we restore relative spellings afterward!
+    var rel_origs = ArrayList<String>::new();
+    var rel_abss = ArrayList<String>::new();
+    var iso_manifest_txt = String::new();
+    let mlines = split_lines(manifest_before.view());
+    var li: usize = 0;
+    while (li < mlines.len()) {
+        let line_v = mlines[li].view();
+        var rewritten = false;
+        if let p_idx = line_v.find("path = \"") {
+            let val_s = p_idx + 8;
+            if let q_rel = line_v.slice(val_s, line_v.byte_len()).find("\"") {
+                let raw_p = line_v.slice(val_s, val_s + q_rel);
+                if (raw_p.starts_with("./") || raw_p.starts_with("../") || raw_p.starts_with(".\\") || raw_p.starts_with("..\\")) {
+                    let abs_p = match tx_journal::normalize_path(raw_p, project_dir) {
+                        ok(np) => move np,
+                        err(_) => join_p(project_dir, raw_p),
+                    };
+                    var replaced = String::from(line_v.slice(0, val_s));
+                    replaced.push_str(abs_p.view());
+                    replaced.push_str(line_v.slice(val_s + q_rel, line_v.byte_len()));
+                    rel_origs.push(String::from(raw_p));
+                    rel_abss.push(move abs_p);
+                    iso_manifest_txt.push_str(replaced.view());
+                    iso_manifest_txt.push('\n');
+                    rewritten = true;
+                }
+            }
+        } else if let p_idx = line_v.find("path = '") {
+            let val_s = p_idx + 8;
+            if let q_rel = line_v.slice(val_s, line_v.byte_len()).find("'") {
+                let raw_p = line_v.slice(val_s, val_s + q_rel);
+                if (raw_p.starts_with("./") || raw_p.starts_with("../") || raw_p.starts_with(".\\") || raw_p.starts_with("..\\")) {
+                    let abs_p = match tx_journal::normalize_path(raw_p, project_dir) {
+                        ok(np) => move np,
+                        err(_) => join_p(project_dir, raw_p),
+                    };
+                    var replaced = String::from(line_v.slice(0, val_s));
+                    replaced.push_str(abs_p.view());
+                    replaced.push_str(line_v.slice(val_s + q_rel, line_v.byte_len()));
+                    rel_origs.push(String::from(raw_p));
+                    rel_abss.push(move abs_p);
+                    iso_manifest_txt.push_str(replaced.view());
+                    iso_manifest_txt.push('\n');
+                    rewritten = true;
+                }
+            }
+        }
+        if (!rewritten) {
+            iso_manifest_txt.push_str(line_v);
+            iso_manifest_txt.push('\n');
+        }
+        li = li + 1;
+    }
+
+    discard fs::create_dir_all(iso_src.view());
+    discard fs::write_atomic_durable(iso_manifest.view(), iso_manifest_txt.as_bytes());
+    if (lock_existed) {
+        var iso_lock_txt = lock_before.clone();
+        var rli: usize = 0;
+        while (rli < rel_origs.len()) {
+            let orig_v = rel_origs[rli].view();
+            let abs_v = rel_abss[rli].view();
+            if let pos = iso_lock_txt.view().find(orig_v) {
+                var rebuilt = String::from(iso_lock_txt.view().slice(0, pos));
+                rebuilt.push_str(abs_v);
+                rebuilt.push_str(iso_lock_txt.view().slice(pos + orig_v.byte_len(), iso_lock_txt.len()));
+                iso_lock_txt = move rebuilt;
+            }
+            rli = rli + 1;
+        }
+        discard fs::write_atomic_durable(iso_lock.view(), iso_lock_txt.as_bytes());
+    }
+    // Copy entry stub file if present so CLI accepts package structure.
+    let orig_lib = join_p(project_dir, "src/lib.agni");
+    match fs::exists(orig_lib.view()) {
+        ok(lib_ok) => {
+            if (lib_ok) {
+                match fs::read_bytes(orig_lib.view()) {
+                    ok(b) => {
+                        discard fs::write_atomic_durable(join_p(iso_src.view(), "lib.agni").view(), b.as_slice());
+                    },
+                    err(_) => {},
+                }
+            }
+        },
+        err(_) => {},
+    }
+
+    let cmd_res = if (args.len() == 4) {
+        Command::new(agni_exe).cwd(iso_dir.view())
+            .arg(args[0].view()).arg(args[1].view()).arg(args[2].view()).arg(args[3].view())
+            .output()
+    } else if (args.len() == 3) {
+        Command::new(agni_exe).cwd(iso_dir.view())
+            .arg(args[0].view()).arg(args[1].view()).arg(args[2].view())
+            .output()
+    } else if (args.len() == 2) {
+        Command::new(agni_exe).cwd(iso_dir.view())
+            .arg(args[0].view()).arg(args[1].view())
+            .output()
+    } else if (args.len() == 1) {
+        Command::new(agni_exe).cwd(iso_dir.view())
+            .arg(args[0].view())
+            .output()
+    } else {
+        Command::new(agni_exe).cwd(iso_dir.view()).output()
+    };
+
+    match move cmd_res {
+        ok(out) => {
+            if (!out.status.success()) {
+                let err_msg = String::from_utf8_lossy(out.stderr.as_slice());
+                return PackageChangePlan {
+                    operation: String::from(operation),
+                    target_name: String::from(target_name),
+                    ok: false,
+                    requires_network: needs_net,
+                    blocked_offline: false,
+                    project_dir: String::from(project_dir),
+                    manifest_before_sha256: move manifest_sha,
+                    lock_before_sha256: move lock_sha,
+                    manifest_before: move manifest_before,
+                    manifest_after: String::new(),
+                    lock_before: move lock_before,
+                    lock_after: String::new(),
+                    lock_existed_before: lock_existed,
+                    message: move err_msg,
+                };
+            }
+        },
+        err(e) => {
+            return PackageChangePlan {
+                operation: String::from(operation),
+                target_name: String::from(target_name),
+                ok: false,
+                requires_network: needs_net,
+                blocked_offline: false,
+                project_dir: String::from(project_dir),
+                manifest_before_sha256: move manifest_sha,
+                lock_before_sha256: move lock_sha,
+                manifest_before: move manifest_before,
+                manifest_after: String::new(),
+                lock_before: move lock_before,
+                lock_after: String::new(),
+                lock_existed_before: lock_existed,
+                message: String::from(e.description()),
+            };
+        },
+    }
+
+    var manifest_after = match fs::read_to_string(iso_manifest.view()) {
+        ok(s) => move s,
+        err(_) => manifest_before.clone(),
+    };
+    // Restore original relative path spellings inside proposed `manifest_after`.
+    var ri: usize = 0;
+    while (ri < rel_origs.len()) {
+        let abs_v = rel_abss[ri].view();
+        if let pos = manifest_after.view().find(abs_v) {
+            var rebuilt = String::from(manifest_after.view().slice(0, pos));
+            rebuilt.push_str(rel_origs[ri].view());
+            rebuilt.push_str(manifest_after.view().slice(pos + abs_v.byte_len(), manifest_after.len()));
+            manifest_after = move rebuilt;
+        }
+        ri = ri + 1;
+    }
+    var lock_after = match fs::read_to_string(iso_lock.view()) {
+        ok(s) => move s,
+        err(_) => lock_before.clone(),
+    };
+    ri = 0;
+    while (ri < rel_origs.len()) {
+        let abs_v = rel_abss[ri].view();
+        if let pos = lock_after.view().find(abs_v) {
+            var rebuilt = String::from(lock_after.view().slice(0, pos));
+            rebuilt.push_str(rel_origs[ri].view());
+            rebuilt.push_str(lock_after.view().slice(pos + abs_v.byte_len(), lock_after.len()));
+            lock_after = move rebuilt;
+        }
+        ri = ri + 1;
+    }
+
+    // For `add --path`, rebase any relative path computed by `agni add` relative to `iso_dir`
+    // back to the real absolute path so `project_dir` never receives a broken temp-relative path!
+    if (operation == "add" && args.len() >= 4 && args[2].view() == "--path") {
+        let target_abs = match tx_journal::normalize_path(args[3].view(), project_dir) {
+            ok(p) => move p,
+            err(_) => args[3].clone(),
+        };
+        let norm_iso = match tx_journal::normalize_path(iso_dir.view(), iso_dir.view()) {
+            ok(p) => move p,
+            err(_) => iso_dir.clone(),
+        };
+        var fixed_manifest = String::new();
+        let ml = split_lines(manifest_after.view());
+        var mi: usize = 0;
+        while (mi < ml.len()) {
+            let lv = ml[mi].view();
+            var did_fix = false;
+            if let p_idx = lv.find("path = \"") {
+                let vs = p_idx + 8;
+                if let qr = lv.slice(vs, lv.byte_len()).find("\"") {
+                    let rp = lv.slice(vs, vs + qr);
+                    if (rp.starts_with("./") || rp.starts_with("../")) {
+                        let resolved = match tx_journal::normalize_path(rp, norm_iso.view()) {
+                            ok(p) => move p,
+                            err(_) => String::new(),
+                        };
+                        if (resolved.view() == target_abs.view()) {
+                            var rep = String::from(lv.slice(0, vs));
+                            rep.push_str(target_abs.view());
+                            rep.push_str(lv.slice(vs + qr, lv.byte_len()));
+                            fixed_manifest.push_str(rep.view());
+                            fixed_manifest.push('\n');
+                            did_fix = true;
+                        }
+                    }
+                }
+            }
+            if (!did_fix) {
+                fixed_manifest.push_str(lv);
+                fixed_manifest.push('\n');
+            }
+            mi = mi + 1;
+        }
+        manifest_after = move fixed_manifest;
+
+        var fixed_lock = String::new();
+        let ll = split_lines(lock_after.view());
+        var lki: usize = 0;
+        while (lki < ll.len()) {
+            let lv = ll[lki].view();
+            var did_fix = false;
+            if let p_idx = lv.find("path = '") {
+                let vs = p_idx + 8;
+                if let qr = lv.slice(vs, lv.byte_len()).find("'") {
+                    let rp = lv.slice(vs, vs + qr);
+                    if (rp.starts_with("./") || rp.starts_with("../")) {
+                        let resolved = match tx_journal::normalize_path(rp, norm_iso.view()) {
+                            ok(p) => move p,
+                            err(_) => String::new(),
+                        };
+                        if (resolved.view() == target_abs.view()) {
+                            var rep = String::from(lv.slice(0, vs));
+                            rep.push_str(target_abs.view());
+                            rep.push_str(lv.slice(vs + qr, lv.byte_len()));
+                            fixed_lock.push_str(rep.view());
+                            fixed_lock.push('\n');
+                            did_fix = true;
+                        }
+                    }
+                }
+            }
+            if (!did_fix) {
+                fixed_lock.push_str(lv);
+                fixed_lock.push('\n');
+            }
+            lki = lki + 1;
+        }
+        lock_after = move fixed_lock;
+    }
+
+    return PackageChangePlan {
+        operation: String::from(operation),
+        target_name: String::from(target_name),
+        ok: true,
+        requires_network: needs_net,
+        blocked_offline: false,
+        project_dir: String::from(project_dir),
+        manifest_before_sha256: move manifest_sha,
+        lock_before_sha256: move lock_sha,
+        manifest_before: move manifest_before,
+        manifest_after: move manifest_after,
+        lock_before: move lock_before,
+        lock_after: move lock_after,
+        lock_existed_before: lock_existed,
+        message: String::from("preview resolved cleanly in isolated workspace"),
+    };
+}
+
+/// Previews adding a local path dependency using real `agni add <alias> --path <abs_dir>`.
+pub fn preview_add_path_dep(
+    agni_exe: StringView,
+    project_dir: StringView,
+    alias: StringView,
+    dep_path: StringView,
+    offline: bool
+): PackageChangePlan {
+    var args = ArrayList<String>::new();
+    args.push(String::from("add"));
+    args.push(String::from(alias));
+    args.push(String::from("--path"));
+    args.push(String::from(dep_path));
+    return run_isolated_preview(agni_exe, project_dir, "add", alias, &args, .path, offline);
+}
+
+/// Previews adding a pinned Git dependency (strictly blocked when `offline = true`).
+pub fn preview_add_git_dep(
+    agni_exe: StringView,
+    project_dir: StringView,
+    alias: StringView,
+    git_url: StringView,
+    git_rev: StringView,
+    offline: bool
+): PackageChangePlan {
+    var args = ArrayList<String>::new();
+    args.push(String::from("add"));
+    args.push(String::from(alias));
+    args.push(String::from("--git"));
+    args.push(String::from(git_url));
+    if (!git_rev.is_empty()) {
+        args.push(String::from("--rev"));
+        args.push(String::from(git_rev));
+    }
+    return run_isolated_preview(agni_exe, project_dir, "add", alias, &args, .git, offline);
+}
+
+/// Previews adding a registry dependency (strictly blocked when `offline = true`).
+pub fn preview_add_registry_dep(
+    agni_exe: StringView,
+    project_dir: StringView,
+    pkg_spec: StringView,
+    offline: bool
+): PackageChangePlan {
+    var args = ArrayList<String>::new();
+    args.push(String::from("add"));
+    args.push(String::from(pkg_spec));
+    return run_isolated_preview(agni_exe, project_dir, "add", pkg_spec, &args, .registry, offline);
+}
+
+/// Previews upgrading a dependency via real `agni update [alias] [--offline]`.
+pub fn preview_update_dep(
+    agni_exe: StringView,
+    project_dir: StringView,
+    alias: StringView,
+    offline: bool
+): PackageChangePlan {
+    var args = ArrayList<String>::new();
+    args.push(String::from("update"));
+    if (!alias.is_empty()) {
+        args.push(String::from(alias));
+    }
+    if (offline) {
+        args.push(String::from("--offline"));
+    }
+    return run_isolated_preview(agni_exe, project_dir, "update", alias, &args, .path, offline);
+}
+
+/// Previews removing a direct dependency line from `agni.toml` and verifying via real `agni plan`.
+pub fn preview_remove_dep(
+    agni_exe: StringView,
+    project_dir: StringView,
+    alias: StringView
+): PackageChangePlan {
+    let manifest_path = join_p(project_dir, "agni.toml");
+    let lock_path = join_p(project_dir, "agni.lock");
+
+    let manifest_before = match fs::read_to_string(manifest_path.view()) {
+        ok(s) => move s,
+        err(e) => {
+            return PackageChangePlan {
+                operation: String::from("remove"),
+                target_name: String::from(alias),
+                ok: false,
+                requires_network: false,
+                blocked_offline: false,
+                project_dir: String::from(project_dir),
+                manifest_before_sha256: String::new(),
+                lock_before_sha256: String::new(),
+                manifest_before: String::new(),
+                manifest_after: String::new(),
+                lock_before: String::new(),
+                lock_after: String::new(),
+                lock_existed_before: false,
+                message: String::from(e.description()),
+            };
+        },
+    };
+    let manifest_sha = tx_journal::sha256_text(manifest_before.view());
+    let lock_existed = match fs::exists(lock_path.view()) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    var lock_before = String::new();
+    if (lock_existed) {
+        match fs::read_to_string(lock_path.view()) {
+            ok(s) => { lock_before = move s; },
+            err(_) => {},
+        }
+    }
+    var lock_sha = String::new();
+    if (lock_existed) {
+        lock_sha = tx_journal::sha256_text(lock_before.view());
+    }
+
+    // Remove the exact matching entry inside `[dependencies]` while preserving formatting.
+    var in_deps = false;
+    var removed = false;
+    var new_manifest = String::new();
+    let lines = split_lines(manifest_before.view());
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let raw = lines[i].view();
+        let tv = raw.trim();
+        if (tv.starts_with("[") && tv.ends_with("]")) {
+            in_deps = (tv == "[dependencies]");
+        } else if (in_deps) {
+            if let kv = parse_kv(tv) {
+                let (k, _) = move kv;
+                if (k.view() == alias) {
+                    removed = true;
+                    i = i + 1;
+                    continue;
+                }
+            }
+        }
+        new_manifest.push_str(raw);
+        new_manifest.push('\n');
+        i = i + 1;
+    }
+
+    if (!removed) {
+        return PackageChangePlan {
+            operation: String::from("remove"),
+            target_name: String::from(alias),
+            ok: false,
+            requires_network: false,
+            blocked_offline: false,
+            project_dir: String::from(project_dir),
+            manifest_before_sha256: move manifest_sha,
+            lock_before_sha256: move lock_sha,
+            manifest_before: move manifest_before,
+            manifest_after: String::new(),
+            lock_before: move lock_before,
+            lock_after: String::new(),
+            lock_existed_before: lock_existed,
+            message: String::from("dependency alias not found in [dependencies]"),
+        };
+    }
+
+    // Verify in isolated temp workspace using real `agni update --offline`.
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(e) => {
+            return PackageChangePlan {
+                operation: String::from("remove"),
+                target_name: String::from(alias),
+                ok: false,
+                requires_network: false,
+                blocked_offline: false,
+                project_dir: String::from(project_dir),
+                manifest_before_sha256: move manifest_sha,
+                lock_before_sha256: move lock_sha,
+                manifest_before: move manifest_before,
+                manifest_after: String::new(),
+                lock_before: move lock_before,
+                lock_after: String::new(),
+                lock_existed_before: lock_existed,
+                message: String::from(e.description()),
+            };
+        },
+    };
+    let iso_dir = tmp.path().to_string_lossy();
+    let iso_src = join_p(iso_dir.view(), "src");
+    discard fs::create_dir_all(iso_src.view());
+    discard fs::write_atomic_durable(join_p(iso_dir.view(), "agni.toml").view(), new_manifest.as_bytes());
+    if (lock_existed) {
+        discard fs::write_atomic_durable(join_p(iso_dir.view(), "agni.lock").view(), lock_before.as_bytes());
+    }
+    discard fs::write_atomic_durable(join_p(iso_src.view(), "lib.agni").view(), "module lib;\n".bytes());
+
+    // Fail closed if real `agni update --offline` fails!
+    match Command::new(agni_exe)
+        .cwd(iso_dir.view())
+        .arg("update")
+        .arg("--offline")
+        .output() {
+        ok(out) => {
+            if (!out.status.success()) {
+                let err_msg = String::from_utf8_lossy(out.stderr.as_slice());
+                return PackageChangePlan {
+                    operation: String::from("remove"),
+                    target_name: String::from(alias),
+                    ok: false,
+                    requires_network: false,
+                    blocked_offline: false,
+                    project_dir: String::from(project_dir),
+                    manifest_before_sha256: move manifest_sha,
+                    lock_before_sha256: move lock_sha,
+                    manifest_before: move manifest_before,
+                    manifest_after: String::new(),
+                    lock_before: move lock_before,
+                    lock_after: String::new(),
+                    lock_existed_before: lock_existed,
+                    message: if (!err_msg.is_empty()) { move err_msg } else { String::from("agni update --offline failed during remove preview") },
+                };
+            }
+        },
+        err(e) => {
+            return PackageChangePlan {
+                operation: String::from("remove"),
+                target_name: String::from(alias),
+                ok: false,
+                requires_network: false,
+                blocked_offline: false,
+                project_dir: String::from(project_dir),
+                manifest_before_sha256: move manifest_sha,
+                lock_before_sha256: move lock_sha,
+                manifest_before: move manifest_before,
+                manifest_after: String::new(),
+                lock_before: move lock_before,
+                lock_after: String::new(),
+                lock_existed_before: lock_existed,
+                message: String::from(e.description()),
+            };
+        },
+    }
+
+    let lock_after = match fs::read_to_string(join_p(iso_dir.view(), "agni.lock").view()) {
+        ok(s) => move s,
+        err(_) => lock_before.clone(),
+    };
+
+    return PackageChangePlan {
+        operation: String::from("remove"),
+        target_name: String::from(alias),
+        ok: true,
+        requires_network: false,
+        blocked_offline: false,
+        project_dir: String::from(project_dir),
+        manifest_before_sha256: move manifest_sha,
+        lock_before_sha256: move lock_sha,
+        manifest_before: move manifest_before,
+        manifest_after: move new_manifest,
+        lock_before: move lock_before,
+        lock_after: move lock_after,
+        lock_existed_before: lock_existed,
+        message: String::from("remove preview ready"),
+    };
+}
+
+/// Commits a `PackageChangePlan` through `tx_journal.agni` with strict baseline SHA-256 checks.
+/// Concurrent edits to `agni.toml` or `agni.lock` abort safely leaving files untouched!
+pub fn apply_package_plan(plan: &PackageChangePlan, tx_id: StringView): tx_journal::TxResult {
+    if (!plan.ok) {
+        return tx_journal::TxResult {
+            tx_id: String::from(tx_id),
+            state: .rolled_back,
+            tx_dir: String::new(),
+            files_planned: 0,
+            files_replaced: 0,
+            files_rolled_back: 0,
+            conflict_paths: ArrayList<String>::new(),
+            error_message: plan.message.clone(),
+            fault_triggered: false,
+            undo_groups: ArrayList<tx_journal::UndoGroup>::new(),
+        };
+    }
+
+    let manifest_path = join_p(plan.project_dir.view(), "agni.toml");
+    let lock_path = join_p(plan.project_dir.view(), "agni.lock");
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    if (plan.manifest_after.view() != plan.manifest_before.view()) {
+        edits.push(tx_journal::FileEdit::new(
+            manifest_path.view(),
+            plan.manifest_before_sha256.view(),
+            0,
+            plan.manifest_before.len(),
+            plan.manifest_after.view()
+        ));
+    }
+    if (plan.lock_after.view() != plan.lock_before.view()) {
+        if (plan.lock_existed_before) {
+            edits.push(tx_journal::FileEdit::new(
+                lock_path.view(),
+                plan.lock_before_sha256.view(),
+                0,
+                plan.lock_before.len(),
+                plan.lock_after.view()
+            ));
+        } else {
+            // Assert `agni.lock` does not exist yet so concurrent creation aborts safely!
+            edits.push(tx_journal::FileEdit::new_create(lock_path.view(), plan.lock_after.view()));
+        }
+    }
+
+    return tx_journal::execute_transaction(
+        plan.project_dir.view(),
+        tx_id,
+        plan.operation.view(),
+        &edits,
+        tx_journal::FaultInjection::none()
+    );
+}

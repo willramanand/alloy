@@ -1,0 +1,190 @@
+module test_terminal_emu;
+
+import std::collection::array_list::ArrayList;
+import std::io::stdio;
+import std::string::String;
+import std::string::StringView;
+import std::time::instant::Instant;
+import studio_workflows::FLAG_BOLD;
+import studio_workflows::FLAG_UNDERLINE;
+import studio_workflows::TerminalEmu;
+import studio_workflows::color_indexed;
+import studio_workflows::color_rgb;
+
+fn u64_to_str(val: u64): String {
+    if (val == 0) { return String::from("0"); }
+    var buf: u8[24] = [0; 24];
+    var pos: usize = 0;
+    var v = val;
+    while (v > 0) {
+        buf[pos] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        pos += 1;
+    }
+    var out = String::with_capacity(pos);
+    while (pos > 0) {
+        pos -= 1;
+        out.push_byte(buf[pos]);
+    }
+    return out;
+}
+
+fn push_esc(out: &mut ArrayList<u8>, seq: StringView) {
+    out.push(27);
+    let b = seq.bytes();
+    var i: usize = 0;
+    while (i < b.len()) { out.push(b[i]); i += 1; }
+}
+
+fn push_str(out: &mut ArrayList<u8>, s: StringView) {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) { out.push(b[i]); i += 1; }
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn test_screen_sgr_scroll_region_and_alt_screen() {
+    var term = TerminalEmu::new(20, 6, 100);
+    var stream = ArrayList<u8>::new();
+    push_str(&mut stream, "HEADER\r\n");
+    push_esc(&mut stream, "[1;4;38;2;12;34;56;48;5;208m");
+    push_str(&mut stream, "Hi");
+    push_esc(&mut stream, "[0m");
+    term.feed(stream.as_slice());
+
+    assert(bytes_eq(term.row_text(0).as_bytes(), "HEADER".bytes()), "header row 0");
+    let cell_h = term.cell_at(1, 0);
+    assert(cell_h.codepoint == 72, "'H'");
+    assert((cell_h.flags & FLAG_BOLD) != 0 && (cell_h.flags & FLAG_UNDERLINE) != 0, "bold+underline");
+    assert(cell_h.fg == color_rgb(12, 34, 56), "truecolor fg");
+    assert(cell_h.bg == color_indexed(208), "256-color bg");
+
+    // DECSTBM scroll region rows 2..5 (1-based).
+    var reg = ArrayList<u8>::new();
+    push_esc(&mut reg, "[2;5r");
+    push_esc(&mut reg, "[2;1H");
+    push_str(&mut reg, "L1\r\nL2\r\nL3\r\nL4\r\nL5");
+    term.feed(reg.as_slice());
+    assert(bytes_eq(term.row_text(0).as_bytes(), "HEADER".bytes()), "scroll region preserves header");
+    assert(bytes_eq(term.row_text(1).as_bytes(), "L2".bytes()), "L1 scrolled out inside region");
+    assert(bytes_eq(term.row_text(4).as_bytes(), "L5".bytes()), "L5 at region bottom");
+
+    // Alternate screen switch & restore.
+    var alt = ArrayList<u8>::new();
+    push_esc(&mut alt, "[?1049h");
+    push_str(&mut alt, "ALT_MODE");
+    term.feed(alt.as_slice());
+    assert(term.using_alt_screen, "in alt screen");
+    assert(bytes_eq(term.row_text(0).as_bytes(), "ALT_MODE".bytes()), "alt text");
+
+    var back = ArrayList<u8>::new();
+    push_esc(&mut back, "[?1049l");
+    term.feed(back.as_slice());
+    assert(!term.using_alt_screen, "back to primary");
+    assert(bytes_eq(term.row_text(0).as_bytes(), "HEADER".bytes()), "primary preserved");
+}
+
+fn test_utf8_combining_wide_and_bracketed_paste() {
+    var term = TerminalEmu::new(10, 4, 50);
+    // Split UTF-8 'e' + U+0301 (CC 81) across separate feed() calls + wide '日' (E6 97 A5).
+    let p1: u8[2] = [101, 0xCC];
+    let p2: u8[2] = [0x81, 0xE6];
+    let p3: u8[2] = [0x97, 0xA5];
+    term.feed(p1[0..2]);
+    term.feed(p2[0..2]);
+    term.feed(p3[0..2]);
+
+    let c0 = term.cell_at(0, 0);
+    assert(c0.codepoint == 101, "base 'e'");
+    let marks = term.combining_marks(c0);
+    assert(marks.len() == 1 && marks[0] == 0x0301, "combining acute attached");
+    let c1 = term.cell_at(0, 1);
+    assert(c1.width == 2 && c1.codepoint == 0x65E5, "wide CJK char");
+    let c2 = term.cell_at(0, 2);
+    assert(c2.width == 0, "wide continuation cell");
+
+    // Bracketed paste + sanitization of embedded ESC[201~.
+    var bp = ArrayList<u8>::new();
+    push_esc(&mut bp, "[?2004h");
+    term.feed(bp.as_slice());
+    assert(term.bracketed_paste, "bracketed paste enabled");
+
+    var evil = ArrayList<u8>::new();
+    push_str(&mut evil, "hello");
+    push_esc(&mut evil, "[201~");
+    push_str(&mut evil, "world");
+    let encoded = term.encode_paste(evil.as_slice());
+    // Must start with ESC[200~, end with ESC[201~, and contain only "helloworld" inside.
+    let expected = "\u{1B}[200~helloworld\u{1B}[201~".bytes();
+    assert(bytes_eq(encoded.as_slice(), expected), "bracketed paste sanitized");
+}
+
+fn test_resize_reflow_and_deferred_wrap() {
+    var term = TerminalEmu::new(10, 4, 20);
+    term.feed("ABCDEFGHIJ".bytes());
+    // Deferred wrap: cursor stays on col 9 until next char arrives.
+    assert(term.cursor_row() == 0 && term.cursor_col() == 9, "deferred wrap col 9");
+    term.feed("KLM".bytes());
+    assert(term.cursor_row() == 1 && term.cursor_col() == 3, "wrapped to row 1 col 3");
+
+    // Shrink width 10 -> 5: "ABCDEFGHIJKLM" reflows into 3 rows ("ABCDE", "FGHIJ", "KLM").
+    term.resize(5, 4);
+    assert(bytes_eq(term.row_text(0).as_bytes(), "ABCDE".bytes()), "reflow row 0");
+    assert(bytes_eq(term.row_text(1).as_bytes(), "FGHIJ".bytes()), "reflow row 1");
+    assert(bytes_eq(term.row_text(2).as_bytes(), "KLM".bytes()), "reflow row 2");
+    assert(term.scrollback_accounting_ok(), "accounting ok after resize");
+}
+
+fn test_bounded_scrollback_high_throughput() {
+    let max_sb: usize = 500;
+    var term = TerminalEmu::new(80, 24, max_sb);
+
+    // Build a realistic 1 KiB ANSI-colored payload block and stream 10 MiB.
+    var block = ArrayList<u8>::with_capacity(1024);
+    var l: usize = 0;
+    while (l < 16) {
+        push_esc(&mut block, "[32m");
+        push_str(&mut block, "log line payload 0123456789 abcdefghijklmnopqrstuvwxyz ");
+        push_esc(&mut block, "[0m\r\n");
+        l += 1;
+    }
+    let total_bytes: u64 = 10 * 1024 * 1024;
+    var fed: u64 = 0;
+    let t0 = Instant::now();
+    while (fed < total_bytes) {
+        term.feed(block.as_slice());
+        fed += block.len() as u64;
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert(term.scrollback_len() == max_sb, "scrollback strictly bounded");
+    assert(term.evicted_lines_total > 100000, "many lines evicted");
+    assert(term.evicted_bytes_total > 0, "evicted bytes tracked");
+    assert(term.scrollback_accounting_ok(), "EXACT retained + evicted == total_pushed invariant");
+
+    let mib_s = if (elapsed_ms > 0) { ((total_bytes / (1024 * 1024)) * 1000) / elapsed_ms } else { 99999 };
+    var msg = String::from("P12.3 STREAM_10MIB_MS=");
+    msg.push_str(u64_to_str(elapsed_ms).view());
+    msg.push_str(" THROUGHPUT_MIB_S=");
+    msg.push_str(u64_to_str(mib_s).view());
+    msg.push_str(" EVICTED_LINES=");
+    msg.push_str(u64_to_str(term.evicted_lines_total).view());
+    discard stdio::println(msg.view());
+}
+
+fn main() {
+    test_screen_sgr_scroll_region_and_alt_screen();
+    test_utf8_combining_wide_and_bracketed_paste();
+    test_resize_reflow_and_deferred_wrap();
+    test_bounded_scrollback_high_throughput();
+    discard stdio::println("TEST_TERMINAL_EMU: OK");
+}

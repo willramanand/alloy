@@ -1,0 +1,688 @@
+/// Append-only bounded checksummed recovery journal with committed checkpoints,
+/// crash replay, corrupt-tail preservation, and external disk divergence detection.
+module recovery;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::OpenOptions;
+import std::hash::crc32;
+import std::io::stream as io_stream;
+import std::path::Path;
+import std::path::PathView;
+import std::random::os as os_random;
+import std::string::String;
+import std::string::StringView;
+
+/// Journal binary format magic: `"AGJR"`.
+pub const JOURNAL_MAGIC: u32 = 0x524A4741; // little-endian "AGJR"
+pub const JOURNAL_VERSION: u32 = 1;
+pub const HEADER_SIZE: usize = 48; // magic(4)+ver(4)+gen(8)+seq(8)+kind(1)+flags(1)+res(2)+ts(8)+rev(8)+body_len(4)
+pub const TRAILER_SIZE: usize = 36; // 4-byte CRC-32 + 32-byte SHA-256
+pub const DEFAULT_MAX_JOURNAL_BYTES: u64 = 16777216; // 16 MiB
+pub const MAX_RECORD_PAYLOAD_BYTES: usize = 4194304; // 4 MiB per record cap
+
+/// Kind of journal transition record.
+pub enum JournalRecordKind: Copy {
+    begin_txn,
+    checkpoint_dirty,
+    stage_save,
+    commit_save,
+    conflict,
+    close_clean,
+}
+
+fn kind_to_u8(k: JournalRecordKind): u8 {
+    return match k {
+        .begin_txn => 1,
+        .checkpoint_dirty => 2,
+        .stage_save => 3,
+        .commit_save => 4,
+        .conflict => 5,
+        .close_clean => 6,
+    };
+}
+
+fn u8_to_kind(b: u8): JournalRecordKind? {
+    return match b {
+        1 => .begin_txn,
+        2 => .checkpoint_dirty,
+        3 => .stage_save,
+        4 => .commit_save,
+        5 => .conflict,
+        6 => .close_clean,
+        _ => null,
+    };
+}
+
+/// Fault injection points for P04.3 journal crash verification.
+pub enum JournalFaultPoint: Copy {
+    none,
+    truncate_mid_frame,
+    corrupt_payload_byte,
+    corrupt_checksum,
+}
+
+/// Decoded recovery journal record.
+pub struct JournalRecord {
+    pub generation: u64;
+    pub sequence: u64;
+    pub kind: JournalRecordKind;
+    pub timestamp_ms: u64;
+    pub doc_revision: u64;
+    pub doc_key: String;
+    pub before_digest: String;
+    pub after_digest: String;
+    pub payload: ArrayList<u8>;
+    pub crc32: u32;
+    pub frame_sha256: file_io::ContentDigest;
+}
+
+/// Result of replaying a recovery journal from disk.
+pub struct ReplayResult {
+    pub records: ArrayList<JournalRecord>;
+    pub last_valid_generation: u64;
+    pub last_valid_sequence: u64;
+    pub valid_bytes: usize;
+    pub corrupt_tail_detected: bool;
+    pub corrupt_tail_offset: usize;
+    pub corrupt_tail_bytes: usize;
+    pub corrupt_tail_backup_path: String?;
+    pub corrupt_reason: String;
+}
+
+/// Crash reconciliation verdict comparing journal digests against current disk bytes.
+pub enum ReconcileVerdict: Copy {
+    /// Disk matches the recorded `after_digest` (safe to mark clean and drop backups).
+    already_committed,
+    /// Disk matches `before_digest`; recovery image is intact and ready for user restore.
+    recoverable_dirty,
+    /// Disk diverged from both `before_digest` and `after_digest`; NEVER overwrite external edits.
+    external_conflict,
+    /// Target file missing on disk; preserve recovery content for manual restore.
+    disk_missing,
+    /// No expected digest recorded for comparison.
+    indeterminate,
+}
+
+/// Human-readable label for `ReconcileVerdict`.
+pub fn ReconcileVerdict.label(): StringView {
+    return match self {
+        .already_committed => "already_committed",
+        .recoverable_dirty => "recoverable_dirty",
+        .external_conflict => "external_conflict",
+        .disk_missing => "disk_missing",
+        .indeterminate => "indeterminate",
+    };
+}
+
+/// Detailed reconciliation report for a single file on crash recovery.
+pub struct ReconcileReport {
+    pub doc_key: String;
+    pub verdict: ReconcileVerdict;
+    pub doc_revision: u64;
+    pub before_digest: String;
+    pub after_digest: String;
+    pub disk_digest: String;
+    pub recovery_payload: ArrayList<u8>;
+}
+
+// ---- Little-endian encoding helpers ----
+
+fn push_u16_le(out: &mut ArrayList<u8>, v: u16) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+}
+
+fn push_u32_le(out: &mut ArrayList<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn push_u64_le(out: &mut ArrayList<u8>, v: u64) {
+    push_u32_le(out, (v & 0xFFFFFFFF) as u32);
+    push_u32_le(out, (v >> 32) as u32);
+}
+
+fn read_u32_le(b: Slice<u8>, off: usize): u32 {
+    return (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24);
+}
+
+fn read_u64_le(b: Slice<u8>, off: usize): u64 {
+    let lo = read_u32_le(b, off) as u64;
+    let hi = read_u32_le(b, off + 4) as u64;
+    return lo | (hi << 32);
+}
+
+// Encodes doc_key + before_digest + after_digest + raw payload inside the frame payload.
+fn encode_body(
+    doc_key: StringView,
+    before_digest: StringView,
+    after_digest: StringView,
+    payload: Slice<u8>
+): ArrayList<u8> {
+    var body = ArrayList<u8>::new();
+    let kb = doc_key.bytes();
+    let bb = before_digest.bytes();
+    let ab = after_digest.bytes();
+    push_u32_le(&mut body, kb.len() as u32);
+    push_u32_le(&mut body, bb.len() as u32);
+    push_u32_le(&mut body, ab.len() as u32);
+    push_u32_le(&mut body, payload.len() as u32);
+    body.extend_from_slice(kb);
+    body.extend_from_slice(bb);
+    body.extend_from_slice(ab);
+    body.extend_from_slice(payload);
+    return body;
+}
+
+fn decode_body(
+    body: Slice<u8>
+): (String, String, String, ArrayList<u8>)? {
+    if (body.len() < 16) {
+        return null;
+    }
+    let klen = read_u32_le(body, 0) as usize;
+    let blen = read_u32_le(body, 4) as usize;
+    let alen = read_u32_le(body, 8) as usize;
+    let plen = read_u32_le(body, 12) as usize;
+    let total = 16 + klen + blen + alen + plen;
+    if (total != body.len() || klen > body.len() || blen > body.len() || alen > body.len()) {
+        return null;
+    }
+    var off: usize = 16;
+    let kstr = String::from_utf8_lossy(body[off..(off + klen)]);
+    off += klen;
+    let bstr = String::from_utf8_lossy(body[off..(off + blen)]);
+    off += blen;
+    let astr = String::from_utf8_lossy(body[off..(off + alen)]);
+    off += alen;
+    let raw = file_io::clone_bytes(body[off..(off + plen)]);
+    return (move kstr, move bstr, move astr, move raw);
+}
+
+fn encode_frame(
+    generation: u64,
+    sequence: u64,
+    kind: JournalRecordKind,
+    timestamp_ms: u64,
+    doc_revision: u64,
+    doc_key: StringView,
+    before_digest: StringView,
+    after_digest: StringView,
+    payload: Slice<u8>
+): (ArrayList<u8>, u32, file_io::ContentDigest) fails file_io::PlatformError {
+    let body = encode_body(doc_key, before_digest, after_digest, payload);
+    if (body.len() > MAX_RECORD_PAYLOAD_BYTES) {
+        return err(
+            file_io::PlatformError::new(-1, "recovery record payload exceeds bounded limit")
+        );
+    }
+    var frame = ArrayList<u8>::new();
+    push_u32_le(&mut frame, JOURNAL_MAGIC);
+    push_u32_le(&mut frame, JOURNAL_VERSION);
+    push_u64_le(&mut frame, generation);
+    push_u64_le(&mut frame, sequence);
+    frame.push(kind_to_u8(kind));
+    frame.push(0); // flags
+    push_u16_le(&mut frame, 0); // reserved
+    push_u64_le(&mut frame, timestamp_ms);
+    push_u64_le(&mut frame, doc_revision);
+    push_u32_le(&mut frame, body.len() as u32);
+    frame.extend_from_slice(body.as_slice());
+    let c = crc32::crc32(frame.as_slice());
+    push_u32_le(&mut frame, c);
+    let digest = file_io::sha256_bytes(frame.as_slice());
+    let dslice: Slice<u8> = &digest.bytes;
+    frame.extend_from_slice(dslice);
+    return ok((move frame, c, digest));
+}
+
+/// Append-only bounded checksummed recovery journal.
+pub struct RecoveryJournal {
+    journal_path: Path;
+    cur_generation: u64;
+    seq_counter: u64;
+    max_bytes: u64;
+    current_bytes: u64;
+}
+
+/// Opens or creates a recovery journal at `path` with explicit byte bound `max_bytes`.
+/// If an existing journal contains a corrupt/truncated tail, preserves the damaged tail to a
+/// unique `.bak` file and compacts the valid prefix so subsequent appends remain reachable.
+pub fn RecoveryJournal::open(
+    path: PathView,
+    max_bytes: u64
+): Self fails file_io::PlatformError {
+    var gen: u64 = 1;
+    var seq: u64 = 1;
+    var cur_size: u64 = 0;
+    let eff_max: u64 = if (max_bytes == 0) { DEFAULT_MAX_JOURNAL_BYTES } else { max_bytes };
+    if let parent = path.parent() {
+        discard fs::create_dir_all(parent);
+    }
+    var need_compact = false;
+    var valid_records = ArrayList<JournalRecord>::new();
+    match fs::metadata(path) {
+        ok(m) => {
+            cur_size = m.size;
+            var rep = replay_file(path, true);
+            if (rep.last_valid_generation > 0) {
+                gen = rep.last_valid_generation;
+            }
+            if (rep.last_valid_sequence > 0) {
+                seq = rep.last_valid_sequence + 1;
+            }
+            if (rep.corrupt_tail_detected) {
+                need_compact = true;
+                valid_records = move rep.records;
+            }
+        },
+        err(_e) => {},
+    }
+    var journal = RecoveryJournal {
+        journal_path: path.to_path(),
+        cur_generation: gen,
+        seq_counter: seq,
+        max_bytes: eff_max,
+        current_bytes: cur_size,
+    };
+    if (need_compact) {
+        try journal.compact(valid_records.as_slice());
+    }
+    return ok(move journal);
+}
+
+/// Journal file path.
+pub fn RecoveryJournal.path(): PathView {
+    return self.journal_path.view();
+}
+
+/// Current generation counter.
+pub fn RecoveryJournal.generation(): u64 {
+    return self.cur_generation;
+}
+
+/// Current size in bytes.
+pub fn RecoveryJournal.size_bytes(): u64 {
+    return self.current_bytes;
+}
+
+/// Next sequence number to be assigned.
+pub fn RecoveryJournal.next_sequence(): u64 {
+    return self.seq_counter;
+}
+
+/// Appends one checksummed record and flushes via `sync_all()`.
+/// Note: routine logs must never print `payload` (which may hold dirty user text).
+pub mut fn RecoveryJournal.append(
+    kind: JournalRecordKind,
+    doc_key: StringView,
+    doc_revision: u64,
+    before_digest: StringView,
+    after_digest: StringView,
+    payload: Slice<u8>
+): u64 fails file_io::PlatformError {
+    return self.append_with_fault(
+        kind,
+        doc_key,
+        doc_revision,
+        before_digest,
+        after_digest,
+        payload,
+        .none
+    );
+}
+
+/// Appends one record with optional fault injection for P04.3 testing.
+pub mut fn RecoveryJournal.append_with_fault(
+    kind: JournalRecordKind,
+    doc_key: StringView,
+    doc_revision: u64,
+    before_digest: StringView,
+    after_digest: StringView,
+    payload: Slice<u8>,
+    fault: JournalFaultPoint
+): u64 fails file_io::PlatformError {
+    let seq = self.seq_counter;
+    let ts = file_io::now_unix_ms();
+    var encoded = try encode_frame(
+        self.cur_generation,
+        seq,
+        kind,
+        ts,
+        doc_revision,
+        doc_key,
+        before_digest,
+        after_digest,
+        payload
+    );
+    var frame = move encoded.0;
+    let flen = frame.len();
+    if (self.current_bytes + (flen as u64) > self.max_bytes) {
+        return err(
+            file_io::PlatformError::new(-2, "recovery journal reached bounded capacity; compact required")
+        );
+    }
+    match fault {
+        .truncate_mid_frame => {
+            if (flen > 16) {
+                var cut = ArrayList<u8>::new();
+                let keep = flen / 2;
+                cut.extend_from_slice(frame.as_slice()[0..keep]);
+                frame = move cut;
+            }
+        },
+        .corrupt_payload_byte => {
+            if (flen > HEADER_SIZE + TRAILER_SIZE + 1) {
+                let idx = HEADER_SIZE + 4;
+                frame[idx] = frame[idx] ^ 0xFF;
+            }
+        },
+        .corrupt_checksum => {
+            if (flen > 4) {
+                let idx = flen - 1;
+                frame[idx] = frame[idx] ^ 0xA5;
+            }
+        },
+        .none => {},
+    }
+    var opts = OpenOptions::new();
+    opts.write = true;
+    opts.append = true;
+    opts.create = true;
+    var f = match fs::File::open_with(self.journal_path.view(), &opts) {
+        ok(file) => move file,
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    };
+    match io_stream::write_all(&mut f, frame.as_slice()) {
+        ok() => {},
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+    match f.sync_all() {
+        ok() => {},
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+    self.current_bytes += frame.len() as u64;
+    self.seq_counter += 1;
+    return ok(seq);
+}
+
+/// Replays the journal from disk through the last valid checksummed record.
+/// When `preserve_corrupt_tail` is true and a damaged tail is found, writes the raw tail bytes
+/// to `<journal>.corrupt.<gen>.bak` for user inspection without deleting the original.
+pub fn replay_file(path: PathView, preserve_corrupt_tail: bool): ReplayResult {
+    var records = ArrayList<JournalRecord>::new();
+    let bytes = match fs::read_file(path) {
+        ok(b) => move b,
+        err(_e) => {
+            return ReplayResult {
+                records: move records,
+                last_valid_generation: 0,
+                last_valid_sequence: 0,
+                valid_bytes: 0,
+                corrupt_tail_detected: false,
+                corrupt_tail_offset: 0,
+                corrupt_tail_bytes: 0,
+                corrupt_tail_backup_path: null,
+                corrupt_reason: String::new(),
+            };
+        },
+    };
+    let data = bytes.as_slice();
+    let total_len = data.len();
+    var off: usize = 0;
+    var last_gen: u64 = 0;
+    var last_seq: u64 = 0;
+    var corrupt = false;
+    var corrupt_reason = String::new();
+    while (off < total_len) {
+        if (total_len - off < HEADER_SIZE + TRAILER_SIZE) {
+            corrupt = true;
+            corrupt_reason = String::from("truncated journal frame header/trailer");
+            break;
+        }
+        let magic = read_u32_le(data, off);
+        if (magic != JOURNAL_MAGIC) {
+            corrupt = true;
+            corrupt_reason = String::from("invalid journal frame magic");
+            break;
+        }
+        let ver = read_u32_le(data, off + 4);
+        if (ver != JOURNAL_VERSION) {
+            corrupt = true;
+            corrupt_reason = String::from("unsupported journal format version");
+            break;
+        }
+        let gen = read_u64_le(data, off + 8);
+        let seq = read_u64_le(data, off + 16);
+        if (gen == 0 || gen < last_gen) {
+            corrupt = true;
+            corrupt_reason = String::from("non-monotonic or zero journal generation");
+            break;
+        }
+        if (seq == 0 || seq <= last_seq) {
+            corrupt = true;
+            corrupt_reason = String::from("non-monotonic or zero journal sequence number");
+            break;
+        }
+        let kind = if let k = u8_to_kind(data[off + 24]) {
+            k
+        } else {
+            corrupt = true;
+            corrupt_reason = String::from("unknown journal record kind");
+            break;
+        };
+        let ts = read_u64_le(data, off + 28);
+        let doc_rev = read_u64_le(data, off + 36);
+        let body_len = read_u32_le(data, off + 44) as usize;
+        if (body_len > MAX_RECORD_PAYLOAD_BYTES) {
+            corrupt = true;
+            corrupt_reason = String::from("journal record length exceeds bound");
+            break;
+        }
+        let frame_no_trailer = HEADER_SIZE + body_len;
+        let frame_total = frame_no_trailer + TRAILER_SIZE;
+        if (total_len - off < frame_total) {
+            corrupt = true;
+            corrupt_reason = String::from("truncated journal frame payload");
+            break;
+        }
+        let frame_slice = data[off..(off + frame_total)];
+        let crc_part = frame_slice[0..frame_no_trailer];
+        let expected_crc = read_u32_le(frame_slice, frame_no_trailer);
+        let actual_crc = crc32::crc32(crc_part);
+        if (actual_crc != expected_crc) {
+            corrupt = true;
+            corrupt_reason = String::from("journal frame CRC-32 mismatch");
+            break;
+        }
+        let sha_part = frame_slice[0..(frame_no_trailer + 4)];
+        let actual_sha = file_io::sha256_bytes(sha_part);
+        var sha_ok = true;
+        for (i in 0..32) {
+            if (actual_sha.bytes[i] != frame_slice[frame_no_trailer + 4 + i]) {
+                sha_ok = false;
+                break;
+            }
+        }
+        if (!sha_ok) {
+            corrupt = true;
+            corrupt_reason = String::from("journal frame SHA-256 mismatch");
+            break;
+        }
+        let body_slice = frame_slice[HEADER_SIZE..frame_no_trailer];
+        var parts_opt = decode_body(body_slice);
+        if (parts_opt == null) {
+            corrupt = true;
+            corrupt_reason = String::from("malformed journal record body");
+            break;
+        }
+        if let parts = move parts_opt {
+            records.push(
+                JournalRecord {
+                    generation: gen,
+                    sequence: seq,
+                    kind: kind,
+                    timestamp_ms: ts,
+                    doc_revision: doc_rev,
+                    doc_key: move parts.0,
+                    before_digest: move parts.1,
+                    after_digest: move parts.2,
+                    payload: move parts.3,
+                    crc32: actual_crc,
+                    frame_sha256: actual_sha,
+                }
+            );
+        }
+        last_gen = gen;
+        last_seq = seq;
+        off += frame_total;
+    }
+    var backup_path: String? = null;
+    if (corrupt && preserve_corrupt_tail) {
+        let tail = data[off..total_len];
+        var attempt: u64 = 0;
+        while (attempt < 16) {
+            attempt += 1;
+            var rnd: u8[4] = [0; 4];
+            discard os_random::try_fill(&mut rnd[..]);
+            var bpath_buf = ArrayList<u8>::new();
+            bpath_buf.extend_from_slice(path.as_bytes());
+            bpath_buf.extend_from_slice(".corrupt.".bytes());
+            let gtxt = file_io::format_u64(last_gen + 1);
+            bpath_buf.extend_from_slice(gtxt.as_bytes());
+            bpath_buf.push(46);
+            let stxt = file_io::format_u64(last_seq);
+            bpath_buf.extend_from_slice(stxt.as_bytes());
+            bpath_buf.push(46);
+            let rhex = file_io::bytes_to_hex(&rnd[..]);
+            bpath_buf.extend_from_slice(rhex.as_bytes());
+            bpath_buf.push(46);
+            let atxt = file_io::format_u64(attempt);
+            bpath_buf.extend_from_slice(atxt.as_bytes());
+            bpath_buf.extend_from_slice(".bak".bytes());
+            let bp = PathView::with_style_bytes(bpath_buf.as_slice(), path.style());
+            var bopts = OpenOptions::new();
+            bopts.write = true;
+            bopts.create_new = true;
+            match fs::File::open_with(bp, &bopts) {
+                ok(file) => {
+                    var bf = move file;
+                    match io_stream::write_all(&mut bf, tail) {
+                        ok() => {
+                            discard bf.sync_all();
+                            backup_path = String::from_utf8_lossy(bp.as_bytes());
+                        },
+                        err(_e) => {},
+                    }
+                    break;
+                },
+                err(_e) => {},
+            }
+        }
+    }
+    return ReplayResult {
+        records: move records,
+        last_valid_generation: last_gen,
+        last_valid_sequence: last_seq,
+        valid_bytes: off,
+        corrupt_tail_detected: corrupt,
+        corrupt_tail_offset: if (corrupt) { off } else { 0 },
+        corrupt_tail_bytes: if (corrupt) { total_len - off } else { 0 },
+        corrupt_tail_backup_path: move backup_path,
+        corrupt_reason: move corrupt_reason,
+    };
+}
+
+/// Replays this journal preserving any corrupt tail for inspection.
+pub fn RecoveryJournal.replay(): ReplayResult {
+    return replay_file(self.journal_path.view(), true);
+}
+
+/// Reconciles the latest valid record for `doc_key` against actual disk bytes (Section 6.2).
+/// Never overwrites externally modified files.
+pub fn reconcile_disk_state(
+    record: &JournalRecord,
+    disk_bytes: Slice<u8>?
+): ReconcileReport {
+    var disk_hex = String::new();
+    var verdict: ReconcileVerdict = .disk_missing;
+    if let db = disk_bytes {
+        let cur = file_io::sha256_bytes(db);
+        disk_hex = cur.to_hex();
+        let has_after = !record.after_digest.is_empty();
+        let has_before = !record.before_digest.is_empty();
+        if (has_after && file_io::bytes_eq(disk_hex.as_bytes(), record.after_digest.as_bytes())) {
+            verdict = .already_committed;
+        } else if (
+            has_before && file_io::bytes_eq(disk_hex.as_bytes(), record.before_digest.as_bytes())
+        ) {
+            verdict = .recoverable_dirty;
+        } else if (has_before || has_after) {
+            verdict = .external_conflict;
+        } else {
+            verdict = .indeterminate;
+        }
+    } else {
+        disk_hex = String::from("<missing>");
+        verdict = .disk_missing;
+    }
+    return ReconcileReport {
+        doc_key: record.doc_key.clone(),
+        verdict: verdict,
+        doc_revision: record.doc_revision,
+        before_digest: record.before_digest.clone(),
+        after_digest: record.after_digest.clone(),
+        disk_digest: move disk_hex,
+        recovery_payload: file_io::clone_bytes(record.payload.as_slice()),
+    };
+}
+
+/// Rotates/compacts the journal by writing only `keep_records` into a new generation atomically.
+pub mut fn RecoveryJournal.compact(
+    keep_records: Slice<JournalRecord>
+) fails file_io::PlatformError {
+    let next_gen = self.cur_generation + 1;
+    var buf = ArrayList<u8>::new();
+    var seq: u64 = 1;
+    for (i in 0..keep_records.len()) {
+        let rec = &keep_records[i];
+        let enc = try encode_frame(
+            next_gen,
+            seq,
+            rec.kind,
+            rec.timestamp_ms,
+            rec.doc_revision,
+            &rec.doc_key,
+            &rec.before_digest,
+            &rec.after_digest,
+            rec.payload.as_slice()
+        );
+        buf.extend_from_slice(enc.0.as_slice());
+        seq += 1;
+    }
+    if (buf.len() as u64 > self.max_bytes) {
+        return err(
+            file_io::PlatformError::new(-2, "compacted recovery journal still exceeds max_bytes")
+        );
+    }
+    match fs::write_atomic_durable(self.journal_path.view(), buf.as_slice()) {
+        ok() => {},
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+    self.cur_generation = next_gen;
+    self.seq_counter = seq;
+    self.current_bytes = buf.len() as u64;
+    return ok();
+}

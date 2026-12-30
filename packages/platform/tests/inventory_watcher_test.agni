@@ -1,0 +1,156 @@
+module inventory_watcher_test;
+
+import studio_platform::{
+    WorkspaceWatcher,
+    bytes_eq,
+    graphs_equal,
+    probe_host_and_toolchain,
+    scan_workspace_graph,
+};
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_write(path: PathView, bytes: Slice<u8>) {
+    match fs::write_file(path, bytes) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "fs::write_file failed");
+        },
+    }
+}
+
+fn contains_bytes(hay: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0) {
+        return true;
+    }
+    if (needle.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + needle.len() <= hay.len()) {
+        var matched = true;
+        for (j in 0..needle.len()) {
+            if (hay[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+@target::os("windows")
+fn test_agni_probe() {
+    let agni_exe = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+    let inv = probe_host_and_toolchain(agni_exe);
+    assert(inv.probe_errors.len() == 0, "probe produced zero errors");
+    assert(bytes_eq(inv.os.as_bytes(), "windows".bytes()), "os windows");
+    assert(inv.cpu_count >= 1, "cpu count detected");
+    assert(
+        contains_bytes(inv.agni_version.as_bytes(), "0.18.0".bytes()),
+        "probed agni 0.18.0 version"
+    );
+    assert(!inv.capabilities_schema_version.is_empty(), "schema_version parsed");
+    assert(inv.feature_count > 10, "compiler features parsed");
+    assert(inv.targets.len() >= 1, "targets parsed");
+    assert(inv.sanitizers.len() >= 1, "sanitizers parsed");
+    assert(inv.debug_info_modes.len() >= 1, "debug_info parsed");
+    assert(inv.debuggers.len() == 4, "4 debuggers probed");
+}
+
+fn test_watcher_overflow_reconcile() {
+    let td = must_td();
+    let root = td.path();
+    let src = root.join(PathView::new("src"));
+    let sub = src.view().join(PathView::new("sub"));
+    match fs::create_dir_all(sub.view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "create dirs");
+        },
+    }
+    must_write(
+        root.join(PathView::new("agni.toml")).view(),
+        "[package]\nname=\"demo\"\n".bytes()
+    );
+    must_write(src.view().join(PathView::new("main.agni")).view(), "fn main() {}\n".bytes());
+    must_write(src.view().join(PathView::new("helper.agni")).view(), "pub fn h() {}\n".bytes());
+
+    var watcher = WorkspaceWatcher::new(root, 50, 8);
+    assert(watcher.graph().nodes.len() == 3, "initial 3 files");
+
+    // Mutate workspace: modify manifest, remove helper, add new files (including nested subdir).
+    must_write(
+        root.join(PathView::new("agni.toml")).view(),
+        "[package]\nname=\"demo\"\nversion=\"0.2.0\"\n".bytes()
+    );
+    match fs::remove_file(src.view().join(PathView::new("helper.agni")).view()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "remove helper");
+        },
+    }
+    must_write(src.view().join(PathView::new("added.agni")).view(), "pub fn a() {}\n".bytes());
+    must_write(sub.view().join(PathView::new("deep.agni")).view(), "pub fn d() {}\n".bytes());
+
+    // Simulate watcher overflow and reconcile.
+    watcher.simulate_overflow();
+    let diff = watcher.poll_and_reconcile(Instant::now());
+    assert(diff.full_scan, "overflow triggered full scan");
+    assert(diff.manifest_changed, "detected agni.toml change");
+    assert(diff.added.len() == 2, "2 files added");
+    assert(diff.modified.len() == 1, "1 file modified");
+    assert(diff.removed.len() == 1, "1 file removed");
+    assert(watcher.overflow_count() == 1, "overflow counted");
+    assert(watcher.reconcile_count() == 1, "reconcile counted");
+
+    let clean_scan = scan_workspace_graph(root, 8);
+    assert(clean_scan.nodes.len() == 4, "4 files in clean scan");
+    assert(
+        graphs_equal(watcher.graph(), &clean_scan),
+        "reconciled graph matches clean scan identically"
+    );
+
+    // Real OS watcher coalescing test (no simulate_overflow): rapid writes settle after debounce.
+    let live_file = src.view().join(PathView::new("live.agni"));
+    must_write(live_file.view(), "v1\n".bytes());
+    must_write(live_file.view(), "v2\n".bytes());
+    thread::sleep(Duration::from_millis(80));
+    let _ingest = watcher.poll_and_reconcile(Instant::now());
+    thread::sleep(Duration::from_millis(80));
+    let live_diff = watcher.poll_and_reconcile(Instant::now());
+    let total_added = _ingest.added.len() + live_diff.added.len();
+    assert(total_added >= 1, "real watcher observed live.agni");
+    let live_clean = scan_workspace_graph(root, 8);
+    assert(
+        graphs_equal(watcher.graph(), &live_clean),
+        "live watcher graph matches clean scan"
+    );
+}
+
+fn main() {
+    @target::os("windows") {
+        test_agni_probe();
+    }
+    test_watcher_overflow_reconcile();
+}

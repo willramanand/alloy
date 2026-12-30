@@ -1,0 +1,167 @@
+module test_framing;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import studio_protocol::framing::{
+    ContentLengthFramer,
+    FrameEvent,
+    MAX_FRAME_BYTES,
+    encode_frame,
+    encode_frame_str,
+};
+
+fn push_bytes(dst: &mut ArrayList<u8>, src: Slice<u8>) {
+    var i: usize = 0;
+    while (i < src.len()) {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn slice_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn main() {
+    // 1. Byte-by-byte streaming decode with multi-byte UTF-8 and multi-message buffer
+    let msg1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"a\u{1F600}b\\r\\n\"}";
+    let msg2 = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+    let f1 = match encode_frame_str(msg1, MAX_FRAME_BYTES) {
+        ok(b) => move b,
+        err(_) => { assert(false, "encode f1 failed"); return; },
+    };
+    let f2 = match encode_frame_str(msg2, MAX_FRAME_BYTES) {
+        ok(b) => move b,
+        err(_) => { assert(false, "encode f2 failed"); return; },
+    };
+
+    var stream = ArrayList<u8>::new();
+    push_bytes(&mut stream, f1.as_slice());
+    push_bytes(&mut stream, f2.as_slice());
+
+    var framer = ContentLengthFramer::new();
+    var decoded = ArrayList<ArrayList<u8>>::new();
+    var i: usize = 0;
+    while (i < stream.len()) {
+        let single = stream.as_slice()[i..i + 1];
+        framer.push(single);
+        while (true) {
+            let ev = framer.next_frame();
+            if (ev.kind == .need_more) { break; }
+            assert(ev.kind == .message, "byte-by-byte valid stream must not error");
+            decoded.push(move ev.payload);
+        }
+        i += 1;
+    }
+    assert(decoded.len() == 2, "must decode exactly 2 messages");
+    assert(slice_eq(decoded[0].as_slice(), msg1.bytes()), "msg1 UTF-8 payload mismatch");
+    assert(slice_eq(decoded[1].as_slice(), msg2.bytes()), "msg2 payload mismatch");
+    assert(framer.frames_decoded() == 2, "decoded counter must be 2");
+    assert(framer.finish_eof() == null, "clean stream EOF must be null");
+
+    // 2. Case-insensitive headers + optional Content-Type + matching duplicate Content-Length
+    var ci_framer = ContentLengthFramer::new();
+    let ci_raw = "content-length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nCONTENT-LENGTH: 2\r\n\r\n{}";
+    ci_framer.push(ci_raw.bytes());
+    let ci_ev = ci_framer.next_frame();
+    assert(ci_ev.kind == .message && slice_eq(ci_ev.payload.as_slice(), "{}".bytes()), "case-insensitive header failed");
+
+    // 3. Malformed headers recover to next valid frame
+    var rec_framer = ContentLengthFramer::new();
+    let bad_missing_cl = "Content-Type: text/plain\r\n\r\n";
+    let bad_conflict_cl = "Content-Length: 2\r\nContent-Length: 3\r\n\r\n";
+    let bad_nocolon = "ContentLength 2\r\n\r\n";
+    let bad_alpha = "Content-Length: abc\r\n\r\n";
+    let bad_neg = "Content-Length: -5\r\n\r\n";
+    let bad_bare_lf = "Content-Length: 2\n\r\n\r\n";
+    let good_after = "Content-Length: 4\r\n\r\n{\"a\"";
+
+    rec_framer.push(bad_missing_cl.bytes());
+    assert(rec_framer.next_frame().error == .missing_content_length, "expected missing_content_length");
+
+    rec_framer.push(bad_conflict_cl.bytes());
+    assert(rec_framer.next_frame().error == .duplicate_content_length, "expected duplicate_content_length");
+
+    rec_framer.push(bad_nocolon.bytes());
+    assert(rec_framer.next_frame().error == .malformed_header, "expected malformed_header for no colon");
+
+    rec_framer.push(bad_alpha.bytes());
+    assert(rec_framer.next_frame().error == .invalid_content_length, "expected invalid_content_length for alpha");
+
+    rec_framer.push(bad_neg.bytes());
+    assert(rec_framer.next_frame().error == .invalid_content_length, "expected invalid_content_length for negative");
+
+    rec_framer.push(bad_bare_lf.bytes());
+    assert(rec_framer.next_frame().error == .malformed_header, "expected malformed_header for bare LF");
+
+    // Recovery after bad header:
+    rec_framer.push(good_after.bytes());
+    let rec_ok = rec_framer.next_frame();
+    assert(rec_ok.kind == .message && rec_ok.payload.len() == 4, "must recover valid frame after malformed headers");
+
+    // 4. Invalid UTF-8 payload returns .invalid_utf8 with bounded sample and recovers
+    var utf8_framer = ContentLengthFramer::new();
+    var bad_utf8_hdr = "Content-Length: 3\r\n\r\n";
+    var bad_utf8_buf = ArrayList<u8>::new();
+    push_bytes(&mut bad_utf8_buf, bad_utf8_hdr.bytes());
+    bad_utf8_buf.push(0xFF);
+    bad_utf8_buf.push(0xFE);
+    bad_utf8_buf.push(0x80);
+    push_bytes(&mut bad_utf8_buf, f2.as_slice());
+
+    utf8_framer.push(bad_utf8_buf.as_slice());
+    let e_utf8 = utf8_framer.next_frame();
+    assert(e_utf8.kind == .error && e_utf8.error == .invalid_utf8, "invalid UTF-8 must error safely");
+    assert(e_utf8.payload.len() == 3, "bounded raw sample must preserve short invalid payload");
+    let e_rec = utf8_framer.next_frame();
+    assert(e_rec.kind == .message && slice_eq(e_rec.payload.as_slice(), msg2.bytes()), "must recover after invalid UTF-8");
+
+    // 5. Message size cap (16 MiB exact boundary + chunked skip recovery with custom cap)
+    var tiny = ArrayList<u8>::with_capacity(64);
+    var t: usize = 0;
+    while (t < 64) { tiny.push(b'x'); t += 1; }
+    match encode_frame(tiny.as_slice(), 64) {
+        ok(_) => {},
+        err(_) => { assert(false, "exact cap must succeed"); },
+    }
+    match encode_frame(tiny.as_slice(), 63) {
+        ok(_) => { assert(false, "cap+1 must fail"); },
+        err(e) => { assert(e == .message_too_large, "expected message_too_large"); },
+    }
+
+    var cap_framer = ContentLengthFramer::with_limits(16, 128);
+    cap_framer.push("Content-Length: 20\r\n\r\n0123456789".bytes());
+    let e_big = cap_framer.next_frame();
+    assert(e_big.kind == .error && e_big.error == .message_too_large, "oversized streamed frame must reject");
+    cap_framer.push("0123456789".bytes());
+    assert(cap_framer.next_frame().kind == .need_more, "must finish skipping remaining oversized bytes");
+    cap_framer.push("Content-Length: 2\r\n\r\nok".bytes());
+    let after_big = cap_framer.next_frame();
+    assert(after_big.kind == .message && slice_eq(after_big.payload.as_slice(), "ok".bytes()), "must recover after skipping chunked oversized body");
+
+    // 6. Truncated EOF detection
+    var trunc_framer = ContentLengthFramer::new();
+    trunc_framer.push("Content-Length: 10\r\n\r\n1234".bytes());
+    assert(trunc_framer.next_frame().kind == .need_more, "partial body must return need_more");
+    let eof_ev = trunc_framer.finish_eof();
+    assert(eof_ev != null, "EOF during partial body must report truncated");
+    let unwrapped = (move eof_ev) ?? FrameEvent {
+        kind: .need_more,
+        payload: ArrayList<u8>::new(),
+        error: .none,
+        detail: String::new(),
+    };
+    assert(unwrapped.error == .truncated, "expected .truncated on EOF");
+
+    // 7. Oversized header rejection
+    var hdr_framer = ContentLengthFramer::with_limits(1024, 32);
+    hdr_framer.push("X-Long-Header: 012345678901234567890123456789\r\n\r\n".bytes());
+    assert(hdr_framer.next_frame().error == .header_too_large, "oversized header must be rejected");
+}

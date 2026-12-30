@@ -1,0 +1,2178 @@
+/// Build profiler, versioned compiler trace parser/streaming aggregator (P11.1-P11.2),
+/// cached timeline pan/zoom index, and alternating A/B & B/A toolchain comparator (P11.4).
+module profiler;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::ops;
+import std::path::Path;
+import std::path::PathView;
+import std::process::command::Command;
+import std::process::command::find_program;
+import std::random::splitmix::SplitMix64;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import std::time::instant::Instant;
+
+/// Supported trace format version.
+pub const TRACE_FORMAT_VERSION: u32 = 1;
+
+/// Cache disposition recorded for a compiler span.
+pub enum CacheDisposition: Copy, ops::Eq {
+    unknown,
+    miss,
+    hit,
+    bypass,
+}
+
+/// Errors returned by trace parsing or aggregation.
+pub enum TraceError: Copy, ops::Eq {
+    invalid_format,
+    unsupported_version,
+    missing_field,
+    invalid_number,
+    invalid_interval,
+    clock_mismatch,
+    duplicate_span,
+    cycle_detected,
+    missing_dependency,
+    missing_parent,
+    io_error,
+}
+
+/// Full parsed record for a single compiler trace event.
+pub struct TraceEvent {
+    pub version: u32;
+    pub invocation_id: String;
+    pub clock_domain: String;
+    pub span_id: u64;
+    pub parent_id: u64?;
+    pub dep_ids: ArrayList<u64>;
+    pub worker: String;
+    pub phase: String;
+    pub start_tick: u64;
+    pub end_tick: u64;
+    pub cache_disposition: CacheDisposition;
+    pub invalidation_cause: String;
+    pub module_name: String;
+    pub symbol_name: String;
+}
+
+/// Compact internal span record stored without per-event heap String allocations.
+pub struct CompactSpan: Copy {
+    pub span_id: u64;
+    pub parent_id: u64;
+    pub has_parent: bool;
+    pub worker_id: u32;
+    pub phase_id: u32;
+    pub invocation_id: u32;
+    pub clock_id: u32;
+    pub module_id: u32;
+    pub symbol_id: u32;
+    pub invalidation_id: u32;
+    pub dep_start: u32;
+    pub dep_len: u32;
+    pub start_tick: u64;
+    pub end_tick: u64;
+    pub cache_disp: CacheDisposition;
+}
+
+/// Row in the slowest-20 table.
+pub struct SlowSpanRow {
+    pub span_id: u64;
+    pub worker: String;
+    pub phase: String;
+    pub module_name: String;
+    pub symbol_name: String;
+    pub invalidation_cause: String;
+    pub cache_disposition: CacheDisposition;
+    pub start_tick: u64;
+    pub end_tick: u64;
+    pub duration_ticks: u64;
+    pub exclusive_ticks: u64;
+}
+
+/// Breakdown of worker busy time (merged per worker, never double-counting overlap).
+pub struct WorkerTimeRow {
+    pub worker: String;
+    pub busy_ticks: u64;
+    pub inclusive_ticks: u64;
+    pub span_count: u64;
+}
+
+/// Breakdown of time by compiler phase.
+pub struct PhaseTimeRow {
+    pub phase: String;
+    pub merged_ticks: u64;
+    pub inclusive_ticks: u64;
+    pub span_count: u64;
+}
+
+/// Summary produced by `TraceAggregator.finalize()`.
+pub struct TraceSummary {
+    pub version: u32;
+    pub total_events: u64;
+    pub valid_span_count: u64;
+    pub dropped_span_count: u64;
+    pub invalid_interval_count: u64;
+    pub duplicate_span_count: u64;
+    pub missing_parent_count: u64;
+    pub missing_dep_count: u64;
+    pub corrupt_edge_count: u64;
+    pub clock_mismatch_count: u64;
+    pub min_start_tick: u64;
+    pub max_end_tick: u64;
+    /// True merged wall time (union of all valid span intervals). NEVER sums inclusive durations.
+    pub wall_ticks: u64;
+    /// Sum of merged busy intervals per worker (concurrent workers add; overlapping same-worker merges).
+    pub total_worker_ticks: u64;
+    /// Raw sum of (end_tick - start_tick) across all valid spans for comparison only.
+    pub sum_inclusive_ticks: u64;
+    /// Sum of exclusive durations computed by subtracting union of clipped direct children.
+    pub total_exclusive_ticks: u64;
+    /// Number of disjoint wall-time idle gaps between merged intervals.
+    pub gap_count: u64;
+    /// Total idle wall ticks between first span start and last span end.
+    pub total_gap_ticks: u64;
+    pub cache_hits: u64;
+    pub cache_misses: u64;
+    pub cache_bypasses: u64;
+    pub cache_unknown: u64;
+    /// Denominator for cache hit rate: `cache_hits + cache_misses`.
+    pub cache_denominator: u64;
+    pub cache_hit_rate: f64;
+    /// True only when clock domain is uniform, zero dropped/missing/duplicate/invalid spans, and DAG is acyclic.
+    pub dag_valid: bool;
+    pub critical_path_valid: bool;
+    pub critical_path_ticks: u64;
+    pub critical_path_span_ids: ArrayList<u64>;
+    pub validation_reason: String;
+    pub slowest_20: ArrayList<SlowSpanRow>;
+    pub worker_times: ArrayList<WorkerTimeRow>;
+    pub phase_times: ArrayList<PhaseTimeRow>;
+}
+
+/// Bucketed viewport bar emitted by `TraceTimelineCache.query_viewport()`.
+pub struct TimelineBucket: Copy {
+    pub bucket_index: u32;
+    pub start_tick: u64;
+    pub end_tick: u64;
+    pub span_count: u32;
+    pub max_duration_ticks: u64;
+    pub representative_span_id: u64;
+    pub worker_id: u32;
+    pub phase_id: u32;
+    pub cache_disp: CacheDisposition;
+}
+
+/// Cached timeline query structure supporting O(log N + visible) pan/zoom.
+pub struct TraceTimelineCache {
+    starts: ArrayList<u64>;
+    ends: ArrayList<u64>;
+    prefix_max_end: ArrayList<u64>;
+    span_ids: ArrayList<u64>;
+    worker_ids: ArrayList<u32>;
+    phase_ids: ArrayList<u32>;
+    cache_disps: ArrayList<u8>;
+    min_tick: u64;
+    max_tick: u64;
+    /// Pre-computed coarse overview (256 buckets) for instant full-range queries.
+    overview_start: u64;
+    overview_end: u64;
+    overview_counts: ArrayList<u32>;
+    overview_max_dur: ArrayList<u64>;
+    overview_rep_span: ArrayList<u64>;
+    overview_worker: ArrayList<u32>;
+    overview_phase: ArrayList<u32>;
+    overview_cache: ArrayList<u8>;
+}
+
+struct Interval {
+    start: u64;
+    end: u64;
+}
+
+struct WorkerInterval {
+    worker_id: u32;
+    start: u64;
+    end: u64;
+}
+
+struct PhaseInterval {
+    phase_id: u32;
+    start: u64;
+    end: u64;
+}
+
+struct ParentChildInterval {
+    parent_idx: usize;
+    start: u64;
+    end: u64;
+}
+
+struct RankEntry {
+    idx: usize;
+    dur: u64;
+}
+
+fn cache_to_u8(c: CacheDisposition): u8 {
+    return match c {
+        .unknown => 0,
+        .miss => 1,
+        .hit => 2,
+        .bypass => 3,
+    };
+}
+
+fn u8_to_cache(v: u8): CacheDisposition {
+    return match v {
+        1 => .miss,
+        2 => .hit,
+        3 => .bypass,
+        _ => .unknown,
+    };
+}
+
+fn parse_cache_disposition(s: Slice<u8>): CacheDisposition {
+    if (s.len() == 3 && (s[0] == 104 || s[0] == 72) && (s[1] == 105 || s[1] == 73) && (s[2] == 116 || s[2] == 84)) {
+        return .hit;
+    }
+    if (s.len() == 4 && (s[0] == 109 || s[0] == 77) && (s[1] == 105 || s[1] == 73) && (s[2] == 115 || s[2] == 83) && (s[3] == 115 || s[3] == 83)) {
+        return .miss;
+    }
+    if (s.len() == 6 && (s[0] == 98 || s[0] == 66) && (s[1] == 121 || s[1] == 89) && (s[2] == 112 || s[2] == 80) && (s[3] == 97 || s[3] == 65) && (s[4] == 115 || s[4] == 83) && (s[5] == 115 || s[5] == 83)) {
+        return .bypass;
+    }
+    return .unknown;
+}
+
+fn parse_u64_bytes(bytes: Slice<u8>): u64 fails TraceError {
+    if (bytes.len() == 0) {
+        return err(TraceError::invalid_number);
+    }
+    var val: u64 = 0;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b < 48 || b > 57) {
+            return err(TraceError::invalid_number);
+        }
+        let d = (b - 48) as u64;
+        if (val > 1844674407370955161 || (val == 1844674407370955161 && d > 5)) {
+            return err(TraceError::invalid_number);
+        }
+        val = val * 10 + d;
+        i += 1;
+    }
+    return ok(val);
+}
+
+fn parse_u32_bytes(bytes: Slice<u8>): u32 fails TraceError {
+    let v = try parse_u64_bytes(bytes);
+    if (v > 4294967295) {
+        return err(TraceError::invalid_number);
+    }
+    return ok(v as u32);
+}
+
+struct SpanRange {
+    start: usize;
+    end: usize;
+}
+
+fn split_pipe_fields(line: Slice<u8>): ArrayList<SpanRange> {
+    var out = ArrayList<SpanRange>::new();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < line.len()) {
+        if (line[i] == 124) {
+            out.push(SpanRange { start: start, end: i });
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(SpanRange { start: start, end: line.len() });
+    return out;
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn trim_cr(line: Slice<u8>): Slice<u8> {
+    if (line.len() > 0 && line[line.len() - 1] == 13) {
+        return line[0..line.len() - 1];
+    }
+    return line;
+}
+
+fn is_empty_or_dash(b: Slice<u8>): bool {
+    return b.len() == 0 || (b.len() == 1 && b[0] == 45);
+}
+
+/// Parses a single versioned pipe-delimited trace line:
+/// `v1|invocation|clock|span_id|parent_id|dep1,dep2|worker|phase|start_tick|end_tick|cache|invalidation|module|symbol`
+pub fn parse_trace_line(line: StringView): TraceEvent fails TraceError {
+    let raw = trim_cr(line.bytes());
+    let fields = split_pipe_fields(raw);
+    if (fields.len() < 12) {
+        return err(TraceError::missing_field);
+    }
+    let f0 = raw[fields[0].start..fields[0].end];
+    if (f0.len() < 2 || (f0[0] != 118 && f0[0] != 86)) {
+        return err(TraceError::invalid_format);
+    }
+    let ver = try parse_u32_bytes(f0[1..f0.len()]);
+    if (ver != TRACE_FORMAT_VERSION) {
+        return err(TraceError::unsupported_version);
+    }
+    let span_id = try parse_u64_bytes(raw[fields[3].start..fields[3].end]);
+    var parent_id: u64? = null;
+    let f4 = raw[fields[4].start..fields[4].end];
+    if (!is_empty_or_dash(f4)) {
+        parent_id = try parse_u64_bytes(f4);
+    }
+    var deps = ArrayList<u64>::new();
+    let dep_field = raw[fields[5].start..fields[5].end];
+    if (!is_empty_or_dash(dep_field)) {
+        var ds: usize = 0;
+        var di: usize = 0;
+        while (di <= dep_field.len()) {
+            if (di == dep_field.len() || dep_field[di] == 44) {
+                if (di > ds) {
+                    let dep_id = try parse_u64_bytes(dep_field[ds..di]);
+                    deps.push(dep_id);
+                }
+                ds = di + 1;
+            }
+            di += 1;
+        }
+    }
+    let start_tick = try parse_u64_bytes(raw[fields[8].start..fields[8].end]);
+    let end_tick = try parse_u64_bytes(raw[fields[9].start..fields[9].end]);
+    if (end_tick < start_tick) {
+        return err(TraceError::invalid_interval);
+    }
+    var mod_bytes: Slice<u8> = "".bytes();
+    var sym_bytes: Slice<u8> = "".bytes();
+    if (fields.len() > 12) {
+        mod_bytes = raw[fields[12].start..fields[12].end];
+    }
+    if (fields.len() > 13) {
+        sym_bytes = raw[fields[13].start..fields[13].end];
+    }
+    return ok(TraceEvent {
+        version: ver,
+        invocation_id: String::from_utf8_lossy(raw[fields[1].start..fields[1].end]),
+        clock_domain: String::from_utf8_lossy(raw[fields[2].start..fields[2].end]),
+        span_id: span_id,
+        parent_id: parent_id,
+        dep_ids: move deps,
+        worker: String::from_utf8_lossy(raw[fields[6].start..fields[6].end]),
+        phase: String::from_utf8_lossy(raw[fields[7].start..fields[7].end]),
+        start_tick: start_tick,
+        end_tick: end_tick,
+        cache_disposition: parse_cache_disposition(raw[fields[10].start..fields[10].end]),
+        invalidation_cause: String::from_utf8_lossy(raw[fields[11].start..fields[11].end]),
+        module_name: String::from_utf8_lossy(mod_bytes),
+        symbol_name: String::from_utf8_lossy(sym_bytes),
+    });
+}
+
+struct StringInterner {
+    strings: ArrayList<String>;
+    index: Map<String, u32>;
+}
+
+fn StringInterner::new(): StringInterner {
+    var s = StringInterner {
+        strings: ArrayList<String>::new(),
+        index: Map<String, u32>::new(),
+    };
+    let empty = String::new();
+    s.strings.push(empty.clone());
+    s.index.insert(move empty, 0);
+    return s;
+}
+
+mut fn StringInterner.intern(key: StringView): u32 {
+    if (key.is_empty()) {
+        return 0;
+    }
+    if let existing = self.index.get_str(key) {
+        return *existing;
+    }
+    let id = self.strings.len() as u32;
+    let owned = String::from(key);
+    self.strings.push(owned.clone());
+    self.index.insert(move owned, id);
+    return id;
+}
+
+fn StringInterner.resolve(id: u32): String {
+    let idx = id as usize;
+    if (idx < self.strings.len()) {
+        return self.strings[idx].clone();
+    }
+    return String::new();
+}
+
+/// Streaming trace aggregator supporting 1,000,000+ spans with compact parallel storage.
+pub struct TraceAggregator {
+    spans: ArrayList<CompactSpan>;
+    deps: ArrayList<u64>;
+    span_id_to_idx: Map<u64, usize>;
+    intern_invocation: StringInterner;
+    intern_clock: StringInterner;
+    intern_worker: StringInterner;
+    intern_phase: StringInterner;
+    intern_invalidation: StringInterner;
+    intern_module: StringInterner;
+    intern_symbol: StringInterner;
+    primary_clock_id: u32;
+    has_primary_clock: bool;
+    total_events: u64;
+    dropped_span_count: u64;
+    invalid_interval_count: u64;
+    duplicate_span_count: u64;
+    clock_mismatch_count: u64;
+    cache_hits: u64;
+    cache_misses: u64;
+    cache_bypasses: u64;
+    cache_unknown: u64;
+    track_dag: bool;
+    track_span_ids: bool;
+}
+
+fn TraceAggregator::new(): TraceAggregator {
+    return TraceAggregator {
+        spans: ArrayList<CompactSpan>::new(),
+        deps: ArrayList<u64>::new(),
+        span_id_to_idx: Map<u64, usize>::new(),
+        intern_invocation: StringInterner::new(),
+        intern_clock: StringInterner::new(),
+        intern_worker: StringInterner::new(),
+        intern_phase: StringInterner::new(),
+        intern_invalidation: StringInterner::new(),
+        intern_module: StringInterner::new(),
+        intern_symbol: StringInterner::new(),
+        primary_clock_id: 0,
+        has_primary_clock: false,
+        total_events: 0,
+        dropped_span_count: 0,
+        invalid_interval_count: 0,
+        duplicate_span_count: 0,
+        clock_mismatch_count: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        cache_bypasses: 0,
+        cache_unknown: 0,
+        track_dag: true,
+        track_span_ids: true,
+    };
+}
+
+/// Creates an aggregator with pre-reserved capacity and optional fast streaming mode
+/// (disabling the span-ID hash map when caller only needs summary/timeline on 1M+ spans).
+pub fn TraceAggregator::with_capacity(cap: usize, track_dag: bool): TraceAggregator {
+    var agg = TraceAggregator::new();
+    agg.spans.reserve(cap);
+    agg.track_dag = track_dag;
+    agg.track_span_ids = track_dag;
+    if (track_dag && cap > 0) {
+        agg.span_id_to_idx.reserve(cap);
+    }
+    return agg;
+}
+
+/// Creates a default full-validation aggregator.
+pub fn TraceAggregator::default(): TraceAggregator {
+    return TraceAggregator::new();
+}
+
+/// Records an explicitly dropped span (e.g. ring buffer overflow or corrupt trace record).
+pub mut fn TraceAggregator.record_dropped_span(count: u64) {
+    self.dropped_span_count += count;
+}
+
+/// Interns a worker name and returns its compact ID.
+pub mut fn TraceAggregator.intern_worker_name(name: StringView): u32 {
+    return self.intern_worker.intern(name);
+}
+
+/// Interns a phase name and returns its compact ID.
+pub mut fn TraceAggregator.intern_phase_name(name: StringView): u32 {
+    return self.intern_phase.intern(name);
+}
+
+/// Interns a module name and returns its compact ID.
+pub mut fn TraceAggregator.intern_module_name(name: StringView): u32 {
+    return self.intern_module.intern(name);
+}
+
+/// Interns a symbol name and returns its compact ID.
+pub mut fn TraceAggregator.intern_symbol_name(name: StringView): u32 {
+    return self.intern_symbol.intern(name);
+}
+
+/// Interns an invalidation cause and returns its compact ID.
+pub mut fn TraceAggregator.intern_invalidation_name(name: StringView): u32 {
+    return self.intern_invalidation.intern(name);
+}
+
+/// Fast zero-allocation push using pre-interned IDs (used for 1M+ event streaming).
+pub mut fn TraceAggregator.push_compact(
+    span_id: u64,
+    parent_id: u64,
+    has_parent: bool,
+    worker_id: u32,
+    phase_id: u32,
+    invocation_id: u32,
+    clock_id: u32,
+    module_id: u32,
+    symbol_id: u32,
+    invalidation_id: u32,
+    start_tick: u64,
+    end_tick: u64,
+    cache_disp: CacheDisposition,
+    dep_ids: Slice<u64>
+) {
+    self.total_events += 1;
+    if (end_tick < start_tick) {
+        self.invalid_interval_count += 1;
+        return;
+    }
+    if (!self.has_primary_clock) {
+        self.primary_clock_id = clock_id;
+        self.has_primary_clock = true;
+    } else if (self.primary_clock_id != clock_id) {
+        self.clock_mismatch_count += 1;
+    }
+    if (self.track_span_ids) {
+        if (self.span_id_to_idx.contains_key(&span_id)) {
+            self.duplicate_span_count += 1;
+            return;
+        }
+    }
+    match cache_disp {
+        .hit => { self.cache_hits += 1; },
+        .miss => { self.cache_misses += 1; },
+        .bypass => { self.cache_bypasses += 1; },
+        .unknown => { self.cache_unknown += 1; },
+    }
+    let dep_start = self.deps.len() as u32;
+    if (self.track_dag && dep_ids.len() > 0) {
+        var i: usize = 0;
+        while (i < dep_ids.len()) {
+            self.deps.push(dep_ids[i]);
+            i += 1;
+        }
+    }
+    let dep_len = if (self.track_dag) { dep_ids.len() as u32 } else { 0 };
+    let idx = self.spans.len();
+    self.spans.push(CompactSpan {
+        span_id: span_id,
+        parent_id: parent_id,
+        has_parent: has_parent,
+        worker_id: worker_id,
+        phase_id: phase_id,
+        invocation_id: invocation_id,
+        clock_id: clock_id,
+        module_id: module_id,
+        symbol_id: symbol_id,
+        invalidation_id: invalidation_id,
+        dep_start: dep_start,
+        dep_len: dep_len,
+        start_tick: start_tick,
+        end_tick: end_tick,
+        cache_disp: cache_disp,
+    });
+    if (self.track_span_ids) {
+        self.span_id_to_idx.insert(span_id, idx);
+    }
+}
+
+/// Pushes a parsed `TraceEvent` into the aggregator.
+pub mut fn TraceAggregator.push_event(ev: &TraceEvent) {
+    let inv = self.intern_invocation.intern(ev.invocation_id.view());
+    let clk = self.intern_clock.intern(ev.clock_domain.view());
+    let wrk = self.intern_worker.intern(ev.worker.view());
+    let phs = self.intern_phase.intern(ev.phase.view());
+    let inv_cause = self.intern_invalidation.intern(ev.invalidation_cause.view());
+    let mod_id = self.intern_module.intern(ev.module_name.view());
+    let sym_id = self.intern_symbol.intern(ev.symbol_name.view());
+    var has_parent = false;
+    var pid: u64 = 0;
+    if let p = ev.parent_id {
+        has_parent = true;
+        pid = p;
+    }
+    self.push_compact(
+        ev.span_id,
+        pid,
+        has_parent,
+        wrk,
+        phs,
+        inv,
+        clk,
+        mod_id,
+        sym_id,
+        inv_cause,
+        ev.start_tick,
+        ev.end_tick,
+        ev.cache_disposition,
+        ev.dep_ids.as_slice()
+    );
+}
+
+/// Parses and streams a multi-line versioned trace text directly into the aggregator.
+pub mut fn TraceAggregator.ingest_text(text: StringView) {
+    let bytes = text.bytes();
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i <= bytes.len()) {
+        if (i == bytes.len() || bytes[i] == 10) {
+            let line_slice = trim_cr(bytes[line_start..i]);
+            if (line_slice.len() > 0 && line_slice[0] != 35) {
+                if (line_slice.len() >= 8 && line_slice[0] == 84 && line_slice[1] == 82 && line_slice[2] == 65 && line_slice[3] == 67 && line_slice[4] == 69 && line_slice[5] == 95) {
+                    // Header line `TRACE_V1 ...`
+                } else {
+                    match parse_trace_line(utf8_view_or_empty(line_slice)) {
+                        ok(ev) => {
+                            self.push_event(&ev);
+                        },
+                        err(_e) => {
+                            self.dropped_span_count += 1;
+                        },
+                    }
+                }
+            }
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+fn compare_intervals(a: &Interval, b: &Interval): ops::Ordering {
+    if (a.start < b.start) { return .less; }
+    if (a.start > b.start) { return .greater; }
+    if (a.end < b.end) { return .less; }
+    if (a.end > b.end) { return .greater; }
+    return .equal;
+}
+
+fn compare_worker_intervals(a: &WorkerInterval, b: &WorkerInterval): ops::Ordering {
+    if (a.worker_id < b.worker_id) { return .less; }
+    if (a.worker_id > b.worker_id) { return .greater; }
+    if (a.start < b.start) { return .less; }
+    if (a.start > b.start) { return .greater; }
+    if (a.end < b.end) { return .less; }
+    if (a.end > b.end) { return .greater; }
+    return .equal;
+}
+
+fn compare_phase_intervals(a: &PhaseInterval, b: &PhaseInterval): ops::Ordering {
+    if (a.phase_id < b.phase_id) { return .less; }
+    if (a.phase_id > b.phase_id) { return .greater; }
+    if (a.start < b.start) { return .less; }
+    if (a.start > b.start) { return .greater; }
+    if (a.end < b.end) { return .less; }
+    if (a.end > b.end) { return .greater; }
+    return .equal;
+}
+
+fn compare_pc_intervals(a: &ParentChildInterval, b: &ParentChildInterval): ops::Ordering {
+    if (a.parent_idx < b.parent_idx) { return .less; }
+    if (a.parent_idx > b.parent_idx) { return .greater; }
+    if (a.start < b.start) { return .less; }
+    if (a.start > b.start) { return .greater; }
+    if (a.end < b.end) { return .less; }
+    if (a.end > b.end) { return .greater; }
+    return .equal;
+}
+
+fn compare_rank_desc(a: &RankEntry, b: &RankEntry): ops::Ordering {
+    if (a.dur > b.dur) { return .less; }
+    if (a.dur < b.dur) { return .greater; }
+    if (a.idx < b.idx) { return .less; }
+    if (a.idx > b.idx) { return .greater; }
+    return .equal;
+}
+
+/// Inserts a candidate into a fixed-size descending top-20 list.
+fn push_top20(top: &mut ArrayList<RankEntry>, idx: usize, dur: u64) {
+    if (top.len() == 20 && dur <= top[19].dur) {
+        return;
+    }
+    if (top.len() < 20) {
+        top.push(RankEntry { idx: idx, dur: dur });
+    } else {
+        top[19] = RankEntry { idx: idx, dur: dur };
+    }
+    var j = top.len() - 1;
+    while (j > 0 && top[j].dur > top[j - 1].dur) {
+        let tmp = top[j - 1];
+        top[j - 1] = top[j];
+        top[j] = tmp;
+        j -= 1;
+    }
+}
+
+/// Finalizes all metrics and validates the DAG for critical-path computation.
+pub fn TraceAggregator.finalize(): TraceSummary {
+    let n = self.spans.len();
+    var summary = TraceSummary {
+        version: TRACE_FORMAT_VERSION,
+        total_events: self.total_events,
+        valid_span_count: n as u64,
+        dropped_span_count: self.dropped_span_count,
+        invalid_interval_count: self.invalid_interval_count,
+        duplicate_span_count: self.duplicate_span_count,
+        missing_parent_count: 0,
+        missing_dep_count: 0,
+        corrupt_edge_count: 0,
+        clock_mismatch_count: self.clock_mismatch_count,
+        min_start_tick: 0,
+        max_end_tick: 0,
+        wall_ticks: 0,
+        total_worker_ticks: 0,
+        sum_inclusive_ticks: 0,
+        total_exclusive_ticks: 0,
+        gap_count: 0,
+        total_gap_ticks: 0,
+        cache_hits: self.cache_hits,
+        cache_misses: self.cache_misses,
+        cache_bypasses: self.cache_bypasses,
+        cache_unknown: self.cache_unknown,
+        cache_denominator: self.cache_hits + self.cache_misses,
+        cache_hit_rate: 0.0,
+        dag_valid: false,
+        critical_path_valid: false,
+        critical_path_ticks: 0,
+        critical_path_span_ids: ArrayList<u64>::new(),
+        validation_reason: String::new(),
+        slowest_20: ArrayList<SlowSpanRow>::new(),
+        worker_times: ArrayList<WorkerTimeRow>::new(),
+        phase_times: ArrayList<PhaseTimeRow>::new(),
+    };
+    if (summary.cache_denominator > 0) {
+        summary.cache_hit_rate = (summary.cache_hits as f64) / (summary.cache_denominator as f64);
+    }
+    if (n == 0) {
+        summary.validation_reason = String::from("empty trace");
+        return summary;
+    }
+
+    // 1. Fast O(N) single-pass check when spans arrive sorted by start_tick (common streaming case).
+    var top20 = ArrayList<RankEntry>::with_capacity(20);
+    var min_s = self.spans[0].start_tick;
+    var max_e = self.spans[0].end_tick;
+    var sum_incl: u64 = 0;
+    var is_sorted_by_start = true;
+    var prev_s = self.spans[0].start_tick;
+
+    var i: usize = 0;
+    while (i < n) {
+        let sp = self.spans[i];
+        if (sp.start_tick < prev_s) {
+            is_sorted_by_start = false;
+        }
+        prev_s = sp.start_tick;
+        if (sp.start_tick < min_s) { min_s = sp.start_tick; }
+        if (sp.end_tick > max_e) { max_e = sp.end_tick; }
+        let dur = sp.end_tick - sp.start_tick;
+        sum_incl += dur;
+        push_top20(&mut top20, i, dur);
+        i += 1;
+    }
+    summary.min_start_tick = min_s;
+    summary.max_end_tick = max_e;
+    summary.sum_inclusive_ticks = sum_incl;
+
+    if (is_sorted_by_start) {
+        // Exact O(N) merged wall time, gaps, per-worker busy time, and per-phase merged time.
+        var cur_s = self.spans[0].start_tick;
+        var cur_e = self.spans[0].end_tick;
+        var wall_total: u64 = 0;
+        var gap_cnt: u64 = 0;
+        var gap_total: u64 = 0;
+
+        let nw = self.intern_worker.strings.len();
+        var w_has = ArrayList<bool>::with_capacity(nw);
+        var w_cs = ArrayList<u64>::with_capacity(nw);
+        var w_ce = ArrayList<u64>::with_capacity(nw);
+        var w_busy = ArrayList<u64>::with_capacity(nw);
+        var w_incl = ArrayList<u64>::with_capacity(nw);
+        var w_cnt = ArrayList<u64>::with_capacity(nw);
+        i = 0;
+        while (i < nw) {
+            w_has.push(false); w_cs.push(0); w_ce.push(0); w_busy.push(0); w_incl.push(0); w_cnt.push(0);
+            i += 1;
+        }
+
+        let np = self.intern_phase.strings.len();
+        var p_has = ArrayList<bool>::with_capacity(np);
+        var p_cs = ArrayList<u64>::with_capacity(np);
+        var p_ce = ArrayList<u64>::with_capacity(np);
+        var p_mrg = ArrayList<u64>::with_capacity(np);
+        var p_incl = ArrayList<u64>::with_capacity(np);
+        var p_cnt = ArrayList<u64>::with_capacity(np);
+        i = 0;
+        while (i < np) {
+            p_has.push(false); p_cs.push(0); p_ce.push(0); p_mrg.push(0); p_incl.push(0); p_cnt.push(0);
+            i += 1;
+        }
+
+        i = 0;
+        while (i < n) {
+            let sp = self.spans[i];
+            let s = sp.start_tick;
+            let e = sp.end_tick;
+            let dur = e - s;
+            if (i > 0) {
+                if (s <= cur_e) {
+                    if (e > cur_e) { cur_e = e; }
+                } else {
+                    wall_total += cur_e - cur_s;
+                    gap_cnt += 1;
+                    gap_total += s - cur_e;
+                    cur_s = s;
+                    cur_e = e;
+                }
+            }
+            let wi = sp.worker_id as usize;
+            w_incl[wi] = w_incl[wi] + dur;
+            w_cnt[wi] = w_cnt[wi] + 1;
+            if (!w_has[wi]) {
+                w_has[wi] = true; w_cs[wi] = s; w_ce[wi] = e;
+            } else if (s <= w_ce[wi]) {
+                if (e > w_ce[wi]) { w_ce[wi] = e; }
+            } else {
+                w_busy[wi] = w_busy[wi] + (w_ce[wi] - w_cs[wi]);
+                w_cs[wi] = s; w_ce[wi] = e;
+            }
+
+            let pi = sp.phase_id as usize;
+            p_incl[pi] = p_incl[pi] + dur;
+            p_cnt[pi] = p_cnt[pi] + 1;
+            if (!p_has[pi]) {
+                p_has[pi] = true; p_cs[pi] = s; p_ce[pi] = e;
+            } else if (s <= p_ce[pi]) {
+                if (e > p_ce[pi]) { p_ce[pi] = e; }
+            } else {
+                p_mrg[pi] = p_mrg[pi] + (p_ce[pi] - p_cs[pi]);
+                p_cs[pi] = s; p_ce[pi] = e;
+            }
+            i += 1;
+        }
+        wall_total += cur_e - cur_s;
+        summary.wall_ticks = wall_total;
+        summary.gap_count = gap_cnt;
+        summary.total_gap_ticks = gap_total;
+
+        var total_wrk: u64 = 0;
+        i = 0;
+        while (i < nw) {
+            if (w_has[i]) {
+                let busy = w_busy[i] + (w_ce[i] - w_cs[i]);
+                total_wrk += busy;
+                summary.worker_times.push(WorkerTimeRow {
+                    worker: self.intern_worker.resolve(i as u32),
+                    busy_ticks: busy,
+                    inclusive_ticks: w_incl[i],
+                    span_count: w_cnt[i],
+                });
+            }
+            i += 1;
+        }
+        summary.total_worker_ticks = total_wrk;
+
+        i = 0;
+        while (i < np) {
+            if (p_has[i]) {
+                let mrg = p_mrg[i] + (p_ce[i] - p_cs[i]);
+                summary.phase_times.push(PhaseTimeRow {
+                    phase: self.intern_phase.resolve(i as u32),
+                    merged_ticks: mrg,
+                    inclusive_ticks: p_incl[i],
+                    span_count: p_cnt[i],
+                });
+            }
+            i += 1;
+        }
+    } else {
+        // General unsorted fallback: sort+merge global, worker, and phase intervals.
+        var wall_ivs = ArrayList<Interval>::with_capacity(n);
+        var worker_ivs = ArrayList<WorkerInterval>::with_capacity(n);
+        var phase_ivs = ArrayList<PhaseInterval>::with_capacity(n);
+        i = 0;
+        while (i < n) {
+            let sp = self.spans[i];
+            wall_ivs.push(Interval { start: sp.start_tick, end: sp.end_tick });
+            worker_ivs.push(WorkerInterval { worker_id: sp.worker_id, start: sp.start_tick, end: sp.end_tick });
+            phase_ivs.push(PhaseInterval { phase_id: sp.phase_id, start: sp.start_tick, end: sp.end_tick });
+            i += 1;
+        }
+
+        // 2. True wall time & idle gaps via interval merge.
+        wall_ivs.as_mut_slice().sort_unstable_by(compare_intervals);
+        var cur_s = wall_ivs[0].start;
+        var cur_e = wall_ivs[0].end;
+        var wall_total: u64 = 0;
+        var gap_cnt: u64 = 0;
+        var gap_total: u64 = 0;
+        i = 1;
+        while (i < n) {
+            let iv = wall_ivs[i];
+            if (iv.start <= cur_e) {
+                if (iv.end > cur_e) {
+                    cur_e = iv.end;
+                }
+            } else {
+                wall_total += cur_e - cur_s;
+                gap_cnt += 1;
+                gap_total += iv.start - cur_e;
+                cur_s = iv.start;
+                cur_e = iv.end;
+            }
+            i += 1;
+        }
+        wall_total += cur_e - cur_s;
+        summary.wall_ticks = wall_total;
+        summary.gap_count = gap_cnt;
+        summary.total_gap_ticks = gap_total;
+
+        // 3. Per-worker merged time.
+        worker_ivs.as_mut_slice().sort_unstable_by(compare_worker_intervals);
+        var total_wrk: u64 = 0;
+        var ws: usize = 0;
+        while (ws < n) {
+            let wid = worker_ivs[ws].worker_id;
+            var w_cur_s = worker_ivs[ws].start;
+            var w_cur_e = worker_ivs[ws].end;
+            var w_busy: u64 = 0;
+            var w_incl: u64 = worker_ivs[ws].end - worker_ivs[ws].start;
+            var w_cnt: u64 = 1;
+            var wj = ws + 1;
+            while (wj < n && worker_ivs[wj].worker_id == wid) {
+                let wiv = worker_ivs[wj];
+                w_incl += wiv.end - wiv.start;
+                w_cnt += 1;
+                if (wiv.start <= w_cur_e) {
+                    if (wiv.end > w_cur_e) { w_cur_e = wiv.end; }
+                } else {
+                    w_busy += w_cur_e - w_cur_s;
+                    w_cur_s = wiv.start;
+                    w_cur_e = wiv.end;
+                }
+                wj += 1;
+            }
+            w_busy += w_cur_e - w_cur_s;
+            total_wrk += w_busy;
+            summary.worker_times.push(WorkerTimeRow {
+                worker: self.intern_worker.resolve(wid),
+                busy_ticks: w_busy,
+                inclusive_ticks: w_incl,
+                span_count: w_cnt,
+            });
+            ws = wj;
+        }
+        summary.total_worker_ticks = total_wrk;
+
+        // 4. Per-phase merged time.
+        phase_ivs.as_mut_slice().sort_unstable_by(compare_phase_intervals);
+        var ps: usize = 0;
+        while (ps < n) {
+            let pid = phase_ivs[ps].phase_id;
+            var p_cur_s = phase_ivs[ps].start;
+            var p_cur_e = phase_ivs[ps].end;
+            var p_merged: u64 = 0;
+            var p_incl: u64 = phase_ivs[ps].end - phase_ivs[ps].start;
+            var p_cnt: u64 = 1;
+            var pj = ps + 1;
+            while (pj < n && phase_ivs[pj].phase_id == pid) {
+                let piv = phase_ivs[pj];
+                p_incl += piv.end - piv.start;
+                p_cnt += 1;
+                if (piv.start <= p_cur_e) {
+                    if (piv.end > p_cur_e) { p_cur_e = piv.end; }
+                } else {
+                    p_merged += p_cur_e - p_cur_s;
+                    p_cur_s = piv.start;
+                    p_cur_e = piv.end;
+                }
+                pj += 1;
+            }
+            p_merged += p_cur_e - p_cur_s;
+            summary.phase_times.push(PhaseTimeRow {
+                phase: self.intern_phase.resolve(pid),
+                merged_ticks: p_merged,
+                inclusive_ticks: p_incl,
+                span_count: p_cnt,
+            });
+            ps = pj;
+        }
+    }
+
+    // 5. Exclusive time & DAG validation (when span-id map enabled).
+    var excl_times = ArrayList<u64>::with_capacity(n);
+    i = 0;
+    while (i < n) {
+        excl_times.push(self.spans[i].end_tick - self.spans[i].start_tick);
+        i += 1;
+    }
+
+    if (self.track_span_ids) {
+        var child_ivs = ArrayList<ParentChildInterval>::new();
+        i = 0;
+        while (i < n) {
+            let sp = self.spans[i];
+            if (sp.has_parent) {
+                if (sp.parent_id == sp.span_id) {
+                    summary.corrupt_edge_count += 1;
+                } else if let pidx_ref = self.span_id_to_idx.get(&sp.parent_id) {
+                    let pidx = *pidx_ref;
+                    let psp = self.spans[pidx];
+                    // Clip child interval to parent interval.
+                    let cs = if (sp.start_tick > psp.start_tick) { sp.start_tick } else { psp.start_tick };
+                    let ce = if (sp.end_tick < psp.end_tick) { sp.end_tick } else { psp.end_tick };
+                    if (ce > cs) {
+                        child_ivs.push(ParentChildInterval { parent_idx: pidx, start: cs, end: ce });
+                    }
+                } else {
+                    summary.missing_parent_count += 1;
+                }
+            }
+            i += 1;
+        }
+        if (child_ivs.len() > 0) {
+            child_ivs.as_mut_slice().sort_unstable_by(compare_pc_intervals);
+            var ci: usize = 0;
+            while (ci < child_ivs.len()) {
+                let p_idx = child_ivs[ci].parent_idx;
+                var c_cur_s = child_ivs[ci].start;
+                var c_cur_e = child_ivs[ci].end;
+                var c_union: u64 = 0;
+                var cj = ci + 1;
+                while (cj < child_ivs.len() && child_ivs[cj].parent_idx == p_idx) {
+                    let civ = child_ivs[cj];
+                    if (civ.start <= c_cur_e) {
+                        if (civ.end > c_cur_e) { c_cur_e = civ.end; }
+                    } else {
+                        c_union += c_cur_e - c_cur_s;
+                        c_cur_s = civ.start;
+                        c_cur_e = civ.end;
+                    }
+                    cj += 1;
+                }
+                c_union += c_cur_e - c_cur_s;
+                let pdur = self.spans[p_idx].end_tick - self.spans[p_idx].start_tick;
+                if (c_union >= pdur) {
+                    excl_times[p_idx] = 0;
+                } else {
+                    excl_times[p_idx] = pdur - c_union;
+                }
+                ci = cj;
+            }
+        }
+    }
+
+    var total_excl: u64 = 0;
+    i = 0;
+    while (i < n) {
+        total_excl += excl_times[i];
+        i += 1;
+    }
+    summary.total_exclusive_ticks = total_excl;
+
+    // 6. Populate slowest-20 table.
+    var ti: usize = 0;
+    while (ti < top20.len()) {
+        let idx = top20[ti].idx;
+        let sp = self.spans[idx];
+        summary.slowest_20.push(SlowSpanRow {
+            span_id: sp.span_id,
+            worker: self.intern_worker.resolve(sp.worker_id),
+            phase: self.intern_phase.resolve(sp.phase_id),
+            module_name: self.intern_module.resolve(sp.module_id),
+            symbol_name: self.intern_symbol.resolve(sp.symbol_id),
+            invalidation_cause: self.intern_invalidation.resolve(sp.invalidation_id),
+            cache_disposition: sp.cache_disp,
+            start_tick: sp.start_tick,
+            end_tick: sp.end_tick,
+            duration_ticks: sp.end_tick - sp.start_tick,
+            exclusive_ticks: excl_times[idx],
+        });
+        ti += 1;
+    }
+
+    // 7. Critical path ONLY on a complete validated dependency DAG with consistent clocks.
+    if (!self.track_dag) {
+        summary.validation_reason = String::from("dag tracking disabled for streaming mode");
+        return summary;
+    }
+
+    // Build adjacency list u -> v where v depends on u.
+    var adj_heads = ArrayList<usize>::with_capacity(n);
+    var in_deg = ArrayList<u32>::with_capacity(n);
+    i = 0;
+    while (i < n) {
+        adj_heads.push(n);
+        in_deg.push(0);
+        i += 1;
+    }
+    var edge_to = ArrayList<usize>::new();
+    var edge_next = ArrayList<usize>::new();
+
+    i = 0;
+    while (i < n) {
+        let sp = self.spans[i];
+        var d: usize = 0;
+        while (d < (sp.dep_len as usize)) {
+            let dep_id = self.deps[(sp.dep_start as usize) + d];
+            if (dep_id == sp.span_id) {
+                summary.corrupt_edge_count += 1;
+            } else if let uidx_ref = self.span_id_to_idx.get(&dep_id) {
+                let u = *uidx_ref;
+                let eidx = edge_to.len();
+                edge_to.push(i);
+                edge_next.push(adj_heads[u]);
+                adj_heads[u] = eidx;
+                in_deg[i] = in_deg[i] + 1;
+            } else {
+                summary.missing_dep_count += 1;
+            }
+            d += 1;
+        }
+        i += 1;
+    }
+
+    if (self.clock_mismatch_count > 0) {
+        summary.validation_reason = String::from("clock domain mismatch");
+        return summary;
+    }
+    if (self.dropped_span_count > 0) {
+        summary.validation_reason = String::from("trace contains dropped spans");
+        return summary;
+    }
+    if (self.invalid_interval_count > 0) {
+        summary.validation_reason = String::from("trace contains invalid intervals");
+        return summary;
+    }
+    if (self.duplicate_span_count > 0) {
+        summary.validation_reason = String::from("trace contains duplicate span ids");
+        return summary;
+    }
+    if (summary.missing_parent_count > 0) {
+        summary.validation_reason = String::from("trace contains missing parent references");
+        return summary;
+    }
+    if (summary.missing_dep_count > 0) {
+        summary.validation_reason = String::from("trace contains missing dependency edges");
+        return summary;
+    }
+    if (summary.corrupt_edge_count > 0) {
+        summary.validation_reason = String::from("trace contains corrupt self-edges");
+        return summary;
+    }
+
+    // Kahn's topological sort + longest path DP.
+    var queue = ArrayList<usize>::with_capacity(n);
+    var dist = ArrayList<u64>::with_capacity(n);
+    var pred = ArrayList<usize>::with_capacity(n);
+    i = 0;
+    while (i < n) {
+        dist.push(self.spans[i].end_tick - self.spans[i].start_tick);
+        pred.push(n);
+        if (in_deg[i] == 0) {
+            queue.push(i);
+        }
+        i += 1;
+    }
+    var head: usize = 0;
+    while (head < queue.len()) {
+        let u = queue[head];
+        head += 1;
+        var e = adj_heads[u];
+        while (e != n) {
+            let v = edge_to[e];
+            let v_dur = self.spans[v].end_tick - self.spans[v].start_tick;
+            let cand = dist[u] + v_dur;
+            if (cand > dist[v]) {
+                dist[v] = cand;
+                pred[v] = u;
+            }
+            in_deg[v] = in_deg[v] - 1;
+            if (in_deg[v] == 0) {
+                queue.push(v);
+            }
+            e = edge_next[e];
+        }
+    }
+    if (head != n) {
+        summary.corrupt_edge_count += 1;
+        summary.validation_reason = String::from("cycle detected in dependency DAG");
+        return summary;
+    }
+
+    var best_node: usize = 0;
+    var best_dist = dist[0];
+    i = 1;
+    while (i < n) {
+        if (dist[i] > best_dist) {
+            best_dist = dist[i];
+            best_node = i;
+        }
+        i += 1;
+    }
+
+    var rev_path = ArrayList<u64>::new();
+    var cur = best_node;
+    while (cur != n) {
+        rev_path.push(self.spans[cur].span_id);
+        cur = pred[cur];
+    }
+    var ri = rev_path.len();
+    while (ri > 0) {
+        ri -= 1;
+        summary.critical_path_span_ids.push(rev_path[ri]);
+    }
+    summary.dag_valid = true;
+    summary.critical_path_valid = true;
+    summary.critical_path_ticks = best_dist;
+    summary.validation_reason = String::from("ok");
+    return summary;
+}
+
+/// Builds a cached timeline index sorted by `start_tick` with prefix-max `end_tick`
+/// so pan/zoom queries run in O(log N + visible) well under 50ms even at 1,000,000 events.
+pub fn TraceAggregator.build_timeline_cache(): TraceTimelineCache {
+    let n = self.spans.len();
+    var starts = ArrayList<u64>::with_capacity(n);
+    var ends = ArrayList<u64>::with_capacity(n);
+    var prefix_max = ArrayList<u64>::with_capacity(n);
+    var span_ids = ArrayList<u64>::with_capacity(n);
+    var worker_ids = ArrayList<u32>::with_capacity(n);
+    var phase_ids = ArrayList<u32>::with_capacity(n);
+    var cache_disps = ArrayList<u8>::with_capacity(n);
+
+    let ov_buckets: usize = 256;
+    var ov_counts = ArrayList<u32>::with_capacity(ov_buckets);
+    var ov_max_dur = ArrayList<u64>::with_capacity(ov_buckets);
+    var ov_rep = ArrayList<u64>::with_capacity(ov_buckets);
+    var ov_wrk = ArrayList<u32>::with_capacity(ov_buckets);
+    var ov_phs = ArrayList<u32>::with_capacity(ov_buckets);
+    var ov_cache = ArrayList<u8>::with_capacity(ov_buckets);
+    var b: usize = 0;
+    while (b < ov_buckets) {
+        ov_counts.push(0);
+        ov_max_dur.push(0);
+        ov_rep.push(0);
+        ov_wrk.push(0);
+        ov_phs.push(0);
+        ov_cache.push(0);
+        b += 1;
+    }
+
+    if (n == 0) {
+        return TraceTimelineCache {
+            starts: move starts,
+            ends: move ends,
+            prefix_max_end: move prefix_max,
+            span_ids: move span_ids,
+            worker_ids: move worker_ids,
+            phase_ids: move phase_ids,
+            cache_disps: move cache_disps,
+            min_tick: 0,
+            max_tick: 0,
+            overview_start: 0,
+            overview_end: 0,
+            overview_counts: move ov_counts,
+            overview_max_dur: move ov_max_dur,
+            overview_rep_span: move ov_rep,
+            overview_worker: move ov_wrk,
+            overview_phase: move ov_phs,
+            overview_cache: move ov_cache,
+        };
+    }
+
+    // Sort indices by start_tick.
+    var order = ArrayList<RankEntry>::with_capacity(n);
+    var min_t = self.spans[0].start_tick;
+    var max_t = self.spans[0].end_tick;
+    var i: usize = 0;
+    while (i < n) {
+        let sp = self.spans[i];
+        if (sp.start_tick < min_t) { min_t = sp.start_tick; }
+        if (sp.end_tick > max_t) { max_t = sp.end_tick; }
+        order.push(RankEntry { idx: i, dur: sp.start_tick });
+        i += 1;
+    }
+    order.as_mut_slice().sort_unstable_by(compare_start_asc);
+
+    let total_span = if (max_t > min_t) { max_t - min_t } else { 1 };
+    var pmax: u64 = 0;
+    i = 0;
+    while (i < n) {
+        let sp = self.spans[order[i].idx];
+        starts.push(sp.start_tick);
+        ends.push(sp.end_tick);
+        if (sp.end_tick > pmax) { pmax = sp.end_tick; }
+        prefix_max.push(pmax);
+        span_ids.push(sp.span_id);
+        worker_ids.push(sp.worker_id);
+        phase_ids.push(sp.phase_id);
+        let cd = cache_to_u8(sp.cache_disp);
+        cache_disps.push(cd);
+
+        let dur = sp.end_tick - sp.start_tick;
+        let rel = sp.start_tick - min_t;
+        var bi = ((rel as u128 * (ov_buckets as u128)) / (total_span as u128)) as usize;
+        if (bi >= ov_buckets) { bi = ov_buckets - 1; }
+        ov_counts[bi] = ov_counts[bi] + 1;
+        if (dur >= ov_max_dur[bi]) {
+            ov_max_dur[bi] = dur;
+            ov_rep[bi] = sp.span_id;
+            ov_wrk[bi] = sp.worker_id;
+            ov_phs[bi] = sp.phase_id;
+            ov_cache[bi] = cd;
+        }
+        i += 1;
+    }
+
+    return TraceTimelineCache {
+        starts: move starts,
+        ends: move ends,
+        prefix_max_end: move prefix_max,
+        span_ids: move span_ids,
+        worker_ids: move worker_ids,
+        phase_ids: move phase_ids,
+        cache_disps: move cache_disps,
+        min_tick: min_t,
+        max_tick: max_t,
+        overview_start: min_t,
+        overview_end: max_t,
+        overview_counts: move ov_counts,
+        overview_max_dur: move ov_max_dur,
+        overview_rep_span: move ov_rep,
+        overview_worker: move ov_wrk,
+        overview_phase: move ov_phs,
+        overview_cache: move ov_cache,
+    };
+}
+
+fn compare_start_asc(a: &RankEntry, b: &RankEntry): ops::Ordering {
+    if (a.dur < b.dur) { return .less; }
+    if (a.dur > b.dur) { return .greater; }
+    if (a.idx < b.idx) { return .less; }
+    if (a.idx > b.idx) { return .greater; }
+    return .equal;
+}
+
+/// Queries visible spans for `[view_start, view_end)` into at most `max_buckets` timeline bars.
+/// Uses the prefix-max overview when the viewport spans >=75% of the full trace for O(1) zoom-out,
+/// and binary search on `starts` / `prefix_max_end` for O(log N + visible) zoomed pan/zoom.
+pub fn TraceTimelineCache.query_viewport(
+    view_start: u64,
+    view_end: u64,
+    max_buckets: usize
+): ArrayList<TimelineBucket> {
+    var out = ArrayList<TimelineBucket>::new();
+    let n = self.starts.len();
+    if (n == 0 || view_end <= view_start || max_buckets == 0) {
+        return out;
+    }
+    let total_range = if (self.max_tick > self.min_tick) { self.max_tick - self.min_tick } else { 1 };
+    let view_range = view_end - view_start;
+
+    // Fast cached overview path for full/wide zoom levels.
+    if (view_start <= self.overview_start && view_end >= self.overview_end && max_buckets >= self.overview_counts.len()) {
+        let nb = self.overview_counts.len();
+        var bi: usize = 0;
+        while (bi < nb) {
+            if (self.overview_counts[bi] > 0) {
+                let bs = self.overview_start + (((bi as u128) * (total_range as u128)) / (nb as u128)) as u64;
+                let be = self.overview_start + ((((bi + 1) as u128) * (total_range as u128)) / (nb as u128)) as u64;
+                out.push(TimelineBucket {
+                    bucket_index: bi as u32,
+                    start_tick: bs,
+                    end_tick: be,
+                    span_count: self.overview_counts[bi],
+                    max_duration_ticks: self.overview_max_dur[bi],
+                    representative_span_id: self.overview_rep_span[bi],
+                    worker_id: self.overview_worker[bi],
+                    phase_id: self.overview_phase[bi],
+                    cache_disp: u8_to_cache(self.overview_cache[bi]),
+                });
+            }
+            bi += 1;
+        }
+        return out;
+    }
+
+    // Binary search first index where prefix_max_end >= view_start.
+    var lo: usize = 0;
+    var hi: usize = n;
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (self.prefix_max_end[mid] < view_start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start_idx = lo;
+
+    // Binary search upper bound where starts[i] >= view_end.
+    lo = start_idx;
+    hi = n;
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (self.starts[mid] < view_end) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let end_idx = lo;
+    if (start_idx >= end_idx) {
+        return out;
+    }
+
+    var counts = ArrayList<u32>::with_capacity(max_buckets);
+    var b_start = ArrayList<u64>::with_capacity(max_buckets);
+    var b_end = ArrayList<u64>::with_capacity(max_buckets);
+    var b_max_dur = ArrayList<u64>::with_capacity(max_buckets);
+    var b_rep = ArrayList<u64>::with_capacity(max_buckets);
+    var b_wrk = ArrayList<u32>::with_capacity(max_buckets);
+    var b_phs = ArrayList<u32>::with_capacity(max_buckets);
+    var b_cache = ArrayList<u8>::with_capacity(max_buckets);
+    var bi: usize = 0;
+    while (bi < max_buckets) {
+        counts.push(0);
+        b_start.push(0);
+        b_end.push(0);
+        b_max_dur.push(0);
+        b_rep.push(0);
+        b_wrk.push(0);
+        b_phs.push(0);
+        b_cache.push(0);
+        bi += 1;
+    }
+
+    var i = start_idx;
+    while (i < end_idx) {
+        let s = self.starts[i];
+        let e = self.ends[i];
+        if (e > view_start && s < view_end) {
+            let cs = if (s > view_start) { s } else { view_start };
+            let ce = if (e < view_end) { e } else { view_end };
+            let rel = cs - view_start;
+            var bucket = ((rel as u128 * (max_buckets as u128)) / (view_range as u128)) as usize;
+            if (bucket >= max_buckets) { bucket = max_buckets - 1; }
+            let dur = e - s;
+            if (counts[bucket] == 0) {
+                b_start[bucket] = cs;
+                b_end[bucket] = ce;
+            } else {
+                if (cs < b_start[bucket]) { b_start[bucket] = cs; }
+                if (ce > b_end[bucket]) { b_end[bucket] = ce; }
+            }
+            counts[bucket] = counts[bucket] + 1;
+            if (dur >= b_max_dur[bucket]) {
+                b_max_dur[bucket] = dur;
+                b_rep[bucket] = self.span_ids[i];
+                b_wrk[bucket] = self.worker_ids[i];
+                b_phs[bucket] = self.phase_ids[i];
+                b_cache[bucket] = self.cache_disps[i];
+            }
+        }
+        i += 1;
+    }
+
+    bi = 0;
+    while (bi < max_buckets) {
+        if (counts[bi] > 0) {
+            out.push(TimelineBucket {
+                bucket_index: bi as u32,
+                start_tick: b_start[bi],
+                end_tick: b_end[bi],
+                span_count: counts[bi],
+                max_duration_ticks: b_max_dur[bi],
+                representative_span_id: b_rep[bi],
+                worker_id: b_wrk[bi],
+                phase_id: b_phs[bi],
+                cache_disp: u8_to_cache(b_cache[bi]),
+            });
+        }
+        bi += 1;
+    }
+    return out;
+}
+
+/// Convenience helper returning `StringView` safely for internal line parsing.
+fn utf8_view_or_empty(bytes: Slice<u8>): StringView {
+    if (utf8::validate(bytes)) {
+        /// SAFETY(utf8): just verified with `std::string::utf8::validate(bytes)`.
+        unsafe {
+            return StringView::from_utf8_unchecked(bytes);
+        }
+    }
+    return "";
+}
+
+// ============================================================================
+// P11.4 ToolchainComparator — Alternating A/B & B/A runs in isolated copies
+// ============================================================================
+
+/// Normalized diagnostic entry for toolchain comparison.
+pub struct DiagnosticEntry {
+    pub code: String;
+    pub source: String;
+    pub message: String;
+}
+
+/// Executed test status entry for toolchain comparison.
+pub struct TestResultEntry {
+    pub test_id: String;
+    pub status: String;
+}
+
+/// Sample captured from a single toolchain invocation.
+pub struct RunSample {
+    pub exit_code: i32;
+    pub elapsed_ns: u64;
+    pub output_bytes: u64;
+    pub diagnostics: ArrayList<DiagnosticEntry>;
+    pub tests: ArrayList<TestResultEntry>;
+}
+
+/// Diagnostic diff between baseline A and candidate B.
+pub struct DiagnosticDiff {
+    pub added: ArrayList<DiagnosticEntry>;
+    pub removed: ArrayList<DiagnosticEntry>;
+    pub changed: ArrayList<DiagnosticEntry>;
+}
+
+/// Test diff between baseline A and candidate B.
+pub struct TestDiff {
+    pub added: ArrayList<String>;
+    pub removed: ArrayList<String>;
+    pub status_changed: ArrayList<String>;
+}
+
+/// Configuration for `ToolchainComparator`.
+pub struct CompareConfig {
+    pub program_a: String;
+    pub args_a: ArrayList<String>;
+    pub program_b: String;
+    pub args_b: ArrayList<String>;
+    pub source_dir: String;
+    pub work_root: String;
+    pub lockfile_name: String;
+    pub paired_runs: usize;
+    pub seed: u64;
+    pub regression_threshold_pct: f64;
+    pub bootstrap_iterations: usize;
+}
+
+/// Complete report from alternating A/B & B/A paired comparison.
+pub struct ComparisonReport {
+    pub paired_runs: usize;
+    pub execution_order: ArrayList<u8>; // 0 = A then B, 1 = B then A
+    pub a_elapsed_ns: ArrayList<u64>;
+    pub b_elapsed_ns: ArrayList<u64>;
+    pub paired_pct_changes: ArrayList<f64>;
+    pub paired_abs_deltas_ns: ArrayList<i64>;
+    pub mean_pct_change: f64;
+    pub median_pct_change: f64;
+    pub ci95_low_pct: f64;
+    pub ci95_high_pct: f64;
+    pub zero_baseline_detected: bool;
+    pub confirmed_regression: bool;
+    pub comparable: bool;
+    pub source_unchanged: bool;
+    pub lock_unchanged: bool;
+    pub diag_diff: DiagnosticDiff;
+    pub test_diff: TestDiff;
+    pub source_digest_before: u64;
+    pub source_digest_after: u64;
+    pub lock_digest_before: u64;
+    pub lock_digest_after: u64;
+}
+
+/// Computes a deterministic 64-bit FNV-1a digest over a byte slice.
+pub fn fnv1a_64(bytes: Slice<u8>): u64 {
+    var h: u64 = 14695981039346656037;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        h = (h ^ (bytes[i] as u64)) *% 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+/// Computes a deterministic digest of all regular files in a directory tree (sorted paths).
+pub fn digest_directory(dir: PathView): u64 fails TraceError {
+    var paths = ArrayList<String>::new();
+    try collect_files_recursive(dir, "", &mut paths);
+    paths.as_mut_slice().sort_unstable_by(compare_string_asc);
+    var h: u64 = 14695981039346656037;
+    var i: usize = 0;
+    while (i < paths.len()) {
+        let rel = paths[i].view();
+        let rel_b = rel.bytes();
+        var j: usize = 0;
+        while (j < rel_b.len()) {
+            h = (h ^ (rel_b[j] as u64)) *% 1099511628211;
+            j += 1;
+        }
+        h = (h ^ 0) *% 1099511628211;
+        let full = join_path(dir, rel);
+        let content = match fs::read_bytes(full.as_path_view()) {
+            ok(b) => move b,
+            err(_e) => { return err(TraceError::io_error); },
+        };
+        let fdigest = fnv1a_64(content.as_slice());
+        var shift: u64 = 0;
+        while (shift < 64) {
+            h = (h ^ ((fdigest >> shift) & 0xFF)) *% 1099511628211;
+            shift += 8;
+        }
+        i += 1;
+    }
+    return ok(h);
+}
+
+fn compare_string_asc(a: &String, b: &String): ops::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_l = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    var i: usize = 0;
+    while (i < min_l) {
+        if (ab[i] < bb[i]) { return .less; }
+        if (ab[i] > bb[i]) { return .greater; }
+        i += 1;
+    }
+    if (ab.len() < bb.len()) { return .less; }
+    if (ab.len() > bb.len()) { return .greater; }
+    return .equal;
+}
+
+fn join_path(base: PathView, rel: StringView): Path {
+    var s = String::from(base.to_string_lossy().view());
+    if (!s.is_empty()) {
+        let last = s.as_bytes()[s.len() - 1];
+        if (last != 47 && last != 92) {
+            s.push_byte(47);
+        }
+    }
+    s.push_str(rel);
+    return Path::from(s.view());
+}
+
+fn collect_files_recursive(root: PathView, rel_prefix: StringView, out: &mut ArrayList<String>) fails TraceError {
+    let cur = if (rel_prefix.is_empty()) { Path::from(root.to_string_lossy().view()) } else { join_path(root, rel_prefix) };
+    let entries = match fs::read_dir(cur.as_path_view()) {
+        ok(e) => move e,
+        err(_e) => { return err(TraceError::io_error); },
+    };
+    var i: usize = 0;
+    while (i < entries.len()) {
+        let name_s = entries[i].name.to_string_lossy();
+        let name_v = name_s.view();
+        var rel = String::from(rel_prefix);
+        if (!rel.is_empty()) { rel.push_byte(47); }
+        rel.push_str(name_v);
+        let is_dir = match entries[i].kind {
+            .directory => true,
+            _ => false,
+        };
+        if (is_dir) {
+            try collect_files_recursive(root, rel.view(), out);
+        } else {
+            out.push(move rel);
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+fn copy_dir_recursive(src: PathView, dst: PathView) fails TraceError {
+    match fs::create_dir_all(dst) {
+        ok() => {},
+        err(_e) => { return err(TraceError::io_error); },
+    }
+    let entries = match fs::read_dir(src) {
+        ok(e) => move e,
+        err(_e) => { return err(TraceError::io_error); },
+    };
+    var i: usize = 0;
+    while (i < entries.len()) {
+        let name_s = entries[i].name.to_string_lossy();
+        let name_v = name_s.view();
+        let s_full = join_path(src, name_v);
+        let d_full = join_path(dst, name_v);
+        let is_dir = match entries[i].kind {
+            .directory => true,
+            _ => false,
+        };
+        if (is_dir) {
+            try copy_dir_recursive(s_full.as_path_view(), d_full.as_path_view());
+        } else {
+            let bytes = match fs::read_bytes(s_full.as_path_view()) {
+                ok(b) => move b,
+                err(_e) => { return err(TraceError::io_error); },
+            };
+            match fs::write_file(d_full.as_path_view(), bytes.as_slice()) {
+                ok() => {},
+                err(_e) => { return err(TraceError::io_error); },
+            }
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+/// Parses structured lines emitted by toolchains:
+/// - `DIAG|code|source|message`
+/// - `TEST|test_id|status`
+/// - `METRIC_NS|<nanos>`
+fn parse_run_output(stdout_bytes: Slice<u8>, stderr_bytes: Slice<u8>, diags: &mut ArrayList<DiagnosticEntry>, tests: &mut ArrayList<TestResultEntry>): u64? {
+    var override_ns: u64? = null;
+    override_ns = parse_output_stream(stdout_bytes, diags, tests, override_ns);
+    override_ns = parse_output_stream(stderr_bytes, diags, tests, override_ns);
+    return override_ns;
+}
+
+fn parse_output_stream(bytes: Slice<u8>, diags: &mut ArrayList<DiagnosticEntry>, tests: &mut ArrayList<TestResultEntry>, cur_ns: u64?): u64? {
+    var out_ns = cur_ns;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= bytes.len()) {
+        if (i == bytes.len() || bytes[i] == 10) {
+            let line = trim_cr(bytes[start..i]);
+            if (line.len() > 0) {
+                let parts = split_pipe_fields(line);
+                if (parts.len() >= 4 && bytes_eq(line[parts[0].start..parts[0].end], "DIAG".bytes())) {
+                    diags.push(DiagnosticEntry {
+                        code: String::from_utf8_lossy(line[parts[1].start..parts[1].end]),
+                        source: String::from_utf8_lossy(line[parts[2].start..parts[2].end]),
+                        message: String::from_utf8_lossy(line[parts[3].start..parts[3].end]),
+                    });
+                } else if (parts.len() >= 3 && bytes_eq(line[parts[0].start..parts[0].end], "TEST".bytes())) {
+                    tests.push(TestResultEntry {
+                        test_id: String::from_utf8_lossy(line[parts[1].start..parts[1].end]),
+                        status: String::from_utf8_lossy(line[parts[2].start..parts[2].end]),
+                    });
+                } else if (parts.len() >= 2 && bytes_eq(line[parts[0].start..parts[0].end], "METRIC_NS".bytes())) {
+                    match parse_u64_bytes(line[parts[1].start..parts[1].end]) {
+                        ok(v) => { out_ns = v; },
+                        err(_e) => {},
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out_ns;
+}
+
+fn compare_f64_asc(a: &f64, b: &f64): ops::Ordering {
+    if (*a < *b) { return .less; }
+    if (*a > *b) { return .greater; }
+    return .equal;
+}
+
+fn percentile_sorted(sorted: Slice<f64>, p: f64): f64 {
+    if (sorted.len() == 0) { return 0.0; }
+    if (sorted.len() == 1) { return sorted[0]; }
+    let pos = p * ((sorted.len() - 1) as f64);
+    var lo = pos as usize;
+    if (lo >= sorted.len() - 1) { return sorted[sorted.len() - 1]; }
+    let frac = pos - (lo as f64);
+    return sorted[lo] * (1.0 - frac) + sorted[lo + 1] * frac;
+}
+
+/// Diffs diagnostics normalized by `(code, source)`.
+pub fn diff_diagnostics(a: Slice<DiagnosticEntry>, b: Slice<DiagnosticEntry>): DiagnosticDiff {
+    var map_a = Map<String, String>::new();
+    var map_b = Map<String, String>::new();
+    var i: usize = 0;
+    while (i < a.len()) {
+        var k = a[i].code.clone();
+        k.push_byte(124);
+        k.push_str(a[i].source.view());
+        map_a.insert(move k, a[i].message.clone());
+        i += 1;
+    }
+    i = 0;
+    while (i < b.len()) {
+        var k = b[i].code.clone();
+        k.push_byte(124);
+        k.push_str(b[i].source.view());
+        map_b.insert(move k, b[i].message.clone());
+        i += 1;
+    }
+    var added = ArrayList<DiagnosticEntry>::new();
+    var removed = ArrayList<DiagnosticEntry>::new();
+    var changed = ArrayList<DiagnosticEntry>::new();
+
+    i = 0;
+    while (i < b.len()) {
+        var k = b[i].code.clone();
+        k.push_byte(124);
+        k.push_str(b[i].source.view());
+        if let old_msg = map_a.get(&k) {
+            if (!bytes_eq(old_msg.as_bytes(), b[i].message.as_bytes())) {
+                changed.push(DiagnosticEntry {
+                    code: b[i].code.clone(),
+                    source: b[i].source.clone(),
+                    message: b[i].message.clone(),
+                });
+            }
+        } else {
+            added.push(DiagnosticEntry {
+                code: b[i].code.clone(),
+                source: b[i].source.clone(),
+                message: b[i].message.clone(),
+            });
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < a.len()) {
+        var k = a[i].code.clone();
+        k.push_byte(124);
+        k.push_str(a[i].source.view());
+        if (!map_b.contains_key(&k)) {
+            removed.push(DiagnosticEntry {
+                code: a[i].code.clone(),
+                source: a[i].source.clone(),
+                message: a[i].message.clone(),
+            });
+        }
+        i += 1;
+    }
+    return DiagnosticDiff {
+        added: move added,
+        removed: move removed,
+        changed: move changed,
+    };
+}
+
+/// Diffs executed test IDs and statuses.
+pub fn diff_tests(a: Slice<TestResultEntry>, b: Slice<TestResultEntry>): TestDiff {
+    var map_a = Map<String, String>::new();
+    var map_b = Map<String, String>::new();
+    var i: usize = 0;
+    while (i < a.len()) {
+        map_a.insert(a[i].test_id.clone(), a[i].status.clone());
+        i += 1;
+    }
+    i = 0;
+    while (i < b.len()) {
+        map_b.insert(b[i].test_id.clone(), b[i].status.clone());
+        i += 1;
+    }
+    var added = ArrayList<String>::new();
+    var removed = ArrayList<String>::new();
+    var changed = ArrayList<String>::new();
+    i = 0;
+    while (i < b.len()) {
+        if let old_st = map_a.get(&b[i].test_id) {
+            if (!bytes_eq(old_st.as_bytes(), b[i].status.as_bytes())) {
+                changed.push(b[i].test_id.clone());
+            }
+        } else {
+            added.push(b[i].test_id.clone());
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < a.len()) {
+        if (!map_b.contains_key(&a[i].test_id)) {
+            removed.push(a[i].test_id.clone());
+        }
+        i += 1;
+    }
+    return TestDiff {
+        added: move added,
+        removed: move removed,
+        status_changed: move changed,
+    };
+}
+
+/// Computes paired percent-change statistics and 95% bootstrap confidence interval.
+pub fn compute_paired_stats(
+    a_samples: Slice<RunSample>,
+    b_samples: Slice<RunSample>,
+    execution_order: ArrayList<u8>,
+    seed: u64,
+    bootstrap_iters: usize,
+    threshold_pct: f64,
+    source_digest_before: u64,
+    source_digest_after: u64,
+    lock_digest_before: u64,
+    lock_digest_after: u64
+): ComparisonReport {
+    let n = if (a_samples.len() < b_samples.len()) { a_samples.len() } else { b_samples.len() };
+    var a_ns = ArrayList<u64>::with_capacity(n);
+    var b_ns = ArrayList<u64>::with_capacity(n);
+    var pcts = ArrayList<f64>::with_capacity(n);
+    var abs_deltas = ArrayList<i64>::with_capacity(n);
+    var zero_base = false;
+    var sum_pct: f64 = 0.0;
+    var all_ok = true;
+
+    var i: usize = 0;
+    while (i < n) {
+        let av = a_samples[i].elapsed_ns;
+        let bv = b_samples[i].elapsed_ns;
+        a_ns.push(av);
+        b_ns.push(bv);
+        abs_deltas.push((bv as i64) - (av as i64));
+        if (a_samples[i].exit_code != b_samples[i].exit_code) {
+            all_ok = false;
+        }
+        if (av == 0) {
+            zero_base = true;
+            pcts.push(0.0);
+        } else {
+            let pct = (((bv as f64) - (av as f64)) / (av as f64)) * 100.0;
+            pcts.push(pct);
+            sum_pct += pct;
+        }
+        i += 1;
+    }
+
+    let mean_pct = if (n > 0) { sum_pct / (n as f64) } else { 0.0 };
+    var sorted_pct = ArrayList<f64>::with_capacity(n);
+    i = 0;
+    while (i < n) {
+        sorted_pct.push(pcts[i]);
+        i += 1;
+    }
+    sorted_pct.as_mut_slice().sort_unstable_by(compare_f64_asc);
+    let median_pct = percentile_sorted(sorted_pct.as_slice(), 0.5);
+
+    var ci_low: f64 = mean_pct;
+    var ci_high: f64 = mean_pct;
+    if (n > 1 && bootstrap_iters > 0) {
+        var rng = SplitMix64::new(seed);
+        var boot_means = ArrayList<f64>::with_capacity(bootstrap_iters);
+        var it: usize = 0;
+        while (it < bootstrap_iters) {
+            var bsum: f64 = 0.0;
+            var k: usize = 0;
+            while (k < n) {
+                let idx = (rng.next_u64() % (n as u64)) as usize;
+                bsum += pcts[idx];
+                k += 1;
+            }
+            boot_means.push(bsum / (n as f64));
+            it += 1;
+        }
+        boot_means.as_mut_slice().sort_unstable_by(compare_f64_asc);
+        ci_low = percentile_sorted(boot_means.as_slice(), 0.025);
+        ci_high = percentile_sorted(boot_means.as_slice(), 0.975);
+    }
+
+    var diag_diff = DiagnosticDiff {
+        added: ArrayList<DiagnosticEntry>::new(),
+        removed: ArrayList<DiagnosticEntry>::new(),
+        changed: ArrayList<DiagnosticEntry>::new(),
+    };
+    var test_diff = TestDiff {
+        added: ArrayList<String>::new(),
+        removed: ArrayList<String>::new(),
+        status_changed: ArrayList<String>::new(),
+    };
+    if (n > 0) {
+        diag_diff = diff_diagnostics(a_samples[0].diagnostics.as_slice(), b_samples[0].diagnostics.as_slice());
+        test_diff = diff_tests(a_samples[0].tests.as_slice(), b_samples[0].tests.as_slice());
+    }
+
+    let src_ok = source_digest_before == source_digest_after;
+    let lock_ok = lock_digest_before == lock_digest_after;
+    let confirmed_reg = n >= 2 && src_ok && lock_ok && (ci_low > threshold_pct);
+
+    return ComparisonReport {
+        paired_runs: n,
+        execution_order: move execution_order,
+        a_elapsed_ns: move a_ns,
+        b_elapsed_ns: move b_ns,
+        paired_pct_changes: move pcts,
+        paired_abs_deltas_ns: move abs_deltas,
+        mean_pct_change: mean_pct,
+        median_pct_change: median_pct,
+        ci95_low_pct: ci_low,
+        ci95_high_pct: ci_high,
+        zero_baseline_detected: zero_base,
+        confirmed_regression: confirmed_reg,
+        comparable: all_ok && src_ok && lock_ok,
+        source_unchanged: src_ok,
+        lock_unchanged: lock_ok,
+        diag_diff: move diag_diff,
+        test_diff: move test_diff,
+        source_digest_before: source_digest_before,
+        source_digest_after: source_digest_after,
+        lock_digest_before: lock_digest_before,
+        lock_digest_after: lock_digest_after,
+    };
+}
+
+fn resolve_program(program: StringView): Path fails TraceError {
+    let pb = program.bytes();
+    var has_sep = false;
+    var i: usize = 0;
+    while (i < pb.len()) {
+        if (pb[i] == 47 || pb[i] == 92) { has_sep = true; break; }
+        i += 1;
+    }
+    if (has_sep) {
+        return ok(Path::from(program));
+    }
+    match find_program(program) {
+        ok(opt) => {
+            if let found = move opt {
+                return ok(move found);
+            }
+            return err(TraceError::io_error);
+        },
+        err(_e) => { return err(TraceError::io_error); },
+    }
+}
+
+/// Runs a single command in an isolated directory and captures timing, diagnostics, and tests.
+fn execute_isolated_run(program: StringView, args: Slice<String>, cwd: PathView): RunSample fails TraceError {
+    let prog_path = try resolve_program(program);
+    var cmd = Command::new(prog_path.as_path_view());
+    var i: usize = 0;
+    while (i < args.len()) {
+        let next_cmd = (move cmd).arg(args[i].view());
+        cmd = move next_cmd;
+        i += 1;
+    }
+    let cwd_s = cwd.to_string_lossy();
+    var cwd_clean = cwd_s.view();
+    if let stripped = cwd_s.view().strip_prefix("\\\\?\\") {
+        cwd_clean = stripped;
+    }
+    let cwd_cmd = (move cmd).cwd(cwd_clean);
+    let t0 = Instant::now();
+    let out = match cwd_cmd.output() {
+        ok(o) => move o,
+        err(_e) => { return err(TraceError::io_error); },
+    };
+    let elapsed_dur = t0.elapsed();
+    var measured_ns: u64 = 0;
+    if let ns = elapsed_dur.as_nanos() {
+        measured_ns = ns;
+    }
+    var diags = ArrayList<DiagnosticEntry>::new();
+    var tests = ArrayList<TestResultEntry>::new();
+    if let override_ns = parse_run_output(out.stdout.as_slice(), out.stderr.as_slice(), &mut diags, &mut tests) {
+        measured_ns = override_ns;
+    }
+    var exit_c: i32 = -1;
+    if let c = out.status.code() {
+        exit_c = c;
+    }
+    return ok(RunSample {
+        exit_code: exit_c,
+        elapsed_ns: measured_ns,
+        output_bytes: (out.stdout.len() + out.stderr.len()) as u64,
+        diagnostics: move diags,
+        tests: move tests,
+    });
+}
+
+/// Executes alternating A/B and B/A paired toolchain runs in two disposable isolated copies.
+pub fn run_toolchain_comparison(cfg: &CompareConfig): ComparisonReport fails TraceError {
+    let src_path = Path::from(cfg.source_dir.view());
+    let work_path = Path::from(cfg.work_root.view());
+    let dir_a = join_path(work_path.as_path_view(), "copy_a");
+    let dir_b = join_path(work_path.as_path_view(), "copy_b");
+
+    let src_before = try digest_directory(src_path.as_path_view());
+    var lock_before: u64 = 0;
+    if (!cfg.lockfile_name.is_empty()) {
+        let lock_p = join_path(src_path.as_path_view(), cfg.lockfile_name.view());
+        let has_lock = match fs::exists(lock_p.as_path_view()) { ok(v) => v, err(_e) => false, };
+        if (has_lock) {
+            let lb = match fs::read_bytes(lock_p.as_path_view()) {
+                ok(b) => move b,
+                err(_e) => { return err(TraceError::io_error); },
+            };
+            lock_before = fnv1a_64(lb.as_slice());
+        }
+    }
+
+    discard fs::remove_dir_all(dir_a.as_path_view());
+    discard fs::remove_dir_all(dir_b.as_path_view());
+    try copy_dir_recursive(src_path.as_path_view(), dir_a.as_path_view());
+    try copy_dir_recursive(src_path.as_path_view(), dir_b.as_path_view());
+
+    var a_samples = ArrayList<RunSample>::with_capacity(cfg.paired_runs);
+    var b_samples = ArrayList<RunSample>::with_capacity(cfg.paired_runs);
+    var order = ArrayList<u8>::with_capacity(cfg.paired_runs);
+
+    var p: usize = 0;
+    while (p < cfg.paired_runs) {
+        if ((p % 2) == 0) {
+            order.push(0); // A then B
+            let sa = try execute_isolated_run(cfg.program_a.view(), cfg.args_a.as_slice(), dir_a.as_path_view());
+            let sb = try execute_isolated_run(cfg.program_b.view(), cfg.args_b.as_slice(), dir_b.as_path_view());
+            a_samples.push(move sa);
+            b_samples.push(move sb);
+        } else {
+            order.push(1); // B then A
+            let sb = try execute_isolated_run(cfg.program_b.view(), cfg.args_b.as_slice(), dir_b.as_path_view());
+            let sa = try execute_isolated_run(cfg.program_a.view(), cfg.args_a.as_slice(), dir_a.as_path_view());
+            a_samples.push(move sa);
+            b_samples.push(move sb);
+        }
+        p += 1;
+    }
+
+    let src_after = try digest_directory(src_path.as_path_view());
+    var lock_after: u64 = 0;
+    if (!cfg.lockfile_name.is_empty()) {
+        let lock_p = join_path(src_path.as_path_view(), cfg.lockfile_name.view());
+        let has_lock_after = match fs::exists(lock_p.as_path_view()) { ok(v) => v, err(_e) => false, };
+        if (has_lock_after) {
+            let lb = match fs::read_bytes(lock_p.as_path_view()) {
+                ok(b) => move b,
+                err(_e) => { return err(TraceError::io_error); },
+            };
+            lock_after = fnv1a_64(lb.as_slice());
+        }
+    }
+
+    return ok(compute_paired_stats(
+        a_samples.as_slice(),
+        b_samples.as_slice(),
+        move order,
+        cfg.seed,
+        cfg.bootstrap_iterations,
+        cfg.regression_threshold_pct,
+        src_before,
+        src_after,
+        lock_before,
+        lock_after
+    ));
+}

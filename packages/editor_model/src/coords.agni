@@ -1,0 +1,646 @@
+/// Half-open UTF-8 byte ranges, BOM/newline detection, scalar and CRLF boundary validation,
+/// and exact conversions between byte offset, line/UTF-8 column, UTF-16 code units, and
+/// grapheme clusters (UAX #29 core rules).
+module coords;
+
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+
+/// Zero-based line and column coordinate. Column units depend on the API called
+/// (UTF-8 byte column, UTF-16 code-unit column, or grapheme cluster index).
+pub struct TextPosition: Copy, ops::Eq {
+    pub line: usize;
+    pub col: usize;
+}
+
+/// Half-open byte range `[start, end)` inside a UTF-8 buffer.
+pub struct ByteRange: Copy, ops::Eq {
+    pub start: usize;
+    pub end: usize;
+}
+
+/// Byte order mark detected at the start of a document.
+pub enum BomKind: Copy, ops::Eq {
+    none,
+    utf8,
+}
+
+/// Dominant newline convention observed in a document.
+pub enum NewlineKind: Copy, ops::Eq {
+    none,
+    lf,
+    crlf,
+    cr,
+    mixed,
+}
+
+/// Coordinate validation or conversion error.
+pub enum CoordError: Copy, ops::Eq {
+    out_of_bounds,
+    inverted_range,
+    invalid_scalar_boundary,
+    mid_crlf_boundary,
+    invalid_utf8,
+    mid_surrogate_pair,
+    invalid_utf16,
+}
+
+/// Full coordinate projection for a single cursor position.
+pub struct CoordInfo: Copy, ops::Eq {
+    pub byte_offset: usize;
+    pub line: usize;
+    pub utf8_col: usize;
+    pub utf16_col: usize;
+    pub grapheme_col: usize;
+}
+
+/// Detects a leading UTF-8 BOM (`EF BB BF`) without stripping it.
+pub fn detect_bom(bytes: Slice<u8>): BomKind {
+    if (bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+        return .utf8;
+    }
+    return .none;
+}
+
+/// Detects newline convention by scanning exact byte sequences without modifying them.
+pub fn detect_newline_kind(bytes: Slice<u8>): NewlineKind {
+    var has_lf = false;
+    var has_crlf = false;
+    var has_cr = false;
+    var i: usize = 0;
+    let n = bytes.len();
+    while (i < n) {
+        let b = bytes[i];
+        if (b == 13) {
+            if (i + 1 < n && bytes[i + 1] == 10) {
+                has_crlf = true;
+                i += 2;
+                continue;
+            }
+            has_cr = true;
+        } else if (b == 10) {
+            has_lf = true;
+        }
+        i += 1;
+    }
+    var count: u8 = 0;
+    if (has_lf) {
+        count += 1;
+    }
+    if (has_crlf) {
+        count += 1;
+    }
+    if (has_cr) {
+        count += 1;
+    }
+    if (count == 0) {
+        return .none;
+    }
+    if (count > 1) {
+        return .mixed;
+    }
+    if (has_crlf) {
+        return .crlf;
+    }
+    if (has_lf) {
+        return .lf;
+    }
+    return .cr;
+}
+
+/// Validates that `bytes` is strictly well-formed UTF-8.
+pub fn validate_utf8_bytes(bytes: Slice<u8>): bool fails CoordError {
+    if (!utf8::validate(bytes)) {
+        return err(CoordError::invalid_utf8);
+    }
+    return ok(true);
+}
+
+/// Returns true iff `off` is within `bytes` and does not land on a UTF-8 continuation byte.
+pub fn is_utf8_scalar_boundary(bytes: Slice<u8>, off: usize): bool {
+    let n = bytes.len();
+    if (off > n) {
+        return false;
+    }
+    if (off == 0 || off == n) {
+        return true;
+    }
+    let b = bytes[off];
+    return b < 0x80 || b > 0xBF;
+}
+
+/// Returns true iff `off` sits strictly between `\r` (0x0D) and `\n` (0x0A).
+pub fn is_mid_crlf(bytes: Slice<u8>, off: usize): bool {
+    let n = bytes.len();
+    return off > 0 && off < n && bytes[off - 1] == 13 && bytes[off] == 10;
+}
+
+/// Returns true iff `off` is a valid public cursor and edit boundary
+/// (on a UTF-8 scalar boundary and never between CR and LF).
+pub fn is_cursor_boundary(bytes: Slice<u8>, off: usize): bool {
+    if (!is_utf8_scalar_boundary(bytes, off)) {
+        return false;
+    }
+    return !is_mid_crlf(bytes, off);
+}
+
+/// Validates a single byte offset as a legal edit/cursor boundary.
+pub fn validate_edit_offset(bytes: Slice<u8>, off: usize): bool fails CoordError {
+    if (off > bytes.len()) {
+        return err(CoordError::out_of_bounds);
+    }
+    if (!is_utf8_scalar_boundary(bytes, off)) {
+        return err(CoordError::invalid_scalar_boundary);
+    }
+    if (is_mid_crlf(bytes, off)) {
+        return err(CoordError::mid_crlf_boundary);
+    }
+    return ok(true);
+}
+
+/// Validates a half-open byte range `[start, end)` for mutation.
+pub fn validate_edit_range(bytes: Slice<u8>, start: usize, end: usize): bool fails CoordError {
+    if (start > end) {
+        return err(CoordError::inverted_range);
+    }
+    if (end > bytes.len()) {
+        return err(CoordError::out_of_bounds);
+    }
+    try validate_edit_offset(bytes, start);
+    try validate_edit_offset(bytes, end);
+    return ok(true);
+}
+
+/// Counts UTF-16 code units required to encode valid UTF-8 `bytes`.
+pub fn utf16_units_in_bytes(bytes: Slice<u8>): usize {
+    var units: usize = 0;
+    var i: usize = 0;
+    let n = bytes.len();
+    while (i < n) {
+        let b = bytes[i];
+        if (b < 0x80) {
+            units += 1;
+            i += 1;
+        } else if (b < 0xE0) {
+            units += 1;
+            i += 2;
+        } else if (b < 0xF0) {
+            units += 1;
+            i += 3;
+        } else {
+            units += 2;
+            i += 4;
+        }
+    }
+    return units;
+}
+
+/// Counts LF (`0x0A`) bytes in `bytes`.
+pub fn count_lfs(bytes: Slice<u8>): usize {
+    var c: usize = 0;
+    let n = bytes.len();
+    var i: usize = 0;
+    while (i < n) {
+        if (bytes[i] == 10) {
+            c += 1;
+        }
+        i += 1;
+    }
+    return c;
+}
+
+/// Returns the exclusive end offset of a line excluding a trailing `\r\n` or `\n`.
+pub fn strip_line_ending_end(bytes: Slice<u8>, start: usize, end_with_nl: usize): usize {
+    var e = end_with_nl;
+    if (e > start && bytes[e - 1] == 10) {
+        e -= 1;
+        if (e > start && bytes[e - 1] == 13) {
+            e -= 1;
+        }
+    } else if (e > start && bytes[e - 1] == 13) {
+        e -= 1;
+    }
+    return e;
+}
+
+/// Converts a UTF-8 byte column within `line_bytes` to a UTF-16 code-unit column.
+/// Rejects out-of-bounds, mid-scalar, mid-CRLF, and invalid UTF-8 inputs.
+pub fn byte_col_to_utf16_col(line_bytes: Slice<u8>, byte_col: usize): usize fails CoordError {
+    try validate_edit_offset(line_bytes, byte_col);
+    var units: usize = 0;
+    var pos: usize = 0;
+    while (pos < byte_col) {
+        if let decoded = utf8::decode_next(line_bytes, pos) {
+            if (pos + decoded.length > byte_col) {
+                return err(CoordError::invalid_scalar_boundary);
+            }
+            if ((decoded.scalar as u32) > 0xFFFF) {
+                units += 2;
+            } else {
+                units += 1;
+            }
+            pos += decoded.length;
+        } else {
+            return err(CoordError::invalid_utf8);
+        }
+    }
+    return ok(units);
+}
+
+/// Converts a UTF-16 code-unit column within `line_bytes` to a UTF-8 byte column.
+/// Rejects positions landing inside a surrogate pair, between CR and LF, or past the end.
+pub fn utf16_col_to_byte_col(line_bytes: Slice<u8>, utf16_col: usize): usize fails CoordError {
+    var units: usize = 0;
+    var pos: usize = 0;
+    let n = line_bytes.len();
+    while (units < utf16_col) {
+        if (pos >= n) {
+            return err(CoordError::out_of_bounds);
+        }
+        if let decoded = utf8::decode_next(line_bytes, pos) {
+            let w: usize = if ((decoded.scalar as u32) > 0xFFFF) { 2 } else { 1 };
+            if (units + w > utf16_col) {
+                return err(CoordError::mid_surrogate_pair);
+            }
+            units += w;
+            pos += decoded.length;
+        } else {
+            return err(CoordError::invalid_utf8);
+        }
+    }
+    if (is_mid_crlf(line_bytes, pos)) {
+        return err(CoordError::mid_crlf_boundary);
+    }
+    return ok(pos);
+}
+
+// ============================================================================
+// UAX #29 Extended Grapheme Cluster Classification (pinned subset + full core rules)
+// ============================================================================
+
+const GCB_OTHER: u8 = 0;
+const GCB_CR: u8 = 1;
+const GCB_LF: u8 = 2;
+const GCB_CONTROL: u8 = 3;
+const GCB_EXTEND: u8 = 4;
+const GCB_ZWJ: u8 = 5;
+const GCB_REGIONAL: u8 = 6;
+const GCB_SPACING_MARK: u8 = 7;
+const GCB_PREPEND: u8 = 8;
+const GCB_L: u8 = 9;
+const GCB_V: u8 = 10;
+const GCB_T: u8 = 11;
+const GCB_LV: u8 = 12;
+const GCB_LVT: u8 = 13;
+const GCB_EXT_PICTO: u8 = 14;
+
+fn is_ext_pictographic(cp: u32): bool {
+    if (cp == 0x00A9 || cp == 0x00AE || cp == 0x203C || cp == 0x2049) {
+        return true;
+    }
+    if (cp == 0x2122 || cp == 0x2139) {
+        return true;
+    }
+    if (cp >= 0x2194 && cp <= 0x2199) {
+        return true;
+    }
+    if (cp == 0x21A9 || cp == 0x21AA || cp == 0x231A || cp == 0x231B) {
+        return true;
+    }
+    if (cp >= 0x23E9 && cp <= 0x23F3) {
+        return true;
+    }
+    if (cp >= 0x23F8 && cp <= 0x23FA) {
+        return true;
+    }
+    if (cp >= 0x2600 && cp <= 0x27BF) {
+        return true;
+    }
+    if (cp >= 0x2B05 && cp <= 0x2B07) {
+        return true;
+    }
+    if (cp == 0x2B1B || cp == 0x2B1C || cp == 0x2B50 || cp == 0x2B55) {
+        return true;
+    }
+    if (cp >= 0x1F000 && cp <= 0x1FAFF) {
+        if (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+            return false; // Regional indicators handled by GB12/GB13
+        }
+        if (cp >= 0x1F3FB && cp <= 0x1F3FF) {
+            return false; // Skin-tone modifiers are Extend
+        }
+        return true;
+    }
+    return false;
+}
+
+fn is_extend_mark(cp: u32): bool {
+    // Combining Diacritical Marks & Extended/Supplement/Symbols/Half Marks
+    if (cp >= 0x0300 && cp <= 0x036F) {
+        return true;
+    }
+    if (cp >= 0x0483 && cp <= 0x0489) {
+        return true;
+    }
+    if (cp >= 0x0591 && cp <= 0x05BD) {
+        return true;
+    }
+    if (cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7) {
+        return true;
+    }
+    if (cp >= 0x0610 && cp <= 0x061A) {
+        return true;
+    }
+    if (cp >= 0x064B && cp <= 0x065F) {
+        return true;
+    }
+    if (cp == 0x0670) {
+        return true;
+    }
+    if (cp >= 0x093C && cp <= 0x093C) {
+        return true;
+    }
+    if (cp >= 0x0941 && cp <= 0x0948) {
+        return true;
+    }
+    if (cp == 0x094D || (cp >= 0x0951 && cp <= 0x0957)) {
+        return true;
+    }
+    if (cp >= 0x0E31 && cp <= 0x0E31) {
+        return true;
+    }
+    if (cp >= 0x0E34 && cp <= 0x0E3A) {
+        return true;
+    }
+    if (cp >= 0x0E47 && cp <= 0x0E4E) {
+        return true;
+    }
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) {
+        return true;
+    }
+    if (cp >= 0x1DC0 && cp <= 0x1DFF) {
+        return true;
+    }
+    if (cp == 0x200C) {
+        return true; // ZWNJ
+    }
+    if (cp >= 0x20D0 && cp <= 0x20FF) {
+        return true;
+    }
+    if (cp >= 0x302A && cp <= 0x302F) {
+        return true;
+    }
+    if (cp == 0x3099 || cp == 0x309A) {
+        return true;
+    }
+    if (cp >= 0xFE00 && cp <= 0xFE0F) {
+        return true; // Variation selectors (VS1..VS16)
+    }
+    if (cp >= 0xFE20 && cp <= 0xFE2F) {
+        return true;
+    }
+    if (cp >= 0x1F3FB && cp <= 0x1F3FF) {
+        return true; // Emoji skin tone modifiers
+    }
+    if (cp >= 0xE0020 && cp <= 0xE007F) {
+        return true; // Tag sequences (flag subdivisions)
+    }
+    if (cp >= 0xE0100 && cp <= 0xE01EF) {
+        return true; // Variation selectors supplement
+    }
+    return false;
+}
+
+fn grapheme_prop(cp: u32): u8 {
+    if (cp == 0x000D) {
+        return GCB_CR;
+    }
+    if (cp == 0x000A) {
+        return GCB_LF;
+    }
+    if (cp <= 0x001F || (cp >= 0x007F && cp <= 0x009F) || cp == 0x00AD || cp == 0x061C || cp == 0x200E || cp == 0x200F || cp == 0x2028 || cp == 0x2029 || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF) {
+        return GCB_CONTROL;
+    }
+    if (cp == 0x200D) {
+        return GCB_ZWJ;
+    }
+    if (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+        return GCB_REGIONAL;
+    }
+    if (is_extend_mark(cp)) {
+        return GCB_EXTEND;
+    }
+    // Hangul Jamo L / V / T / LV / LVT
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C)) {
+        return GCB_L;
+    }
+    if ((cp >= 0x1160 && cp <= 0x11A7) || (cp >= 0xD7B0 && cp <= 0xD7C6)) {
+        return GCB_V;
+    }
+    if ((cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7CB && cp <= 0xD7FB)) {
+        return GCB_T;
+    }
+    if (cp >= 0xAC00 && cp <= 0xD7A3) {
+        if ((cp - 0xAC00) % 28 == 0) {
+            return GCB_LV;
+        }
+        return GCB_LVT;
+    }
+    if (is_ext_pictographic(cp)) {
+        return GCB_EXT_PICTO;
+    }
+    return GCB_OTHER;
+}
+
+/// Computes the byte offset of the next grapheme cluster boundary strictly after `pos`
+/// (or returns `line_bytes.len()` if at end). Returns `CoordError::invalid_utf8` on malformed UTF-8.
+pub fn next_grapheme_boundary(line_bytes: Slice<u8>, pos: usize): usize fails CoordError {
+    let n = line_bytes.len();
+    if (pos >= n) {
+        return ok(n);
+    }
+    var first = utf8::Decoded { scalar: '\0', length: 0 };
+    if let d = utf8::decode_next(line_bytes, pos) {
+        first = d;
+    } else {
+        return err(CoordError::invalid_utf8);
+    }
+    var prev_prop = grapheme_prop(first.scalar as u32);
+    var cur = pos + first.length;
+    var ri_count: usize = if (prev_prop == GCB_REGIONAL) { 1 } else { 0 };
+    // GB11 state: 0 = none, 1 = saw ExtPict (optionally Extend*), 2 = saw ExtPict Extend* ZWJ
+    var zwj_state: u8 = if (prev_prop == GCB_EXT_PICTO) { 1 } else { 0 };
+
+    while (cur < n) {
+        var next = utf8::Decoded { scalar: '\0', length: 0 };
+        if let d = utf8::decode_next(line_bytes, cur) {
+            next = d;
+        } else {
+            return err(CoordError::invalid_utf8);
+        }
+        let p = grapheme_prop(next.scalar as u32);
+
+        // GB3: CR x LF
+        if (prev_prop == GCB_CR && p == GCB_LF) {
+            prev_prop = p;
+            cur += next.length;
+            continue;
+        }
+        // GB4: (Control | CR | LF) ÷
+        if (prev_prop == GCB_CONTROL || prev_prop == GCB_CR || prev_prop == GCB_LF) {
+            break;
+        }
+        // GB5: ÷ (Control | CR | LF)
+        if (p == GCB_CONTROL || p == GCB_CR || p == GCB_LF) {
+            break;
+        }
+        // GB6: L x (L | V | LV | LVT)
+        if (prev_prop == GCB_L && (p == GCB_L || p == GCB_V || p == GCB_LV || p == GCB_LVT)) {
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = 0;
+            continue;
+        }
+        // GB7: (LV | V) x (V | T)
+        if ((prev_prop == GCB_LV || prev_prop == GCB_V) && (p == GCB_V || p == GCB_T)) {
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = 0;
+            continue;
+        }
+        // GB8: (LVT | T) x T
+        if ((prev_prop == GCB_LVT || prev_prop == GCB_T) && p == GCB_T) {
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = 0;
+            continue;
+        }
+        // GB9: x (Extend | ZWJ)
+        if (p == GCB_EXTEND || p == GCB_ZWJ) {
+            if (p == GCB_ZWJ && zwj_state == 1) {
+                zwj_state = 2;
+            } else if (p == GCB_EXTEND && zwj_state == 1) {
+                zwj_state = 1;
+            } else {
+                zwj_state = 0;
+            }
+            prev_prop = p;
+            cur += next.length;
+            continue;
+        }
+        // GB9a: x SpacingMark
+        if (p == GCB_SPACING_MARK) {
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = 0;
+            continue;
+        }
+        // GB9b: Prepend x
+        if (prev_prop == GCB_PREPEND) {
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = if (p == GCB_EXT_PICTO) { 1 } else { 0 };
+            continue;
+        }
+        // GB11: ExtPict Extend* ZWJ x ExtPict
+        if (zwj_state == 2 && p == GCB_EXT_PICTO) {
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = 1;
+            continue;
+        }
+        // GB12/GB13: RI x RI (paired)
+        if (prev_prop == GCB_REGIONAL && p == GCB_REGIONAL && (ri_count % 2 == 1)) {
+            ri_count += 1;
+            prev_prop = p;
+            cur += next.length;
+            zwj_state = 0;
+            continue;
+        }
+        // GB999: Any ÷ Any
+        break;
+    }
+    return ok(cur);
+}
+
+/// Converts a UTF-8 byte column within `line_bytes` to its zero-based grapheme cluster index.
+/// Rejects out-of-bounds, mid-scalar, and mid-CRLF positions.
+pub fn byte_col_to_grapheme_col(line_bytes: Slice<u8>, byte_col: usize): usize fails CoordError {
+    try validate_edit_offset(line_bytes, byte_col);
+    var pos: usize = 0;
+    var g: usize = 0;
+    while (pos < byte_col) {
+        let next = try next_grapheme_boundary(line_bytes, pos);
+        if (next <= pos) {
+            return err(CoordError::invalid_utf8);
+        }
+        if (next > byte_col) {
+            // Inside a grapheme cluster (still a scalar boundary); report cluster index containing byte_col.
+            break;
+        }
+        g += 1;
+        pos = next;
+    }
+    return ok(g);
+}
+
+/// Converts a zero-based grapheme cluster index within `line_bytes` to its UTF-8 byte column.
+pub fn grapheme_col_to_byte_col(line_bytes: Slice<u8>, grapheme_col: usize): usize fails CoordError {
+    var pos: usize = 0;
+    var g: usize = 0;
+    let n = line_bytes.len();
+    while (g < grapheme_col) {
+        if (pos >= n) {
+            return err(CoordError::out_of_bounds);
+        }
+        let next = try next_grapheme_boundary(line_bytes, pos);
+        if (next <= pos) {
+            return err(CoordError::invalid_utf8);
+        }
+        pos = next;
+        g += 1;
+    }
+    return ok(pos);
+}
+
+/// Returns the previous grapheme cluster boundary strictly before `pos` (or 0 if at start).
+pub fn prev_grapheme_boundary(line_bytes: Slice<u8>, pos: usize): usize fails CoordError {
+    if (pos == 0) {
+        return ok(0);
+    }
+    if (pos > line_bytes.len()) {
+        return err(CoordError::out_of_bounds);
+    }
+    var cur: usize = 0;
+    var prev: usize = 0;
+    while (cur < pos) {
+        prev = cur;
+        let next = try next_grapheme_boundary(line_bytes, cur);
+        if (next <= cur) {
+            return err(CoordError::invalid_utf8);
+        }
+        cur = next;
+    }
+    return ok(prev);
+}
+
+/// Computes full coordinate projection (`byte_offset`, `line`, `utf8_col`, `utf16_col`, `grapheme_col`)
+/// for a cursor at `byte_col` within `line_bytes` on line `line_index` with absolute line start `line_start_byte`.
+pub fn project_line_coords(
+    line_bytes: Slice<u8>,
+    line_index: usize,
+    line_start_byte: usize,
+    byte_col: usize
+): CoordInfo fails CoordError {
+    let utf16_col = try byte_col_to_utf16_col(line_bytes, byte_col);
+    let grapheme_col = try byte_col_to_grapheme_col(line_bytes, byte_col);
+    return ok(CoordInfo {
+        byte_offset: line_start_byte + byte_col,
+        line: line_index,
+        utf8_col: byte_col,
+        utf16_col: utf16_col,
+        grapheme_col: grapheme_col,
+    });
+}

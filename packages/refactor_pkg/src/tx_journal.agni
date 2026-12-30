@@ -1,0 +1,1780 @@
+/// P08 journaled multi-file transaction engine and Section 6.2 recovery state machine.
+module tx_journal;
+
+import std::collection::array_list::ArrayList;
+import std::crypto::sha2;
+import std::encoding::hex;
+import std::fs;
+import std::io::error::IoError;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+/// Transaction lifecycle state (Section 6.2 recovery state machine).
+pub enum TxState: Copy, ops::Eq {
+    planned,
+    validated,
+    staged,
+    journal_durable,
+    replacing,
+    committed,
+    rolled_back,
+    conflict_preserved,
+    cleaned,
+}
+
+/// Equality for `TxState`.
+pub fn TxState.eq(other: &Self): bool {
+    return self.code() == other.code();
+}
+
+/// Numeric discriminator for `TxState`.
+pub fn TxState.code(): u32 {
+    return match *self {
+        .planned => 0,
+        .validated => 1,
+        .staged => 2,
+        .journal_durable => 3,
+        .replacing => 4,
+        .committed => 5,
+        .rolled_back => 6,
+        .conflict_preserved => 7,
+        .cleaned => 8,
+    };
+}
+
+/// Human-readable label for `TxState`.
+pub fn TxState.label(): StringView {
+    return match *self {
+        .planned => "planned",
+        .validated => "validated",
+        .staged => "staged",
+        .journal_durable => "journal_durable",
+        .replacing => "replacing",
+        .committed => "committed",
+        .rolled_back => "rolled_back",
+        .conflict_preserved => "conflict_preserved",
+        .cleaned => "cleaned",
+    };
+}
+
+/// Deterministic fault injection point for P08.3 crash/rollback verification.
+pub enum FaultKind: Copy, ops::Eq {
+    none,
+    before_validate,
+    before_stage,
+    before_journal_durable,
+    during_replacing,
+    before_commit_marker,
+    after_commit_before_clean,
+}
+
+/// Equality for `FaultKind`.
+pub fn FaultKind.eq(other: &Self): bool {
+    return self.code() == other.code();
+}
+
+/// Numeric discriminator for `FaultKind`.
+pub fn FaultKind.code(): u32 {
+    return match *self {
+        .none => 0,
+        .before_validate => 1,
+        .before_stage => 2,
+        .before_journal_durable => 3,
+        .during_replacing => 4,
+        .before_commit_marker => 5,
+        .after_commit_before_clean => 6,
+    };
+}
+
+/// Fault injection configuration for a transaction run.
+pub struct FaultInjection: Copy, ops::Eq {
+    /// Stage where failure is injected.
+    pub kind: FaultKind;
+    /// File replacement index (0-based) for `during_replacing`.
+    pub replace_index: usize;
+    /// If true, leaves staging and journal on disk to simulate hard process crash.
+    pub simulate_crash: bool;
+}
+
+/// No fault injection.
+pub fn FaultInjection::none(): FaultInjection {
+    return FaultInjection {
+        kind: .none,
+        replace_index: 0,
+        simulate_crash: false,
+    };
+}
+
+/// Equality for `FaultInjection`.
+pub fn FaultInjection.eq(other: &Self): bool {
+    return self.kind == other.kind
+        && self.replace_index == other.replace_index
+        && self.simulate_crash == other.simulate_crash;
+}
+
+/// Transaction validation, I/O, or conflict error code.
+pub enum TxErrorKind: Copy, ops::Eq {
+    out_of_scope,
+    invalid_path,
+    invalid_range,
+    invalid_utf8_boundary,
+    invalid_crlf_boundary,
+    duplicate_conflicting_edit,
+    overlapping_edit,
+    readonly_file,
+    generated_file,
+    baseline_mismatch,
+    io_failure,
+    fault_injected,
+    external_conflict,
+    invalid_state,
+}
+
+/// Equality for `TxErrorKind`.
+pub fn TxErrorKind.eq(other: &Self): bool {
+    return self.code() == other.code();
+}
+
+/// Numeric discriminator for `TxErrorKind`.
+pub fn TxErrorKind.code(): u32 {
+    return match *self {
+        .out_of_scope => 0,
+        .invalid_path => 1,
+        .invalid_range => 2,
+        .invalid_utf8_boundary => 3,
+        .invalid_crlf_boundary => 4,
+        .duplicate_conflicting_edit => 5,
+        .overlapping_edit => 6,
+        .readonly_file => 7,
+        .generated_file => 8,
+        .baseline_mismatch => 9,
+        .io_failure => 10,
+        .fault_injected => 11,
+        .external_conflict => 12,
+        .invalid_state => 13,
+    };
+}
+
+/// Structured transaction error.
+pub struct TxError {
+    /// Classification of the error.
+    pub kind: TxErrorKind;
+    /// Path involved (empty if transaction-wide).
+    pub path: String;
+    /// Diagnostic explanation.
+    pub message: String;
+}
+
+/// Constructs a `TxError`.
+pub fn TxError::new(kind: TxErrorKind, path: StringView, message: StringView): TxError {
+    return TxError {
+        kind: kind,
+        path: String::from(path),
+        message: String::from(message),
+    };
+}
+
+/// Single half-open byte-range edit targeting a file.
+pub struct FileEdit {
+    /// Path or `file://` URI (relative to workspace root or absolute inside root).
+    pub path: String;
+    /// Expected SHA-256 hex digest of the file before edit (empty skips check unless `expect_absent`).
+    pub expected_before_sha256: String;
+    /// If true, refuses edit if destination file already exists (prevents clobbering concurrently created files).
+    pub expect_absent: bool;
+    /// If true, deletes destination file when applying this transaction (journaled delete for undo).
+    pub delete_file: bool;
+    /// Inclusive start byte offset in UTF-8 buffer.
+    pub start_byte: usize;
+    /// Exclusive end byte offset in UTF-8 buffer.
+    pub end_byte: usize;
+    /// Replacement UTF-8 text.
+    pub replacement: String;
+    /// Optional explicit allow flag for generated files.
+    pub allow_generated: bool;
+}
+
+/// Constructs a `FileEdit`.
+pub fn FileEdit::new(
+    path: StringView,
+    expected_before_sha256: StringView,
+    start_byte: usize,
+    end_byte: usize,
+    replacement: StringView
+): FileEdit {
+    return FileEdit {
+        path: String::from(path),
+        expected_before_sha256: String::from(expected_before_sha256),
+        expect_absent: false,
+        delete_file: false,
+        start_byte: start_byte,
+        end_byte: end_byte,
+        replacement: String::from(replacement),
+        allow_generated: false,
+    };
+}
+
+/// Constructs a `FileEdit` asserting the target file does NOT yet exist.
+pub fn FileEdit::new_create(path: StringView, content: StringView): FileEdit {
+    return FileEdit {
+        path: String::from(path),
+        expected_before_sha256: String::new(),
+        expect_absent: true,
+        delete_file: false,
+        start_byte: 0,
+        end_byte: 0,
+        replacement: String::from(content),
+        allow_generated: false,
+    };
+}
+
+/// Constructs a journaled file-deletion edit expecting `expected_before_sha256`.
+pub fn FileEdit::new_delete(path: StringView, expected_before_sha256: StringView): FileEdit {
+    return FileEdit {
+        path: String::from(path),
+        expected_before_sha256: String::from(expected_before_sha256),
+        expect_absent: false,
+        delete_file: true,
+        start_byte: 0,
+        end_byte: 0,
+        replacement: String::new(),
+        allow_generated: true,
+    };
+}
+
+/// Clones a `FileEdit`.
+pub fn FileEdit.clone_edit(): FileEdit {
+    return FileEdit {
+        path: self.path.clone(),
+        expected_before_sha256: self.expected_before_sha256.clone(),
+        expect_absent: self.expect_absent,
+        delete_file: self.delete_file,
+        start_byte: self.start_byte,
+        end_byte: self.end_byte,
+        replacement: self.replacement.clone(),
+        allow_generated: self.allow_generated,
+    };
+}
+
+/// Planned per-file state computed before staging or disk mutation.
+pub struct PlannedFile {
+    /// Normalized absolute path with forward slashes.
+    pub path: String;
+    /// Normalized `file:///` URI.
+    pub uri: String;
+    /// Whether the file existed prior to transaction commit.
+    pub exists_before: bool;
+    /// Whether this transaction deletes the destination file.
+    pub delete_after: bool;
+    /// SHA-256 hex digest before replacement (empty if file did not exist).
+    pub before_sha256: String;
+    /// SHA-256 hex digest after replacement.
+    pub after_sha256: String;
+    /// Original file bytes (for before-image backup and undo).
+    pub before_bytes: ArrayList<u8>;
+    /// Final file bytes (for staging and redo).
+    pub after_bytes: ArrayList<u8>;
+    /// Backup file path inside transaction dir.
+    pub backup_path: String;
+    /// Staged file path inside transaction dir.
+    pub staged_path: String;
+    /// Number of coalesced edits applied to this file.
+    pub edit_count: usize;
+    /// True once destination replacement succeeded and was recorded.
+    pub written: bool;
+}
+
+/// Full-file image used by `UndoGroup` for exact inverse undo/redo.
+pub struct UndoFileEntry {
+    /// Normalized absolute path.
+    pub path: String;
+    /// Whether file existed before the transaction.
+    pub existed_before: bool;
+    /// SHA-256 hex digest before transaction.
+    pub before_sha256: String;
+    /// SHA-256 hex digest after transaction.
+    pub after_sha256: String;
+    /// Bytes before transaction.
+    pub before_bytes: ArrayList<u8>;
+    /// Bytes after transaction.
+    pub after_bytes: ArrayList<u8>;
+}
+
+/// Single logical undo/redo group produced by a committed transaction.
+pub struct UndoGroup {
+    /// Transaction identifier that produced this group.
+    pub tx_id: String;
+    /// Workspace root scope.
+    pub workspace_root: String;
+    /// Human-readable label.
+    pub label: String;
+    /// Per-file before/after images in stable path order.
+    pub files: ArrayList<UndoFileEntry>;
+}
+
+/// Result of executing or recovering a workspace transaction.
+pub struct TxResult {
+    /// Transaction identifier.
+    pub tx_id: String;
+    /// Final transaction state.
+    pub state: TxState;
+    /// Directory containing journal and (on crash/conflict) backup images.
+    pub tx_dir: String;
+    /// Number of files planned.
+    pub files_planned: usize;
+    /// Number of files replaced on disk.
+    pub files_replaced: usize;
+    /// Number of files rolled back to before-image.
+    pub files_rolled_back: usize;
+    /// Paths whose external modifications were preserved instead of overwritten.
+    pub conflict_paths: ArrayList<String>;
+    /// Non-empty when transaction failed or rolled back.
+    pub error_message: String;
+    /// True when fault injection triggered.
+    pub fault_triggered: bool;
+    /// Optional undo group (present when `state` is `committed` or `cleaned`).
+    pub undo_groups: ArrayList<UndoGroup>;
+}
+
+/// Result of crash recovery over an on-disk transaction directory.
+pub struct RecoveryReport {
+    /// Transaction identifier recovered.
+    pub tx_id: String;
+    /// Final state after recovery.
+    pub state: TxState;
+    /// Valid checksummed journal records parsed.
+    pub valid_records: usize;
+    /// Corrupt or truncated trailing records detected and preserved.
+    pub corrupt_records: usize;
+    /// Files restored to their before-image.
+    pub restored_paths: ArrayList<String>;
+    /// Files already matching their after-image (kept intact).
+    pub verified_after_paths: ArrayList<String>;
+    /// Files matching neither before nor after (external edits preserved!).
+    pub conflict_paths: ArrayList<String>;
+    /// Human-readable summary.
+    pub message: String;
+}
+
+/// Computes lowercase hex SHA-256 of raw bytes.
+pub fn sha256_hex(bytes: Slice<u8>): String {
+    let digest = sha2::sha256(bytes);
+    return hex::encode_lower(digest[0..32]);
+}
+
+/// Computes lowercase hex SHA-256 of a UTF-8 view.
+pub fn sha256_text(text: StringView): String {
+    return sha256_hex(text.bytes());
+}
+
+/// Copies a `Slice<u8>` into an owned `ArrayList<u8>`.
+pub fn copy_bytes(src: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Appends a `StringView`'s UTF-8 bytes into an `ArrayList<u8>`.
+fn push_view_bytes(out: &mut ArrayList<u8>, text: StringView) {
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+}
+
+/// Returns ASCII lowercase byte.
+fn ascii_lower(b: u8): u8 {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+/// Checks byte equality for two `StringView`s ignoring ASCII case (for Windows drive/paths).
+fn eq_ascii_ci(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if (ab.len() != bb.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < ab.len()) {
+        if (ascii_lower(ab[i]) != ascii_lower(bb[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Checks whether `path` starts with `prefix` ignoring ASCII case for Windows drive letters.
+fn starts_with_path_ci(path: StringView, prefix: StringView): bool {
+    let pb = path.bytes();
+    let qb = prefix.bytes();
+    if (pb.len() < qb.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < qb.len()) {
+        if (ascii_lower(pb[i]) != ascii_lower(qb[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if (pb.len() == qb.len()) {
+        return true;
+    }
+    return pb[qb.len()] == 47; // '/'
+}
+
+/// Normalizes slashes, strips `file://` URI scheme, resolves `.` and `..` lexically.
+/// Returns error if path contains NUL bytes or escapes above root via `..`.
+pub fn normalize_path(raw: StringView, workspace_root: StringView): String fails TxError {
+    let raw_bytes = raw.bytes();
+    if (raw_bytes.len() == 0) {
+        return err(TxError::new(.invalid_path, raw, "empty path"));
+    }
+    var k: usize = 0;
+    while (k < raw_bytes.len()) {
+        if (raw_bytes[k] == 0) {
+            return err(TxError::new(.invalid_path, raw, "path contains NUL byte"));
+        }
+        k = k + 1;
+    }
+
+    var body = raw;
+    if (body.starts_with("file:///")) {
+        let rest = body.slice(8, body.byte_len());
+        // On Windows `file:///C:/foo` -> `C:/foo`; on POSIX restore leading `/`.
+        let rb = rest.bytes();
+        if (rb.len() >= 2 && rb[1] == 58) {
+            body = rest;
+        } else {
+            var tmp = String::from("/");
+            tmp.push_str(rest);
+            return normalize_path(tmp.view(), workspace_root);
+        }
+    } else if (body.starts_with("file://")) {
+        body = body.slice(7, body.byte_len());
+    }
+
+    // Determine whether `body` is absolute (drive letter `X:` or leading `/` / `\`).
+    let bb = body.bytes();
+    let has_drive = bb.len() >= 2
+        && ((bb[0] >= 65 && bb[0] <= 90) || (bb[0] >= 97 && bb[0] <= 122))
+        && bb[1] == 58;
+    let is_abs = has_drive || (bb.len() >= 1 && (bb[0] == 47 || bb[0] == 92));
+
+    var combined = String::new();
+    if (is_abs) {
+        combined.push_str(body);
+    } else {
+        combined.push_str(workspace_root);
+        if (!combined.view().ends_with("/") && !combined.view().ends_with("\\")) {
+            combined.push('/');
+        }
+        combined.push_str(body);
+    }
+
+    // Convert backslashes to forward slashes and split components.
+    let cb = combined.view().bytes();
+    var prefix = String::new();
+    var start_idx: usize = 0;
+    if (cb.len() >= 2 && ((cb[0] >= 65 && cb[0] <= 90) || (cb[0] >= 97 && cb[0] <= 122)) && cb[1] == 58) {
+        // Normalize drive letter uppercase for deterministic comparison.
+        var d = cb[0];
+        if (d >= 97 && d <= 122) {
+            d = d - 32;
+        }
+        prefix.push_byte(d);
+        prefix.push(':');
+        prefix.push('/');
+        start_idx = 2;
+        while (start_idx < cb.len() && (cb[start_idx] == 47 || cb[start_idx] == 92)) {
+            start_idx = start_idx + 1;
+        }
+    } else if (cb.len() >= 1 && (cb[0] == 47 || cb[0] == 92)) {
+        prefix.push('/');
+        start_idx = 1;
+    }
+
+    var segs = ArrayList<String>::new();
+    var i: usize = start_idx;
+    while (i <= cb.len()) {
+        var seg_start = i;
+        while (i < cb.len() && cb[i] != 47 && cb[i] != 92) {
+            i = i + 1;
+        }
+        if (i > seg_start) {
+            let seg = String::from_utf8_lossy(cb[seg_start..i]);
+            let sv = seg.view();
+            if (sv == ".") {
+                // Skip current-dir segment.
+            } else if (sv == "..") {
+                if (segs.len() > 0) {
+                    discard segs.pop();
+                } else {
+                    return err(TxError::new(.out_of_scope, raw, "path traverses above root"));
+                }
+            } else {
+                segs.push(move seg);
+            }
+        }
+        i = i + 1;
+    }
+
+    var out = move prefix;
+    var s: usize = 0;
+    while (s < segs.len()) {
+        if (s > 0) {
+            out.push('/');
+        }
+        out.push_str(segs[s].view());
+        s = s + 1;
+    }
+    return ok(out);
+}
+
+/// Converts a normalized path into a `file:///` URI.
+pub fn path_to_uri(norm_path: StringView): String {
+    var out = String::from("file:///");
+    let pb = norm_path.bytes();
+    if (pb.len() > 0 && pb[0] == 47) {
+        out.push_str(norm_path.slice(1, pb.len()));
+    } else {
+        out.push_str(norm_path);
+    }
+    return out;
+}
+
+/// Verifies `norm_path` is equal to or strictly under `norm_root` and never touches `.git`.
+pub fn is_within_scope(norm_path: StringView, norm_root: StringView): bool {
+    if (!starts_with_path_ci(norm_path, norm_root)) {
+        return false;
+    }
+    // Never write through the user's Git index or .git metadata!
+    if (norm_path.contains("/.git/") || norm_path.ends_with("/.git")) {
+        return false;
+    }
+    return true;
+}
+
+/// Checks whether a byte offset lies on a valid UTF-8 scalar boundary and does not split CRLF.
+pub fn is_valid_edit_boundary(bytes: Slice<u8>, offset: usize): TxErrorKind? {
+    if (offset > bytes.len()) {
+        return .invalid_range;
+    }
+    if (offset > 0 && offset < bytes.len()) {
+        let b = bytes[offset];
+        // Continuation byte 10xxxxxx (0x80..0xBF) is mid-scalar.
+        if ((b & 0xC0) == 0x80) {
+            return .invalid_utf8_boundary;
+        }
+        // Splitting `\r\n` between CR (13) and LF (10) is forbidden.
+        if (bytes[offset - 1] == 13 && b == 10) {
+            return .invalid_crlf_boundary;
+        }
+    }
+    return null;
+}
+
+/// Detects generated file markers in the first 512 bytes of a file.
+pub fn is_generated_content(bytes: Slice<u8>): bool {
+    var limit = bytes.len();
+    if (limit > 512) {
+        limit = 512;
+    }
+    let header = String::from_utf8_lossy(bytes[0..limit]);
+    let hv = header.view();
+    if (hv.contains("@generated") || hv.contains("DO NOT EDIT") || hv.contains("auto-generated")) {
+        return true;
+    }
+    return false;
+}
+
+/// Checks if two edits target the same normalized path.
+fn same_file(a: StringView, b: StringView): bool {
+    return eq_ascii_ci(a, b);
+}
+
+/// Compares two strings lexicographically for deterministic write ordering.
+fn str_less(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    var min_len = ab.len();
+    if (bb.len() < min_len) {
+        min_len = bb.len();
+    }
+    var i: usize = 0;
+    while (i < min_len) {
+        let ac = ascii_lower(ab[i]);
+        let bc = ascii_lower(bb[i]);
+        if (ac != bc) {
+            return ac < bc;
+        }
+        i = i + 1;
+    }
+    return ab.len() < bb.len();
+}
+
+/// Reads an existing file's bytes, or returns empty list + `exists=false` if absent.
+fn read_optional_bytes(path: StringView): (bool, ArrayList<u8>) fails TxError {
+    let does_exist = match fs::exists(path) {
+        ok(v) => v,
+        err(e) => {
+            return err(TxError::new(.io_failure, path, e.description()));
+        },
+    };
+    if (!does_exist) {
+        return ok((false, ArrayList<u8>::new()));
+    }
+    match fs::read_bytes(path) {
+        ok(b) => { return ok((true, move b)); },
+        err(e) => { return err(TxError::new(.io_failure, path, e.description())); },
+    }
+}
+
+/// Ensures parent directory of `file_path` exists.
+fn ensure_parent_dir(file_path: StringView) fails TxError {
+    if let slash_idx = file_path.rfind("/") {
+        if (slash_idx > 0) {
+            let parent = file_path.slice(0, slash_idx);
+            if (parent.byte_len() >= 2 && !(parent.byte_len() == 2 && parent.byte(1) == 58)) {
+                match fs::create_dir_all(parent) {
+                    ok() => {},
+                    err(e) => {
+                        return err(TxError::new(.io_failure, parent, e.description()));
+                    },
+                }
+            }
+        }
+    }
+    return ok();
+}
+
+/// Formats a decimal `usize` into a `String`.
+pub fn fmt_usize(n: usize): String {
+    if (n == 0) {
+        return String::from("0");
+    }
+    var digits = ArrayList<u8>::new();
+    var v = n;
+    while (v > 0) {
+        let d = (v % 10) as u8;
+        digits.push(48 + d);
+        v = v / 10;
+    }
+    var out = String::with_capacity(digits.len());
+    var i = digits.len();
+    while (i > 0) {
+        i = i - 1;
+        out.push_byte(digits[i]);
+    }
+    return out;
+}
+
+/// Formats a decimal `u64` into a `String`.
+pub fn fmt_u64(n: u64): String {
+    if (n == 0) {
+        return String::from("0");
+    }
+    var digits = ArrayList<u8>::new();
+    var v = n;
+    while (v > 0) {
+        let d = (v % 10) as u8;
+        digits.push(48 + d);
+        v = v / 10;
+    }
+    var out = String::with_capacity(digits.len());
+    var i = digits.len();
+    while (i > 0) {
+        i = i - 1;
+        out.push_byte(digits[i]);
+    }
+    return out;
+}
+
+/// Sanitizes a string for single-line journal fields (replaces `|`, `\r`, `\n`).
+fn sanitize_field(s: StringView): String {
+    var out = String::with_capacity(s.byte_len());
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 124 || ch == 10 || ch == 13) {
+            out.push(' ');
+        } else {
+            out.push_byte(ch);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Builds a checksummed journal line: `<sha256_hex>|<body>\n`.
+fn make_journal_line(body: StringView): String {
+    let checksum = sha256_text(body);
+    var line = String::with_capacity(checksum.len() + 1 + body.byte_len() + 1);
+    line.push_str(checksum.view());
+    line.push('|');
+    line.push_str(body);
+    line.push('\n');
+    return line;
+}
+
+/// Persists the accumulated journal buffer durably via atomic temp-file replace.
+fn flush_journal(journal_path: StringView, buf: StringView) fails TxError {
+    match fs::write_atomic_durable(journal_path, buf.bytes()) {
+        ok() => { return ok(); },
+        err(e) => { return err(TxError::new(.io_failure, journal_path, e.description())); },
+    }
+}
+
+/// Joins `base` and `child` with `/`.
+fn join_path(base: StringView, child: StringView): String {
+    var out = String::from(base);
+    if (!base.ends_with("/")) {
+        out.push('/');
+    }
+    out.push_str(child);
+    return out;
+}
+
+/// Validates and groups raw edits into sorted `PlannedFile` entries without mutating disk.
+pub fn plan_transaction(
+    workspace_root: StringView,
+    edits: &ArrayList<FileEdit>
+): ArrayList<PlannedFile> fails TxError {
+    let norm_root = try normalize_path(workspace_root, workspace_root);
+
+    // Normalize and scope-check every edit first.
+    var norm_edits = ArrayList<FileEdit>::with_capacity(edits.len());
+    var i: usize = 0;
+    while (i < edits.len()) {
+        let e = &edits[i];
+        let np = try normalize_path(e.path.view(), norm_root.view());
+        if (!is_within_scope(np.view(), norm_root.view())) {
+            return err(TxError::new(
+                .out_of_scope,
+                np.view(),
+                "edit target is outside workspace root or inside .git"
+            ));
+        }
+        if (e.start_byte > e.end_byte) {
+            return err(TxError::new(.invalid_range, np.view(), "edit start_byte > end_byte"));
+        }
+        var ne = e.clone_edit();
+        ne.path = move np;
+        norm_edits.push(move ne);
+        i = i + 1;
+    }
+
+    // Collect unique normalized file paths sorted deterministically.
+    var file_paths = ArrayList<String>::new();
+    i = 0;
+    while (i < norm_edits.len()) {
+        let p = norm_edits[i].path.view();
+        var found = false;
+        var j: usize = 0;
+        while (j < file_paths.len()) {
+            if (same_file(file_paths[j].view(), p)) {
+                found = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if (!found) {
+            file_paths.push(String::from(p));
+        }
+        i = i + 1;
+    }
+
+    // Insertion-sort file paths for stable lock/write ordering.
+    var a: usize = 1;
+    while (a < file_paths.len()) {
+        var b = a;
+        while (b > 0 && str_less(file_paths[b].view(), file_paths[b - 1].view())) {
+            let tmp = file_paths[b - 1].clone();
+            file_paths[b - 1] = file_paths[b].clone();
+            file_paths[b] = move tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+
+    // Build per-file plans with duplicate/overlap/boundary/baseline checks.
+    var planned = ArrayList<PlannedFile>::with_capacity(file_paths.len());
+    var fi: usize = 0;
+    while (fi < file_paths.len()) {
+        let fp = file_paths[fi].view();
+        let (exists_before, before_bytes) = try read_optional_bytes(fp);
+        var before_sha = String::new();
+        if (exists_before) {
+            before_sha = sha256_hex(before_bytes.as_slice());
+        }
+
+        // Gather edits for this file.
+        var file_edits = ArrayList<FileEdit>::new();
+        var ei: usize = 0;
+        while (ei < norm_edits.len()) {
+            if (same_file(norm_edits[ei].path.view(), fp)) {
+                file_edits.push(norm_edits[ei].clone_edit());
+            }
+            ei = ei + 1;
+        }
+
+        // Reject generated files unless explicitly permitted.
+        if (exists_before && is_generated_content(before_bytes.as_slice())) {
+            var all_allowed = true;
+            var ge: usize = 0;
+            while (ge < file_edits.len()) {
+                if (!file_edits[ge].allow_generated) {
+                    all_allowed = false;
+                }
+                ge = ge + 1;
+            }
+            if (!all_allowed) {
+                return err(TxError::new(
+                    .generated_file,
+                    fp,
+                    "refusing automated edit to generated file"
+                ));
+            }
+        }
+
+        // Check expected baseline digests and `expect_absent`.
+        var is_delete = false;
+        var bi: usize = 0;
+        while (bi < file_edits.len()) {
+            if (file_edits[bi].expect_absent && exists_before) {
+                return err(TxError::new(
+                    .baseline_mismatch,
+                    fp,
+                    "destination file already exists (concurrently created)"
+                ));
+            }
+            if (file_edits[bi].delete_file) {
+                is_delete = true;
+            }
+            let exp = file_edits[bi].expected_before_sha256.view();
+            if (!exp.is_empty() && !eq_ascii_ci(exp, before_sha.view())) {
+                return err(TxError::new(
+                    .baseline_mismatch,
+                    fp,
+                    "file digest changed since analysis baseline"
+                ));
+            }
+            bi = bi + 1;
+        }
+
+        if (is_delete) {
+            let uri = path_to_uri(fp);
+            planned.push(PlannedFile {
+                path: String::from(fp),
+                uri: move uri,
+                exists_before: exists_before,
+                delete_after: true,
+                before_sha256: move before_sha,
+                after_sha256: String::new(),
+                before_bytes: move before_bytes,
+                after_bytes: ArrayList<u8>::new(),
+                backup_path: String::new(),
+                staged_path: String::new(),
+                edit_count: 1,
+                written: false,
+            });
+            fi = fi + 1;
+            continue;
+        }
+
+        // Sort edits by (start_byte, end_byte).
+        var x: usize = 1;
+        while (x < file_edits.len()) {
+            var y = x;
+            while (y > 0) {
+                let prev = &file_edits[y - 1];
+                let cur = &file_edits[y];
+                let swap = (cur.start_byte < prev.start_byte)
+                    || (cur.start_byte == prev.start_byte && cur.end_byte < prev.end_byte);
+                if (!swap) {
+                    break;
+                }
+                let tmp = file_edits[y - 1].clone_edit();
+                file_edits[y - 1] = file_edits[y].clone_edit();
+                file_edits[y] = move tmp;
+                y = y - 1;
+            }
+            x = x + 1;
+        }
+
+        // Validate UTF-8/CRLF boundaries, deduplicate identical edits, reject conflicting/overlapping edits.
+        var deduped = ArrayList<FileEdit>::new();
+        var di: usize = 0;
+        while (di < file_edits.len()) {
+            let ce = &file_edits[di];
+            if let b_err = is_valid_edit_boundary(before_bytes.as_slice(), ce.start_byte) {
+                return err(TxError::new(b_err, fp, "edit start violates UTF-8/CRLF/range boundary"));
+            }
+            if let e_err = is_valid_edit_boundary(before_bytes.as_slice(), ce.end_byte) {
+                return err(TxError::new(e_err, fp, "edit end violates UTF-8/CRLF/range boundary"));
+            }
+
+            if (deduped.len() > 0) {
+                let last = &deduped[deduped.len() - 1];
+                if (ce.start_byte == last.start_byte && ce.end_byte == last.end_byte) {
+                    if (ce.replacement.view() == last.replacement.view()) {
+                        di = di + 1;
+                        continue;
+                    }
+                    return err(TxError::new(
+                        .duplicate_conflicting_edit,
+                        fp,
+                        "duplicate edit range has conflicting replacement bytes"
+                    ));
+                }
+                if (ce.start_byte < last.end_byte) {
+                    return err(TxError::new(
+                        .overlapping_edit,
+                        fp,
+                        "overlapping edit ranges rejected"
+                    ));
+                }
+            }
+            deduped.push(ce.clone_edit());
+            di = di + 1;
+        }
+
+        // Apply deduped edits into `after_bytes` in a single forward ordered splice.
+        var after_bytes = ArrayList<u8>::new();
+        var cursor: usize = 0;
+        let orig = before_bytes.as_slice();
+        var ap: usize = 0;
+        while (ap < deduped.len()) {
+            let ed = &deduped[ap];
+            var p = cursor;
+            while (p < ed.start_byte) {
+                after_bytes.push(orig[p]);
+                p = p + 1;
+            }
+            push_view_bytes(&mut after_bytes, ed.replacement.view());
+            cursor = ed.end_byte;
+            ap = ap + 1;
+        }
+        while (cursor < orig.len()) {
+            after_bytes.push(orig[cursor]);
+            cursor = cursor + 1;
+        }
+
+        let after_sha = sha256_hex(after_bytes.as_slice());
+        let uri = path_to_uri(fp);
+        planned.push(PlannedFile {
+            path: String::from(fp),
+            uri: move uri,
+            exists_before: exists_before,
+            delete_after: false,
+            before_sha256: move before_sha,
+            after_sha256: move after_sha,
+            before_bytes: move before_bytes,
+            after_bytes: move after_bytes,
+            backup_path: String::new(),
+            staged_path: String::new(),
+            edit_count: deduped.len(),
+            written: false,
+        });
+        fi = fi + 1;
+    }
+
+    return ok(planned);
+}
+
+/// Rolls back files in `planned` whose CURRENT on-disk digest matches `after_sha256`.
+/// Preserves any externally modified file whose digest matches neither before nor after.
+fn rollback_written_files(
+    planned: &ArrayList<PlannedFile>,
+    journal_path: StringView,
+    journal_buf: &mut String,
+    conflict_paths: &mut ArrayList<String>
+): usize {
+    var rolled_back: usize = 0;
+    var i: usize = 0;
+    while (i < planned.len()) {
+        let pf = &planned[i];
+        let cur_res = read_optional_bytes(pf.path.view());
+        var cur_exists = false;
+        var cur_sha = String::new();
+        match move cur_res {
+            ok(pair) => {
+                let (ex, cb) = move pair;
+                cur_exists = ex;
+                if (ex) {
+                    cur_sha = sha256_hex(cb.as_slice());
+                }
+            },
+            err(_) => {
+                conflict_paths.push(pf.path.clone());
+                i = i + 1;
+                continue;
+            },
+        }
+
+        // Already matches before-image: nothing to restore.
+        if (cur_exists == pf.exists_before && (!cur_exists || eq_ascii_ci(cur_sha.view(), pf.before_sha256.view()))) {
+            i = i + 1;
+            continue;
+        }
+
+        // Matches our written after-image (or deleted as planned): safe to restore before-image!
+        let matches_after = if (pf.delete_after) {
+            !cur_exists
+        } else {
+            cur_exists && eq_ascii_ci(cur_sha.view(), pf.after_sha256.view())
+        };
+        if (matches_after) {
+            if (pf.exists_before) {
+                match fs::write_atomic_durable(pf.path.view(), pf.before_bytes.as_slice()) {
+                    ok() => {
+                        rolled_back = rolled_back + 1;
+                        var rec = String::from("ROLLBACK|");
+                        rec.push_str(sanitize_field(pf.path.view()).view());
+                        rec.push('|');
+                        rec.push_str(pf.before_sha256.view());
+                        journal_buf.push_str(make_journal_line(rec.view()).view());
+                    },
+                    err(_) => {
+                        conflict_paths.push(pf.path.clone());
+                    },
+                }
+            } else {
+                match fs::remove_file(pf.path.view()) {
+                    ok() => {
+                        rolled_back = rolled_back + 1;
+                        var rec = String::from("ROLLBACK_DELETE|");
+                        rec.push_str(sanitize_field(pf.path.view()).view());
+                        journal_buf.push_str(make_journal_line(rec.view()).view());
+                    },
+                    err(_) => {
+                        conflict_paths.push(pf.path.clone());
+                    },
+                }
+            }
+        } else {
+            // External concurrent edit detected — preserve user data!
+            conflict_paths.push(pf.path.clone());
+            var rec = String::from("CONFLICT|");
+            rec.push_str(sanitize_field(pf.path.view()).view());
+            rec.push('|');
+            rec.push_str(cur_sha.view());
+            journal_buf.push_str(make_journal_line(rec.view()).view());
+        }
+        i = i + 1;
+    }
+    discard flush_journal(journal_path, journal_buf.view());
+    return rolled_back;
+}
+
+/// Removes temporary transaction directory safely.
+fn cleanup_tx_dir(tx_dir: StringView) {
+    discard fs::remove_dir_all(tx_dir);
+}
+
+/// Executes a full journaled multi-file transaction through:
+/// `Planned -> Validated -> Staged -> JournalDurable -> Replacing -> Committed -> Cleaned`.
+pub fn execute_transaction(
+    workspace_root: StringView,
+    tx_id: StringView,
+    label: StringView,
+    edits: &ArrayList<FileEdit>,
+    fault: FaultInjection
+): TxResult {
+    var result = TxResult {
+        tx_id: String::from(tx_id),
+        state: .planned,
+        tx_dir: String::new(),
+        files_planned: 0,
+        files_replaced: 0,
+        files_rolled_back: 0,
+        conflict_paths: ArrayList<String>::new(),
+        error_message: String::new(),
+        fault_triggered: false,
+        undo_groups: ArrayList<UndoGroup>::new(),
+    };
+
+    let norm_root = match normalize_path(workspace_root, workspace_root) {
+        ok(r) => move r,
+        err(e) => {
+            result.state = .rolled_back;
+            result.error_message = move e.message;
+            return result;
+        },
+    };
+
+    if (fault.kind == .before_validate) {
+        result.state = .rolled_back;
+        result.fault_triggered = true;
+        result.error_message = String::from("fault injected before validate");
+        return result;
+    }
+
+    var planned = match plan_transaction(norm_root.view(), edits) {
+        ok(p) => move p,
+        err(e) => {
+            result.state = .rolled_back;
+            result.error_message = move e.message;
+            return result;
+        },
+    };
+    result.state = .validated;
+    result.files_planned = planned.len();
+
+    let tx_root = join_path(norm_root.view(), ".agni-studio-tx");
+    let tx_dir = join_path(tx_root.view(), tx_id);
+    let backups_dir = join_path(tx_dir.view(), "backups");
+    let staged_dir = join_path(tx_dir.view(), "staged");
+    let journal_path = join_path(tx_dir.view(), "journal.log");
+    result.tx_dir = tx_dir.clone();
+
+    if (fault.kind == .before_stage) {
+        result.state = .rolled_back;
+        result.fault_triggered = true;
+        result.error_message = String::from("fault injected before stage");
+        return result;
+    }
+
+    match fs::create_dir_all(backups_dir.view()) {
+        ok() => {},
+        err(e) => {
+            result.state = .rolled_back;
+            result.error_message = String::from(e.description());
+            return result;
+        },
+    }
+    match fs::create_dir_all(staged_dir.view()) {
+        ok() => {},
+        err(e) => {
+            cleanup_tx_dir(tx_dir.view());
+            result.state = .rolled_back;
+            result.error_message = String::from(e.description());
+            return result;
+        },
+    }
+
+    // Stage before-image backups and after-image files durably.
+    var journal_buf = String::new();
+    var header = String::from("TX|");
+    header.push_str(sanitize_field(tx_id).view());
+    header.push('|');
+    header.push_str(sanitize_field(norm_root.view()).view());
+    header.push('|');
+    header.push_str(sanitize_field(label).view());
+    journal_buf.push_str(make_journal_line(header.view()).view());
+
+    var i: usize = 0;
+    while (i < planned.len()) {
+        let idx_str = fmt_usize(i);
+        var bname = String::from("b_");
+        bname.push_str(idx_str.view());
+        bname.push_str(".bak");
+        var sname = String::from("s_");
+        sname.push_str(idx_str.view());
+        sname.push_str(".stg");
+
+        let bp = join_path(backups_dir.view(), bname.view());
+        let sp = join_path(staged_dir.view(), sname.view());
+
+        if (planned[i].exists_before) {
+            match fs::write_atomic_durable(bp.view(), planned[i].before_bytes.as_slice()) {
+                ok() => {},
+                err(e) => {
+                    cleanup_tx_dir(tx_dir.view());
+                    result.state = .rolled_back;
+                    result.error_message = String::from(e.description());
+                    return result;
+                },
+            }
+        }
+        match fs::write_atomic_durable(sp.view(), planned[i].after_bytes.as_slice()) {
+            ok() => {},
+            err(e) => {
+                cleanup_tx_dir(tx_dir.view());
+                result.state = .rolled_back;
+                result.error_message = String::from(e.description());
+                return result;
+            },
+        }
+
+        // Format: FILE|idx|exists_before|before_sha|after_sha|backup_path|staged_path|dest_path
+        var frec = String::from("FILE|");
+        frec.push_str(idx_str.view());
+        frec.push('|');
+        if (planned[i].exists_before) {
+            frec.push('1');
+        } else {
+            frec.push('0');
+        }
+        frec.push('|');
+        frec.push_str(planned[i].before_sha256.view());
+        frec.push('|');
+        frec.push_str(planned[i].after_sha256.view());
+        frec.push('|');
+        frec.push_str(sanitize_field(bp.view()).view());
+        frec.push('|');
+        frec.push_str(sanitize_field(sp.view()).view());
+        frec.push('|');
+        frec.push_str(sanitize_field(planned[i].path.view()).view());
+        journal_buf.push_str(make_journal_line(frec.view()).view());
+
+        planned[i].backup_path = move bp;
+        planned[i].staged_path = move sp;
+        i = i + 1;
+    }
+    result.state = .staged;
+
+    if (fault.kind == .before_journal_durable) {
+        // Before durable journal, discard staging cleanly.
+        if (!fault.simulate_crash) {
+            cleanup_tx_dir(tx_dir.view());
+        }
+        result.state = .rolled_back;
+        result.fault_triggered = true;
+        result.error_message = String::from("fault injected before journal durable");
+        return result;
+    }
+
+    journal_buf.push_str(make_journal_line("STATE|journal_durable").view());
+    match flush_journal(journal_path.view(), journal_buf.view()) {
+        ok() => {},
+        err(e) => {
+            cleanup_tx_dir(tx_dir.view());
+            result.state = .rolled_back;
+            result.error_message = move e.message;
+            return result;
+        },
+    }
+    result.state = .journal_durable;
+
+    // Revalidate every destination digest immediately before replacement!
+    i = 0;
+    while (i < planned.len()) {
+        let (cur_exists, cur_bytes) = match read_optional_bytes(planned[i].path.view()) {
+            ok(p) => move p,
+            err(e) => {
+                cleanup_tx_dir(tx_dir.view());
+                result.state = .rolled_back;
+                result.error_message = move e.message;
+                return result;
+            },
+        };
+        var cur_sha = String::new();
+        if (cur_exists) {
+            cur_sha = sha256_hex(cur_bytes.as_slice());
+        }
+        if (cur_exists != planned[i].exists_before
+            || (cur_exists && !eq_ascii_ci(cur_sha.view(), planned[i].before_sha256.view()))) {
+            result.conflict_paths.push(planned[i].path.clone());
+            result.state = .conflict_preserved;
+            result.error_message = String::from("concurrent modification detected before replace");
+            return result;
+        }
+        i = i + 1;
+    }
+
+    // Begin replacing destinations one by one, recording each replacement durably.
+    result.state = .replacing;
+    i = 0;
+    while (i < planned.len()) {
+        if (fault.kind == .during_replacing && i == fault.replace_index) {
+            result.fault_triggered = true;
+            result.error_message = String::from("fault injected during file replacement");
+            if (fault.simulate_crash) {
+                return result;
+            }
+            let rb = rollback_written_files(
+                &planned,
+                journal_path.view(),
+                &mut journal_buf,
+                &mut result.conflict_paths
+            );
+            result.files_rolled_back = rb;
+            if (result.conflict_paths.len() > 0) {
+                result.state = .conflict_preserved;
+            } else {
+                result.state = .rolled_back;
+                cleanup_tx_dir(tx_dir.view());
+            }
+            return result;
+        }
+
+        match ensure_parent_dir(planned[i].path.view()) {
+            ok() => {},
+            err(e) => {
+                result.error_message = move e.message;
+                let rb = rollback_written_files(
+                    &planned,
+                    journal_path.view(),
+                    &mut journal_buf,
+                    &mut result.conflict_paths
+                );
+                result.files_rolled_back = rb;
+                if (result.conflict_paths.len() > 0) {
+                    result.state = .conflict_preserved;
+                } else {
+                    result.state = .rolled_back;
+                }
+                return result;
+            },
+        }
+
+        if (planned[i].delete_after) {
+            if (planned[i].exists_before) {
+                match fs::remove_file(planned[i].path.view()) {
+                    ok() => {
+                        planned[i].written = true;
+                        result.files_replaced = result.files_replaced + 1;
+                        var rrec = String::from("REPLACED|");
+                        rrec.push_str(fmt_usize(i).view());
+                        rrec.push_str("|DELETED");
+                        journal_buf.push_str(make_journal_line(rrec.view()).view());
+                        discard flush_journal(journal_path.view(), journal_buf.view());
+                    },
+                    err(e) => {
+                        result.error_message = String::from(e.description());
+                        let rb = rollback_written_files(&planned, journal_path.view(), &mut journal_buf, &mut result.conflict_paths);
+                        result.files_rolled_back = rb;
+                        if (result.conflict_paths.len() > 0) {
+                            result.state = .conflict_preserved;
+                        } else {
+                            result.state = .rolled_back;
+                        }
+                        return result;
+                    },
+                }
+            } else {
+                planned[i].written = true;
+            }
+            i = i + 1;
+            continue;
+        }
+
+        match fs::write_atomic_durable(planned[i].path.view(), planned[i].after_bytes.as_slice()) {
+            ok() => {
+                planned[i].written = true;
+                result.files_replaced = result.files_replaced + 1;
+                var rrec = String::from("REPLACED|");
+                rrec.push_str(fmt_usize(i).view());
+                rrec.push('|');
+                rrec.push_str(planned[i].after_sha256.view());
+                journal_buf.push_str(make_journal_line(rrec.view()).view());
+                discard flush_journal(journal_path.view(), journal_buf.view());
+            },
+            err(e) => {
+                result.error_message = String::from(e.description());
+                let rb = rollback_written_files(
+                    &planned,
+                    journal_path.view(),
+                    &mut journal_buf,
+                    &mut result.conflict_paths
+                );
+                result.files_rolled_back = rb;
+                if (result.conflict_paths.len() > 0) {
+                    result.state = .conflict_preserved;
+                } else {
+                    result.state = .rolled_back;
+                }
+                return result;
+            },
+        }
+        i = i + 1;
+    }
+
+    if (fault.kind == .before_commit_marker) {
+        result.fault_triggered = true;
+        result.error_message = String::from("fault injected before commit marker");
+        if (fault.simulate_crash) {
+            return result;
+        }
+        let rb = rollback_written_files(
+            &planned,
+            journal_path.view(),
+            &mut journal_buf,
+            &mut result.conflict_paths
+        );
+        result.files_rolled_back = rb;
+        if (result.conflict_paths.len() > 0) {
+            result.state = .conflict_preserved;
+        } else {
+            result.state = .rolled_back;
+            cleanup_tx_dir(tx_dir.view());
+        }
+        return result;
+    }
+
+    // Write durable commit marker!
+    journal_buf.push_str(make_journal_line("STATE|committed").view());
+    match flush_journal(journal_path.view(), journal_buf.view()) {
+        ok() => {},
+        err(e) => {
+            result.error_message = move e.message;
+            let rb = rollback_written_files(
+                &planned,
+                journal_path.view(),
+                &mut journal_buf,
+                &mut result.conflict_paths
+            );
+            result.files_rolled_back = rb;
+            if (result.conflict_paths.len() > 0) {
+                result.state = .conflict_preserved;
+            } else {
+                result.state = .rolled_back;
+            }
+            return result;
+        },
+    }
+    result.state = .committed;
+
+    // Build single logical UndoGroup from exact before/after images.
+    var ufiles = ArrayList<UndoFileEntry>::with_capacity(planned.len());
+    i = 0;
+    while (i < planned.len()) {
+        ufiles.push(UndoFileEntry {
+            path: planned[i].path.clone(),
+            existed_before: planned[i].exists_before,
+            before_sha256: planned[i].before_sha256.clone(),
+            after_sha256: planned[i].after_sha256.clone(),
+            before_bytes: copy_bytes(planned[i].before_bytes.as_slice()),
+            after_bytes: copy_bytes(planned[i].after_bytes.as_slice()),
+        });
+        i = i + 1;
+    }
+    result.undo_groups.push(UndoGroup {
+        tx_id: String::from(tx_id),
+        workspace_root: move norm_root,
+        label: String::from(label),
+        files: move ufiles,
+    });
+
+    if (fault.kind == .after_commit_before_clean) {
+        result.fault_triggered = true;
+        result.error_message = String::from("fault injected after commit before cleanup");
+        return result;
+    }
+
+    // Verify all destination digests match after_sha256 before removing backups!
+    var all_verified = true;
+    i = 0;
+    while (i < planned.len()) {
+        match read_optional_bytes(planned[i].path.view()) {
+            ok(pair) => {
+                let (ex, cb) = move pair;
+                let ok_match = if (planned[i].delete_after) {
+                    !ex
+                } else {
+                    ex && eq_ascii_ci(sha256_hex(cb.as_slice()).view(), planned[i].after_sha256.view())
+                };
+                if (!ok_match) {
+                    all_verified = false;
+                    result.conflict_paths.push(planned[i].path.clone());
+                }
+            },
+            err(_) => {
+                all_verified = false;
+                result.conflict_paths.push(planned[i].path.clone());
+            },
+        }
+        i = i + 1;
+    }
+
+    if (all_verified) {
+        journal_buf.push_str(make_journal_line("STATE|cleaned").view());
+        discard flush_journal(journal_path.view(), journal_buf.view());
+        cleanup_tx_dir(tx_dir.view());
+        result.state = .cleaned;
+    } else {
+        result.state = .conflict_preserved;
+    }
+
+    return result;
+}
+
+/// Splits a string by ASCII delimiter `sep` into owned `String` segments.
+fn split_char(text: StringView, sep: u8): ArrayList<String> {
+    var parts = ArrayList<String>::new();
+    let b = text.bytes();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= b.len()) {
+        if (i == b.len() || b[i] == sep) {
+            parts.push(String::from_utf8_lossy(b[start..i]));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return parts;
+}
+
+/// Recovers an interrupted transaction directory by verifying journal checksums
+/// and inspecting real destination digests against both before and after images.
+pub fn recover_transaction(tx_dir: StringView): RecoveryReport {
+    var report = RecoveryReport {
+        tx_id: String::new(),
+        state: .rolled_back,
+        valid_records: 0,
+        corrupt_records: 0,
+        restored_paths: ArrayList<String>::new(),
+        verified_after_paths: ArrayList<String>::new(),
+        conflict_paths: ArrayList<String>::new(),
+        message: String::new(),
+    };
+
+    let journal_path = join_path(tx_dir, "journal.log");
+    let raw = match fs::read_to_string(journal_path.view()) {
+        ok(s) => move s,
+        err(_) => {
+            report.state = .rolled_back;
+            report.message = String::from("no durable journal found; staging discarded");
+            cleanup_tx_dir(tx_dir);
+            return report;
+        },
+    };
+
+    var saw_committed = false;
+    var saw_cleaned = false;
+    var file_exists_before = ArrayList<bool>::new();
+    var file_before_sha = ArrayList<String>::new();
+    var file_after_sha = ArrayList<String>::new();
+    var file_backup_path = ArrayList<String>::new();
+    var file_dest_path = ArrayList<String>::new();
+
+    let lines = split_char(raw.view(), 10);
+    var li: usize = 0;
+    while (li < lines.len()) {
+        let lv = lines[li].view().trim_end();
+        if (lv.is_empty()) {
+            li = li + 1;
+            continue;
+        }
+        if let pipe_idx = lv.find("|") {
+            let claimed_sum = lv.slice(0, pipe_idx);
+            let body = lv.slice(pipe_idx + 1, lv.byte_len());
+            let actual_sum = sha256_text(body);
+            if (!eq_ascii_ci(claimed_sum, actual_sum.view())) {
+                report.corrupt_records = report.corrupt_records + 1;
+                li = li + 1;
+                continue;
+            }
+            report.valid_records = report.valid_records + 1;
+
+            let fields = split_char(body, 124);
+            if (fields.len() >= 2 && fields[0].view() == "TX") {
+                report.tx_id = fields[1].clone();
+            } else if (fields.len() >= 2 && fields[0].view() == "STATE") {
+                if (fields[1].view() == "committed") {
+                    saw_committed = true;
+                } else if (fields[1].view() == "cleaned") {
+                    saw_cleaned = true;
+                }
+            } else if (fields.len() >= 8 && fields[0].view() == "FILE") {
+                file_exists_before.push(fields[2].view() == "1");
+                file_before_sha.push(fields[3].clone());
+                file_after_sha.push(fields[4].clone());
+                file_backup_path.push(fields[5].clone());
+                file_dest_path.push(fields[7].clone());
+            }
+        } else {
+            report.corrupt_records = report.corrupt_records + 1;
+        }
+        li = li + 1;
+    }
+
+    if (saw_committed || saw_cleaned) {
+        // Committed transaction: verify every destination matches after_sha256 before cleaning!
+        var i: usize = 0;
+        while (i < file_dest_path.len()) {
+            let dp = file_dest_path[i].view();
+            match read_optional_bytes(dp) {
+                ok(pair) => {
+                    let (ex, cb) = move pair;
+                    if (ex && eq_ascii_ci(sha256_hex(cb.as_slice()).view(), file_after_sha[i].view())) {
+                        report.verified_after_paths.push(String::from(dp));
+                    } else {
+                        report.conflict_paths.push(String::from(dp));
+                    }
+                },
+                err(_) => {
+                    report.conflict_paths.push(String::from(dp));
+                },
+            }
+            i = i + 1;
+        }
+        if (report.conflict_paths.len() == 0 && report.corrupt_records == 0) {
+            cleanup_tx_dir(tx_dir);
+            report.state = .cleaned;
+            report.message = String::from("recovered committed transaction and cleaned backups");
+        } else {
+            report.state = .conflict_preserved;
+            report.message = String::from("committed transaction preserved due to conflict or corrupt record");
+        }
+        return report;
+    }
+
+    // Uncommitted transaction: roll back ONLY files matching our written after_sha256!
+    var i: usize = 0;
+    while (i < file_dest_path.len()) {
+        let dp = file_dest_path[i].view();
+        let ex_before = file_exists_before[i];
+        let b_sha = file_before_sha[i].view();
+        let a_sha = file_after_sha[i].view();
+        let bp = file_backup_path[i].view();
+
+        match read_optional_bytes(dp) {
+            ok(pair) => {
+                let (cur_ex, cur_bytes) = move pair;
+                var cur_sha = String::new();
+                if (cur_ex) {
+                    cur_sha = sha256_hex(cur_bytes.as_slice());
+                }
+                if (cur_ex == ex_before && (!cur_ex || eq_ascii_ci(cur_sha.view(), b_sha))) {
+                    // Already at before-image.
+                } else if (cur_ex && eq_ascii_ci(cur_sha.view(), a_sha)) {
+                    if (ex_before) {
+                        match fs::read_bytes(bp) {
+                            ok(bak_bytes) => {
+                                match fs::write_atomic_durable(dp, bak_bytes.as_slice()) {
+                                    ok() => report.restored_paths.push(String::from(dp)),
+                                    err(_) => report.conflict_paths.push(String::from(dp)),
+                                }
+                            },
+                            err(_) => report.conflict_paths.push(String::from(dp)),
+                        }
+                    } else {
+                        match fs::remove_file(dp) {
+                            ok() => report.restored_paths.push(String::from(dp)),
+                            err(_) => report.conflict_paths.push(String::from(dp)),
+                        }
+                    }
+                } else {
+                    // External modification — preserve!
+                    report.conflict_paths.push(String::from(dp));
+                }
+            },
+            err(_) => {
+                report.conflict_paths.push(String::from(dp));
+            },
+        }
+        i = i + 1;
+    }
+
+    if (report.conflict_paths.len() > 0 || report.corrupt_records > 0) {
+        report.state = .conflict_preserved;
+        report.message = String::from("recovery preserved conflicts/corrupt tail without overwriting");
+    } else {
+        cleanup_tx_dir(tx_dir);
+        report.state = .rolled_back;
+        report.message = String::from("recovery rolled back uncommitted transaction cleanly");
+    }
+    return report;
+}
+
+/// Applies an `UndoGroup` in reverse (undo) or forward (redo) through the journaled transaction engine.
+fn replay_undo_group(group: &UndoGroup, tx_id: StringView, is_redo: bool): TxResult {
+    var result = TxResult {
+        tx_id: String::from(tx_id),
+        state: .planned,
+        tx_dir: String::new(),
+        files_planned: group.files.len(),
+        files_replaced: 0,
+        files_rolled_back: 0,
+        conflict_paths: ArrayList<String>::new(),
+        error_message: String::new(),
+        fault_triggered: false,
+        undo_groups: ArrayList<UndoGroup>::new(),
+    };
+
+    // Check every file matches expected current digest first (never overwrite external edits!).
+    var i: usize = 0;
+    while (i < group.files.len()) {
+        let f = &group.files[i];
+        let expected_sha = if (is_redo) { f.before_sha256.view() } else { f.after_sha256.view() };
+        let expected_exists = if (is_redo) { f.existed_before } else { true };
+        match read_optional_bytes(f.path.view()) {
+            ok(pair) => {
+                let (cur_ex, cur_bytes) = move pair;
+                var cur_sha = String::new();
+                if (cur_ex) {
+                    cur_sha = sha256_hex(cur_bytes.as_slice());
+                }
+                if (cur_ex != expected_exists || (cur_ex && !eq_ascii_ci(cur_sha.view(), expected_sha))) {
+                    result.conflict_paths.push(f.path.clone());
+                }
+            },
+            err(_) => {
+                result.conflict_paths.push(f.path.clone());
+            },
+        }
+        i = i + 1;
+    }
+
+    if (result.conflict_paths.len() > 0) {
+        result.state = .conflict_preserved;
+        result.error_message = String::from("undo/redo aborted to preserve conflicting external edits");
+        return result;
+    }
+
+    var edits = ArrayList<FileEdit>::with_capacity(group.files.len());
+    i = 0;
+    while (i < group.files.len()) {
+        let f = &group.files[i];
+        if (is_redo) {
+            let after_text = String::from_utf8_lossy(f.after_bytes.as_slice());
+            var end_b: usize = 0;
+            if (f.existed_before) {
+                end_b = f.before_bytes.len();
+            }
+            var ed = FileEdit::new(f.path.view(), f.before_sha256.view(), 0, end_b, after_text.view());
+            ed.allow_generated = true;
+            edits.push(move ed);
+        } else {
+            if (!f.existed_before) {
+                edits.push(FileEdit::new_delete(f.path.view(), f.after_sha256.view()));
+            } else {
+                let before_text = String::from_utf8_lossy(f.before_bytes.as_slice());
+                var ed = FileEdit::new(
+                    f.path.view(),
+                    f.after_sha256.view(),
+                    0,
+                    f.after_bytes.len(),
+                    before_text.view()
+                );
+                ed.allow_generated = true;
+                edits.push(move ed);
+            }
+        }
+        i = i + 1;
+    }
+
+    if (edits.len() == 0) {
+        result.state = .cleaned;
+        return result;
+    }
+
+    let lbl = if (is_redo) { "redo" } else { "undo" };
+    var tx_res = execute_transaction(group.workspace_root.view(), tx_id, lbl, &edits, FaultInjection::none());
+    tx_res.files_replaced = tx_res.files_replaced + result.files_replaced;
+    return tx_res;
+}
+
+/// Undoes a committed `UndoGroup` atomically without clobbering conflicting external edits.
+pub fn undo_group(group: &UndoGroup, tx_id: StringView): TxResult {
+    return replay_undo_group(group, tx_id, false);
+}
+
+/// Redoes a previously undone `UndoGroup` atomically without clobbering conflicting external edits.
+pub fn redo_group(group: &UndoGroup, tx_id: StringView): TxResult {
+    return replay_undo_group(group, tx_id, true);
+}

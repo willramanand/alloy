@@ -1,0 +1,272 @@
+/// Flat byte-string reference oracle (`ByteOracle`) for differential verification
+/// of `StudioDocument` and `Transaction` against a trivially correct implementation.
+module oracle;
+
+import coords;
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+
+/// A simple non-overlapping half-open byte splice used by `ByteOracle`.
+pub struct OracleEdit {
+    pub start: usize;
+    pub end: usize;
+    pub inserted: String;
+}
+
+/// Affinity for remapping an anchor offset across edits.
+pub enum OracleAffinity: Copy {
+    left,
+    right,
+}
+
+/// Trivial flat byte-vector reference document. Zero piece-table logic, zero trees, zero caching.
+pub struct ByteOracle {
+    data: ArrayList<u8>;
+}
+
+/// Creates an empty `ByteOracle`.
+pub fn ByteOracle::new(): ByteOracle {
+    return ByteOracle { data: ArrayList<u8>::new() };
+}
+
+/// Creates a `ByteOracle` from UTF-8 text.
+pub fn ByteOracle::from_str(text: StringView): ByteOracle {
+    var data = ArrayList<u8>::new();
+    let b = text.bytes();
+    data.reserve(b.len());
+    var i: usize = 0;
+    while (i < b.len()) {
+        data.push(b[i]);
+        i += 1;
+    }
+    return ByteOracle { data: move data };
+}
+
+/// Creates a `ByteOracle` from raw bytes.
+pub fn ByteOracle::from_bytes(bytes: Slice<u8>): ByteOracle {
+    var data = ArrayList<u8>::new();
+    data.reserve(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        data.push(bytes[i]);
+        i += 1;
+    }
+    return ByteOracle { data: move data };
+}
+
+/// Total UTF-8 byte length.
+pub fn ByteOracle.byte_len(): usize => self.data.len();
+
+/// Raw byte slice view.
+pub fn ByteOracle.bytes(): Slice<u8> => self.data.as_slice();
+
+/// Full document text as an owned `String` (reference use only).
+pub fn ByteOracle.text(): String {
+    let sl = self.data.as_slice();
+    match utf8::view(sl) {
+        ok(v) => {
+            return String::from(v);
+        },
+        err(_) => {
+            return String::from_utf8_lossy(sl);
+        },
+    };
+}
+
+/// Exact slice `[start, end)` copied as `String`.
+pub fn ByteOracle.slice_range(start: usize, end: usize): String fails coords::CoordError {
+    let sl = self.data.as_slice();
+    try coords::validate_edit_range(sl, start, end);
+    match utf8::view(sl[start..end]) {
+        ok(v) => {
+            return ok(String::from(v));
+        },
+        err(_) => {
+            return err(coords::CoordError::invalid_utf8);
+        },
+    };
+}
+
+/// Number of lines (`LF_count + 1`).
+pub fn ByteOracle.line_count(): usize {
+    return coords::count_lfs(self.data.as_slice()) + 1;
+}
+
+/// Byte offset where zero-based `target_line` begins.
+pub fn ByteOracle.line_start_byte(target_line: usize): usize {
+    if (target_line == 0) {
+        return 0;
+    }
+    let sl = self.data.as_slice();
+    var line: usize = 0;
+    var i: usize = 0;
+    while (i < sl.len()) {
+        if (sl[i] == 10) {
+            line += 1;
+            if (line == target_line) {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    return sl.len();
+}
+
+/// Byte offset immediately after `target_line` (including its newline bytes if present).
+pub fn ByteOracle.line_end_byte(target_line: usize): usize {
+    let sl = self.data.as_slice();
+    var line: usize = 0;
+    var i: usize = 0;
+    while (i < sl.len()) {
+        if (sl[i] == 10) {
+            if (line == target_line) {
+                return i + 1;
+            }
+            line += 1;
+        }
+        i += 1;
+    }
+    return sl.len();
+}
+
+/// Converts a byte offset to `(line, utf8_byte_col)`.
+pub fn ByteOracle.byte_to_line_col(byte_off: usize): coords::TextPosition {
+    let sl = self.data.as_slice();
+    var lim = byte_off;
+    if (lim > sl.len()) {
+        lim = sl.len();
+    }
+    var line: usize = 0;
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < lim) {
+        if (sl[i] == 10) {
+            line += 1;
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+    return coords::TextPosition { line: line, col: lim - line_start };
+}
+
+/// Converts `(line, utf8_byte_col)` to an absolute byte offset (clamping to line end).
+pub fn ByteOracle.line_col_to_byte(line: usize, col: usize): usize {
+    let start = self.line_start_byte(line);
+    let end = self.line_end_byte(line);
+    let max_col = end - start;
+    if (col > max_col) {
+        return end;
+    }
+    return start + col;
+}
+
+/// Returns true if `off` is a valid cursor boundary (scalar boundary and not mid-CRLF).
+pub fn ByteOracle.is_cursor_boundary(off: usize): bool {
+    return coords::is_cursor_boundary(self.data.as_slice(), off);
+}
+
+/// Converts a byte offset to `(line, utf16_col)`.
+pub fn ByteOracle.byte_to_line_utf16(byte_off: usize): coords::TextPosition fails coords::CoordError {
+    let sl = self.data.as_slice();
+    try coords::validate_edit_offset(sl, byte_off);
+    let lc = self.byte_to_line_col(byte_off);
+    let ls = self.line_start_byte(lc.line);
+    let le = self.line_end_byte(lc.line);
+    let u16_col = try coords::byte_col_to_utf16_col(sl[ls..le], lc.col);
+    return ok(coords::TextPosition { line: lc.line, col: u16_col });
+}
+
+/// Converts `(line, utf16_col)` to an absolute byte offset.
+pub fn ByteOracle.line_utf16_to_byte(line: usize, utf16_col: usize): usize fails coords::CoordError {
+    let sl = self.data.as_slice();
+    let ls = self.line_start_byte(line);
+    let le = self.line_end_byte(line);
+    let b_col = try coords::utf16_col_to_byte_col(sl[ls..le], utf16_col);
+    return ok(ls + b_col);
+}
+
+/// Direct flat splice `[start, end) -> inserted` with full boundary validation.
+pub mut fn ByteOracle.apply_splice(start: usize, end: usize, inserted: StringView): bool fails coords::CoordError {
+    let sl = self.data.as_slice();
+    try coords::validate_edit_range(sl, start, end);
+    let ins_b = inserted.bytes();
+    if (!utf8::validate(ins_b)) {
+        return err(coords::CoordError::invalid_utf8);
+    }
+    var next = ArrayList<u8>::new();
+    next.reserve(sl.len() - (end - start) + ins_b.len());
+    var i: usize = 0;
+    while (i < start) {
+        next.push(sl[i]);
+        i += 1;
+    }
+    var j: usize = 0;
+    while (j < ins_b.len()) {
+        next.push(ins_b[j]);
+        j += 1;
+    }
+    var k = end;
+    while (k < sl.len()) {
+        next.push(sl[k]);
+        k += 1;
+    }
+    self.data = move next;
+    return ok(true);
+}
+
+/// Remaps a single anchor offset across a single validated splice `[start, end) -> ins_len`.
+pub fn remap_anchor_single(
+    offset: usize,
+    affinity: OracleAffinity,
+    start: usize,
+    end: usize,
+    ins_len: usize
+): usize {
+    if (offset < start) {
+        return offset;
+    }
+    if (offset > end) {
+        return offset - (end - start) + ins_len;
+    }
+    if (start == end) {
+        // Pure insertion at anchor offset
+        return match affinity {
+            .left => start,
+            .right => start + ins_len,
+        };
+    }
+    if (offset == start) {
+        return start;
+    }
+    if (offset == end) {
+        return start + ins_len;
+    }
+    // Strictly inside replaced/deleted range [start, end)
+    return match affinity {
+        .left => start,
+        .right => start + ins_len,
+    };
+}
+
+/// Compares the oracle's exact bytes against `other` byte-for-byte.
+pub fn ByteOracle.equals_bytes(other: Slice<u8>): bool {
+    let sl = self.data.as_slice();
+    if (sl.len() != other.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < sl.len()) {
+        if (sl[i] != other[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Compares the oracle's exact bytes against a UTF-8 `StringView`.
+pub fn ByteOracle.equals_str(other: StringView): bool {
+    return self.equals_bytes(other.bytes());
+}

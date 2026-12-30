@@ -1,0 +1,1358 @@
+/// Real Git adapter (`git status --porcelain=v2 -z` byte-aware parser, worktrees, diffs,
+/// safe selective hunk stage/unstage with preview validation) and virtualized 100,000-line
+/// patience+Myers diff model with O(viewport) page slicing (P12.1-P12.2).
+module git_adapter;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::ops;
+import std::path::Path;
+import std::path::PathView;
+import std::process::command::Command;
+import std::process::command::find_program;
+import std::string::String;
+import std::string::StringView;
+
+/// Errors returned by Git operations and diff/patch parsing.
+pub enum GitError: Copy, ops::Eq {
+    command_failed,
+    io_error,
+    parse_error,
+    stale_preview,
+    binary_or_ambiguous,
+    invalid_hunk_index,
+    patch_apply_failed,
+}
+
+/// Entry kind parsed from `git status --porcelain=v2 -z`.
+pub enum StatusEntryKind: Copy, ops::Eq {
+    ordinary,
+    renamed_or_copied,
+    unmerged,
+    untracked,
+    ignored,
+}
+
+/// Single parsed entry preserving exact raw path bytes (including spaces, tabs, newlines, non-ASCII).
+pub struct GitStatusEntry {
+    pub kind: StatusEntryKind;
+    /// Index (staged) status byte ('.', 'M', 'A', 'D', 'R', 'C', 'U', '?', '!').
+    pub index_status: u8;
+    /// Worktree (unstaged) status byte.
+    pub worktree_status: u8;
+    pub is_submodule: bool;
+    pub submodule_commit_changed: bool;
+    pub submodule_tracked_changes: bool;
+    pub submodule_untracked_changes: bool;
+    pub mode_head: String;
+    pub mode_index: String;
+    pub mode_worktree: String;
+    pub oid_head: String;
+    pub oid_index: String;
+    /// Exact unescaped raw path bytes relative to repo root.
+    pub path_bytes: ArrayList<u8>;
+    /// Lossy UTF-8 display string.
+    pub path_display: String;
+    /// Exact unescaped raw original path bytes for renames/copies (`2 ...`).
+    pub orig_path_bytes: ArrayList<u8>;
+    pub orig_path_display: String;
+    pub rename_score: u32;
+    pub is_copy: bool;
+}
+
+/// Full parsed output of `git status --porcelain=v2 -z --branch`.
+pub struct GitStatus {
+    pub branch_oid: String;
+    pub branch_head: String;
+    pub branch_upstream: String;
+    pub is_detached: bool;
+    pub is_initial: bool;
+    pub ahead: i32;
+    pub behind: i32;
+    pub entries: ArrayList<GitStatusEntry>;
+}
+
+/// Worktree entry parsed from `git worktree list --porcelain -z`.
+pub struct WorktreeInfo {
+    pub path_bytes: ArrayList<u8>;
+    pub path_display: String;
+    pub head_oid: String;
+    pub branch: String;
+    pub is_bare: bool;
+    pub is_detached: bool;
+    pub is_locked: bool;
+}
+
+/// Distinct comparison scope (P12.1.2).
+pub enum DiffScope: Copy, ops::Eq {
+    base_index,
+    index_worktree,
+    worktree_buffer,
+    index_buffer,
+}
+
+/// Line kind inside a unified diff hunk.
+pub enum DiffLineKind: Copy, ops::Eq {
+    context,
+    added,
+    removed,
+    no_newline_marker,
+}
+
+/// Single line inside a parsed diff hunk.
+pub struct HunkLine {
+    pub kind: DiffLineKind;
+    pub bytes: ArrayList<u8>;
+}
+
+/// Parsed unified diff hunk with exact line counts and raw bytes.
+pub struct DiffHunk {
+    pub old_start: usize;
+    pub old_count: usize;
+    pub new_start: usize;
+    pub new_count: usize;
+    pub header: String;
+    pub lines: ArrayList<HunkLine>;
+}
+
+/// Parsed file diff (base/index, index/worktree, or buffer).
+pub struct FileDiff {
+    pub scope: DiffScope;
+    pub path_bytes: ArrayList<u8>;
+    pub is_binary: bool;
+    pub header_lines: ArrayList<String>;
+    pub hunks: ArrayList<DiffHunk>;
+}
+
+/// Precondition snapshot captured when a diff preview is shown to the user.
+pub struct HunkPreviewGuard {
+    pub path: String;
+    pub expected_index_oid: String;
+    pub expected_worktree_digest: u64;
+    pub expected_worktree_len: usize;
+}
+
+/// Lightweight row in a virtualized diff (`VirtualDiff`).
+pub struct VirtualDiffRow: Copy {
+    pub kind: u8; // 0 = equal, 1 = delete, 2 = insert
+    pub old_line: u32; // 1-based line number, 0 if absent
+    pub new_line: u32; // 1-based line number, 0 if absent
+}
+
+/// Viewport slice returned in O(viewport) time.
+pub struct DiffViewportPage {
+    pub total_rows: usize;
+    pub start_row: usize;
+    pub rows: ArrayList<VirtualDiffRow>;
+}
+
+/// Side-by-side paired row for O(viewport) rendering.
+pub struct SideBySideRow: Copy {
+    pub left_line: u32; // 0 if blank
+    pub right_line: u32; // 0 if blank
+    pub left_kind: u8; // 0 = equal, 1 = delete, 3 = empty
+    pub right_kind: u8; // 0 = equal, 2 = insert, 3 = empty
+}
+
+/// Side-by-side viewport slice.
+pub struct SideBySidePage {
+    pub total_rows: usize;
+    pub start_row: usize;
+    pub rows: ArrayList<SideBySideRow>;
+}
+
+fn fnv1a_bytes(bytes: Slice<u8>): u64 {
+    var h: u64 = 14695981039346656037;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        h = (h ^ (bytes[i] as u64)) *% 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+fn copy_bytes(src: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn bytes_starts_with(hay: Slice<u8>, prefix: Slice<u8>): bool {
+    if (prefix.len() > hay.len()) { return false; }
+    return bytes_eq(hay[0..prefix.len()], prefix);
+}
+
+fn parse_usize_ascii(bytes: Slice<u8>): usize fails GitError {
+    if (bytes.len() == 0) { return err(GitError::parse_error); }
+    var v: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b < 48 || b > 57) { return err(GitError::parse_error); }
+        v = v * 10 + ((b - 48) as usize);
+        i += 1;
+    }
+    return ok(v);
+}
+
+fn parse_i32_ascii(bytes: Slice<u8>): i32 {
+    if (bytes.len() == 0) { return 0; }
+    var idx: usize = 0;
+    var neg = false;
+    if (bytes[0] == 45) { neg = true; idx = 1; }
+    else if (bytes[0] == 43) { idx = 1; }
+    var v: i32 = 0;
+    while (idx < bytes.len() && bytes[idx] >= 48 && bytes[idx] <= 57) {
+        v = v * 10 + ((bytes[idx] - 48) as i32);
+        idx += 1;
+    }
+    return if (neg) { -v } else { v };
+}
+
+fn find_space(bytes: Slice<u8>, from: usize): usize {
+    var i = from;
+    while (i < bytes.len() && bytes[i] != 32) {
+        i += 1;
+    }
+    return i;
+}
+
+fn next_nul(bytes: Slice<u8>, from: usize): usize {
+    var i = from;
+    while (i < bytes.len() && bytes[i] != 0) {
+        i += 1;
+    }
+    return i;
+}
+
+struct SpanRange {
+    start: usize;
+    end: usize;
+}
+
+fn split_n_fields(rec: Slice<u8>, max_fields: usize): (ArrayList<SpanRange>, usize) {
+    var fields = ArrayList<SpanRange>::with_capacity(max_fields);
+    var pos: usize = 0;
+    var count: usize = 0;
+    while (count < max_fields && pos < rec.len()) {
+        let sp = find_space(rec, pos);
+        fields.push(SpanRange { start: pos, end: sp });
+        count += 1;
+        pos = if (sp < rec.len()) { sp + 1 } else { sp };
+    }
+    return (move fields, pos);
+}
+
+/// Byte-aware NUL-delimited parser for `git status --porcelain=v2 -z [--branch]`.
+/// Preserves spaces, tabs, newlines, quotes, and non-ASCII bytes verbatim in `path_bytes`.
+pub fn parse_status_porcelain_v2_z(bytes: Slice<u8>): GitStatus fails GitError {
+    var st = GitStatus {
+        branch_oid: String::new(),
+        branch_head: String::new(),
+        branch_upstream: String::new(),
+        is_detached: false,
+        is_initial: false,
+        ahead: 0,
+        behind: 0,
+        entries: ArrayList<GitStatusEntry>::new(),
+    };
+    var pos: usize = 0;
+    while (pos < bytes.len()) {
+        let nul = next_nul(bytes, pos);
+        let rec = bytes[pos..nul];
+        pos = if (nul < bytes.len()) { nul + 1 } else { nul };
+        if (rec.len() == 0) { continue; }
+
+        let tag = rec[0];
+        if (tag == 35 && rec.len() >= 2 && rec[1] == 32) {
+            // Branch header line: `# branch.xxx <value>`
+            let body = rec[2..rec.len()];
+            if (bytes_starts_with(body, "branch.oid ".bytes())) {
+                let v = body[11..body.len()];
+                st.branch_oid = String::from_utf8_lossy(v);
+                if (bytes_eq(v, "(initial)".bytes())) { st.is_initial = true; }
+            } else if (bytes_starts_with(body, "branch.head ".bytes())) {
+                let v = body[12..body.len()];
+                st.branch_head = String::from_utf8_lossy(v);
+                if (bytes_eq(v, "(detached)".bytes())) { st.is_detached = true; }
+            } else if (bytes_starts_with(body, "branch.upstream ".bytes())) {
+                st.branch_upstream = String::from_utf8_lossy(body[16..body.len()]);
+            } else if (bytes_starts_with(body, "branch.ab ".bytes())) {
+                let ab = body[10..body.len()];
+                let sp = find_space(ab, 0);
+                st.ahead = parse_i32_ascii(ab[0..sp]);
+                if (sp + 1 < ab.len()) {
+                    let b = parse_i32_ascii(ab[(sp + 1)..ab.len()]);
+                    st.behind = if (b < 0) { -b } else { b };
+                }
+            }
+        } else if (tag == 49 && rec.len() >= 2 && rec[1] == 32) {
+            // Ordinary: `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+            let (f, p_start) = split_n_fields(rec, 8);
+            if (f.len() < 8) { return err(GitError::parse_error); }
+            let xy = rec[f[1].start..f[1].end];
+            let sub = rec[f[2].start..f[2].end];
+            if (xy.len() < 2 || sub.len() < 4) { return err(GitError::parse_error); }
+            let raw_path = rec[p_start..rec.len()];
+            st.entries.push(GitStatusEntry {
+                kind: .ordinary,
+                index_status: xy[0],
+                worktree_status: xy[1],
+                is_submodule: sub[0] == 83,
+                submodule_commit_changed: sub[1] == 67,
+                submodule_tracked_changes: sub[2] == 77,
+                submodule_untracked_changes: sub[3] == 85,
+                mode_head: String::from_utf8_lossy(rec[f[3].start..f[3].end]),
+                mode_index: String::from_utf8_lossy(rec[f[4].start..f[4].end]),
+                mode_worktree: String::from_utf8_lossy(rec[f[5].start..f[5].end]),
+                oid_head: String::from_utf8_lossy(rec[f[6].start..f[6].end]),
+                oid_index: String::from_utf8_lossy(rec[f[7].start..f[7].end]),
+                path_bytes: copy_bytes(raw_path),
+                path_display: String::from_utf8_lossy(raw_path),
+                orig_path_bytes: ArrayList<u8>::new(),
+                orig_path_display: String::new(),
+                rename_score: 0,
+                is_copy: false,
+            });
+        } else if (tag == 50 && rec.len() >= 2 && rec[1] == 32) {
+            // Rename/Copy: `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0`
+            let (f, p_start) = split_n_fields(rec, 9);
+            if (f.len() < 9) { return err(GitError::parse_error); }
+            let xy = rec[f[1].start..f[1].end];
+            let sub = rec[f[2].start..f[2].end];
+            let xscore = rec[f[8].start..f[8].end];
+            if (xy.len() < 2 || sub.len() < 4 || xscore.len() < 1) { return err(GitError::parse_error); }
+            let raw_path = rec[p_start..rec.len()];
+            let orig_nul = next_nul(bytes, pos);
+            let orig_path = bytes[pos..orig_nul];
+            pos = if (orig_nul < bytes.len()) { orig_nul + 1 } else { orig_nul };
+            let is_copy = xscore[0] == 67;
+            var score: u32 = 0;
+            if (xscore.len() > 1) {
+                match parse_usize_ascii(xscore[1..xscore.len()]) {
+                    ok(v) => { score = v as u32; },
+                    err(_e) => { score = 0; },
+                }
+            }
+            st.entries.push(GitStatusEntry {
+                kind: .renamed_or_copied,
+                index_status: xy[0],
+                worktree_status: xy[1],
+                is_submodule: sub[0] == 83,
+                submodule_commit_changed: sub[1] == 67,
+                submodule_tracked_changes: sub[2] == 77,
+                submodule_untracked_changes: sub[3] == 85,
+                mode_head: String::from_utf8_lossy(rec[f[3].start..f[3].end]),
+                mode_index: String::from_utf8_lossy(rec[f[4].start..f[4].end]),
+                mode_worktree: String::from_utf8_lossy(rec[f[5].start..f[5].end]),
+                oid_head: String::from_utf8_lossy(rec[f[6].start..f[6].end]),
+                oid_index: String::from_utf8_lossy(rec[f[7].start..f[7].end]),
+                path_bytes: copy_bytes(raw_path),
+                path_display: String::from_utf8_lossy(raw_path),
+                orig_path_bytes: copy_bytes(orig_path),
+                orig_path_display: String::from_utf8_lossy(orig_path),
+                rename_score: score,
+                is_copy: is_copy,
+            });
+        } else if (tag == 117 && rec.len() >= 2 && rec[1] == 32) {
+            // Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+            let (f, p_start) = split_n_fields(rec, 10);
+            if (f.len() < 10) { return err(GitError::parse_error); }
+            let xy = rec[f[1].start..f[1].end];
+            let sub = rec[f[2].start..f[2].end];
+            if (xy.len() < 2 || sub.len() < 4) { return err(GitError::parse_error); }
+            let raw_path = rec[p_start..rec.len()];
+            st.entries.push(GitStatusEntry {
+                kind: .unmerged,
+                index_status: xy[0],
+                worktree_status: xy[1],
+                is_submodule: sub[0] == 83,
+                submodule_commit_changed: sub[1] == 67,
+                submodule_tracked_changes: sub[2] == 77,
+                submodule_untracked_changes: sub[3] == 85,
+                mode_head: String::from_utf8_lossy(rec[f[3].start..f[3].end]),
+                mode_index: String::from_utf8_lossy(rec[f[4].start..f[4].end]),
+                mode_worktree: String::from_utf8_lossy(rec[f[6].start..f[6].end]),
+                oid_head: String::from_utf8_lossy(rec[f[7].start..f[7].end]),
+                oid_index: String::from_utf8_lossy(rec[f[8].start..f[8].end]),
+                path_bytes: copy_bytes(raw_path),
+                path_display: String::from_utf8_lossy(raw_path),
+                orig_path_bytes: ArrayList<u8>::new(),
+                orig_path_display: String::new(),
+                rename_score: 0,
+                is_copy: false,
+            });
+        } else if (tag == 63 && rec.len() >= 2 && rec[1] == 32) {
+            let raw_path = rec[2..rec.len()];
+            st.entries.push(GitStatusEntry {
+                kind: .untracked,
+                index_status: 63,
+                worktree_status: 63,
+                is_submodule: false,
+                submodule_commit_changed: false,
+                submodule_tracked_changes: false,
+                submodule_untracked_changes: false,
+                mode_head: String::new(),
+                mode_index: String::new(),
+                mode_worktree: String::new(),
+                oid_head: String::new(),
+                oid_index: String::new(),
+                path_bytes: copy_bytes(raw_path),
+                path_display: String::from_utf8_lossy(raw_path),
+                orig_path_bytes: ArrayList<u8>::new(),
+                orig_path_display: String::new(),
+                rename_score: 0,
+                is_copy: false,
+            });
+        } else if (tag == 33 && rec.len() >= 2 && rec[1] == 32) {
+            let raw_path = rec[2..rec.len()];
+            st.entries.push(GitStatusEntry {
+                kind: .ignored,
+                index_status: 33,
+                worktree_status: 33,
+                is_submodule: false,
+                submodule_commit_changed: false,
+                submodule_tracked_changes: false,
+                submodule_untracked_changes: false,
+                mode_head: String::new(),
+                mode_index: String::new(),
+                mode_worktree: String::new(),
+                oid_head: String::new(),
+                oid_index: String::new(),
+                path_bytes: copy_bytes(raw_path),
+                path_display: String::from_utf8_lossy(raw_path),
+                orig_path_bytes: ArrayList<u8>::new(),
+                orig_path_display: String::new(),
+                rename_score: 0,
+                is_copy: false,
+            });
+        }
+    }
+    return ok(st);
+}
+
+/// Byte-aware parser for `git worktree list --porcelain -z`.
+pub fn parse_worktree_list_z(bytes: Slice<u8>): ArrayList<WorktreeInfo> {
+    var out = ArrayList<WorktreeInfo>::new();
+    var has_cur = false;
+    var cur = WorktreeInfo {
+        path_bytes: ArrayList<u8>::new(),
+        path_display: String::new(),
+        head_oid: String::new(),
+        branch: String::new(),
+        is_bare: false,
+        is_detached: false,
+        is_locked: false,
+    };
+    var pos: usize = 0;
+    while (pos < bytes.len()) {
+        let nul = next_nul(bytes, pos);
+        let rec = bytes[pos..nul];
+        pos = if (nul < bytes.len()) { nul + 1 } else { nul };
+        if (rec.len() == 0) {
+            if (has_cur) {
+                out.push(move cur);
+                cur = WorktreeInfo {
+                    path_bytes: ArrayList<u8>::new(),
+                    path_display: String::new(),
+                    head_oid: String::new(),
+                    branch: String::new(),
+                    is_bare: false,
+                    is_detached: false,
+                    is_locked: false,
+                };
+                has_cur = false;
+            }
+            continue;
+        }
+        if (bytes_starts_with(rec, "worktree ".bytes())) {
+            let p = rec[9..rec.len()];
+            cur.path_bytes = copy_bytes(p);
+            cur.path_display = String::from_utf8_lossy(p);
+            has_cur = true;
+        } else if (bytes_starts_with(rec, "HEAD ".bytes())) {
+            cur.head_oid = String::from_utf8_lossy(rec[5..rec.len()]);
+        } else if (bytes_starts_with(rec, "branch ".bytes())) {
+            cur.branch = String::from_utf8_lossy(rec[7..rec.len()]);
+        } else if (bytes_eq(rec, "bare".bytes())) {
+            cur.is_bare = true;
+        } else if (bytes_eq(rec, "detached".bytes())) {
+            cur.is_detached = true;
+        } else if (bytes_starts_with(rec, "locked".bytes())) {
+            cur.is_locked = true;
+        }
+    }
+    if (has_cur) {
+        out.push(move cur);
+    }
+    return out;
+}
+
+fn resolve_git_bin(): Path fails GitError {
+    match find_program("git") {
+        ok(opt) => {
+            if let found = move opt {
+                return ok(move found);
+            }
+            return err(GitError::command_failed);
+        },
+        err(_e) => { return err(GitError::io_error); },
+    }
+}
+
+/// Runs `git` with explicit arguments (never shell-interpolated).
+pub fn run_git(repo_dir: PathView, args: Slice<StringView>): ArrayList<u8> fails GitError {
+    let git_bin = try resolve_git_bin();
+    let repo_s = repo_dir.to_string_lossy();
+    var repo_clean = repo_s.view();
+    if let stripped = repo_s.view().strip_prefix("\\\\?\\") {
+        repo_clean = stripped;
+    }
+    var cmd = Command::new(git_bin.as_path_view()).arg("-c").arg("core.quotepath=false").arg("-C").arg(repo_clean);
+    var i: usize = 0;
+    while (i < args.len()) {
+        let next_cmd = (move cmd).arg(args[i]);
+        cmd = move next_cmd;
+        i += 1;
+    }
+    let out = match cmd.output() {
+        ok(o) => move o,
+        err(_e) => { return err(GitError::io_error); },
+    };
+    if (!out.status.success()) {
+        return err(GitError::command_failed);
+    }
+    return ok(move out.stdout);
+}
+
+/// Runs `git` allowing exit code 1 (used for `git diff --no-index` which exits 1 when diffs exist).
+fn run_git_allow_diff(repo_dir: PathView, args: Slice<StringView>): ArrayList<u8> fails GitError {
+    let git_bin = try resolve_git_bin();
+    let repo_s = repo_dir.to_string_lossy();
+    var repo_clean = repo_s.view();
+    if let stripped = repo_s.view().strip_prefix("\\\\?\\") {
+        repo_clean = stripped;
+    }
+    var cmd = Command::new(git_bin.as_path_view()).arg("-c").arg("core.quotepath=false").arg("-C").arg(repo_clean);
+    var i: usize = 0;
+    while (i < args.len()) {
+        let next_cmd = (move cmd).arg(args[i]);
+        cmd = move next_cmd;
+        i += 1;
+    }
+    let out = match cmd.output() {
+        ok(o) => move o,
+        err(_e) => { return err(GitError::io_error); },
+    };
+    var code: i32 = -1;
+    if let c = out.status.code() { code = c; }
+    if (code != 0 && code != 1) {
+        return err(GitError::command_failed);
+    }
+    return ok(move out.stdout);
+}
+
+/// Fetches real repository status using `git status --porcelain=v2 -z --branch --ignored=matching`.
+pub fn git_status(repo_dir: PathView): GitStatus fails GitError {
+    let args: StringView[5] = ["status", "--porcelain=v2", "-z", "--branch", "--ignored=matching"];
+    let raw = try run_git(repo_dir, args[0..5]);
+    return parse_status_porcelain_v2_z(raw.as_slice());
+}
+
+/// Lists all worktrees in `repo_dir`.
+pub fn git_worktrees(repo_dir: PathView): ArrayList<WorktreeInfo> fails GitError {
+    let args: StringView[4] = ["worktree", "list", "--porcelain", "-z"];
+    let raw = try run_git(repo_dir, args[0..4]);
+    return ok(parse_worktree_list_z(raw.as_slice()));
+}
+
+/// Parses unified diff output into structured hunks.
+pub fn parse_unified_diff(bytes: Slice<u8>, scope: DiffScope, path: StringView): FileDiff {
+    var headers = ArrayList<String>::new();
+    var hunks = ArrayList<DiffHunk>::new();
+    var is_binary = false;
+    var in_hunk = false;
+    var cur_hunk = DiffHunk {
+        old_start: 0, old_count: 0, new_start: 0, new_count: 0,
+        header: String::new(),
+        lines: ArrayList<HunkLine>::new(),
+    };
+
+    var pos: usize = 0;
+    while (pos < bytes.len()) {
+        var nl = pos;
+        while (nl < bytes.len() && bytes[nl] != 10) {
+            nl += 1;
+        }
+        let line_full = bytes[pos..nl];
+        pos = if (nl < bytes.len()) { nl + 1 } else { nl };
+
+        if (bytes_starts_with(line_full, "Binary files ".bytes()) || bytes_starts_with(line_full, "GIT binary patch".bytes())) {
+            is_binary = true;
+            headers.push(String::from_utf8_lossy(line_full));
+            continue;
+        }
+        if (bytes_starts_with(line_full, "@@ -".bytes())) {
+            if (in_hunk) {
+                hunks.push(move cur_hunk);
+            }
+            in_hunk = true;
+            let (os, oc, ns, nc) = parse_hunk_header(line_full);
+            cur_hunk = DiffHunk {
+                old_start: os,
+                old_count: oc,
+                new_start: ns,
+                new_count: nc,
+                header: String::from_utf8_lossy(line_full),
+                lines: ArrayList<HunkLine>::new(),
+            };
+            continue;
+        }
+        if (!in_hunk) {
+            headers.push(String::from_utf8_lossy(line_full));
+        } else {
+            if (line_full.len() == 0) {
+                cur_hunk.lines.push(HunkLine { kind: .context, bytes: ArrayList<u8>::new() });
+            } else {
+                let c = line_full[0];
+                if (c == 32) {
+                    cur_hunk.lines.push(HunkLine { kind: .context, bytes: copy_bytes(line_full[1..line_full.len()]) });
+                } else if (c == 43) {
+                    cur_hunk.lines.push(HunkLine { kind: .added, bytes: copy_bytes(line_full[1..line_full.len()]) });
+                } else if (c == 45) {
+                    cur_hunk.lines.push(HunkLine { kind: .removed, bytes: copy_bytes(line_full[1..line_full.len()]) });
+                } else if (c == 92) {
+                    cur_hunk.lines.push(HunkLine { kind: .no_newline_marker, bytes: copy_bytes(line_full) });
+                } else {
+                    cur_hunk.lines.push(HunkLine { kind: .context, bytes: copy_bytes(line_full) });
+                }
+            }
+        }
+    }
+    if (in_hunk) {
+        hunks.push(move cur_hunk);
+    }
+    return FileDiff {
+        scope: scope,
+        path_bytes: copy_bytes(path.bytes()),
+        is_binary: is_binary,
+        header_lines: move headers,
+        hunks: move hunks,
+    };
+}
+
+fn parse_hunk_header(line: Slice<u8>): (usize, usize, usize, usize) {
+    // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@ ...`
+    var os: usize = 0;
+    var oc: usize = 1;
+    var ns: usize = 0;
+    var nc: usize = 1;
+    if (line.len() < 4) { return (os, oc, ns, nc); }
+    var i: usize = 4; // skip "@@ -"
+    var num_start = i;
+    while (i < line.len() && line[i] >= 48 && line[i] <= 57) { i += 1; }
+    match parse_usize_ascii(line[num_start..i]) { ok(v) => { os = v; }, err(_e) => {}, }
+    if (i < line.len() && line[i] == 44) {
+        i += 1;
+        num_start = i;
+        while (i < line.len() && line[i] >= 48 && line[i] <= 57) { i += 1; }
+        match parse_usize_ascii(line[num_start..i]) { ok(v) => { oc = v; }, err(_e) => {}, }
+    }
+    while (i < line.len() && line[i] != 43) { i += 1; }
+    if (i < line.len()) {
+        i += 1; // skip '+'
+        num_start = i;
+        while (i < line.len() && line[i] >= 48 && line[i] <= 57) { i += 1; }
+        match parse_usize_ascii(line[num_start..i]) { ok(v) => { ns = v; }, err(_e) => {}, }
+        if (i < line.len() && line[i] == 44) {
+            i += 1;
+            num_start = i;
+            while (i < line.len() && line[i] >= 48 && line[i] <= 57) { i += 1; }
+            match parse_usize_ascii(line[num_start..i]) { ok(v) => { nc = v; }, err(_e) => {}, }
+        }
+    }
+    return (os, oc, ns, nc);
+}
+
+/// Gets `HEAD` vs index diff for `rel_path`.
+pub fn diff_base_index(repo_dir: PathView, rel_path: StringView): FileDiff fails GitError {
+    let args: StringView[6] = ["diff", "--cached", "--no-color", "-U3", "--", rel_path];
+    let raw = try run_git_allow_diff(repo_dir, args[0..6]);
+    return ok(parse_unified_diff(raw.as_slice(), .base_index, rel_path));
+}
+
+/// Gets index vs working tree diff for `rel_path`.
+pub fn diff_index_worktree(repo_dir: PathView, rel_path: StringView): FileDiff fails GitError {
+    let args: StringView[5] = ["diff", "--no-color", "-U3", "--", rel_path];
+    let raw = try run_git_allow_diff(repo_dir, args[0..5]);
+    return ok(parse_unified_diff(raw.as_slice(), .index_worktree, rel_path));
+}
+
+fn join_repo_path(repo_dir: PathView, rel_path: StringView): Path {
+    var s = String::from(repo_dir.to_string_lossy().view());
+    if (!s.is_empty()) {
+        let last = s.as_bytes()[s.len() - 1];
+        if (last != 47 && last != 92) {
+            s.push_byte(47);
+        }
+    }
+    s.push_str(rel_path);
+    return Path::from(s.view());
+}
+
+/// Reads current index blob OID for `rel_path` (empty string if absent from index).
+pub fn read_index_oid(repo_dir: PathView, rel_path: StringView): String {
+    var spec = String::from(":");
+    spec.push_str(rel_path);
+    let args: StringView[3] = ["rev-parse", "--verify", spec.view()];
+    match run_git(repo_dir, args[0..3]) {
+        ok(raw) => {
+            var end = raw.len();
+            while (end > 0 && (raw[end - 1] == 10 || raw[end - 1] == 13)) { end -= 1; }
+            return String::from_utf8_lossy(raw.as_slice()[0..end]);
+        },
+        err(_e) => { return String::new(); },
+    }
+}
+
+/// Captures a preview guard matching current index OID and worktree file bytes.
+pub fn capture_preview_guard(repo_dir: PathView, rel_path: StringView): HunkPreviewGuard fails GitError {
+    let oid = read_index_oid(repo_dir, rel_path);
+    let full = join_repo_path(repo_dir, rel_path);
+    let bytes = match fs::read_bytes(full.as_path_view()) {
+        ok(b) => move b,
+        err(_e) => { return err(GitError::io_error); },
+    };
+    return ok(HunkPreviewGuard {
+        path: String::from(rel_path),
+        expected_index_oid: move oid,
+        expected_worktree_digest: fnv1a_bytes(bytes.as_slice()),
+        expected_worktree_len: bytes.len(),
+    });
+}
+
+fn verify_preview_guard(repo_dir: PathView, guard: &HunkPreviewGuard) fails GitError {
+    let cur_oid = read_index_oid(repo_dir, guard.path.view());
+    if (!bytes_eq(cur_oid.as_bytes(), guard.expected_index_oid.as_bytes())) {
+        return err(GitError::stale_preview);
+    }
+    let full = join_repo_path(repo_dir, guard.path.view());
+    let bytes = match fs::read_bytes(full.as_path_view()) {
+        ok(b) => move b,
+        err(_e) => { return err(GitError::io_error); },
+    };
+    if (bytes.len() != guard.expected_worktree_len) {
+        return err(GitError::stale_preview);
+    }
+    if (fnv1a_bytes(bytes.as_slice()) != guard.expected_worktree_digest) {
+        return err(GitError::stale_preview);
+    }
+    return ok();
+}
+
+fn build_single_hunk_patch(diff: &FileDiff, hunk_index: usize): ArrayList<u8> fails GitError {
+    if (diff.is_binary) {
+        return err(GitError::binary_or_ambiguous);
+    }
+    if (hunk_index >= diff.hunks.len()) {
+        return err(GitError::invalid_hunk_index);
+    }
+    var patch = ArrayList<u8>::new();
+    var i: usize = 0;
+    while (i < diff.header_lines.len()) {
+        let hb = diff.header_lines[i].as_bytes();
+        var j: usize = 0;
+        while (j < hb.len()) { patch.push(hb[j]); j += 1; }
+        patch.push(10);
+        i += 1;
+    }
+    let h = &diff.hunks[hunk_index];
+    let hhb = h.header.as_bytes();
+    var hi: usize = 0;
+    while (hi < hhb.len()) { patch.push(hhb[hi]); hi += 1; }
+    patch.push(10);
+    i = 0;
+    while (i < h.lines.len()) {
+        let ln = &h.lines[i];
+        match ln.kind {
+            .context => { patch.push(32); },
+            .added => { patch.push(43); },
+            .removed => { patch.push(45); },
+            .no_newline_marker => {},
+        }
+        var j: usize = 0;
+        while (j < ln.bytes.len()) { patch.push(ln.bytes[j]); j += 1; }
+        patch.push(10);
+        i += 1;
+    }
+    return ok(patch);
+}
+
+/// Gets unsaved-buffer diff against index (`against_index = true`) or working tree (`false`).
+pub fn diff_unsaved_buffer(
+    repo_dir: PathView,
+    rel_path: StringView,
+    buffer_bytes: Slice<u8>,
+    against_index: bool
+): VirtualDiff fails GitError {
+    var base_bytes = ArrayList<u8>::new();
+    if (against_index) {
+        var spec = String::from(":");
+        spec.push_str(rel_path);
+        let args: StringView[2] = ["show", spec.view()];
+        match run_git(repo_dir, args[0..2]) {
+            ok(raw) => { base_bytes = move raw; },
+            err(_e) => { base_bytes = ArrayList<u8>::new(); },
+        }
+    } else {
+        let full = join_repo_path(repo_dir, rel_path);
+        match fs::read_bytes(full.as_path_view()) {
+            ok(raw) => { base_bytes = move raw; },
+            err(_e) => { base_bytes = ArrayList<u8>::new(); },
+        }
+    }
+    return ok(compute_virtual_diff(base_bytes.as_slice(), buffer_bytes));
+}
+
+fn apply_cached_patch(repo_dir: PathView, patch_bytes: Slice<u8>, reverse: bool) fails GitError {
+    let tmp_dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => { return err(GitError::io_error); },
+    };
+    let tmp_name = if (reverse) { "agni_unstage_hunk.patch" } else { "agni_stage_hunk.patch" };
+    let patch_path = join_repo_path(tmp_dir.path(), tmp_name);
+    match fs::write_file(patch_path.as_path_view(), patch_bytes) {
+        ok() => {},
+        err(_e) => { return err(GitError::io_error); },
+    }
+    let patch_str = patch_path.to_string_lossy();
+    var patch_clean = patch_str.view();
+    if let stripped = patch_str.view().strip_prefix("\\\\?\\") {
+        patch_clean = stripped;
+    }
+    let check_ok = if (reverse) {
+        let args: StringView[5] = ["apply", "--cached", "-R", "--check", patch_clean];
+        run_git(repo_dir, args[0..5])
+    } else {
+        let args: StringView[4] = ["apply", "--cached", "--check", patch_clean];
+        run_git(repo_dir, args[0..4])
+    };
+    match move check_ok {
+        ok(_v) => {},
+        err(_e) => {
+            discard fs::remove_file(patch_path.as_path_view());
+            return err(GitError::patch_apply_failed);
+        },
+    }
+    let apply_res = if (reverse) {
+        let args: StringView[4] = ["apply", "--cached", "-R", patch_clean];
+        run_git(repo_dir, args[0..4])
+    } else {
+        let args: StringView[3] = ["apply", "--cached", patch_clean];
+        run_git(repo_dir, args[0..3])
+    };
+    discard fs::remove_file(patch_path.as_path_view());
+    match move apply_res {
+        ok(_v) => { return ok(); },
+        err(_e) => { return err(GitError::patch_apply_failed); },
+    }
+}
+
+/// Safely stages a single hunk after verifying index OID and worktree bytes match `guard`.
+/// Preserves unrelated index entries and worktree/unsaved edits.
+pub fn stage_hunk_checked(
+    repo_dir: PathView,
+    diff: &FileDiff,
+    hunk_index: usize,
+    guard: &HunkPreviewGuard
+) fails GitError {
+    if (diff.is_binary) {
+        return err(GitError::binary_or_ambiguous);
+    }
+    try verify_preview_guard(repo_dir, guard);
+    let patch = try build_single_hunk_patch(diff, hunk_index);
+    return apply_cached_patch(repo_dir, patch.as_slice(), false);
+}
+
+/// Safely unstages a single hunk after verifying index OID and worktree bytes match `guard`.
+/// Preserves unrelated index entries and worktree/unsaved edits.
+pub fn unstage_hunk_checked(
+    repo_dir: PathView,
+    diff: &FileDiff,
+    hunk_index: usize,
+    guard: &HunkPreviewGuard
+) fails GitError {
+    if (diff.is_binary) {
+        return err(GitError::binary_or_ambiguous);
+    }
+    try verify_preview_guard(repo_dir, guard);
+    let patch = try build_single_hunk_patch(diff, hunk_index);
+    return apply_cached_patch(repo_dir, patch.as_slice(), true);
+}
+
+// ============================================================================
+// Virtualized 100,000-line Patience + Myers Diff Model with O(viewport) paging
+// ============================================================================
+
+/// Line offset index avoiding any per-line heap String allocations.
+pub struct LineIndex {
+    starts: ArrayList<usize>;
+    ends: ArrayList<usize>;
+    hashes: ArrayList<u64>;
+}
+
+fn build_line_index(bytes: Slice<u8>): LineIndex {
+    var starts = ArrayList<usize>::new();
+    var ends = ArrayList<usize>::new();
+    var hashes = ArrayList<u64>::new();
+    if (bytes.len() == 0) {
+        return LineIndex { starts: move starts, ends: move ends, hashes: move hashes };
+    }
+    var pos: usize = 0;
+    while (pos < bytes.len()) {
+        let ls = pos;
+        var h: u64 = 14695981039346656037;
+        while (pos < bytes.len() && bytes[pos] != 10) {
+            h = (h ^ (bytes[pos] as u64)) *% 1099511628211;
+            pos += 1;
+        }
+        starts.push(ls);
+        ends.push(pos);
+        hashes.push(h);
+        if (pos < bytes.len() && bytes[pos] == 10) {
+            pos += 1;
+        }
+    }
+    return LineIndex { starts: move starts, ends: move ends, hashes: move hashes };
+}
+
+fn lines_equal(old_b: Slice<u8>, old_idx: &LineIndex, oi: usize, new_b: Slice<u8>, new_idx: &LineIndex, ni: usize): bool {
+    if (old_idx.hashes[oi] != new_idx.hashes[ni]) { return false; }
+    let os = old_idx.starts[oi];
+    let oe = old_idx.ends[oi];
+    let ns = new_idx.starts[ni];
+    let ne = new_idx.ends[ni];
+    if ((oe - os) != (ne - ns)) { return false; }
+    return bytes_eq(old_b[os..oe], new_b[ns..ne]);
+}
+
+/// Compact virtualized diff backing 100,000+ line files with O(viewport) page slicing.
+pub struct VirtualDiff {
+    rows: ArrayList<VirtualDiffRow>;
+    pub added_count: usize;
+    pub removed_count: usize;
+    pub equal_count: usize;
+}
+
+/// Computes a virtualized line diff using prefix/suffix trimming + unique-line patience
+/// anchors + Myers fallback on small changed regions (handles 100,000+ lines rapidly).
+pub fn compute_virtual_diff(old_bytes: Slice<u8>, new_bytes: Slice<u8>): VirtualDiff {
+    let old_idx = build_line_index(old_bytes);
+    let new_idx = build_line_index(new_bytes);
+    let n = old_idx.starts.len();
+    let m = new_idx.starts.len();
+
+    var rows = ArrayList<VirtualDiffRow>::with_capacity(if (n > m) { n + 64 } else { m + 64 });
+    var added: usize = 0;
+    var removed: usize = 0;
+    var equal: usize = 0;
+
+    diff_range(
+        old_bytes, &old_idx, 0, n,
+        new_bytes, &new_idx, 0, m,
+        &mut rows, &mut added, &mut removed, &mut equal,
+        0
+    );
+
+    return VirtualDiff {
+        rows: move rows,
+        added_count: added,
+        removed_count: removed,
+        equal_count: equal,
+    };
+}
+
+struct AnchorPair {
+    old_i: usize;
+    new_i: usize;
+}
+
+fn diff_range(
+    old_b: Slice<u8>, old_idx: &LineIndex, o_start_in: usize, o_end_in: usize,
+    new_b: Slice<u8>, new_idx: &LineIndex, n_start_in: usize, n_end_in: usize,
+    rows: &mut ArrayList<VirtualDiffRow>,
+    added: &mut usize,
+    removed: &mut usize,
+    equal: &mut usize,
+    depth: u32
+) {
+    var o_start = o_start_in;
+    var o_end = o_end_in;
+    var n_start = n_start_in;
+    var n_end = n_end_in;
+
+    // 1. Common prefix
+    while (o_start < o_end && n_start < n_end && lines_equal(old_b, old_idx, o_start, new_b, new_idx, n_start)) {
+        rows.push(VirtualDiffRow { kind: 0, old_line: (o_start + 1) as u32, new_line: (n_start + 1) as u32 });
+        *equal = *equal + 1;
+        o_start += 1;
+        n_start += 1;
+    }
+
+    // 2. Common suffix (defer emission)
+    var suf_len: usize = 0;
+    while (o_end > o_start && n_end > n_start && lines_equal(old_b, old_idx, o_end - 1, new_b, new_idx, n_end - 1)) {
+        o_end -= 1;
+        n_end -= 1;
+        suf_len += 1;
+    }
+
+    let o_len = o_end - o_start;
+    let n_len = n_end - n_start;
+
+    if (o_len == 0) {
+        var j = n_start;
+        while (j < n_end) {
+            rows.push(VirtualDiffRow { kind: 2, old_line: 0, new_line: (j + 1) as u32 });
+            *added = *added + 1;
+            j += 1;
+        }
+    } else if (n_len == 0) {
+        var i = o_start;
+        while (i < o_end) {
+            rows.push(VirtualDiffRow { kind: 1, old_line: (i + 1) as u32, new_line: 0 });
+            *removed = *removed + 1;
+            i += 1;
+        }
+    } else if (o_len <= 1024 && n_len <= 1024) {
+        // Myers shortest edit script for bounded hunks.
+        myers_diff_block(old_b, old_idx, o_start, o_end, new_b, new_idx, n_start, n_end, rows, added, removed, equal);
+    } else if (depth < 16) {
+        // Patience anchors: unique line hashes appearing exactly once in both ranges.
+        let anchors = find_patience_anchors(old_b, old_idx, o_start, o_end, new_b, new_idx, n_start, n_end);
+        if (anchors.len() == 0) {
+            var i = o_start;
+            while (i < o_end) {
+                rows.push(VirtualDiffRow { kind: 1, old_line: (i + 1) as u32, new_line: 0 });
+                *removed = *removed + 1;
+                i += 1;
+            }
+            var j = n_start;
+            while (j < n_end) {
+                rows.push(VirtualDiffRow { kind: 2, old_line: 0, new_line: (j + 1) as u32 });
+                *added = *added + 1;
+                j += 1;
+            }
+        } else {
+            var cur_o = o_start;
+            var cur_n = n_start;
+            var ai: usize = 0;
+            while (ai < anchors.len()) {
+                let a = anchors[ai];
+                diff_range(old_b, old_idx, cur_o, a.old_i, new_b, new_idx, cur_n, a.new_i, rows, added, removed, equal, depth + 1);
+                rows.push(VirtualDiffRow { kind: 0, old_line: (a.old_i + 1) as u32, new_line: (a.new_i + 1) as u32 });
+                *equal = *equal + 1;
+                cur_o = a.old_i + 1;
+                cur_n = a.new_i + 1;
+                ai += 1;
+            }
+            diff_range(old_b, old_idx, cur_o, o_end, new_b, new_idx, cur_n, n_end, rows, added, removed, equal, depth + 1);
+        }
+    } else {
+        var i = o_start;
+        while (i < o_end) {
+            rows.push(VirtualDiffRow { kind: 1, old_line: (i + 1) as u32, new_line: 0 });
+            *removed = *removed + 1;
+            i += 1;
+        }
+        var j = n_start;
+        while (j < n_end) {
+            rows.push(VirtualDiffRow { kind: 2, old_line: 0, new_line: (j + 1) as u32 });
+            *added = *added + 1;
+            j += 1;
+        }
+    }
+
+    // Emit common suffix.
+    var s: usize = 0;
+    while (s < suf_len) {
+        rows.push(VirtualDiffRow { kind: 0, old_line: (o_end + s + 1) as u32, new_line: (n_end + s + 1) as u32 });
+        *equal = *equal + 1;
+        s += 1;
+    }
+}
+
+fn find_patience_anchors(
+    old_b: Slice<u8>, old_idx: &LineIndex, o_start: usize, o_end: usize,
+    new_b: Slice<u8>, new_idx: &LineIndex, n_start: usize, n_end: usize
+): ArrayList<AnchorPair> {
+    var old_map = Map<u64, usize>::with_capacity(o_end - o_start);
+    let sentinel: usize = 18446744073709551615;
+    var i = o_start;
+    while (i < o_end) {
+        let h = old_idx.hashes[i];
+        if (old_map.contains_key(&h)) {
+            old_map.insert(h, sentinel);
+        } else {
+            old_map.insert(h, i);
+        }
+        i += 1;
+    }
+    var new_map = Map<u64, usize>::with_capacity(n_end - n_start);
+    var j = n_start;
+    while (j < n_end) {
+        let h = new_idx.hashes[j];
+        if (new_map.contains_key(&h)) {
+            new_map.insert(h, sentinel);
+        } else {
+            new_map.insert(h, j);
+        }
+        j += 1;
+    }
+    // Collect unique matches in new-order with strictly increasing old_i (patience LIS).
+    var matches = ArrayList<AnchorPair>::new();
+    j = n_start;
+    while (j < n_end) {
+        let h = new_idx.hashes[j];
+        if let n_pos_ref = new_map.get(&h) {
+            if (*n_pos_ref != sentinel) {
+                if let o_pos_ref = old_map.get(&h) {
+                    let oi = *o_pos_ref;
+                    if (oi != sentinel && lines_equal(old_b, old_idx, oi, new_b, new_idx, j)) {
+                        matches.push(AnchorPair { old_i: oi, new_i: j });
+                    }
+                }
+            }
+        }
+        j += 1;
+    }
+    if (matches.len() == 0) {
+        return matches;
+    }
+    // LIS over old_i using patience piles.
+    var tail_idx = ArrayList<usize>::new();
+    var prev = ArrayList<usize>::with_capacity(matches.len());
+    var k: usize = 0;
+    while (k < matches.len()) {
+        prev.push(sentinel);
+        let oi = matches[k].old_i;
+        var lo: usize = 0;
+        var hi = tail_idx.len();
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2;
+            if (matches[tail_idx[mid]].old_i < oi) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo > 0) {
+            prev[k] = tail_idx[lo - 1];
+        }
+        if (lo == tail_idx.len()) {
+            tail_idx.push(k);
+        } else {
+            tail_idx[lo] = k;
+        }
+        k += 1;
+    }
+    var rev = ArrayList<AnchorPair>::new();
+    var cur = tail_idx[tail_idx.len() - 1];
+    while (cur != sentinel) {
+        rev.push(matches[cur]);
+        cur = prev[cur];
+    }
+    var out = ArrayList<AnchorPair>::with_capacity(rev.len());
+    var ri = rev.len();
+    while (ri > 0) {
+        ri -= 1;
+        out.push(rev[ri]);
+    }
+    return out;
+}
+
+fn myers_diff_block(
+    old_b: Slice<u8>, old_idx: &LineIndex, o_start: usize, o_end: usize,
+    new_b: Slice<u8>, new_idx: &LineIndex, n_start: usize, n_end: usize,
+    rows: &mut ArrayList<VirtualDiffRow>,
+    added: &mut usize,
+    removed: &mut usize,
+    equal: &mut usize
+) {
+    let n = o_end - o_start;
+    let m = n_end - n_start;
+    let max_d = n + m;
+    let limit_d = if (max_d > 256) { 256 } else { max_d };
+    let offset = limit_d + 1;
+    let v_len = offset * 2 + 2;
+
+    var v = ArrayList<i32>::with_capacity(v_len);
+    var t: usize = 0;
+    while (t < v_len) { v.push(0); t += 1; }
+
+    var trace = ArrayList<ArrayList<i32>>::new();
+    var found_d: usize = limit_d + 1;
+    var d: usize = 0;
+    while (d <= limit_d) {
+        var snap = ArrayList<i32>::with_capacity(v_len);
+        t = 0;
+        while (t < v_len) { snap.push(v[t]); t += 1; }
+        trace.push(move snap);
+
+        var k_signed = -(d as i32);
+        let d_signed = d as i32;
+        while (k_signed <= d_signed) {
+            let k_idx = ((offset as i32) + k_signed) as usize;
+            var x: i32 = 0;
+            if (k_signed == -d_signed || (k_signed != d_signed && v[k_idx - 1] < v[k_idx + 1])) {
+                x = v[k_idx + 1];
+            } else {
+                x = v[k_idx - 1] + 1;
+            }
+            var y = x - k_signed;
+            while ((x as usize) < n && (y as usize) < m && lines_equal(old_b, old_idx, o_start + (x as usize), new_b, new_idx, n_start + (y as usize))) {
+                x += 1;
+                y += 1;
+            }
+            v[k_idx] = x;
+            if ((x as usize) >= n && (y as usize) >= m) {
+                found_d = d;
+                break;
+            }
+            k_signed += 2;
+        }
+        if (found_d <= limit_d) { break; }
+        d += 1;
+    }
+
+    if (found_d > limit_d) {
+        // Fallback linear delete+insert when edit distance exceeds budget.
+        var i = o_start;
+        while (i < o_end) {
+            rows.push(VirtualDiffRow { kind: 1, old_line: (i + 1) as u32, new_line: 0 });
+            *removed = *removed + 1;
+            i += 1;
+        }
+        var j = n_start;
+        while (j < n_end) {
+            rows.push(VirtualDiffRow { kind: 2, old_line: 0, new_line: (j + 1) as u32 });
+            *added = *added + 1;
+            j += 1;
+        }
+        return;
+    }
+
+    var rev = ArrayList<VirtualDiffRow>::new();
+    var x = n as i32;
+    var y = m as i32;
+    var bd = found_d;
+    while (bd > 0) {
+        let prev_v = &trace[bd];
+        let k_signed = x - y;
+        let k_idx = ((offset as i32) + k_signed) as usize;
+        let bd_s = bd as i32;
+        var prev_k: i32 = 0;
+        if (k_signed == -bd_s || (k_signed != bd_s && prev_v[k_idx - 1] < prev_v[k_idx + 1])) {
+            prev_k = k_signed + 1;
+        } else {
+            prev_k = k_signed - 1;
+        }
+        let prev_x = prev_v[((offset as i32) + prev_k) as usize];
+        let prev_y = prev_x - prev_k;
+
+        while (x > prev_x && y > prev_y) {
+            x -= 1;
+            y -= 1;
+            rev.push(VirtualDiffRow { kind: 0, old_line: (o_start + (x as usize) + 1) as u32, new_line: (n_start + (y as usize) + 1) as u32 });
+            *equal = *equal + 1;
+        }
+        if (x == prev_x) {
+            y -= 1;
+            rev.push(VirtualDiffRow { kind: 2, old_line: 0, new_line: (n_start + (y as usize) + 1) as u32 });
+            *added = *added + 1;
+        } else {
+            x -= 1;
+            rev.push(VirtualDiffRow { kind: 1, old_line: (o_start + (x as usize) + 1) as u32, new_line: 0 });
+            *removed = *removed + 1;
+        }
+        bd -= 1;
+    }
+    while (x > 0 && y > 0) {
+        x -= 1;
+        y -= 1;
+        rev.push(VirtualDiffRow { kind: 0, old_line: (o_start + (x as usize) + 1) as u32, new_line: (n_start + (y as usize) + 1) as u32 });
+        *equal = *equal + 1;
+    }
+    var ri = rev.len();
+    while (ri > 0) {
+        ri -= 1;
+        rows.push(rev[ri]);
+    }
+}
+
+/// Total virtualized rows.
+pub fn VirtualDiff.total_rows(): usize {
+    return self.rows.len();
+}
+
+/// O(viewport) slice of unified diff rows.
+pub fn VirtualDiff.page(start_row: usize, row_count: usize): DiffViewportPage {
+    let total = self.rows.len();
+    var out = ArrayList<VirtualDiffRow>::new();
+    if (start_row >= total || row_count == 0) {
+        return DiffViewportPage { total_rows: total, start_row: start_row, rows: move out };
+    }
+    let end = if (start_row + row_count < total) { start_row + row_count } else { total };
+    out.reserve(end - start_row);
+    var i = start_row;
+    while (i < end) {
+        out.push(self.rows[i]);
+        i += 1;
+    }
+    return DiffViewportPage { total_rows: total, start_row: start_row, rows: move out };
+}
+
+/// O(viewport) side-by-side slice pairing adjacent delete/insert rows.
+pub fn VirtualDiff.side_by_side_page(start_row: usize, row_count: usize): SideBySidePage {
+    let total = self.rows.len();
+    var out = ArrayList<SideBySideRow>::new();
+    if (start_row >= total || row_count == 0) {
+        return SideBySidePage { total_rows: total, start_row: start_row, rows: move out };
+    }
+    var i = start_row;
+    while (i < total && out.len() < row_count) {
+        let r = self.rows[i];
+        if (r.kind == 0) {
+            out.push(SideBySideRow { left_line: r.old_line, right_line: r.new_line, left_kind: 0, right_kind: 0 });
+            i += 1;
+        } else if (r.kind == 1) {
+            if (i + 1 < total && self.rows[i + 1].kind == 2) {
+                let r2 = self.rows[i + 1];
+                out.push(SideBySideRow { left_line: r.old_line, right_line: r2.new_line, left_kind: 1, right_kind: 2 });
+                i += 2;
+            } else {
+                out.push(SideBySideRow { left_line: r.old_line, right_line: 0, left_kind: 1, right_kind: 3 });
+                i += 1;
+            }
+        } else {
+            out.push(SideBySideRow { left_line: 0, right_line: r.new_line, left_kind: 3, right_kind: 2 });
+            i += 1;
+        }
+    }
+    return SideBySidePage { total_rows: total, start_row: start_row, rows: move out };
+}

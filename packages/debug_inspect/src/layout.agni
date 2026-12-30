@@ -1,0 +1,638 @@
+/// Target-specific type layout inspector (P09.2).
+/// Computes concrete ABI layouts, marks generic/unsupported types symbolic/unknown,
+/// and verifies layouts against REAL compiled Agni native `size_of`/`align_of`/offset probes.
+module layout;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::ops::Eq;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+
+/// Target platform ABI properties for layout computation.
+pub struct LayoutTarget {
+    pub name: String;
+    pub pointer_bytes: usize;
+    pub max_scalar_align: usize;
+    pub os: String;
+    pub arch: String;
+    pub abi: String;
+    pub qualified: bool;
+}
+
+pub fn target_windows_x64(): LayoutTarget {
+    return LayoutTarget {
+        name: String::from("windows-x64"),
+        pointer_bytes: 8,
+        max_scalar_align: 8,
+        os: String::from("windows"),
+        arch: String::from("x86_64"),
+        abi: String::from("msvc"),
+        qualified: true,
+    };
+}
+
+pub fn target_linux_x64(): LayoutTarget {
+    return LayoutTarget {
+        name: String::from("linux-x64"),
+        pointer_bytes: 8,
+        max_scalar_align: 8,
+        os: String::from("linux"),
+        arch: String::from("x86_64"),
+        abi: String::from("sysv"),
+        qualified: false,
+    };
+}
+
+pub fn target_macos_arm64(): LayoutTarget {
+    return LayoutTarget {
+        name: String::from("macos-arm64"),
+        pointer_bytes: 8,
+        max_scalar_align: 8,
+        os: String::from("macos"),
+        arch: String::from("aarch64"),
+        abi: String::from("darwin"),
+        qualified: false,
+    };
+}
+
+pub fn target_windows_arm64(): LayoutTarget {
+    return LayoutTarget {
+        name: String::from("windows-arm64"),
+        pointer_bytes: 8,
+        max_scalar_align: 8,
+        os: String::from("windows"),
+        arch: String::from("aarch64"),
+        abi: String::from("msvc"),
+        qualified: false,
+    };
+}
+
+pub fn target_from_name(name: StringView): LayoutTarget? {
+    if (name == "windows-x64") {
+        return target_windows_x64();
+    }
+    if (name == "linux-x64") {
+        return target_linux_x64();
+    }
+    if (name == "macos-arm64") {
+        return target_macos_arm64();
+    }
+    if (name == "windows-arm64") {
+        return target_windows_arm64();
+    }
+    return null;
+}
+
+/// Source of a layout observation.
+pub enum LayoutEvidence: Copy, Eq {
+    computed_abi,
+    native_probe,
+    compiler_export,
+    symbolic_unknown,
+}
+
+fn layout_evidence_code(e: LayoutEvidence): u8 {
+    return match e {
+        .computed_abi => 0,
+        .native_probe => 1,
+        .compiler_export => 2,
+        .symbolic_unknown => 3,
+    };
+}
+
+pub fn LayoutEvidence::Eq.eq(other: &Self): bool {
+    return layout_evidence_code(*self) == layout_evidence_code(*other);
+}
+
+pub fn layout_evidence_label(e: LayoutEvidence): StringView {
+    return match e {
+        .computed_abi => "computed_abi",
+        .native_probe => "native_probe",
+        .compiler_export => "compiler_export",
+        .symbolic_unknown => "symbolic_unknown",
+    };
+}
+
+/// Field specification input for layout calculation.
+pub struct FieldSpec {
+    pub name: String;
+    pub type_name: String;
+    pub size: usize;
+    pub align: usize;
+    pub is_known: bool;
+}
+
+pub fn FieldSpec::concrete(name: StringView, type_name: StringView, size: usize, align: usize): FieldSpec {
+    return FieldSpec {
+        name: String::from(name),
+        type_name: String::from(type_name),
+        size: size,
+        align: align,
+        is_known: true,
+    };
+}
+
+pub fn FieldSpec::unknown(name: StringView, type_name: StringView): FieldSpec {
+    return FieldSpec {
+        name: String::from(name),
+        type_name: String::from(type_name),
+        size: 0,
+        align: 0,
+        is_known: false,
+    };
+}
+
+/// Resolved field layout with exact offset and preceding padding bytes.
+pub struct FieldLayout {
+    pub name: String;
+    pub type_name: String;
+    pub offset: usize;
+    pub size: usize;
+    pub align: usize;
+    pub padding_before: usize;
+    pub is_known: bool;
+}
+
+/// Enum variant representation entry.
+pub struct VariantLayout {
+    pub name: String;
+    pub tag_value: u64;
+    pub payload_offset: usize;
+    pub payload_size: usize;
+    pub is_known: bool;
+}
+
+/// Complete layout record for a concrete or symbolic type on a specific target.
+pub struct TypeLayout {
+    pub type_name: String;
+    pub target_name: String;
+    pub size: usize;
+    pub align: usize;
+    pub internal_padding: usize;
+    pub tail_padding: usize;
+    pub fields: ArrayList<FieldLayout>;
+    pub variants: ArrayList<VariantLayout>;
+    pub repr_kind: String;
+    pub is_concrete: bool;
+    pub is_symbolic: bool;
+    pub is_unstable: bool;
+    pub evidence: LayoutEvidence;
+    pub verified_against_native: bool;
+    pub unknown_reason: String;
+}
+
+/// Observed size/align/field-offsets from running a real compiled Agni native probe.
+pub struct NativeLayoutObservation {
+    pub type_name: String;
+    pub size: usize;
+    pub align: usize;
+    pub field_offsets: ArrayList<usize>;
+    pub field_names: ArrayList<String>;
+}
+
+/// Result of comparing computed vs native-observed layout.
+pub struct LayoutVerification {
+    pub type_name: String;
+    pub matched: bool;
+    pub expected_size: usize;
+    pub observed_size: usize;
+    pub expected_align: usize;
+    pub observed_align: usize;
+    pub mismatch_detail: String;
+}
+
+/// Target comparison outcome; refuses comparison if either target was not checked separately.
+pub struct TargetLayoutComparison {
+    pub comparable: bool;
+    pub size_equal: bool;
+    pub align_equal: bool;
+    pub offsets_equal: bool;
+    pub reason: String;
+}
+
+fn align_up(value: usize, align: usize): usize {
+    if (align <= 1) {
+        return value;
+    }
+    let rem = value % align;
+    if (rem == 0) {
+        return value;
+    }
+    return value + (align - rem);
+}
+
+/// Returns `(size, align)` for a known concrete primitive/pointer/slice type on `target`,
+/// or `null` if the type is generic, user-defined, or unsupported.
+pub fn known_primitive_layout(type_name: StringView, target: &LayoutTarget): (usize, usize)? {
+    let t = type_name.trim();
+    if (t == "void" || t == "()") {
+        return (0, 1);
+    }
+    if (t == "bool" || t == "u8" || t == "i8") {
+        return (1, 1);
+    }
+    if (t == "u16" || t == "i16") {
+        return (2, 2);
+    }
+    if (t == "u32" || t == "i32" || t == "f32" || t == "char") {
+        return (4, 4);
+    }
+    if (t == "u64" || t == "i64" || t == "f64") {
+        var a: usize = 8;
+        if (target.max_scalar_align < 8) {
+            a = target.max_scalar_align;
+        }
+        return (8, a);
+    }
+    if (t == "u128" || t == "i128") {
+        return (16, 16);
+    }
+    if (t == "usize" || t == "isize" || t == "c_size") {
+        return (target.pointer_bytes, target.pointer_bytes);
+    }
+    if (t.ends_with("*") || t.starts_with("&")) {
+        return (target.pointer_bytes, target.pointer_bytes);
+    }
+    if (t.starts_with("Slice<") || t.starts_with("SliceMut<")) {
+        return (target.pointer_bytes * 2, target.pointer_bytes);
+    }
+    return null;
+}
+
+/// Creates a symbolic/unknown layout record for generic, unsized, or unsupported types.
+pub fn mark_symbolic_layout(type_name: StringView, target: &LayoutTarget, reason: StringView): TypeLayout {
+    return TypeLayout {
+        type_name: String::from(type_name),
+        target_name: target.name.clone(),
+        size: 0,
+        align: 0,
+        internal_padding: 0,
+        tail_padding: 0,
+        fields: ArrayList<FieldLayout>::new(),
+        variants: ArrayList<VariantLayout>::new(),
+        repr_kind: String::from("symbolic"),
+        is_concrete: false,
+        is_symbolic: true,
+        is_unstable: true,
+        evidence: .symbolic_unknown,
+        verified_against_native: false,
+        unknown_reason: String::from(reason),
+    };
+}
+
+/// Computes natural C-ABI struct layout from explicit `FieldSpec` entries.
+/// If any field is unknown/generic or has align 0, returns a symbolic/unknown layout immediately.
+pub fn compute_struct_layout(
+    type_name: StringView,
+    target: &LayoutTarget,
+    fields: Slice<FieldSpec>,
+    repr_kind: StringView,
+    is_unstable: bool
+): TypeLayout {
+    var resolved = ArrayList<FieldLayout>::new();
+    var cursor: usize = 0;
+    var max_align: usize = 1;
+    var internal_pad: usize = 0;
+
+    for (i in 0..fields.len()) {
+        let f = &fields[i];
+        if (!f.is_known || f.align == 0) {
+            var reason = String::from("field has unknown/symbolic layout: ");
+            reason.push_str(f.name.view());
+            reason.push_str(": ");
+            reason.push_str(f.type_name.view());
+            return mark_symbolic_layout(type_name, target, reason.view());
+        }
+        let aligned_off = align_up(cursor, f.align);
+        let pad_before = aligned_off - cursor;
+        internal_pad += pad_before;
+        resolved.push(FieldLayout {
+            name: f.name.clone(),
+            type_name: f.type_name.clone(),
+            offset: aligned_off,
+            size: f.size,
+            align: f.align,
+            padding_before: pad_before,
+            is_known: true,
+        });
+        cursor = aligned_off + f.size;
+        if (f.align > max_align) {
+            max_align = f.align;
+        }
+    }
+
+    let total_size = align_up(cursor, max_align);
+    let tail_pad = total_size - cursor;
+
+    return TypeLayout {
+        type_name: String::from(type_name),
+        target_name: target.name.clone(),
+        size: total_size,
+        align: max_align,
+        internal_padding: internal_pad,
+        tail_padding: tail_pad,
+        fields: move resolved,
+        variants: ArrayList<VariantLayout>::new(),
+        repr_kind: String::from(repr_kind),
+        is_concrete: true,
+        is_symbolic: false,
+        is_unstable: is_unstable,
+        evidence: .computed_abi,
+        verified_against_native: false,
+        unknown_reason: String::new(),
+    };
+}
+
+/// Computes layout for an `Optional<T>` (`{ tag: OptionalTag, value: T }`).
+/// Marks niche-optimized pointer/reference optionals and unknown inner types as symbolic/unknown
+/// (never invents 16B for an 8B niche-optimized pointer optional!).
+pub fn compute_optional_layout(
+    type_name: StringView,
+    target: &LayoutTarget,
+    inner_type: StringView,
+    inner_size: usize,
+    inner_align: usize
+): TypeLayout {
+    let it = inner_type.trim();
+    if (it.ends_with("*") || it.starts_with("&")) {
+        return mark_symbolic_layout(
+            type_name,
+            target,
+            "niche-optimized pointer/reference optional; verify via native probe"
+        );
+    }
+    var specs = ArrayList<FieldSpec>::new();
+    specs.push(FieldSpec::concrete("tag", "OptionalTag", 1, 1));
+    specs.push(FieldSpec::concrete("value", inner_type, inner_size, inner_align));
+    var lay = compute_struct_layout(type_name, target, specs.as_slice(), "tagged_optional", true);
+    if (!lay.is_concrete || lay.is_symbolic) {
+        return lay;
+    }
+    var vs = ArrayList<VariantLayout>::new();
+    vs.push(VariantLayout { name: String::from("none"), tag_value: 0, payload_offset: 0, payload_size: 0, is_known: true });
+    var val_off: usize = 0;
+    if (lay.fields.len() > 1) {
+        val_off = lay.fields[1].offset;
+    }
+    vs.push(VariantLayout { name: String::from("some"), tag_value: 1, payload_offset: val_off, payload_size: inner_size, is_known: true });
+    lay.variants = move vs;
+    return lay;
+}
+
+/// Compares a computed `TypeLayout` against a `NativeLayoutObservation` from a real compiled binary.
+pub fn verify_against_native(computed: &TypeLayout, observed: &NativeLayoutObservation): LayoutVerification {
+    if (!computed.is_concrete || computed.is_symbolic) {
+        return LayoutVerification {
+            type_name: computed.type_name.clone(),
+            matched: false,
+            expected_size: computed.size,
+            observed_size: observed.size,
+            expected_align: computed.align,
+            observed_align: observed.align,
+            mismatch_detail: String::from("cannot verify symbolic/unknown layout as concrete"),
+        };
+    }
+    if (computed.size != observed.size) {
+        return LayoutVerification {
+            type_name: computed.type_name.clone(),
+            matched: false,
+            expected_size: computed.size,
+            observed_size: observed.size,
+            expected_align: computed.align,
+            observed_align: observed.align,
+            mismatch_detail: String::from("size mismatch against native probe"),
+        };
+    }
+    if (computed.align != observed.align) {
+        return LayoutVerification {
+            type_name: computed.type_name.clone(),
+            matched: false,
+            expected_size: computed.size,
+            observed_size: observed.size,
+            expected_align: computed.align,
+            observed_align: observed.align,
+            mismatch_detail: String::from("alignment mismatch against native probe"),
+        };
+    }
+    if (computed.fields.len() != observed.field_names.len()) {
+        return LayoutVerification {
+            type_name: computed.type_name.clone(),
+            matched: false,
+            expected_size: computed.size,
+            observed_size: observed.size,
+            expected_align: computed.align,
+            observed_align: observed.align,
+            mismatch_detail: String::from("field count mismatch against native probe"),
+        };
+    }
+    for (i in 0..observed.field_names.len()) {
+        let oname = observed.field_names[i].view();
+        let ooff = observed.field_offsets[i];
+        var found = false;
+        for (j in 0..computed.fields.len()) {
+            if (computed.fields[j].name.view() == oname) {
+                found = true;
+                if (computed.fields[j].offset != ooff) {
+                    var msg = String::from("field offset mismatch on ");
+                    msg.push_str(oname);
+                    return LayoutVerification {
+                        type_name: computed.type_name.clone(),
+                        matched: false,
+                        expected_size: computed.size,
+                        observed_size: observed.size,
+                        expected_align: computed.align,
+                        observed_align: observed.align,
+                        mismatch_detail: move msg,
+                    };
+                }
+                break;
+            }
+        }
+        if (!found) {
+            var msg = String::from("native probe reported unknown field ");
+            msg.push_str(oname);
+            return LayoutVerification {
+                type_name: computed.type_name.clone(),
+                matched: false,
+                expected_size: computed.size,
+                observed_size: observed.size,
+                expected_align: computed.align,
+                observed_align: observed.align,
+                mismatch_detail: move msg,
+            };
+        }
+    }
+    return LayoutVerification {
+        type_name: computed.type_name.clone(),
+        matched: true,
+        expected_size: computed.size,
+        observed_size: observed.size,
+        expected_align: computed.align,
+        observed_align: observed.align,
+        mismatch_detail: String::new(),
+    };
+}
+
+/// Compares two target layouts ONLY when both are concrete and independently checked/verified.
+pub fn compare_target_layouts(a: &TypeLayout, b: &TypeLayout): TargetLayoutComparison {
+    if (!a.is_concrete || a.is_symbolic || !b.is_concrete || b.is_symbolic) {
+        return TargetLayoutComparison {
+            comparable: false,
+            size_equal: false,
+            align_equal: false,
+            offsets_equal: false,
+            reason: String::from("one or both layouts are symbolic/unknown"),
+        };
+    }
+    let a_checked = a.evidence == .native_probe || a.evidence == .compiler_export || a.verified_against_native;
+    let b_checked = b.evidence == .native_probe || b.evidence == .compiler_export || b.verified_against_native;
+    if (!a_checked || !b_checked) {
+        return TargetLayoutComparison {
+            comparable: false,
+            size_equal: false,
+            align_equal: false,
+            offsets_equal: false,
+            reason: String::from("both targets must be independently checked against native probe or compiler export"),
+        };
+    }
+    var off_eq = a.fields.len() == b.fields.len();
+    if (off_eq) {
+        for (i in 0..a.fields.len()) {
+            if (a.fields[i].name.view() != b.fields[i].name.view() ||
+                a.fields[i].offset != b.fields[i].offset) {
+                off_eq = false;
+                break;
+            }
+        }
+    }
+    return TargetLayoutComparison {
+        comparable: true,
+        size_equal: a.size == b.size,
+        align_equal: a.align == b.align,
+        offsets_equal: off_eq,
+        reason: String::new(),
+    };
+}
+
+/// Parses stdout lines emitted by a real Agni native layout probe binary.
+/// Format:
+///   LAYOUT <type_name> <size> <align>
+///   FIELD <type_name> <field_name> <offset>
+pub fn parse_native_probe_output(stdout_text: StringView): ArrayList<NativeLayoutObservation> {
+    var obs = ArrayList<NativeLayoutObservation>::new();
+    var pos: usize = 0;
+    let total = stdout_text.byte_len();
+    while (pos < total) {
+        var line_end = pos;
+        while (line_end < total && stdout_text.byte(line_end) != b'\n') {
+            line_end += 1;
+        }
+        let line = stdout_text.slice(pos, line_end).trim();
+        if (line_end < total) {
+            pos = line_end + 1;
+        } else {
+            pos = total;
+        }
+        if (line.starts_with("LAYOUT ")) {
+            let rest = line.slice(7, line.byte_len()).trim();
+            if let sp1 = rest.find(" ") {
+                let tname = rest.slice(0, sp1).trim();
+                let rest2 = rest.slice(sp1 + 1, rest.byte_len()).trim();
+                if let sp2 = rest2.find(" ") {
+                    let sz_s = rest2.slice(0, sp2).trim();
+                    let al_s = rest2.slice(sp2 + 1, rest2.byte_len()).trim();
+                    var sz: usize = 0;
+                    var sz_ok = false;
+                    match sz_s.parse<usize>() { ok(v) => { sz = v; sz_ok = true; }, err(_e) => {} }
+                    if (!sz_ok) { continue; }
+                    var al: usize = 0;
+                    var al_ok = false;
+                    match al_s.parse<usize>() { ok(v) => { al = v; al_ok = true; }, err(_e) => {} }
+                    if (!al_ok) { continue; }
+                    obs.push(NativeLayoutObservation {
+                        type_name: String::from(tname),
+                        size: sz,
+                        align: al,
+                        field_offsets: ArrayList<usize>::new(),
+                        field_names: ArrayList<String>::new(),
+                    });
+                }
+            }
+        } else if (line.starts_with("FIELD ")) {
+            let rest = line.slice(6, line.byte_len()).trim();
+            if let sp1 = rest.find(" ") {
+                let tname = rest.slice(0, sp1).trim();
+                let rest2 = rest.slice(sp1 + 1, rest.byte_len()).trim();
+                if let sp2 = rest2.find(" ") {
+                    let fname = rest2.slice(0, sp2).trim();
+                    let off_s = rest2.slice(sp2 + 1, rest2.byte_len()).trim();
+                    var off: usize = 0;
+                    var off_ok = false;
+                    match off_s.parse<usize>() { ok(v) => { off = v; off_ok = true; }, err(_e) => {} }
+                    if (!off_ok) { continue; }
+                    for (i in 0..obs.len()) {
+                        if (obs[i].type_name.view() == tname) {
+                            obs[i].field_names.push(String::from(fname));
+                            obs[i].field_offsets.push(off);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return obs;
+}
+
+/// Compiles and executes a real Agni native layout probe source file in `work_dir`
+/// using `agni_exe`, returning parsed `NativeLayoutObservation` records.
+pub fn run_native_layout_probe(
+    agni_exe: StringView,
+    work_dir: StringView,
+    probe_source: StringView
+): ArrayList<NativeLayoutObservation> fails String {
+    match fs::create_dir_all(work_dir) {
+        ok() => {},
+        err(_e) => { return err(String::from("failed to create layout probe dir")); },
+    }
+    var src_path = String::from(work_dir);
+    src_path.push_str("\\layout_probe.agni");
+    var exe_path = String::from(work_dir);
+    exe_path.push_str("\\layout_probe.exe");
+    match fs::write_file(src_path.view(), probe_source.bytes()) {
+        ok() => {},
+        err(_e) => { return err(String::from("failed to write layout probe source")); },
+    }
+    let build_out = match Command::new(agni_exe)
+        .arg("build")
+        .arg(src_path.view())
+        .arg("-o")
+        .arg(exe_path.view())
+        .stdout(.piped)
+        .stderr(.piped)
+        .output() {
+        ok(o) => move o,
+        err(_e) => { return err(String::from("failed to invoke agni build for layout probe")); },
+    };
+    if (!build_out.status.success()) {
+        var msg = String::from("native layout probe build failed: ");
+        let err_txt = String::from_utf8_lossy(build_out.stderr.as_slice());
+        msg.push_str(err_txt.view());
+        return err(msg);
+    }
+    let run_out = match Command::new(exe_path.view())
+        .stdout(.piped)
+        .stderr(.piped)
+        .output() {
+        ok(o) => move o,
+        err(_e) => { return err(String::from("failed to run native layout probe executable")); },
+    };
+    if (!run_out.status.success()) {
+        return err(String::from("native layout probe exited with non-zero status"));
+    }
+    let text = String::from_utf8_lossy(run_out.stdout.as_slice());
+    return ok(parse_native_probe_output(text.view()));
+}

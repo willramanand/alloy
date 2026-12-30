@@ -1,0 +1,580 @@
+module context;
+
+import std::collection::array_list::ArrayList;
+import std::crypto::blake3;
+import std::string::String;
+import std::string::StringView;
+
+pub const CONTEXT_SCHEMA_VERSION: u32 = 1;
+pub const DISPLAY_SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+fn hex_nibble(n: u8): u8 {
+    if (n < 10) {
+        return b'0' + n;
+    }
+    return b'a' + (n - 10);
+}
+
+pub fn bytes_to_hex(bytes: Slice<u8>): String {
+    var out = ArrayList<u8>::with_capacity(bytes.len() * 2);
+    for (i in 0..bytes.len()) {
+        let b = bytes[i];
+        out.push(hex_nibble((b >> 4) & 0x0F));
+        out.push(hex_nibble(b & 0x0F));
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::new(),
+    };
+}
+
+pub fn blake3_hex(bytes: Slice<u8>): String {
+    let digest = blake3::blake3(bytes);
+    return bytes_to_hex(&digest);
+}
+
+pub fn blake3_str(text: StringView): String {
+    return blake3_hex(text.bytes());
+}
+
+fn push_u32_le(h: &mut blake3::Blake3, v: u32) {
+    var buf: u8[4] = [
+        (v & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 24) & 0xFF) as u8,
+    ];
+    h.update(&buf);
+}
+
+fn push_u64_le(h: &mut blake3::Blake3, v: u64) {
+    var buf: u8[8] = [
+        (v & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 24) & 0xFF) as u8,
+        ((v >> 32) & 0xFF) as u8,
+        ((v >> 40) & 0xFF) as u8,
+        ((v >> 48) & 0xFF) as u8,
+        ((v >> 56) & 0xFF) as u8,
+    ];
+    h.update(&buf);
+}
+
+fn push_bool(h: &mut blake3::Blake3, v: bool) {
+    var buf: u8[1] = [0];
+    if (v) {
+        buf[0] = 1;
+    }
+    h.update(&buf);
+}
+
+fn push_field(h: &mut blake3::Blake3, tag: StringView, value: StringView) {
+    h.update(tag.bytes());
+    h.update("=".bytes());
+    push_u64_le(h, value.byte_len() as u64);
+    h.update(value.bytes());
+    h.update("\n".bytes());
+}
+
+pub fn str_lt(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let min_len = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    for (i in 0..min_len) {
+        if (ab[i] < bb[i]) {
+            return true;
+        }
+        if (ab[i] > bb[i]) {
+            return false;
+        }
+    }
+    return ab.len() < bb.len();
+}
+
+pub fn str_eq(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if (ab.len() != bb.len()) {
+        return false;
+    }
+    for (i in 0..ab.len()) {
+        if (ab[i] != bb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn sort_strings(items: &mut ArrayList<String>) {
+    let n = items.len();
+    if (n <= 1) {
+        return;
+    }
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && str_lt(items[j].view(), items[j - 1].view())) {
+            let tmp = items[j].clone();
+            items[j] = items[j - 1].clone();
+            items[j - 1] = move tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn clone_string_list(items: &ArrayList<String>): ArrayList<String> {
+    var out = ArrayList<String>::with_capacity(items.len());
+    for (i in 0..items.len()) {
+        out.push(items[i].clone());
+    }
+    return out;
+}
+
+pub fn string_lists_eq(a: &ArrayList<String>, b: &ArrayList<String>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    for (i in 0..a.len()) {
+        if (!str_eq(a[i].view(), b[i].view())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Unsaved document overlay identity included in `ProjectContextFingerprint`.
+pub struct OverlayEntry {
+    pub uri: String;
+    pub content_digest: String;
+    pub version: i64;
+}
+
+pub fn OverlayEntry::new(uri: StringView, content: StringView, version: i64): OverlayEntry {
+    return OverlayEntry {
+        uri: normalize_uri(uri),
+        content_digest: blake3_str(content),
+        version: version,
+    };
+}
+
+pub fn OverlayEntry.clone(): OverlayEntry {
+    return OverlayEntry {
+        uri: self.uri.clone(),
+        content_digest: self.content_digest.clone(),
+        version: self.version,
+    };
+}
+
+fn sort_overlays(items: &mut ArrayList<OverlayEntry>) {
+    let n = items.len();
+    if (n <= 1) {
+        return;
+    }
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && str_lt(items[j].uri.view(), items[j - 1].uri.view())) {
+            let tmp = items[j].clone();
+            items[j] = items[j - 1].clone();
+            items[j - 1] = move tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+/// Versioned project analysis context fingerprint (P01 item 3).
+/// Display-only settings (theme, font, minimap, etc.) are strictly excluded so
+/// UI preference changes NEVER invalidate cached analysis or reparse modules.
+pub struct ProjectContextFingerprint {
+    pub schema_version: u32;
+    pub manifest_digest: String;
+    pub lock_digest: String;
+    pub compiler_version: String;
+    pub compiler_path: String;
+    pub target: String;
+    pub profile: String;
+    pub features: ArrayList<String>;
+    pub sdk_version: String;
+    pub dependency_identities: ArrayList<String>;
+    pub source_overlays: ArrayList<OverlayEntry>;
+}
+
+pub fn ProjectContextFingerprint::new(
+    manifest_text: StringView,
+    lock_text: StringView,
+    compiler_version: StringView,
+    compiler_path: StringView,
+    target: StringView,
+    profile: StringView,
+    sdk_version: StringView
+): ProjectContextFingerprint {
+    return ProjectContextFingerprint {
+        schema_version: CONTEXT_SCHEMA_VERSION,
+        manifest_digest: blake3_str(manifest_text),
+        lock_digest: blake3_str(lock_text),
+        compiler_version: String::from(compiler_version),
+        compiler_path: String::from(compiler_path),
+        target: String::from(target),
+        profile: String::from(profile),
+        features: ArrayList<String>::new(),
+        sdk_version: String::from(sdk_version),
+        dependency_identities: ArrayList<String>::new(),
+        source_overlays: ArrayList<OverlayEntry>::new(),
+    };
+}
+
+pub fn ProjectContextFingerprint.clone(): ProjectContextFingerprint {
+    var overlays = ArrayList<OverlayEntry>::with_capacity(self.source_overlays.len());
+    for (i in 0..self.source_overlays.len()) {
+        overlays.push(self.source_overlays[i].clone());
+    }
+    return ProjectContextFingerprint {
+        schema_version: self.schema_version,
+        manifest_digest: self.manifest_digest.clone(),
+        lock_digest: self.lock_digest.clone(),
+        compiler_version: self.compiler_version.clone(),
+        compiler_path: self.compiler_path.clone(),
+        target: self.target.clone(),
+        profile: self.profile.clone(),
+        features: clone_string_list(&self.features),
+        sdk_version: self.sdk_version.clone(),
+        dependency_identities: clone_string_list(&self.dependency_identities),
+        source_overlays: move overlays,
+    };
+}
+
+pub mut fn ProjectContextFingerprint.add_feature(feature: StringView) {
+    self.features.push(String::from(feature));
+    sort_strings(&mut self.features);
+}
+
+pub mut fn ProjectContextFingerprint.add_dependency(dep_identity: StringView) {
+    self.dependency_identities.push(String::from(dep_identity));
+    sort_strings(&mut self.dependency_identities);
+}
+
+pub mut fn ProjectContextFingerprint.set_overlay(uri: StringView, content: StringView, version: i64) {
+    let norm = normalize_uri(uri);
+    let digest = blake3_str(content);
+    for (i in 0..self.source_overlays.len()) {
+        if (str_eq(self.source_overlays[i].uri.view(), norm.view())) {
+            self.source_overlays[i].content_digest = move digest;
+            self.source_overlays[i].version = version;
+            return;
+        }
+    }
+    self.source_overlays.push(OverlayEntry {
+        uri: move norm,
+        content_digest: move digest,
+        version: version,
+    });
+    sort_overlays(&mut self.source_overlays);
+}
+
+pub mut fn ProjectContextFingerprint.remove_overlay(uri: StringView) {
+    let norm = normalize_uri(uri);
+    var i: usize = 0;
+    while (i < self.source_overlays.len()) {
+        if (str_eq(self.source_overlays[i].uri.view(), norm.view())) {
+            let _removed = self.source_overlays.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+pub fn ProjectContextFingerprint.compute_hash(): String {
+    var h = blake3::Blake3::new();
+    h.update("agni-studio-context-fp\n".bytes());
+    push_u32_le(&mut h, self.schema_version);
+    push_field(&mut h, "manifest", self.manifest_digest.view());
+    push_field(&mut h, "lock", self.lock_digest.view());
+    push_field(&mut h, "compiler_version", self.compiler_version.view());
+    push_field(&mut h, "compiler_path", self.compiler_path.view());
+    push_field(&mut h, "target", self.target.view());
+    push_field(&mut h, "profile", self.profile.view());
+    push_field(&mut h, "sdk_version", self.sdk_version.view());
+
+    var feats = clone_string_list(&self.features);
+    sort_strings(&mut feats);
+    push_u64_le(&mut h, feats.len() as u64);
+    for (i in 0..feats.len()) {
+        push_field(&mut h, "feat", feats[i].view());
+    }
+
+    var deps = clone_string_list(&self.dependency_identities);
+    sort_strings(&mut deps);
+    push_u64_le(&mut h, deps.len() as u64);
+    for (i in 0..deps.len()) {
+        push_field(&mut h, "dep", deps[i].view());
+    }
+
+    var ovs = ArrayList<OverlayEntry>::with_capacity(self.source_overlays.len());
+    for (i in 0..self.source_overlays.len()) {
+        ovs.push(self.source_overlays[i].clone());
+    }
+    sort_overlays(&mut ovs);
+    push_u64_le(&mut h, ovs.len() as u64);
+    for (i in 0..ovs.len()) {
+        push_field(&mut h, "ov_uri", ovs[i].uri.view());
+        push_field(&mut h, "ov_dig", ovs[i].content_digest.view());
+        push_u64_le(&mut h, ovs[i].version as u64);
+    }
+
+    let digest = h.finish();
+    return bytes_to_hex(&digest);
+}
+
+pub fn ProjectContextFingerprint.invalidation_reason(next: &ProjectContextFingerprint): String {
+    if (self.schema_version != next.schema_version) {
+        return String::from("schema_version_changed");
+    }
+    if (!str_eq(self.manifest_digest.view(), next.manifest_digest.view())) {
+        return String::from("manifest_changed");
+    }
+    if (!str_eq(self.lock_digest.view(), next.lock_digest.view())) {
+        return String::from("lock_changed");
+    }
+    if (!str_eq(self.compiler_version.view(), next.compiler_version.view())) {
+        return String::from("compiler_version_changed");
+    }
+    if (!str_eq(self.compiler_path.view(), next.compiler_path.view())) {
+        return String::from("compiler_path_changed");
+    }
+    if (!str_eq(self.target.view(), next.target.view())) {
+        return String::from("target_changed");
+    }
+    if (!str_eq(self.profile.view(), next.profile.view())) {
+        return String::from("profile_changed");
+    }
+    if (!str_eq(self.sdk_version.view(), next.sdk_version.view())) {
+        return String::from("sdk_version_changed");
+    }
+    if (!string_lists_eq(&self.features, &next.features)) {
+        return String::from("features_changed");
+    }
+    if (!string_lists_eq(&self.dependency_identities, &next.dependency_identities)) {
+        return String::from("dependencies_changed");
+    }
+    if (self.source_overlays.len() != next.source_overlays.len()) {
+        return String::from("overlays_changed");
+    }
+    for (i in 0..self.source_overlays.len()) {
+        let a = &self.source_overlays[i];
+        let b = &next.source_overlays[i];
+        if (!str_eq(a.uri.view(), b.uri.view()) ||
+            !str_eq(a.content_digest.view(), b.content_digest.view()) ||
+            a.version != b.version) {
+            return String::from("overlays_changed");
+        }
+    }
+    return String::new();
+}
+
+/// Separate cache key for display-only editor preferences.
+/// Changing ANY field here NEVER invalidates `ProjectContextFingerprint`.
+pub struct DisplaySettingsKey {
+    pub schema_version: u32;
+    pub theme: String;
+    pub font_family: String;
+    pub font_size: u32;
+    pub tab_size: u32;
+    pub line_numbers: bool;
+    pub minimap: bool;
+}
+
+pub fn DisplaySettingsKey::default(): DisplaySettingsKey {
+    return DisplaySettingsKey {
+        schema_version: DISPLAY_SETTINGS_SCHEMA_VERSION,
+        theme: String::from("dark"),
+        font_family: String::from("JetBrains Mono"),
+        font_size: 13,
+        tab_size: 4,
+        line_numbers: true,
+        minimap: false,
+    };
+}
+
+pub fn DisplaySettingsKey.clone(): DisplaySettingsKey {
+    return DisplaySettingsKey {
+        schema_version: self.schema_version,
+        theme: self.theme.clone(),
+        font_family: self.font_family.clone(),
+        font_size: self.font_size,
+        tab_size: self.tab_size,
+        line_numbers: self.line_numbers,
+        minimap: self.minimap,
+    };
+}
+
+pub fn DisplaySettingsKey.compute_hash(): String {
+    var h = blake3::Blake3::new();
+    h.update("agni-studio-display-key\n".bytes());
+    push_u32_le(&mut h, self.schema_version);
+    push_field(&mut h, "theme", self.theme.view());
+    push_field(&mut h, "font_family", self.font_family.view());
+    push_u32_le(&mut h, self.font_size);
+    push_u32_le(&mut h, self.tab_size);
+    push_bool(&mut h, self.line_numbers);
+    push_bool(&mut h, self.minimap);
+    let digest = h.finish();
+    return bytes_to_hex(&digest);
+}
+
+/// Combined cache state separating analysis epoch from display repaint revision.
+pub struct ContextCacheState {
+    pub context_hash: String;
+    pub display_hash: String;
+    pub analysis_epoch: u64;
+    pub display_revision: u64;
+    pub analysis_invalidations: u64;
+    pub display_repaints: u64;
+}
+
+pub fn ContextCacheState::new(
+    ctx: &ProjectContextFingerprint,
+    disp: &DisplaySettingsKey
+): ContextCacheState {
+    return ContextCacheState {
+        context_hash: ctx.compute_hash(),
+        display_hash: disp.compute_hash(),
+        analysis_epoch: 1,
+        display_revision: 1,
+        analysis_invalidations: 0,
+        display_repaints: 0,
+    };
+}
+
+/// Applies a new project context. Returns true iff analysis was invalidated.
+pub mut fn ContextCacheState.update_context(ctx: &ProjectContextFingerprint): bool {
+    let next_hash = ctx.compute_hash();
+    if (str_eq(self.context_hash.view(), next_hash.view())) {
+        return false;
+    }
+    self.context_hash = move next_hash;
+    self.analysis_epoch += 1;
+    self.analysis_invalidations += 1;
+    return true;
+}
+
+/// Applies display-only settings (theme, font, etc.).
+/// NEVER alters `context_hash`, `analysis_epoch`, or `analysis_invalidations`.
+pub mut fn ContextCacheState.update_display(disp: &DisplaySettingsKey): bool {
+    let next_hash = disp.compute_hash();
+    if (str_eq(self.display_hash.view(), next_hash.view())) {
+        return false;
+    }
+    self.display_hash = move next_hash;
+    self.display_revision += 1;
+    self.display_repaints += 1;
+    return true;
+}
+
+fn is_upper_ascii(b: u8): bool {
+    return b >= b'A' && b <= b'Z';
+}
+
+fn to_lower_ascii(b: u8): u8 {
+    if (is_upper_ascii(b)) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn is_unreserved_uri_byte(b: u8): bool {
+    return (b >= b'A' && b <= b'Z') ||
+        (b >= b'a' && b <= b'z') ||
+        (b >= b'0' && b <= b'9') ||
+        b == b'-' || b == b'_' || b == b'.' || b == b'~' || b == b'/';
+}
+
+/// Converts a filesystem path (Windows or POSIX) into a canonical `file://` URI.
+pub fn path_to_file_uri(path: StringView): String {
+    let bytes = path.bytes();
+    var out = ArrayList<u8>::with_capacity(bytes.len() + 16);
+    out.extend_from_slice("file://".bytes());
+    var i: usize = 0;
+    // Windows drive letter: `C:\...` -> `file:///c:/...`
+    if (bytes.len() >= 2 &&
+        ((bytes[0] >= b'A' && bytes[0] <= b'Z') || (bytes[0] >= b'a' && bytes[0] <= b'z')) &&
+        bytes[1] == b':') {
+        out.push(b'/');
+        out.push(to_lower_ascii(bytes[0]));
+        out.push(b':');
+        i = 2;
+    } else if (bytes.len() == 0 || (bytes[0] != b'/' && bytes[0] != b'\\')) {
+        out.push(b'/');
+    }
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'\\' || b == b'/') {
+            out.push(b'/');
+        } else if (is_unreserved_uri_byte(b)) {
+            out.push(b);
+        } else if (b == b':') {
+            out.extend_from_slice("%3A".bytes());
+        } else {
+            out.push(b'%');
+            out.push(hex_nibble((b >> 4) & 0x0F));
+            out.push(hex_nibble(b & 0x0F));
+        }
+        i += 1;
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::from("file:///"),
+    };
+}
+
+/// Normalizes a `file://` URI for stable comparison across Windows drive-letter casing.
+pub fn normalize_uri(uri: StringView): String {
+    let bytes = uri.bytes();
+    var out = ArrayList<u8>::with_capacity(bytes.len());
+    // Lowercase scheme and Windows drive letter (`file:///C:/` -> `file:///c:/`).
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        var b = bytes[i];
+        if (b == b'\\') {
+            b = b'/';
+        }
+        if (i < 5 && is_upper_ascii(b)) {
+            b = to_lower_ascii(b);
+        }
+        out.push(b);
+        i += 1;
+    }
+    if (out.len() >= 10 &&
+        out[0] == b'f' && out[1] == b'i' && out[2] == b'l' && out[3] == b'e' &&
+        out[4] == b':' && out[5] == b'/' && out[6] == b'/' && out[7] == b'/' &&
+        out[9] == b':') {
+        out[8] = to_lower_ascii(out[8]);
+    }
+    // Decode `%3a` / `%3A` after drive letter (`file:///c%3A/` -> `file:///c:/`).
+    if (out.len() >= 12 &&
+        out[0] == b'f' && out[1] == b'i' && out[2] == b'l' && out[3] == b'e' &&
+        out[4] == b':' && out[5] == b'/' && out[6] == b'/' && out[7] == b'/' &&
+        out[9] == b'%' && out[10] == b'3' && (out[11] == b'a' || out[11] == b'A')) {
+        var fixed = ArrayList<u8>::with_capacity(out.len() - 2);
+        for (k in 0..9) {
+            fixed.push(out[k]);
+        }
+        fixed[8] = to_lower_ascii(fixed[8]);
+        fixed.push(b':');
+        var k: usize = 12;
+        while (k < out.len()) {
+            fixed.push(out[k]);
+            k += 1;
+        }
+        return match String::from_utf8(move fixed) {
+            ok(s) => s,
+            err(_) => String::from(uri),
+        };
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::from(uri),
+    };
+}

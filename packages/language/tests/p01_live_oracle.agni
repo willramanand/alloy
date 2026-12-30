@@ -1,0 +1,276 @@
+module test_p01_live_oracle;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::io::println;
+import std::json;
+import std::process;
+import std::string::String;
+import std::string::StringView;
+import studio_language::context::path_to_file_uri;
+import studio_language::context::str_eq;
+import studio_language::lsp_client::LspClient;
+import studio_language::lsp_client::LspEncoding;
+import studio_language::lsp_client::NormalizedDiagnostic;
+import studio_language::lsp_client::NormalizedSymbol;
+import studio_language::lsp_client::diagnostics_equal;
+import studio_language::lsp_client::extract_symbols_from_response;
+import studio_language::lsp_client::symbols_equal;
+import studio_language::syntax::Point;
+
+const AGNI_EXE: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn fmt_u32(n: u32): String {
+    var v = n;
+    if (v == 0) {
+        return String::from("0");
+    }
+    var rev = ArrayList<u8>::new();
+    while (v > 0) {
+        rev.push(b'0' + ((v % 10) as u8));
+        v /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::from("0"),
+    };
+}
+
+/// Generates >=100 deterministic valid + incomplete + error + recovery Agni source states.
+fn build_sequence_source(step: u32): String {
+    let idx = fmt_u32(step);
+    let kind = step % 10;
+    var s = String::from("module oracle;\n");
+    if (kind == 0) {
+        // Valid simple function
+        s.push_str("pub fn calc(a: i32, b: i32): i32 {\n    return a + b + ");
+        s.push_str(idx.view());
+        s.push_str(";\n}\n");
+    } else if (kind == 1) {
+        // Valid struct + method
+        s.push_str("pub struct BoxItem {\n    pub val: i32;\n}\npub fn BoxItem.get(): i32 {\n    return self.val + ");
+        s.push_str(idx.view());
+        s.push_str(";\n}\n");
+    } else if (kind == 2) {
+        // Incomplete: missing semicolon
+        s.push_str("pub fn broken_semi(): i32 {\n    let x = ");
+        s.push_str(idx.view());
+        s.push_str("\n    return x;\n}\n");
+    } else if (kind == 3) {
+        // Type error: string assigned to i32
+        s.push_str("pub fn bad_type(): i32 {\n    let x: i32 = \"oops");
+        s.push_str(idx.view());
+        s.push_str("\";\n    return x;\n}\n");
+    } else if (kind == 4) {
+        // Incomplete: unclosed brace
+        s.push_str("pub fn unclosed(): i32 {\n    let x = ");
+        s.push_str(idx.view());
+        s.push_str(";\n");
+    } else if (kind == 5) {
+        // Valid with const + two functions
+        s.push_str("pub const BASE: i32 = ");
+        s.push_str(idx.view());
+        s.push_str(";\npub fn helper(): i32 {\n    return BASE;\n}\npub fn entry(): i32 {\n    return helper() + 1;\n}\n");
+    } else if (kind == 6) {
+        // Undefined identifier
+        s.push_str("pub fn undef(): i32 {\n    return missing_var_");
+        s.push_str(idx.view());
+        s.push_str(";\n}\n");
+    } else if (kind == 7) {
+        // Valid with enum + match
+        s.push_str("pub enum Mode: Copy {\n    alpha,\n    beta,\n}\npub fn mode_id(m: Mode): i32 {\n    return match m {\n        .alpha => ");
+        s.push_str(idx.view());
+        s.push_str(",\n        .beta => 2,\n    };\n}\n");
+    } else if (kind == 8) {
+        // Incomplete call expression
+        s.push_str("pub fn inc_call(v: i32): i32 {\n    return foo(\n}\n");
+    } else {
+        // Recovery back to valid with astral comment
+        s.push_str("// a😀b step ");
+        s.push_str(idx.view());
+        s.push_str("\npub fn recovered(x: i32): i32 {\n    return x * 2 + ");
+        s.push_str(idx.view());
+        s.push_str(";\n}\n");
+    }
+    return s;
+}
+
+fn main() {
+    let pid_str = fmt_u32(process::id());
+    var dir = String::from("C:\\Users\\willr\\AppData\\Local\\Temp\\agni_studio_p01_");
+    dir.push_str(pid_str.view());
+    discard fs::remove_dir_all(dir.view());
+    match fs::create_dir_all(dir.view()) {
+        ok() => {},
+        err(_) => { assert(false, "failed to create P01 temp dir"); },
+    };
+
+    var file_path = dir.clone();
+    file_path.push_str("\\oracle.agni");
+    let uri = path_to_file_uri(file_path.view());
+    let root_uri = path_to_file_uri(dir.view());
+
+    let initial = build_sequence_source(0);
+    match fs::write_file(file_path.view(), initial.as_bytes()) {
+        ok() => {},
+        err(_) => { assert(false, "failed to write initial oracle.agni"); },
+    };
+
+    // Spawn REAL live `agni 0.18.0 lsp --stdio` incremental client AND clean oracle client
+    var inc_client = match LspClient::spawn(AGNI_EXE, root_uri.view(), .utf8) {
+        ok(c) => move c,
+        err(_) => { assert(false, "failed to spawn incremental agni lsp"); return; },
+    };
+    var clean_client = match LspClient::spawn(AGNI_EXE, root_uri.view(), .utf8) {
+        ok(c) => move c,
+        err(_) => {
+            inc_client.shutdown(3000);
+            assert(false, "failed to spawn clean oracle agni lsp");
+            return;
+        },
+    };
+
+    match inc_client.initialize(10000) {
+        ok() => {},
+        err(_) => { assert(false, "incremental initialize failed"); return; },
+    };
+    match clean_client.initialize(10000) {
+        ok() => {},
+        err(_) => { assert(false, "clean initialize failed"); return; },
+    };
+    assert(str_eq(inc_client.server_name.view(), "agni-lsp"), "must connect to real agni-lsp");
+    assert(str_eq(inc_client.server_version.view(), "0.18.0"), "must connect to Agni 0.18.0");
+    assert(str_eq(inc_client.negotiated_encoding.view(), "utf-8"), "expected utf-8 encoding");
+
+    match inc_client.did_open(uri.view(), "agni", initial.view()) {
+        ok() => {},
+        err(_) => { assert(false, "incremental didOpen failed"); return; },
+    };
+
+    // P01.1: Run 105 valid + incomplete + error + recovery edit sequences through live `agni lsp`
+    // mixing BOTH full and incremental `didChange` edits, asserting non-vacuous diagnostic/symbol
+    // counts per kind, and comparing against a completely fresh clean `didOpen` analysis on the
+    // independent oracle `agni lsp` process!
+    let total_sequences: u32 = 105;
+    var inc_range_edits: u32 = 0;
+    for (step in 1..(total_sequences + 1)) {
+        let kind = step % 10;
+        let text = build_sequence_source(step);
+        inc_client.reset_diagnostic_marker(uri.view());
+        // Use real incremental range edits when stepping from valid calc (step%10==0) -> struct (1)
+        // or explicitly replace the entire prior document range via `did_change_incremental` every 5th step!
+        if (step % 5 == 0) {
+            let prev = inc_client.get_doc_text(uri.view()) ?? String::new();
+            var prev_lines: u32 = 0;
+            var last_line_len: u32 = 0;
+            let pb = prev.as_bytes();
+            for (bi in 0..pb.len()) {
+                if (pb[bi] == b'\n') {
+                    prev_lines += 1;
+                    last_line_len = 0;
+                } else {
+                    last_line_len += 1;
+                }
+            }
+            match inc_client.did_change_incremental(
+                uri.view(),
+                Point::new(0, 0),
+                Point::new(prev_lines, last_line_len),
+                text.view(),
+                text.view()
+            ) {
+                ok() => {},
+                err(_) => { assert(false, "incremental range didChange failed"); return; },
+            };
+            inc_range_edits += 1;
+        } else {
+            match inc_client.did_change_full(uri.view(), text.view()) {
+                ok() => {},
+                err(_) => { assert(false, "full didChange failed"); return; },
+            };
+        }
+        let expected_ver = inc_client.get_doc_sent_version(uri.view()) ?? 0;
+        let inc_diags = match inc_client.wait_for_diagnostics(uri.view(), expected_ver, 10000) {
+            ok(d) => move d,
+            err(_) => { assert(false, "incremental publishDiagnostics timed out"); return; },
+        };
+        let inc_sym_resp = match inc_client.document_symbol(uri.view(), 10000) {
+            ok(r) => move r,
+            err(_) => { assert(false, "incremental documentSymbol failed"); return; },
+        };
+        let inc_syms = extract_symbols_from_response(inc_sym_resp.view());
+
+        // Non-vacuous assertions: error kinds MUST report diagnostics; valid kinds MUST be clean with symbols!
+        let is_error_kind = kind == 2 || kind == 3 || kind == 4 || kind == 6 || kind == 8;
+        if (is_error_kind) {
+            assert(inc_diags.len() > 0, "P01.1: error/incomplete sequence MUST produce diagnostics");
+        } else {
+            if (inc_diags.len() > 0) {
+                discard println($"P01.1 UNEXPECTED DIAG step={step} kind={kind}: {inc_diags[0].code} line={inc_diags[0].line}:{inc_diags[0].character} {inc_diags[0].message}");
+            }
+            assert(inc_diags.len() == 0, "P01.1: valid/recovery sequence MUST have zero diagnostics");
+            assert(inc_syms.len() > 0, "P01.1: valid/recovery sequence MUST emit outline symbols");
+        }
+
+        // Independent clean oracle analysis (`didOpen` from scratch, then `didClose`)
+        match clean_client.did_open(uri.view(), "agni", text.view()) {
+            ok() => {},
+            err(_) => { assert(false, "clean didOpen failed"); return; },
+        };
+        let clean_diags = match clean_client.wait_for_diagnostics(uri.view(), 1, 10000) {
+            ok(d) => move d,
+            err(_) => { assert(false, "clean publishDiagnostics timed out"); return; },
+        };
+        let clean_sym_resp = match clean_client.document_symbol(uri.view(), 10000) {
+            ok(r) => move r,
+            err(_) => { assert(false, "clean documentSymbol failed"); return; },
+        };
+        let clean_syms = extract_symbols_from_response(clean_sym_resp.view());
+        match clean_client.did_close(uri.view()) {
+            ok() => {},
+            err(_) => { assert(false, "clean didClose failed"); return; },
+        };
+
+        if (!diagnostics_equal(&inc_diags, &clean_diags)) {
+            discard println($"P01.1 MISMATCH step={step} kind={kind} inc_len={inc_diags.len()} clean_len={clean_diags.len()}");
+            for (di in 0..inc_diags.len()) {
+                discard println($"  inc[{di}]: line={inc_diags[di].line}:{inc_diags[di].character} sev={inc_diags[di].severity} code={inc_diags[di].code} msg={inc_diags[di].message}");
+            }
+            for (di in 0..clean_diags.len()) {
+                discard println($"  clean[{di}]: line={clean_diags[di].line}:{clean_diags[di].character} sev={clean_diags[di].severity} code={clean_diags[di].code} msg={clean_diags[di].message}");
+            }
+            assert(false, "P01.1: incremental diagnostics MUST match clean oracle analysis");
+        }
+        if (!symbols_equal(&inc_syms, &clean_syms)) {
+            discard println($"P01.1 SYM MISMATCH step={step} inc={inc_syms.len()} clean={clean_syms.len()}");
+            assert(false, "P01.1: incremental documentSymbol identities & ranges MUST match clean oracle analysis");
+        }
+    }
+    assert(inc_range_edits >= 20, "P01.1 must exercise real incremental range edits");
+
+    // Exercise $/cancelRequest and didSave on live `agni lsp`
+    match inc_client.cancel_request(99999) {
+        ok() => {},
+        err(_) => { assert(false, "$/cancelRequest failed"); return; },
+    };
+    match inc_client.did_save(uri.view()) {
+        ok() => {},
+        err(_) => { assert(false, "didSave failed"); return; },
+    };
+    match inc_client.did_close(uri.view()) {
+        ok() => {},
+        err(_) => { assert(false, "didClose failed"); return; },
+    };
+
+    // Clean shutdown + reap (zero orphaned processes!)
+    inc_client.shutdown(5000);
+    clean_client.shutdown(5000);
+    assert(!inc_client.alive && !clean_client.alive, "both live agni lsp sessions must be cleanly closed");
+    discard fs::remove_dir_all(dir.view());
+}

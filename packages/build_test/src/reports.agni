@@ -1,0 +1,1025 @@
+/// Structured runner & parser for `agni check`, `agni build`, `agni test`, `agni run`, `agni new`.
+/// Handles nested `compiler_report_json`, exit-code preservation on malformed JSON,
+/// strict stdout/stderr separation, chunk-boundary UTF-8 decoding, and bounded + searchable
+/// 50+ MiB log spooling.
+module reports;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::OpenOptions;
+import std::io::stream;
+import std::json;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+
+/// Source span attached to a compiler diagnostic.
+pub struct DiagnosticSpan {
+    pub file: String;
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub start_line: usize;
+    pub start_column: usize;
+    pub end_line: usize;
+    pub end_column: usize;
+}
+
+/// One structured compiler diagnostic with primary span, related spans, and notes.
+pub struct Diagnostic {
+    pub code: String;
+    pub severity: String;
+    pub message: String;
+    pub primary_span: DiagnosticSpan;
+    pub has_primary_span: bool;
+    pub related_spans: ArrayList<DiagnosticSpan>;
+    pub notes: ArrayList<String>;
+}
+
+/// Parsed nested `compiler_report_json` payload.
+pub struct CompilerReport {
+    pub schema_version: String;
+    pub compiler_version: String;
+    pub command: String;
+    pub status: String;
+    pub target: String;
+    pub checks_syntax: String;
+    pub checks_types: String;
+    pub checks_ownership: String;
+    pub diagnostics: ArrayList<Diagnostic>;
+    pub raw_json: String;
+    pub parse_error: String;
+}
+
+/// One reported build/test phase timing entry.
+pub struct PhaseTiming {
+    pub name: String;
+    pub milliseconds: f64;
+    pub has_cache_hit: bool;
+    pub cache_hit: bool;
+}
+
+/// One standalone test program outcome from `agni test --format json`.
+pub struct TestProgramResult {
+    pub path: String;
+    pub exit_code: i32;
+    pub compiler_report: CompilerReport;
+    pub stdout: String;
+    pub stderr: String;
+    pub output_truncated: bool;
+}
+
+/// One inline unit test case outcome from `agni test --format json`.
+pub struct TestCaseResult {
+    pub module_name: String;
+    pub name: String;
+    pub qualified_name: String;
+    pub expected_panic: String;
+    pub serial: bool;
+    pub tags: ArrayList<String>;
+    pub status: String;
+    pub message: String;
+    pub stdout: String;
+    pub stderr: String;
+}
+
+/// Aggregate summary counts reported by `agni test --format json`.
+pub struct TestSummary: Copy {
+    pub passed: usize;
+    pub failed: usize;
+    pub skipped: usize;
+    pub filtered: usize;
+}
+
+/// Top-level diagnostic emitted by the project tool (e.g. `PKG0010`).
+pub struct ToolDiagnostic {
+    pub code: String;
+    pub message: String;
+}
+
+/// Full parsed report for `agni check/build/test --format json` (and `run` / `new`).
+pub struct AgniReport {
+    pub schema_version: String;
+    pub tool_version: String;
+    pub command: String;
+    pub status: String;
+    pub exit_code: i32;
+    pub offline: bool;
+    pub locked: bool;
+    pub target_name: String;
+    pub phases: ArrayList<PhaseTiming>;
+    pub compiler_report: CompilerReport;
+    pub compiler_stderr: String;
+    pub compiler_output_truncated: bool;
+    pub programs: ArrayList<TestProgramResult>;
+    pub test_cases: ArrayList<TestCaseResult>;
+    pub test_summary: TestSummary;
+    pub top_diagnostics: ArrayList<ToolDiagnostic>;
+    pub stdout_raw: String;
+    pub stderr_raw: String;
+    pub report_parse_error: String;
+}
+
+/// Typed launch options for Agni commands (keeps secrets out of shared configs).
+pub struct AgniInvocationOptions {
+    pub manifest_path: String;
+    pub loose_file: String;
+    pub member: String;
+    pub profile: String;
+    pub target: String;
+    pub features: ArrayList<String>;
+    pub no_default_features: bool;
+    pub all_features: bool;
+    pub release: bool;
+    pub offline: bool;
+    pub locked: bool;
+    pub build_dir: String;
+    pub output_path: String;
+    pub cwd: String;
+    pub no_cache: bool;
+    pub lint: bool;
+    pub deny_warnings: bool;
+    pub include_tests_in_check: bool;
+}
+
+/// Default empty invocation options.
+pub fn AgniInvocationOptions::default(): AgniInvocationOptions {
+    return AgniInvocationOptions {
+        manifest_path: String::new(),
+        loose_file: String::new(),
+        member: String::new(),
+        profile: String::new(),
+        target: String::new(),
+        features: ArrayList<String>::new(),
+        no_default_features: false,
+        all_features: false,
+        release: false,
+        offline: false,
+        locked: false,
+        build_dir: String::new(),
+        output_path: String::new(),
+        cwd: String::new(),
+        no_cache: false,
+        lint: false,
+        deny_warnings: false,
+        include_tests_in_check: false,
+    };
+}
+
+/// Result of `run_agni_new`.
+pub struct NewProjectResult {
+    pub planned_path: String;
+    pub created: bool;
+    pub exit_code: i32;
+    pub stdout: String;
+    pub stderr: String;
+    pub error_message: String;
+}
+
+/// Incremental UTF-8 decoder that safely joins multi-byte codepoints split across stream chunks.
+pub struct Utf8ChunkDecoder {
+    decoder: utf8::StreamDecoder;
+}
+
+/// Creates a fresh incremental UTF-8 chunk decoder.
+pub fn Utf8ChunkDecoder::new(): Utf8ChunkDecoder {
+    return Utf8ChunkDecoder {
+        decoder: utf8::StreamDecoder::new(),
+    };
+}
+
+/// Decodes one arbitrary byte chunk into valid UTF-8, buffering incomplete trailing sequences
+/// until the next chunk arrives. Malformed bytes are replaced with U+FFFD without dropping data.
+pub mut fn Utf8ChunkDecoder.push_chunk(chunk: Slice<u8>, out: &mut ArrayList<u8>) {
+    var pos: usize = 0;
+    while (pos < chunk.len()) {
+        let base_seen = self.decoder.total_bytes();
+        let pending_before = self.decoder.pending_len();
+        match self.decoder.push_utf8(chunk[pos..chunk.len()], out) {
+            ok(_) => {
+                return;
+            },
+            err(ue) => {
+                // Append replacement char for ill-formed subpart and advance past offending bytes.
+                out.extend_from_slice(b"\xEF\xBF\xBD");
+                let err_len = self.decoder.last_error_len();
+                let step = if (err_len == 0) { 1 } else { err_len };
+                self.decoder.reset();
+                // If error started inside buffered pending bytes from an earlier chunk,
+                // discard those pending bytes and resume at the first unconsumed byte of `chunk`.
+                if (ue.offset < base_seen) {
+                    let consumed_from_chunk = if (step > pending_before) { step - pending_before } else { 0 };
+                    pos = pos + consumed_from_chunk;
+                } else {
+                    let rel = ue.offset - base_seen;
+                    pos = pos + rel + step;
+                }
+            },
+        }
+    }
+}
+
+/// Flushes any dangling incomplete sequence at EOF as U+FFFD.
+pub mut fn Utf8ChunkDecoder.finish(out: &mut ArrayList<u8>) {
+    match self.decoder.finish() {
+        ok() => {},
+        err(_) => {
+            out.extend_from_slice(b"\xEF\xBF\xBD");
+            self.decoder.reset();
+        },
+    }
+}
+
+/// Bounded display buffer + searchable on-disk spool for large (50+ MiB) build/test logs.
+pub struct LogSpool {
+    pub spool_path: String;
+    pub display_limit_bytes: usize;
+    pub retention_limit_bytes: usize;
+    pub total_bytes_written: usize;
+    pub display_truncated: bool;
+    pub display_buf: ArrayList<u8>;
+    utf8_dec: Utf8ChunkDecoder;
+    spool_file: fs::File?;
+    pub write_error: String;
+}
+
+/// Hit returned by `LogSpool.search`.
+pub struct SpoolSearchHit {
+    pub byte_offset: usize;
+    pub line_number: usize;
+    pub snippet: String;
+}
+
+/// Creates a `LogSpool` writing full output to `spool_path` while retaining at most
+/// `display_limit_bytes` for UI display (capped by `retention_limit_bytes` on disk when > 0).
+pub fn LogSpool::create(
+    spool_path: StringView,
+    display_limit_bytes: usize,
+    retention_limit_bytes: usize
+): LogSpool {
+    var opts = OpenOptions::new();
+    opts.write = true;
+    opts.create = true;
+    opts.truncate = true;
+    var f_opt: fs::File? = null;
+    var err_msg = String::new();
+    if (spool_path.bytes().len() > 0) {
+        match fs::File::open_with(spool_path, &opts) {
+            ok(f) => {
+                f_opt = move f;
+            },
+            err(_) => {
+                err_msg = String::from("failed to create log spool file");
+            },
+        }
+    }
+    return LogSpool {
+        spool_path: String::from(spool_path),
+        display_limit_bytes: display_limit_bytes,
+        retention_limit_bytes: retention_limit_bytes,
+        total_bytes_written: 0,
+        display_truncated: false,
+        display_buf: ArrayList<u8>::new(),
+        utf8_dec: Utf8ChunkDecoder::new(),
+        spool_file: move f_opt,
+        write_error: move err_msg,
+    };
+}
+
+/// Appends raw stream bytes (may split UTF-8 codepoints across calls).
+pub mut fn LogSpool.append_bytes(raw: Slice<u8>) {
+    if (raw.len() == 0) {
+        return;
+    }
+    var decoded = ArrayList<u8>::with_capacity(raw.len());
+    self.utf8_dec.push_chunk(raw, &mut decoded);
+    self.append_decoded(decoded.as_slice());
+}
+
+mut fn LogSpool.append_decoded(decoded: Slice<u8>) {
+    if (decoded.len() == 0) {
+        return;
+    }
+    // Enforce retention limit on spool file if configured
+    var to_spool = decoded;
+    if (self.retention_limit_bytes > 0) {
+        if (self.total_bytes_written >= self.retention_limit_bytes) {
+            to_spool = decoded[0..0];
+        } else {
+            let rem = self.retention_limit_bytes - self.total_bytes_written;
+            if (to_spool.len() > rem) {
+                to_spool = decoded[0..rem];
+            }
+        }
+    }
+    if (to_spool.len() > 0) {
+        if let f = &mut self.spool_file {
+            match stream::write_all(f, to_spool) {
+                ok() => {},
+                err(_) => {
+                    self.write_error = String::from("failed writing to log spool");
+                },
+            }
+        }
+        self.total_bytes_written += to_spool.len();
+    }
+    // Keep bounded display buffer (head window within display_limit_bytes)
+    if (self.display_buf.len() < self.display_limit_bytes) {
+        let space = self.display_limit_bytes - self.display_buf.len();
+        let take = if (decoded.len() < space) { decoded.len() } else { space };
+        self.display_buf.extend_from_slice(decoded[0..take]);
+        if (take < decoded.len()) {
+            self.display_truncated = true;
+        }
+    } else {
+        self.display_truncated = true;
+    }
+}
+
+/// Flushes pending UTF-8 state and closes the spool file handle.
+pub mut fn LogSpool.finish() {
+    var tail = ArrayList<u8>::new();
+    self.utf8_dec.finish(&mut tail);
+    self.append_decoded(tail.as_slice());
+    if let f = &mut self.spool_file {
+        discard f.flush();
+    }
+    self.spool_file = null;
+}
+
+/// Returns decoded display preview string (strictly <= `display_limit_bytes` bytes).
+pub fn LogSpool.display_text(): String {
+    return String::from_utf8_lossy(self.display_buf.as_slice());
+}
+
+/// Searches the full on-disk spool file in streaming 64 KiB chunks without loading 50 MiB into RAM.
+pub fn LogSpool.search(needle: StringView, max_hits: usize): ArrayList<SpoolSearchHit> {
+    var hits = ArrayList<SpoolSearchHit>::new();
+    if (needle.bytes().len() == 0 || max_hits == 0 || self.spool_path.len() == 0) {
+        return hits;
+    }
+    var file = match fs::File::open(&self.spool_path) {
+        ok(f) => move f,
+        err(_) => {
+            return hits;
+        },
+    };
+    let nbytes = needle.bytes();
+    let chunk_size: usize = 65536;
+    var buf: u8[65536] = [0; 65536];
+    var carry = ArrayList<u8>::new();
+    var file_offset: usize = 0;
+    var line_num: usize = 0;
+    while (true) {
+        var got: usize = 0;
+        var read_ok = false;
+        match file.read((&mut buf)[0..chunk_size]) {
+            ok(n) => {
+                got = n;
+                read_ok = true;
+            },
+            err(_) => {},
+        }
+        if (!read_ok || got == 0) {
+            break;
+        }
+        let carry_len = carry.len();
+        var window = ArrayList<u8>::with_capacity(carry_len + got);
+        if (carry_len > 0) {
+            window.extend_from_slice(carry.as_slice());
+        }
+        window.extend_from_slice((&buf)[0..got]);
+        let ws = window.as_slice();
+        let base_off = file_offset - carry_len;
+        let scan_end = if (ws.len() >= nbytes.len()) { ws.len() - nbytes.len() + 1 } else { 0 };
+        var i: usize = 0;
+        var last_line_byte: usize = 0;
+        while (i < scan_end && hits.len() < max_hits) {
+            if (ws[i] == b'\n' && i >= carry_len) {
+                line_num += 1;
+                last_line_byte = i + 1;
+            }
+            if (matches_at(ws, i, nbytes)) {
+                // Only emit if match starts in the fresh portion or carry-straddling portion
+                let sn_start = if (i >= 20) { i - 20 } else { 0 };
+                let sn_end = if (i + nbytes.len() + 20 < ws.len()) { i + nbytes.len() + 20 } else { ws.len() };
+                hits.push(SpoolSearchHit {
+                    byte_offset: base_off + i,
+                    line_number: line_num,
+                    snippet: String::from_utf8_lossy(ws[sn_start..sn_end]),
+                });
+                i += nbytes.len();
+                continue;
+            }
+            i += 1;
+        }
+        // Count any remaining newlines in new bytes beyond scan_end
+        var k = if (carry_len > scan_end) { carry_len } else { scan_end };
+        while (k < ws.len()) {
+            if (ws[k] == b'\n') {
+                line_num += 1;
+            }
+            k += 1;
+        }
+        discard last_line_byte;
+        // Retain tail overlap of needle.len() - 1 bytes for cross-chunk matches
+        carry.clear();
+        if (nbytes.len() > 1) {
+            let keep = if (ws.len() >= nbytes.len() - 1) { nbytes.len() - 1 } else { ws.len() };
+            carry.extend_from_slice(ws[ws.len() - keep..ws.len()]);
+        }
+        file_offset += got;
+        if (hits.len() >= max_hits) {
+            break;
+        }
+    }
+    return hits;
+}
+
+/// Removes the backing spool file from disk (retention cleanup).
+pub mut fn LogSpool.cleanup() {
+    self.spool_file = null;
+    if (self.spool_path.len() > 0) {
+        discard fs::remove_file(&self.spool_path);
+    }
+}
+
+fn matches_at(hay: Slice<u8>, pos: usize, needle: Slice<u8>): bool {
+    if (pos + needle.len() > hay.len()) {
+        return false;
+    }
+    var j: usize = 0;
+    while (j < needle.len()) {
+        if (hay[pos + j] != needle[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    return true;
+}
+
+fn empty_span(): DiagnosticSpan {
+    return DiagnosticSpan {
+        file: String::new(),
+        start_byte: 0,
+        end_byte: 0,
+        start_line: 0,
+        start_column: 0,
+        end_line: 0,
+        end_column: 0,
+    };
+}
+
+fn parse_span(v: json::Value): (DiagnosticSpan, bool) {
+    if (v.kind() != .object) {
+        return (empty_span(), false);
+    }
+    let span = DiagnosticSpan {
+        file: String::from(v.get("file").as_str() ?? ""),
+        start_byte: (v.get("start_byte").as_u64() ?? 0) as usize,
+        end_byte: (v.get("end_byte").as_u64() ?? 0) as usize,
+        start_line: (v.get("start_line").as_u64() ?? 0) as usize,
+        start_column: (v.get("start_column").as_u64() ?? 0) as usize,
+        end_line: (v.get("end_line").as_u64() ?? 0) as usize,
+        end_column: (v.get("end_column").as_u64() ?? 0) as usize,
+    };
+    return (move span, true);
+}
+
+fn empty_compiler_report(raw: StringView, err_msg: StringView): CompilerReport {
+    return CompilerReport {
+        schema_version: String::new(),
+        compiler_version: String::new(),
+        command: String::new(),
+        status: String::new(),
+        target: String::new(),
+        checks_syntax: String::new(),
+        checks_types: String::new(),
+        checks_ownership: String::new(),
+        diagnostics: ArrayList<Diagnostic>::new(),
+        raw_json: String::from(raw),
+        parse_error: String::from(err_msg),
+    };
+}
+
+/// Parses a nested `compiler_report_json` string (schema 1.1 / 1.2).
+pub fn parse_compiler_report_json(raw_json: StringView): CompilerReport {
+    let trimmed = raw_json.trim();
+    if (trimmed.bytes().len() == 0) {
+        return empty_compiler_report(raw_json, "");
+    }
+    let doc = match json::parse(trimmed) {
+        ok(d) => move d,
+        err(_) => {
+            return empty_compiler_report(raw_json, "malformed compiler_report_json");
+        },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        return empty_compiler_report(raw_json, "compiler_report_json root is not object");
+    }
+    let checks = root.get("checks");
+    var diagnostics = ArrayList<Diagnostic>::new();
+    let diags_v = root.get("diagnostics");
+    if (diags_v.kind() == .array) {
+        for (dv in diags_v.items()) {
+            let (pspan, has_p) = parse_span(dv.get("primary_span"));
+            var related = ArrayList<DiagnosticSpan>::new();
+            let rel_v = dv.get("related");
+            if (rel_v.kind() == .array) {
+                for (rv in rel_v.items()) {
+                    let (rspan, has_r) = parse_span(rv.get("span"));
+                    if (has_r) {
+                        related.push(move rspan);
+                    } else {
+                        let (rspan2, has_r2) = parse_span(rv);
+                        if (has_r2) {
+                            related.push(move rspan2);
+                        }
+                    }
+                }
+            }
+            var notes = ArrayList<String>::new();
+            let notes_v = dv.get("notes");
+            if (notes_v.kind() == .array) {
+                for (nv in notes_v.items()) {
+                    if let ns = nv.as_str() {
+                        notes.push(String::from(ns));
+                    }
+                }
+            }
+            diagnostics.push(Diagnostic {
+                code: String::from(dv.get("code").as_str() ?? ""),
+                severity: String::from(dv.get("severity").as_str() ?? ""),
+                message: String::from(dv.get("message").as_str() ?? ""),
+                primary_span: move pspan,
+                has_primary_span: has_p,
+                related_spans: move related,
+                notes: move notes,
+            });
+        }
+    }
+    return CompilerReport {
+        schema_version: String::from(root.get("schema_version").as_str() ?? ""),
+        compiler_version: String::from(root.get("compiler_version").as_str() ?? ""),
+        command: String::from(root.get("command").as_str() ?? ""),
+        status: String::from(root.get("status").as_str() ?? ""),
+        target: String::from(root.get("target").as_str() ?? ""),
+        checks_syntax: String::from(checks.get("syntax").as_str() ?? ""),
+        checks_types: String::from(checks.get("types").as_str() ?? ""),
+        checks_ownership: String::from(checks.get("ownership").as_str() ?? ""),
+        diagnostics: move diagnostics,
+        raw_json: String::from(raw_json),
+        parse_error: String::new(),
+    };
+}
+
+/// Parses stdout/stderr from `agni check/build/test --format json` (also accepts direct
+/// loose-file compiler JSON schema 1.1/1.2). ALWAYS preserves `exit_code` even on parse failure.
+pub fn parse_agni_report(stdout: StringView, stderr: StringView, exit_code: i32): AgniReport {
+    var report = AgniReport {
+        schema_version: String::new(),
+        tool_version: String::new(),
+        command: String::new(),
+        status: if (exit_code == 0) { String::from("success") } else { String::from("error") },
+        exit_code: exit_code,
+        offline: false,
+        locked: false,
+        target_name: String::new(),
+        phases: ArrayList<PhaseTiming>::new(),
+        compiler_report: empty_compiler_report("", ""),
+        compiler_stderr: String::new(),
+        compiler_output_truncated: false,
+        programs: ArrayList<TestProgramResult>::new(),
+        test_cases: ArrayList<TestCaseResult>::new(),
+        test_summary: TestSummary { passed: 0, failed: 0, skipped: 0, filtered: 0 },
+        top_diagnostics: ArrayList<ToolDiagnostic>::new(),
+        stdout_raw: String::from(stdout),
+        stderr_raw: String::from(stderr),
+        report_parse_error: String::new(),
+    };
+
+    let trimmed = stdout.trim();
+    if (trimmed.bytes().len() == 0) {
+        report.report_parse_error = String::from("empty JSON output");
+        return report;
+    }
+    let doc = match json::parse(trimmed) {
+        ok(d) => move d,
+        err(_) => {
+            report.report_parse_error = String::from("malformed JSON report");
+            return report;
+        },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        report.report_parse_error = String::from("JSON report root is not object");
+        return report;
+    }
+    let sv = root.get("schema_version").as_str() ?? "";
+    report.schema_version = String::from(sv);
+    report.command = String::from(root.get("command").as_str() ?? "");
+    report.status = String::from(root.get("status").as_str() ?? report.status.view());
+
+    // Loose-file `agni check/build FILE.agni --format json` emits compiler JSON directly
+    let comp_raw_v = root.get("compiler_report_json");
+    if (comp_raw_v.kind() == .missing && root.get("diagnostics").kind() == .array && root.get("checks").kind() == .object) {
+        report.tool_version = String::from(root.get("compiler_version").as_str() ?? "");
+        report.target_name = String::from(root.get("target").as_str() ?? "");
+        report.compiler_report = parse_compiler_report_json(trimmed);
+        return report;
+    }
+
+    report.tool_version = String::from(root.get("tool_version").as_str() ?? "");
+    report.offline = root.get("offline").as_bool() ?? false;
+    report.locked = root.get("locked").as_bool() ?? false;
+    let tm = root.get("target_model");
+    if (tm.kind() == .object) {
+        report.target_name = String::from(tm.get("name").as_str() ?? "");
+    }
+    report.compiler_stderr = String::from(root.get("compiler_stderr").as_str() ?? "");
+    report.compiler_output_truncated = root.get("compiler_output_truncated").as_bool() ?? false;
+
+    if let comp_s = comp_raw_v.as_str() {
+        report.compiler_report = parse_compiler_report_json(comp_s);
+    }
+
+    let phases_v = root.get("phases");
+    if (phases_v.kind() == .array) {
+        for (pv in phases_v.items()) {
+            let ch_v = pv.get("cache_hit");
+            let has_ch = ch_v.kind() == .boolean;
+            report.phases.push(PhaseTiming {
+                name: String::from(pv.get("name").as_str() ?? ""),
+                milliseconds: pv.get("milliseconds").as_f64() ?? 0.0,
+                has_cache_hit: has_ch,
+                cache_hit: ch_v.as_bool() ?? false,
+            });
+        }
+    }
+
+    let progs_v = root.get("tests");
+    if (progs_v.kind() == .array) {
+        for (tv in progs_v.items()) {
+            let p_comp_raw = tv.get("compiler_report_json").as_str() ?? "";
+            report.programs.push(TestProgramResult {
+                path: String::from(tv.get("path").as_str() ?? ""),
+                exit_code: (tv.get("exit_code").as_i64() ?? 0) as i32,
+                compiler_report: parse_compiler_report_json(p_comp_raw),
+                stdout: String::from(tv.get("stdout").as_str() ?? ""),
+                stderr: String::from(tv.get("stderr").as_str() ?? ""),
+                output_truncated: tv.get("output_truncated").as_bool() ?? false,
+            });
+        }
+    }
+
+    let cases_v = root.get("test_cases");
+    if (cases_v.kind() == .array) {
+        for (cv in cases_v.items()) {
+            let mod_n = String::from(cv.get("module").as_str() ?? "");
+            let name = String::from(cv.get("name").as_str() ?? "");
+            var qual = mod_n.clone();
+            qual.push_str("::");
+            qual.push_str(name.view());
+            var tags = ArrayList<String>::new();
+            let tags_v = cv.get("tags");
+            if (tags_v.kind() == .array) {
+                for (tg in tags_v.items()) {
+                    if let tgs = tg.as_str() {
+                        tags.push(String::from(tgs));
+                    }
+                }
+            }
+            report.test_cases.push(TestCaseResult {
+                module_name: move mod_n,
+                name: move name,
+                qualified_name: move qual,
+                expected_panic: String::from(cv.get("expected_panic").as_str() ?? ""),
+                serial: cv.get("serial").as_bool() ?? false,
+                tags: move tags,
+                status: String::from(cv.get("status").as_str() ?? ""),
+                message: String::from(cv.get("message").as_str() ?? ""),
+                stdout: String::from(cv.get("stdout").as_str() ?? ""),
+                stderr: String::from(cv.get("stderr").as_str() ?? ""),
+            });
+        }
+    }
+
+    let sum_v = root.get("test_summary");
+    if (sum_v.kind() == .object) {
+        report.test_summary = TestSummary {
+            passed: (sum_v.get("passed").as_u64() ?? 0) as usize,
+            failed: (sum_v.get("failed").as_u64() ?? 0) as usize,
+            skipped: (sum_v.get("skipped").as_u64() ?? 0) as usize,
+            filtered: (sum_v.get("filtered").as_u64() ?? 0) as usize,
+        };
+    }
+
+    let top_d = root.get("diagnostics");
+    if (top_d.kind() == .array) {
+        for (td in top_d.items()) {
+            report.top_diagnostics.push(ToolDiagnostic {
+                code: String::from(td.get("code").as_str() ?? ""),
+                message: String::from(td.get("message").as_str() ?? ""),
+            });
+        }
+    }
+
+    return report;
+}
+
+fn apply_common_options(cmd_in: Command, opts: &AgniInvocationOptions): Command {
+    var cmd = move cmd_in;
+    if (opts.loose_file.len() > 0) {
+        let c1 = (move cmd).arg(opts.loose_file.view());
+        cmd = move c1;
+    } else if (opts.member.len() > 0) {
+        // Prefer member directory manifest selection so --manifest-path is never emitted twice.
+        let m_path = PathView::new(opts.member.view()).join("agni.toml");
+        let c1 = (move cmd).arg("--manifest-path").arg(m_path.as_path_view().to_string_lossy().view());
+        cmd = move c1;
+    } else if (opts.manifest_path.len() > 0) {
+        let c1 = (move cmd).arg("--manifest-path").arg(opts.manifest_path.view());
+        cmd = move c1;
+    }
+    if (opts.release) {
+        let c1 = (move cmd).arg("--release");
+        cmd = move c1;
+    } else if (opts.profile.len() > 0) {
+        let c1 = (move cmd).arg("--profile").arg(opts.profile.view());
+        cmd = move c1;
+    }
+    if (opts.target.len() > 0) {
+        let c1 = (move cmd).arg("--target").arg(opts.target.view());
+        cmd = move c1;
+    }
+    if (opts.offline && opts.loose_file.len() == 0) {
+        let c1 = (move cmd).arg("--offline");
+        cmd = move c1;
+    }
+    if (opts.locked && opts.loose_file.len() == 0) {
+        let c1 = (move cmd).arg("--locked");
+        cmd = move c1;
+    }
+    if (opts.no_default_features && opts.loose_file.len() == 0) {
+        let c1 = (move cmd).arg("--no-default-features");
+        cmd = move c1;
+    }
+    if (opts.all_features && opts.loose_file.len() == 0) {
+        let c1 = (move cmd).arg("--all-features");
+        cmd = move c1;
+    }
+    if (opts.features.len() > 0 && opts.loose_file.len() == 0) {
+        var feat_csv = String::new();
+        let fs_slice = opts.features.as_slice();
+        var i: usize = 0;
+        while (i < fs_slice.len()) {
+            if (i > 0) {
+                feat_csv.push_byte(b',');
+            }
+            feat_csv.push_str(fs_slice[i].view());
+            i += 1;
+        }
+        let c1 = (move cmd).arg("--features").arg(feat_csv.view());
+        cmd = move c1;
+    }
+    if (opts.build_dir.len() > 0 && opts.loose_file.len() == 0) {
+        let c1 = (move cmd).arg("--build-dir").arg(opts.build_dir.view());
+        cmd = move c1;
+    }
+    if (opts.cwd.len() > 0) {
+        let c1 = (move cmd).cwd(opts.cwd.view());
+        cmd = move c1;
+    }
+    return move cmd;
+}
+
+/// Runs real `agni check --format json` with typed options.
+pub fn run_agni_check(agni_bin: StringView, opts: &AgniInvocationOptions): AgniReport {
+    let cmd0 = Command::new(agni_bin).arg("check");
+    var cmd = apply_common_options(move cmd0, opts).arg("--format").arg("json").arg("--color=never");
+    if (opts.lint) {
+        let c1 = (move cmd).arg("--lint");
+        cmd = move c1;
+    }
+    if (opts.deny_warnings) {
+        let c1 = (move cmd).arg("--deny-warnings");
+        cmd = move c1;
+    }
+    if (opts.include_tests_in_check && opts.loose_file.len() == 0) {
+        let c1 = (move cmd).arg("--test");
+        cmd = move c1;
+    }
+    let cmd_f = (move cmd).stdout(.piped).stderr(.piped);
+    let out = match cmd_f.output() {
+        ok(o) => move o,
+        err(_) => {
+            return parse_agni_report("", "failed to spawn agni check", -1);
+        },
+    };
+    let exit_code = out.status.code() ?? -1;
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+    return parse_agni_report(stdout_s.view(), stderr_s.view(), exit_code);
+}
+
+/// Runs real `agni build --format json` with typed options.
+pub fn run_agni_build(agni_bin: StringView, opts: &AgniInvocationOptions): AgniReport {
+    let cmd0 = Command::new(agni_bin).arg("build");
+    var cmd = apply_common_options(move cmd0, opts).arg("--format").arg("json").arg("--color=never");
+    if (opts.output_path.len() > 0) {
+        let c1 = (move cmd).arg("-o").arg(opts.output_path.view());
+        cmd = move c1;
+    }
+    let cmd_f = (move cmd).stdout(.piped).stderr(.piped);
+    let out = match cmd_f.output() {
+        ok(o) => move o,
+        err(_) => {
+            return parse_agni_report("", "failed to spawn agni build", -1);
+        },
+    };
+    let exit_code = out.status.code() ?? -1;
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+    return parse_agni_report(stdout_s.view(), stderr_s.view(), exit_code);
+}
+
+/// Runs real `agni test --format json` with optional filter and exclude list.
+pub fn run_agni_test(
+    agni_bin: StringView,
+    opts: &AgniInvocationOptions,
+    filter: StringView,
+    excludes: &ArrayList<String>
+): AgniReport {
+    let cmd0 = Command::new(agni_bin).arg("test");
+    var cmd = apply_common_options(move cmd0, opts);
+    if (opts.no_cache) {
+        let c1 = (move cmd).arg("--no-cache");
+        cmd = move c1;
+    }
+    let c2 = (move cmd).arg("--format").arg("json").arg("--color=never");
+    cmd = move c2;
+    if (filter.bytes().len() > 0) {
+        let c1 = (move cmd).arg(filter);
+        cmd = move c1;
+    }
+    let exs = excludes.as_slice();
+    var i: usize = 0;
+    while (i < exs.len()) {
+        let c1 = (move cmd).arg("--exclude").arg(exs[i].view());
+        cmd = move c1;
+        i += 1;
+    }
+    let cmd_f = (move cmd).stdout(.piped).stderr(.piped);
+    let out = match cmd_f.output() {
+        ok(o) => move o,
+        err(_) => {
+            return parse_agni_report("", "failed to spawn agni test", -1);
+        },
+    };
+    let exit_code = out.status.code() ?? -1;
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+    return parse_agni_report(stdout_s.view(), stderr_s.view(), exit_code);
+}
+
+/// Runs real `agni run` with application arguments strictly separated via `--`.
+pub fn run_agni_run(
+    agni_bin: StringView,
+    opts: &AgniInvocationOptions,
+    app_args: &ArrayList<String>
+): AgniReport {
+    let cmd0 = Command::new(agni_bin).arg("run");
+    var cmd = apply_common_options(move cmd0, opts);
+    if (opts.output_path.len() > 0) {
+        let c1 = (move cmd).arg("-o").arg(opts.output_path.view());
+        cmd = move c1;
+    }
+    let aargs = app_args.as_slice();
+    if (aargs.len() > 0) {
+        let c1 = (move cmd).arg("--");
+        cmd = move c1;
+        var i: usize = 0;
+        while (i < aargs.len()) {
+            let ci = (move cmd).arg(aargs[i].view());
+            cmd = move ci;
+            i += 1;
+        }
+    }
+    let cmd_f = (move cmd).stdout(.piped).stderr(.piped);
+    let out = match cmd_f.output() {
+        ok(o) => move o,
+        err(_) => {
+            return parse_agni_report("", "failed to spawn agni run", -1);
+        },
+    };
+    let exit_code = out.status.code() ?? -1;
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+    var report = AgniReport {
+        schema_version: String::from("1.0"),
+        tool_version: String::new(),
+        command: String::from("run"),
+        status: if (exit_code == 0) { String::from("success") } else { String::from("error") },
+        exit_code: exit_code,
+        offline: opts.offline,
+        locked: opts.locked,
+        target_name: opts.target.clone(),
+        phases: ArrayList<PhaseTiming>::new(),
+        compiler_report: empty_compiler_report("", ""),
+        compiler_stderr: String::new(),
+        compiler_output_truncated: false,
+        programs: ArrayList<TestProgramResult>::new(),
+        test_cases: ArrayList<TestCaseResult>::new(),
+        test_summary: TestSummary { passed: 0, failed: 0, skipped: 0, filtered: 0 },
+        top_diagnostics: ArrayList<ToolDiagnostic>::new(),
+        stdout_raw: move stdout_s,
+        stderr_raw: move stderr_s,
+        report_parse_error: String::new(),
+    };
+    return move report;
+}
+
+/// Runs real `agni new` after validating the destination does not overwrite existing files.
+pub fn run_agni_new(
+    agni_bin: StringView,
+    dest_dir: StringView,
+    is_lib: bool,
+    with_agents: bool
+): NewProjectResult {
+    if (dest_dir.trim().bytes().len() == 0) {
+        return NewProjectResult {
+            planned_path: String::new(),
+            created: false,
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            error_message: String::from("destination path is empty"),
+        };
+    }
+    let exists = match fs::exists(dest_dir) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (exists) {
+        match fs::read_dir(dest_dir) {
+            ok(entries) => {
+                if (entries.len() > 0) {
+                    return NewProjectResult {
+                        planned_path: String::from(dest_dir),
+                        created: false,
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        error_message: String::from("destination directory is not empty; refusing to overwrite"),
+                    };
+                }
+            },
+            err(_) => {
+                return NewProjectResult {
+                    planned_path: String::from(dest_dir),
+                    created: false,
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error_message: String::from("destination already exists and is not an empty directory"),
+                };
+            },
+        }
+    }
+    var cmd = Command::new(agni_bin).arg("new").arg(dest_dir);
+    if (is_lib) {
+        let c1 = (move cmd).arg("--lib");
+        cmd = move c1;
+    }
+    if (with_agents) {
+        let c1 = (move cmd).arg("--agents");
+        cmd = move c1;
+    }
+    let cmd_f = (move cmd).stdout(.piped).stderr(.piped);
+    let out = match cmd_f.output() {
+        ok(o) => move o,
+        err(_) => {
+            return NewProjectResult {
+                planned_path: String::from(dest_dir),
+                created: false,
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                error_message: String::from("failed to spawn agni new"),
+            };
+        },
+    };
+    let exit_code = out.status.code() ?? -1;
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+    return NewProjectResult {
+        planned_path: String::from(dest_dir),
+        created: exit_code == 0,
+        exit_code: exit_code,
+        stdout: move stdout_s,
+        stderr: move stderr_s,
+        error_message: if (exit_code == 0) { String::new() } else { String::from("agni new failed") },
+    };
+}

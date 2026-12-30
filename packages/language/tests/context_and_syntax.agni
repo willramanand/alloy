@@ -1,0 +1,296 @@
+module test_context_and_syntax;
+
+import std::string::String;
+import std::string::StringView;
+import studio_language::context::ContextCacheState;
+import studio_language::context::DisplaySettingsKey;
+import studio_language::context::ProjectContextFingerprint;
+import studio_language::context::str_eq;
+import studio_language::syntax::AgniSyntaxEngine;
+import studio_language::syntax::FoldKind;
+import studio_language::syntax::HighlightKind;
+import studio_language::syntax::Point;
+import studio_language::syntax::PositionEncoding;
+import studio_language::syntax::SymbolKind;
+import studio_language::syntax::TextEdit;
+import studio_language::syntax::TokenKind;
+import studio_language::syntax::fold_kind_id;
+import studio_language::syntax::highlight_kind_id;
+import studio_language::syntax::symbol_kind_id;
+import studio_language::syntax::token_kind_id;
+import studio_language::syntax::trees_equal;
+
+fn find_substr(haystack: StringView, needle: StringView): usize? {
+    let hb = haystack.bytes();
+    let nb = needle.bytes();
+    if (nb.len() == 0 || nb.len() > hb.len()) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + nb.len() <= hb.len()) {
+        var matched = true;
+        for (j in 0..nb.len()) {
+            if (hb[i + j] != nb[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn main() {
+    // 1. ProjectContextFingerprint vs DisplaySettingsKey separation
+    var ctx = ProjectContextFingerprint::new(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        "version = 1\n",
+        "0.18.0",
+        "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe",
+        "windows-x64",
+        "debug",
+        "0.11.0"
+    );
+    ctx.add_feature("json");
+    ctx.add_feature("async");
+    ctx.add_dependency("seam@0.11.0");
+    var disp = DisplaySettingsKey::default();
+    var cache = ContextCacheState::new(&ctx, &disp);
+
+    let initial_epoch = cache.analysis_epoch;
+    let initial_ctx_hash = cache.context_hash.clone();
+
+    // Theme / display changes NEVER invalidate analysis
+    disp.theme = String::from("light-high-contrast");
+    disp.font_size = 16;
+    disp.minimap = true;
+    let disp_changed = cache.update_display(&disp);
+    assert(disp_changed, "display change must bump display revision");
+    assert(cache.display_repaints == 1, "expected 1 display repaint");
+    assert(cache.analysis_epoch == initial_epoch, "theme change MUST NOT bump analysis epoch");
+    assert(cache.analysis_invalidations == 0, "theme change MUST NOT invalidate analysis");
+    assert(str_eq(cache.context_hash.view(), initial_ctx_hash.view()), "context hash must stay identical");
+    assert(!cache.update_context(&ctx), "unchanged context must not invalidate");
+
+    // Real context change (feature / manifest / overlay) DOES invalidate analysis
+    var ctx2 = ctx.clone();
+    ctx2.set_overlay("file:///C:/demo/main.agni", "module main;\n", 2);
+    let reason_ov = ctx.invalidation_reason(&ctx2);
+    assert(str_eq(reason_ov.view(), "overlays_changed"), "expected overlays_changed reason");
+    assert(cache.update_context(&ctx2), "overlay change must invalidate analysis");
+    assert(cache.analysis_epoch == initial_epoch + 1, "epoch must increment on context change");
+
+    var ctx3 = ctx2.clone();
+    ctx3.profile = String::from("release");
+    assert(str_eq(ctx2.invalidation_reason(&ctx3).view(), "profile_changed"), "expected profile_changed");
+
+    // Feature ordering is canonical
+    var ctx_a = ProjectContextFingerprint::new("m", "l", "0.18.0", "agni", "windows-x64", "debug", "0.11.0");
+    ctx_a.add_feature("beta");
+    ctx_a.add_feature("alpha");
+    var ctx_b = ProjectContextFingerprint::new("m", "l", "0.18.0", "agni", "windows-x64", "debug", "0.11.0");
+    ctx_b.add_feature("alpha");
+    ctx_b.add_feature("beta");
+    assert(str_eq(ctx_a.compute_hash().view(), ctx_b.compute_hash().view()), "feature ordering must be canonical");
+
+    // 2. Agni 0.18.0 syntax coverage: nested comments, annotations, borrows, raw/interp strings, doc comments
+    let rich_src = "module demo;\r\n/// Doc comment\r\n/* outer /* nested */ still outer */\r\n@target::os(\"windows\")\r\npub struct Item {\r\n    value: i32;\r\n}\r\npub fn use_item(a: &Item, b: &mut i32): i32 {\r\n    let s = $\"val={a.value}\";\r\n    let raw = \"\"\"line1\r\nline2\"\"\";\r\n    let moved = move a;\r\n    *b = moved.value + 1;\r\n    return *b;\r\n}\r\n";
+    var rich_eng = AgniSyntaxEngine::new(rich_src);
+    var saw_doc = false;
+    var saw_nested_block = false;
+    var saw_annot = false;
+    var saw_borrow = false;
+    var saw_interp = false;
+    var saw_raw = false;
+    for (i in 0..rich_eng.tree.tokens.len()) {
+        let tk = &rich_eng.tree.tokens[i];
+        let kid = token_kind_id(tk.kind);
+        if (kid == token_kind_id(.doc_comment)) { saw_doc = true; }
+        if (kid == token_kind_id(.block_comment)) { saw_nested_block = true; }
+        if (kid == token_kind_id(.annotation)) { saw_annot = true; }
+        if (highlight_kind_id(tk.highlight) == highlight_kind_id(.borrow_tok)) { saw_borrow = true; }
+        if (kid == token_kind_id(.interp_string_lit)) { saw_interp = true; }
+        if (kid == token_kind_id(.raw_string_lit)) { saw_raw = true; }
+    }
+    assert(saw_doc, "must lex /// doc comment");
+    assert(saw_nested_block, "must lex nested /* /* */ */ block comment");
+    assert(saw_annot, "must lex @target::os annotation");
+    assert(saw_borrow, "must highlight & / move borrows");
+    assert(saw_interp, "must lex interpolated string");
+    assert(saw_raw, "must lex raw multiline string");
+    assert(rich_eng.tree.errors.len() == 0, "rich valid Agni source must have zero syntax errors");
+
+    // Outline symbols & folding ranges & bracket matching
+    assert(rich_eng.tree.symbols.len() >= 3, "expected module, struct, fn symbols");
+    var saw_fn_sym = false;
+    var saw_struct_sym = false;
+    for (i in 0..rich_eng.tree.symbols.len()) {
+        let sym = &rich_eng.tree.symbols[i];
+        if (symbol_kind_id(sym.kind) == symbol_kind_id(.struct_decl) && str_eq(sym.name.view(), "Item")) {
+            saw_struct_sym = true;
+        }
+        if (symbol_kind_id(sym.kind) == symbol_kind_id(.function_decl) && str_eq(sym.name.view(), "use_item")) {
+            saw_fn_sym = true;
+        }
+    }
+    assert(saw_struct_sym, "outline must contain struct Item");
+    assert(saw_fn_sym, "outline must contain fn use_item");
+    assert(rich_eng.tree.folds.len() >= 3, "expected block + raw_string folds");
+    assert(rich_eng.tree.brackets.len() >= 4, "expected matching brackets");
+
+    // Error recovery retains valid prior spans
+    let broken_src = "module rec;\nstruct Good { x: i32; }\nfn bad( {\n    let y = 1;\n";
+    let broken_eng = AgniSyntaxEngine::new(broken_src);
+    assert(broken_eng.tree.errors.len() > 0, "unclosed delimiters must report syntax errors");
+    var kept_good = false;
+    for (i in 0..broken_eng.tree.symbols.len()) {
+        if (str_eq(broken_eng.tree.symbols[i].name.view(), "Good")) {
+            kept_good = true;
+        }
+    }
+    assert(kept_good, "error recovery must retain valid prior struct Good span");
+
+    // Verify CRLF line numbers match LineIndex on tokens, symbols, and folds!
+    let astral_src = "module u;\r\n// a😀b\r\npub mut fn after_emoji(x: i32): i32 {\r\n    return x;\r\n}\r\n";
+    var astral_eng = AgniSyntaxEngine::new(astral_src);
+    let sym_byte = find_substr(astral_src, "after_emoji") ?? 0;
+    let pt8 = astral_eng.byte_to_point(sym_byte, .utf8);
+    let pt16 = astral_eng.byte_to_point(sym_byte, .utf16);
+    assert(pt8.line == 2 && pt8.col == 11, "after_emoji must be at line 2 col 11 after a😀b\\r\\n");
+    assert(pt16.line == 2 && pt16.col == 11, "after_emoji UTF-16 must be at line 2 col 11");
+    let hl8 = astral_eng.highlight_at_point(pt8, .utf8);
+    let hl16 = astral_eng.highlight_at_point(pt16, .utf16);
+    assert(highlight_kind_id(hl8) == highlight_kind_id(.function_name), "UTF-8 highlight after a😀b\\r\\n must be function_name");
+    assert(highlight_kind_id(hl16) == highlight_kind_id(.function_name), "UTF-16 highlight after a😀b\\r\\n must be function_name");
+    let tok_idx = astral_eng.tree.find_token_at_byte(sym_byte) ?? 0;
+    assert(astral_eng.tree.tokens[tok_idx].start_utf8.line == 2, "token CRLF line must NOT double-count");
+    assert(astral_eng.tree.tokens[tok_idx].start_utf16.line == 2, "token UTF-16 CRLF line must NOT double-count");
+    var found_pub_mut = false;
+    for (i in 0..astral_eng.tree.symbols.len()) {
+        let sym = &astral_eng.tree.symbols[i];
+        if (str_eq(sym.name.view(), "after_emoji")) {
+            assert(sym.is_pub, "pub mut fn must preserve is_pub == true");
+            assert(sym.name_span.start_utf8.line == 2, "symbol CRLF line must be 2");
+            found_pub_mut = true;
+        }
+    }
+    assert(found_pub_mut, "outline must find pub mut fn after_emoji");
+    assert(astral_eng.tree.folds.len() >= 1 &&
+        astral_eng.tree.folds[0].start_line == 2 &&
+        astral_eng.tree.folds[0].end_line == 4, "CRLF fold range must be lines 2..4");
+
+    // Verify `pub async fn`, `pub unsafe fn`, `pub const fn` all preserve is_pub
+    let mod_src = "module m;\r\npub async fn a() {}\r\npub unsafe fn b() {}\r\npub const fn c(): i32 { return 1; }\r\n";
+    let mod_eng = AgniSyntaxEngine::new(mod_src);
+    var pub_count: u32 = 0;
+    for (i in 0..mod_eng.tree.symbols.len()) {
+        if (symbol_kind_id(mod_eng.tree.symbols[i].kind) == symbol_kind_id(.function_decl) &&
+            mod_eng.tree.symbols[i].is_pub) {
+            pub_count += 1;
+        }
+    }
+    assert(pub_count == 3, "pub async/unsafe/const fn must all preserve is_pub");
+
+    // Verify UTF-8 vs UTF-16 byte offset divergence INSIDE the `a😀b` line!
+    let b_after_emoji = find_substr(astral_src, "b\r\npub") ?? 0;
+    let emoji_pt8 = astral_eng.byte_to_point(b_after_emoji, .utf8);
+    let emoji_pt16 = astral_eng.byte_to_point(b_after_emoji, .utf16);
+    // `// a` (4 bytes / 4 utf16) + `😀` (4 bytes / 2 utf16) => utf8 col 8, utf16 col 6
+    assert(emoji_pt8.line == 1 && emoji_pt8.col == 8, "UTF-8 col after a😀 must be 8");
+    assert(emoji_pt16.line == 1 && emoji_pt16.col == 6, "UTF-16 col after a😀 must be 6");
+    assert(astral_eng.point_to_byte(emoji_pt8, .utf8) == b_after_emoji, "UTF-8 round-trip failed");
+    assert(astral_eng.point_to_byte(emoji_pt16, .utf16) == b_after_emoji, "UTF-16 round-trip failed");
+
+    // 4. P05.1: Incremental AgniSyntaxEngine matches clean full_parse after 1,000 edits!
+    let base = "module inc;\r\n// a😀b\r\nconst BASE: i32 = 100;\r\nfn compute(v: i32): i32 {\r\n    let x = v + 1;\r\n    return x;\r\n}\r\nfn tail(): i32 {\r\n    return 42;\r\n}\r\n";
+    var inc = AgniSyntaxEngine::new(base);
+    var reused_any = false;
+    var seed: u64 = 0x123456789ABCDEF;
+    for (step in 0..1000) {
+        seed = (seed *% 6364136223846793005) +% 1442695040888963407;
+        let cur = inc.source_string();
+        if (step % 5 == 0) {
+            // Single-line edit on `let x = v + ...;` -> exercises incremental prefix/suffix reuse!
+            if let pos = find_substr(cur.view(), "v + ") {
+                let start = pos + 4;
+                var end = start;
+                let cb = cur.as_bytes();
+                while (end < cb.len() && cb[end] >= b'0' && cb[end] <= b'9') {
+                    end += 1;
+                }
+                let digit = (b'0' + (((seed >> 16) % 10) as u8));
+                var rep = String::new();
+                rep.push_byte(digit);
+                rep.push_byte(b'1');
+                let edit = TextEdit::new(start, end, rep.view());
+                inc.apply_edit(&edit);
+                if (inc.tree.last_reused_tokens > 0) {
+                    reused_any = true;
+                }
+            }
+        } else if (step % 5 == 1) {
+            // Edit inside const value
+            if let pos = find_substr(cur.view(), "BASE: i32 = ") {
+                let start = pos + 12;
+                var end = start;
+                let cb = cur.as_bytes();
+                while (end < cb.len() && cb[end] >= b'0' && cb[end] <= b'9') {
+                    end += 1;
+                }
+                let d1 = b'0' + (((seed >> 8) % 9) + 1) as u8;
+                let d2 = b'0' + (((seed >> 12) % 10) as u8);
+                var rep = String::new();
+                rep.push_byte(d1);
+                rep.push_byte(d2);
+                let edit = TextEdit::new(start, end, rep.view());
+                inc.apply_edit(&edit);
+            }
+        } else if (step % 5 == 2) {
+            // Toggle comment line containing astral emoji + CRLF
+            if let pos = find_substr(cur.view(), "// a😀b\r\n") {
+                let edit = TextEdit::new(pos, pos + 11, "// x😀y\r\n");
+                inc.apply_edit(&edit);
+            } else if let pos2 = find_substr(cur.view(), "// x😀y\r\n") {
+                let edit = TextEdit::new(pos2, pos2 + 11, "// a😀b\r\n");
+                inc.apply_edit(&edit);
+            }
+        } else if (step % 5 == 3) {
+            // Temporarily inject nested block comment then remove it on next cycle
+            if let pos = find_substr(cur.view(), "/* c /* d */ */ ") {
+                let edit = TextEdit::new(pos, pos + 16, "");
+                inc.apply_edit(&edit);
+            } else if let pos2 = find_substr(cur.view(), "return 42;") {
+                let edit = TextEdit::new(pos2, pos2, "/* c /* d */ */ ");
+                inc.apply_edit(&edit);
+            }
+        } else {
+            // Edit tail integer
+            if let pos = find_substr(cur.view(), "return 4") {
+                let start = pos + 7;
+                let end = start + 2;
+                let rep = if ((step / 5) % 2 == 0) { "43" } else { "42" };
+                let edit = TextEdit::new(start, end, rep);
+                inc.apply_edit(&edit);
+            }
+        }
+        // Periodic mid-stream oracle check every 100 edits
+        if (step % 100 == 99) {
+            let final_now = inc.source_string();
+            let clean_now = AgniSyntaxEngine::full_parse(final_now.view());
+            assert(trees_equal(&inc.tree, &clean_now), "incremental tree diverged from clean parse mid-stream");
+        }
+    }
+    let final_src = inc.source_string();
+    let clean_final = AgniSyntaxEngine::full_parse(final_src.view());
+    assert(trees_equal(&inc.tree, &clean_final), "incremental tree MUST equal clean parse after 1,000 edits");
+    assert(reused_any, "incremental edit engine must actually reuse unchanged tokens");
+
+    // Verify highlighting of symbol after `a😀b\r\n` still accurate after 1,000 edits
+    let compute_pos = find_substr(final_src.view(), "compute") ?? 0;
+    let cp8 = inc.byte_to_point(compute_pos, .utf8);
+    assert(highlight_kind_id(inc.highlight_at_point(cp8, .utf8)) == highlight_kind_id(.function_name),
+        "compute must remain highlighted as function_name after 1,000 edits");
+}

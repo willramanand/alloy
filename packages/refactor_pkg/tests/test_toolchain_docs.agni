@@ -1,0 +1,136 @@
+/// P10.3 + P10.4 tests: real `agni api`/`explain`/`doc`/`guide`/`examples`/`search` queries,
+/// cached latency budgets (<75ms lookup, <150ms search), and isolated A->B->A toolchain switching.
+module test_toolchain_docs;
+
+import docs_index;
+import std::string::String;
+import std::string::StringView;
+import toolchain;
+
+fn test_toolchain_switch_and_rollback() {
+    var mgr = toolchain::ToolchainManager::detect_default();
+    assert(mgr.available.len() >= 1, "at least agni 0.18.0 must be detected");
+    let host_id = mgr.host_toolchain.id.clone();
+    assert(host_id.view() == "0.18.0", "Studio host toolchain is 0.18.0");
+    let start_epoch = mgr.epoch;
+
+    // Missing SDK directory must roll back cleanly without advancing epoch or changing host!
+    let bad_sw = mgr.switch_project("0.18.0", "C:\\definitely\\missing\\sdk_dir_9999", true);
+    assert(!bad_sw.switched && bad_sw.rolled_back, "missing SDK must roll back");
+    assert(mgr.epoch == start_epoch, "epoch unchanged on rollback");
+    assert(mgr.host_toolchain.id.view() == host_id.view(), "host toolchain isolated");
+
+    // Missing toolchain id must roll back cleanly!
+    let missing_sw = mgr.switch_project("9.99.9-nope", "", false);
+    assert(!missing_sw.switched && missing_sw.rolled_back, "missing toolchain must roll back");
+    assert(mgr.epoch == start_epoch, "epoch unchanged on missing toolchain");
+
+    // If secondary toolchain (0.5.0-prototype) is installed, verify real A -> B -> A switch!
+    if (mgr.find_by_id("0.5.0-prototype") != null) {
+        let sw_b = mgr.switch_project("0.5.0-prototype", "", true);
+        assert(sw_b.switched, "switch A->B succeeds");
+        assert(sw_b.epoch == start_epoch + 1, "epoch incremented A->B");
+        assert(mgr.active_project.id.view() == "0.5.0-prototype", "active is B");
+        assert(mgr.host_toolchain.id.view() == "0.18.0", "host STILL isolated at 0.18.0!");
+
+        let sw_a = mgr.switch_project("0.18.0", "", true);
+        assert(sw_a.switched, "switch B->A succeeds");
+        assert(sw_a.epoch == start_epoch + 2, "epoch incremented B->A");
+        assert(mgr.active_project.id.view() == "0.18.0", "active returned to A");
+        assert(mgr.host_toolchain.id.view() == "0.18.0", "host STILL isolated at 0.18.0!");
+    }
+
+    assert(mgr.has_version_mismatch("0.99.0"), "detects manifest version mismatch");
+    assert(!mgr.has_version_mismatch("0.18.0"), "matching pin reports no mismatch");
+}
+
+fn test_docs_index_and_latency() {
+    let key_a = docs_index::DocsCacheKey {
+        toolchain_version: String::from("0.18.0"),
+        toolchain_build_id: String::from("host"),
+        package_rev: String::from("0.1.0"),
+        graph_hash: String::from("g1"),
+        target: String::from("windows-x64"),
+        mode: String::from("dev"),
+    };
+    var idx = docs_index::DocsIndex::new(toolchain::DEFAULT_AGNI_018_PATH, move key_a);
+
+    // Real `agni explain E0902 --format json` (uncached then cached <75ms!)
+    let (st1, ex1_opt, _) = idx.query_explain("E0902");
+    assert(st1 == .ok, "real agni explain E0902 must succeed");
+    if let ex1 = move ex1_opt {
+        assert(ex1.code.view() == "E0902", "code matches");
+        assert(!ex1.meaning.is_empty(), "real meaning returned");
+        assert(!ex1.manual_link.is_empty(), "manual link returned");
+    } else {
+        assert(false, "explain payload missing");
+    }
+
+    let (st2, _, _) = idx.query_explain("E0902");
+    assert(st2 == .ok, "cached explain hit");
+    assert(idx.cache_hits == 1, "cache hit counter incremented");
+    assert(idx.last_lookup_micros < 75000, "cached lookup must be <75ms");
+
+    // Real `agni api PACKAGE_NAME --scope project --format json`
+    let (api_st, api_entry_opt, _) = idx.query_api("PACKAGE_NAME", "project", ".");
+    assert(api_st == .ok, "real agni api --scope project must succeed");
+    if let entry = move api_entry_opt {
+        assert(entry.name.view() == "PACKAGE_NAME", "symbol name matches");
+        assert(entry.signature.view().contains("StringView"), "signature matches real decl");
+    } else {
+        assert(false, "api entry missing");
+    }
+
+    // Real `agni doc src/lib.agni --format json` indexes local + stdlib view items!
+    let (doc_st, added, _) = idx.index_doc_file("src/lib.agni");
+    assert(doc_st == .ok, "real agni doc must succeed");
+    assert(added >= 1, "at least one documented/undocumented item indexed");
+
+    // Local search (<150ms!)
+    let search_res = idx.search_local("StringView", 20);
+    assert(search_res.status == .ok, "local search succeeds");
+    assert(search_res.elapsed_micros < 150000, "first local search page must be <150ms");
+    assert(search_res.entries.len() >= 1, "StringView found in indexed agni doc");
+
+    // Real `guide`, `examples`, and `search` calls surface bundle_missing honestly when bundle absent.
+    let g_res = idx.query_guide("");
+    assert(g_res.status == .ok || g_res.status == .bundle_missing, "guide reports real CLI outcome");
+    let e_res = idx.query_examples("");
+    assert(e_res.status == .ok || e_res.status == .bundle_missing, "examples reports real CLI outcome");
+    let qs_proj = idx.query_search("PACKAGE_NAME", "project", ".", 10);
+    assert(qs_proj.status == .ok, "real agni search --scope project succeeds");
+    assert(qs_proj.source.view() == "cli_search", "project search must use real cli_search");
+    assert(qs_proj.entries.len() >= 1, "cli_search parsed real data.items[]");
+    let qs_std = idx.query_search("StringView", "std", ".", 10);
+    assert(qs_std.status == .ok, "std search returns CLI result or honest local_doc_index fallback");
+
+    // Cache key isolation across toolchain version switch A -> B -> A!
+    let key_b = docs_index::DocsCacheKey {
+        toolchain_version: String::from("0.5.0-prototype"),
+        toolchain_build_id: String::from("alt"),
+        package_rev: String::from("0.1.0"),
+        graph_hash: String::from("g1"),
+        target: String::from("windows-x64"),
+        mode: String::from("dev"),
+    };
+    idx.set_active_key(toolchain::DEFAULT_AGNI_05_PATH, move key_b);
+    let b_search = idx.search_local("StringView", 10);
+    assert(b_search.entries.len() == 0, "key B must NOT leak cached docs from key A");
+
+    let key_a2 = docs_index::DocsCacheKey {
+        toolchain_version: String::from("0.18.0"),
+        toolchain_build_id: String::from("host"),
+        package_rev: String::from("0.1.0"),
+        graph_hash: String::from("g1"),
+        target: String::from("windows-x64"),
+        mode: String::from("dev"),
+    };
+    idx.set_active_key(toolchain::DEFAULT_AGNI_018_PATH, move key_a2);
+    let a2_search = idx.search_local("StringView", 10);
+    assert(a2_search.entries.len() >= 1, "switching back to A restores A's cached docs");
+}
+
+fn main() {
+    test_toolchain_switch_and_rollback();
+    test_docs_index_and_latency();
+}

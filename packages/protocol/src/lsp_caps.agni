@@ -1,0 +1,635 @@
+module lsp_caps;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import keys::DocumentKey;
+
+/// Explicit Agni LSP protocol caps (spec P05).
+pub const MAX_DOC_BYTES: usize = 4194304;          // 4 MiB
+pub const MAX_TOTAL_OPEN_BYTES: usize = 67108864;  // 64 MiB
+pub const MAX_OPEN_DOCS: usize = 256;
+pub const MAX_CHANGES_PER_NOTIF: usize = 1024;
+pub const MAX_MSG_BYTES: usize = 16777216;         // 16 MiB
+
+pub enum SuspensionReason: Eq, Copy {
+    none,
+    doc_too_large,
+    total_bytes_exceeded,
+    too_many_open_docs,
+    message_too_large,
+}
+
+fn suspension_reason_code(r: SuspensionReason): u32 {
+    return match r {
+        .none => 0,
+        .doc_too_large => 1,
+        .total_bytes_exceeded => 2,
+        .too_many_open_docs => 3,
+        .message_too_large => 4,
+    };
+}
+
+pub fn SuspensionReason.eq(other: &Self): bool {
+    return suspension_reason_code(*self) == suspension_reason_code(*other);
+}
+
+pub fn SuspensionReason.message(): StringView {
+    return match *self {
+        .none => "active",
+        .doc_too_large => "suspended: document exceeds 4 MiB Agni LSP limit",
+        .total_bytes_exceeded => "suspended: total open documents exceed 64 MiB Agni LSP limit",
+        .too_many_open_docs => "suspended: open documents exceed 256 document Agni LSP limit",
+        .message_too_large => "suspended: encoded LSP message exceeds 16 MiB limit",
+    };
+}
+
+pub enum DocSessionState: Eq, Copy {
+    active,
+    suspended,
+    closed,
+}
+
+fn doc_session_state_code(s: DocSessionState): u32 {
+    return match s {
+        .active => 0,
+        .suspended => 1,
+        .closed => 2,
+    };
+}
+
+pub fn DocSessionState.eq(other: &Self): bool {
+    return doc_session_state_code(*self) == doc_session_state_code(*other);
+}
+
+pub struct TrackedDoc: Copy {
+    pub key: DocumentKey;
+    pub byte_len: usize;
+    pub shadow_version: u64;
+    pub state: DocSessionState;
+    pub reason: SuspensionReason;
+    pub overlay_open: bool;
+    pub diagnostics_cleared: bool;
+}
+
+pub struct CapTransition: Copy {
+    pub state: DocSessionState;
+    pub reason: SuspensionReason;
+    pub should_close_overlay: bool;
+    pub should_reopen_overlay: bool;
+    pub clear_diagnostics: bool;
+}
+
+/// Tracks open LSP documents and enforces every P05 limit with clean suspend/re-entry.
+pub struct LspLimitEnforcer {
+    docs: Map<u64, TrackedDoc>;
+    active_docs: usize;
+    active_bytes: usize;
+    max_doc_bytes: usize;
+    max_total_open_bytes: usize;
+    max_open_docs: usize;
+    max_changes_per_notif: usize;
+    max_msg_bytes: usize;
+}
+
+pub fn LspLimitEnforcer::new(): Self {
+    return LspLimitEnforcer {
+        docs: Map<u64, TrackedDoc>::new(),
+        active_docs: 0,
+        active_bytes: 0,
+        max_doc_bytes: MAX_DOC_BYTES,
+        max_total_open_bytes: MAX_TOTAL_OPEN_BYTES,
+        max_open_docs: MAX_OPEN_DOCS,
+        max_changes_per_notif: MAX_CHANGES_PER_NOTIF,
+        max_msg_bytes: MAX_MSG_BYTES,
+    };
+}
+
+pub fn LspLimitEnforcer.active_doc_count(): usize {
+    return self.active_docs;
+}
+
+pub fn LspLimitEnforcer.active_total_bytes(): usize {
+    return self.active_bytes;
+}
+
+pub fn LspLimitEnforcer.get_doc(file_id: u64): TrackedDoc? {
+    if let entry = self.docs.get(&file_id) {
+        return *entry;
+    }
+    return null;
+}
+
+/// Opens a document (or re-opens with a new `open_generation`).
+/// Suspends immediately if any limit would be exceeded; never drops local editing.
+pub mut fn LspLimitEnforcer.open_doc(key: DocumentKey, byte_len: usize): CapTransition {
+    // If same file_id was previously active, release its previous slot first.
+    if let existing = self.docs.remove(&key.file_id) {
+        if (existing.state == .active && existing.overlay_open) {
+            self.active_docs -= 1;
+            self.active_bytes -= existing.byte_len;
+        }
+    }
+
+    var reason: SuspensionReason = .none;
+    if (byte_len > self.max_doc_bytes) {
+        reason = .doc_too_large;
+    } else if (self.active_docs >= self.max_open_docs) {
+        reason = .too_many_open_docs;
+    } else if (byte_len > self.max_total_open_bytes ||
+        self.active_bytes > self.max_total_open_bytes - byte_len) {
+        reason = .total_bytes_exceeded;
+    }
+
+    if (reason == .none) {
+        self.active_docs += 1;
+        self.active_bytes += byte_len;
+        self.docs.insert(key.file_id, TrackedDoc {
+            key: key,
+            byte_len: byte_len,
+            shadow_version: 1,
+            state: .active,
+            reason: .none,
+            overlay_open: true,
+            diagnostics_cleared: false,
+        });
+        return CapTransition {
+            state: .active,
+            reason: .none,
+            should_close_overlay: false,
+            should_reopen_overlay: true,
+            clear_diagnostics: false,
+        };
+    }
+
+    self.docs.insert(key.file_id, TrackedDoc {
+        key: key,
+        byte_len: byte_len,
+        shadow_version: 0,
+        state: .suspended,
+        reason: reason,
+        overlay_open: false,
+        diagnostics_cleared: true,
+    });
+    return CapTransition {
+        state: .suspended,
+        reason: reason,
+        should_close_overlay: false,
+        should_reopen_overlay: false,
+        clear_diagnostics: true,
+    };
+}
+
+/// Updates an open document's byte length after local edits.
+/// Suspends on overflow (signaling overlay close + diagnostics clear) and re-enters on shrink.
+pub mut fn LspLimitEnforcer.update_doc_size(file_id: u64, new_byte_len: usize): CapTransition {
+    if let cur = self.docs.get_mut(&file_id) {
+        let was_active = cur.state == .active && cur.overlay_open;
+        let old_len = cur.byte_len;
+        cur.byte_len = new_byte_len;
+
+        if (was_active) {
+            let base_bytes = self.active_bytes - old_len;
+            var reason: SuspensionReason = .none;
+            if (new_byte_len > self.max_doc_bytes) {
+                reason = .doc_too_large;
+            } else if (new_byte_len > self.max_total_open_bytes ||
+                base_bytes > self.max_total_open_bytes - new_byte_len) {
+                reason = .total_bytes_exceeded;
+            }
+
+            if (reason == .none) {
+                self.active_bytes = base_bytes + new_byte_len;
+                cur.shadow_version += 1;
+                return CapTransition {
+                    state: .active,
+                    reason: .none,
+                    should_close_overlay: false,
+                    should_reopen_overlay: false,
+                    clear_diagnostics: false,
+                };
+            }
+
+            // Suspend session, close overlay, clear obsolete diagnostics.
+            self.active_docs -= 1;
+            self.active_bytes = base_bytes;
+            cur.state = .suspended;
+            cur.reason = reason;
+            cur.overlay_open = false;
+            cur.diagnostics_cleared = true;
+            return CapTransition {
+                state: .suspended,
+                reason: reason,
+                should_close_overlay: true,
+                should_reopen_overlay: false,
+                clear_diagnostics: true,
+            };
+        }
+
+        // Currently suspended: attempt re-entry from current bytes.
+        var reason: SuspensionReason = .none;
+        if (new_byte_len > self.max_doc_bytes) {
+            reason = .doc_too_large;
+        } else if (self.active_docs >= self.max_open_docs) {
+            reason = .too_many_open_docs;
+        } else if (new_byte_len > self.max_total_open_bytes ||
+            self.active_bytes > self.max_total_open_bytes - new_byte_len) {
+            reason = .total_bytes_exceeded;
+        }
+
+        if (reason == .none) {
+            self.active_docs += 1;
+            self.active_bytes += new_byte_len;
+            cur.state = .active;
+            cur.reason = .none;
+            cur.overlay_open = true;
+            cur.diagnostics_cleared = false;
+            cur.shadow_version += 1;
+            return CapTransition {
+                state: .active,
+                reason: .none,
+                should_close_overlay: false,
+                should_reopen_overlay: true,
+                clear_diagnostics: false,
+            };
+        }
+
+        cur.reason = reason;
+        return CapTransition {
+            state: .suspended,
+            reason: reason,
+            should_close_overlay: false,
+            should_reopen_overlay: false,
+            clear_diagnostics: false,
+        };
+    }
+    return CapTransition {
+        state: .closed,
+        reason: .none,
+        should_close_overlay: false,
+        should_reopen_overlay: false,
+        clear_diagnostics: false,
+    };
+}
+
+/// Explicitly suspends an active document because an encoded message exceeded `MAX_MSG_BYTES`.
+pub mut fn LspLimitEnforcer.suspend_for_oversized_message(file_id: u64): CapTransition {
+    if let cur = self.docs.get_mut(&file_id) {
+        if (cur.state == .active && cur.overlay_open) {
+            self.active_docs -= 1;
+            self.active_bytes -= cur.byte_len;
+            cur.state = .suspended;
+            cur.reason = .message_too_large;
+            cur.overlay_open = false;
+            cur.diagnostics_cleared = true;
+            return CapTransition {
+                state: .suspended,
+                reason: .message_too_large,
+                should_close_overlay: true,
+                should_reopen_overlay: false,
+                clear_diagnostics: true,
+            };
+        }
+    }
+    return CapTransition {
+        state: .suspended,
+        reason: .message_too_large,
+        should_close_overlay: false,
+        should_reopen_overlay: false,
+        clear_diagnostics: false,
+    };
+}
+
+pub mut fn LspLimitEnforcer.close_doc(file_id: u64): bool {
+    if let old = self.docs.remove(&file_id) {
+        if (old.state == .active && old.overlay_open) {
+            self.active_docs -= 1;
+            self.active_bytes -= old.byte_len;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Computes exact JSON-encoded string length (without outer quotes) accounting for escaping.
+/// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t` (2 bytes) and remaining C0 controls (`\u00XX`, 6 bytes).
+pub fn json_escaped_len(bytes: Slice<u8>): usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'"' || b == b'\\' || b == 0x08 || b == 0x0C ||
+            b == b'\n' || b == b'\r' || b == b'\t') {
+            total += 2;
+        } else if (b < 0x20) {
+            total += 6;
+        } else {
+            total += 1;
+        }
+        i += 1;
+    }
+    return total;
+}
+
+pub struct LspTextChange {
+    pub start_line: usize;
+    pub start_char: usize;
+    pub end_line: usize;
+    pub end_char: usize;
+    pub text: String;
+}
+
+pub fn LspTextChange::new(
+    start_line: usize,
+    start_char: usize,
+    end_line: usize,
+    end_char: usize,
+    text: StringView
+): Self {
+    return LspTextChange {
+        start_line: start_line,
+        start_char: start_char,
+        end_line: end_line,
+        end_char: end_char,
+        text: String::from(text),
+    };
+}
+
+fn decimal_digits(n: usize): usize {
+    var count: usize = 1;
+    var v = n;
+    while (v >= 10) {
+        v /= 10;
+        count += 1;
+    }
+    return count;
+}
+
+/// Computes exact encoded byte size of a single LSP contentChange object including
+/// decimal line/character digits and JSON escaping.
+/// Template: {"range":{"start":{"line":L,"character":C},"end":{"line":L,"character":C}},"text":"T"}
+pub fn estimate_change_json_bytes(change: &LspTextChange): usize {
+    let fixed_overhead: usize = 81;
+    let digits = decimal_digits(change.start_line) +
+        decimal_digits(change.start_char) +
+        decimal_digits(change.end_line) +
+        decimal_digits(change.end_char);
+    return fixed_overhead + digits + json_escaped_len(change.text.view().bytes());
+}
+
+pub fn LspTextChange.clone_change(): LspTextChange {
+    return LspTextChange {
+        start_line: self.start_line,
+        start_char: self.start_char,
+        end_line: self.end_line,
+        end_char: self.end_char,
+        text: String::from(self.text.view()),
+    };
+}
+
+pub struct ChangeBatchPlan {
+    pub batches: ArrayList<ArrayList<LspTextChange>>;
+    pub total_changes: usize;
+    pub exceeded_msg_cap: bool;
+}
+
+/// Splits >1,024-caret transactions into sequential notifications respecting both
+/// `max_changes_per_notif` and `max_msg_bytes` (accounting for JSON escaping).
+/// Fails closed if any single change exceeds `max_msg_bytes` (returns empty batches).
+pub fn split_change_batches(
+    changes: Slice<LspTextChange>,
+    max_per_notif: usize,
+    max_msg_bytes: usize,
+    base_envelope_bytes: usize
+): ChangeBatchPlan {
+    var batches = ArrayList<ArrayList<LspTextChange>>::new();
+    if (changes.is_empty()) {
+        return ChangeBatchPlan {
+            batches: move batches,
+            total_changes: 0,
+            exceeded_msg_cap: false,
+        };
+    }
+
+    var current = ArrayList<LspTextChange>::new();
+    var current_bytes: usize = base_envelope_bytes;
+    var i: usize = 0;
+    while (i < changes.len()) {
+        let est = estimate_change_json_bytes(&changes[i]);
+        if (base_envelope_bytes > max_msg_bytes || est > max_msg_bytes - base_envelope_bytes) {
+            return ChangeBatchPlan {
+                batches: ArrayList<ArrayList<LspTextChange>>::new(),
+                total_changes: changes.len(),
+                exceeded_msg_cap: true,
+            };
+        }
+        let comma_byte: usize = if (current.is_empty()) { 0 } else { 1 };
+        let would_exceed_count = current.len() >= max_per_notif;
+        let would_exceed_bytes = (current_bytes + comma_byte + est) > max_msg_bytes;
+        if (!current.is_empty() && (would_exceed_count || would_exceed_bytes)) {
+            batches.push(move current);
+            current = ArrayList<LspTextChange>::new();
+            current_bytes = base_envelope_bytes;
+        }
+        let next_comma: usize = if (current.is_empty()) { 0 } else { 1 };
+        current_bytes += next_comma + est;
+        current.push(changes[i].clone_change());
+        i += 1;
+    }
+    if (!current.is_empty()) {
+        batches.push(move current);
+    }
+
+    return ChangeBatchPlan {
+        batches: move batches,
+        total_changes: changes.len(),
+        exceeded_msg_cap: false,
+    };
+}
+
+/// Checks whether a UTF-8 message text plus envelope fits inside `max_msg_bytes` after JSON escaping.
+pub fn fits_message_cap(envelope_bytes: usize, payload_text: Slice<u8>, max_msg_bytes: usize): bool {
+    if (envelope_bytes > max_msg_bytes) {
+        return false;
+    }
+    let escaped = json_escaped_len(payload_text);
+    return escaped <= max_msg_bytes - envelope_bytes;
+}
+
+pub enum LspPositionEncoding: Eq, Copy {
+    utf16,
+    utf8,
+}
+
+fn pos_enc_code(e: LspPositionEncoding): u32 {
+    return match e {
+        .utf16 => 0,
+        .utf8 => 1,
+    };
+}
+
+pub fn LspPositionEncoding.eq(other: &Self): bool {
+    return pos_enc_code(*self) == pos_enc_code(*other);
+}
+
+pub struct LspPosition: Eq, Copy {
+    pub line: usize;
+    pub character: usize;
+}
+
+pub fn LspPosition::new(line: usize, character: usize): Self {
+    return LspPosition { line: line, character: character };
+}
+
+pub fn LspPosition.eq(other: &Self): bool {
+    return self.line == other.line && self.character == other.character;
+}
+
+pub enum CoordError: Eq, Copy {
+    out_of_bounds,
+    line_out_of_bounds,
+    mid_utf8_scalar,
+    mid_crlf,
+    mid_surrogate_pair,
+    invalid_utf8,
+}
+
+fn coord_error_code(e: CoordError): u32 {
+    return match e {
+        .out_of_bounds => 0,
+        .line_out_of_bounds => 1,
+        .mid_utf8_scalar => 2,
+        .mid_crlf => 3,
+        .mid_surrogate_pair => 4,
+        .invalid_utf8 => 5,
+    };
+}
+
+pub fn CoordError.eq(other: &Self): bool {
+    return coord_error_code(*self) == coord_error_code(*other);
+}
+
+/// Converts a 0-based UTF-8 byte offset to an LSP `(line, character)` position.
+/// Validates strict RFC 3629 UTF-8 scalars via `std::string::utf8::decode_next` and
+/// rejects mid-scalar byte offsets and mid-CRLF positions.
+pub fn byte_offset_to_lsp_pos(
+    text: Slice<u8>,
+    byte_offset: usize,
+    enc: LspPositionEncoding
+): LspPosition fails CoordError {
+    if (byte_offset > text.len()) {
+        return err(.out_of_bounds);
+    }
+    if (byte_offset < text.len() && (text[byte_offset] & 0xC0) == 0x80) {
+        return err(.mid_utf8_scalar);
+    }
+    if (byte_offset > 0 && byte_offset < text.len() &&
+        text[byte_offset - 1] == b'\r' && text[byte_offset] == b'\n') {
+        return err(.mid_crlf);
+    }
+
+    var line: usize = 0;
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < byte_offset) {
+        let b = text[i];
+        if (b == b'\r') {
+            line += 1;
+            col = 0;
+            if (i + 1 < text.len() && text[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'\n') {
+            line += 1;
+            col = 0;
+            i += 1;
+            continue;
+        }
+        let dec = utf8::decode_next(text, i);
+        if (dec == null) {
+            return err(.invalid_utf8);
+        }
+        let seq_len = (dec ?? utf8::Decoded { scalar: 'a', length: 0 }).length;
+        if (i + seq_len > byte_offset) {
+            return err(.mid_utf8_scalar);
+        }
+        if (enc == .utf16) {
+            col += if (seq_len == 4) { 2 } else { 1 };
+        } else {
+            col += seq_len;
+        }
+        i += seq_len;
+    }
+
+    return ok(LspPosition { line: line, character: col });
+}
+
+/// Converts an LSP `(line, character)` position to a 0-based UTF-8 byte offset.
+/// Validates strict RFC 3629 UTF-8 scalars and rejects positions landing inside a
+/// UTF-16 surrogate pair (astral scalar) or mid-UTF-8 scalar.
+pub fn lsp_pos_to_byte_offset(
+    text: Slice<u8>,
+    pos: LspPosition,
+    enc: LspPositionEncoding
+): usize fails CoordError {
+    var line: usize = 0;
+    var i: usize = 0;
+    while (line < pos.line) {
+        if (i >= text.len()) {
+            return err(.line_out_of_bounds);
+        }
+        let b = text[i];
+        if (b == b'\r') {
+            line += 1;
+            if (i + 1 < text.len() && text[i + 1] == b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if (b == b'\n') {
+            line += 1;
+            i += 1;
+        } else {
+            let dec = utf8::decode_next(text, i);
+            if (dec == null) {
+                return err(.invalid_utf8);
+            }
+            let seq_len = (dec ?? utf8::Decoded { scalar: 'a', length: 0 }).length;
+            i += seq_len;
+        }
+    }
+
+    var col: usize = 0;
+    while (col < pos.character) {
+        if (i >= text.len() || text[i] == b'\r' || text[i] == b'\n') {
+            return err(.out_of_bounds);
+        }
+        let dec = utf8::decode_next(text, i);
+        if (dec == null) {
+            return err(.invalid_utf8);
+        }
+        let seq_len = (dec ?? utf8::Decoded { scalar: 'a', length: 0 }).length;
+        if (enc == .utf16) {
+            let units: usize = if (seq_len == 4) { 2 } else { 1 };
+            if (col + units > pos.character) {
+                return err(.mid_surrogate_pair);
+            }
+            col += units;
+        } else {
+            if (col + seq_len > pos.character) {
+                return err(.mid_utf8_scalar);
+            }
+            col += seq_len;
+        }
+        i += seq_len;
+    }
+
+    return ok(i);
+}

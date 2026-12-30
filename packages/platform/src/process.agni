@@ -1,0 +1,425 @@
+/// Real child process launcher using `std::process::Command` with separate argv
+/// (NEVER shell string concatenation), independent bounded stdout/stderr capture with
+/// explicit truncation labels, timeout & cancellation cleanup, and zero orphaned children.
+module process;
+
+import file_io;
+import std::atomic::Atomic;
+import std::atomic::MemoryOrder;
+import std::collection::array_list::ArrayList;
+import std::io::stream::Read;
+import std::path::Path;
+import std::path::PathView;
+import std::process::ChildStderr;
+import std::process::ChildStdout;
+import std::process::Command;
+import std::process::ResourceLimits;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+import trust;
+
+/// Environment variable key/value override for a child process.
+pub struct EnvPair {
+    pub key: String;
+    pub value: String;
+}
+
+/// Cooperative cancellation token shared with `ProcessRunner`.
+pub struct CancelToken {
+    flag: AtomicShared<Atomic<bool>>;
+}
+
+/// Creates a new unsignalled cancellation token.
+pub fn CancelToken::new(): Self {
+    return CancelToken { flag: AtomicShared<Atomic<bool>>::new(Atomic<bool>::new(false)) };
+}
+
+/// Clones a handle to the same underlying atomic cancellation flag.
+pub fn CancelToken.clone(): Self {
+    return CancelToken { flag: self.flag.clone() };
+}
+
+/// Requests cancellation of any process waiting on this token.
+pub fn CancelToken.cancel() {
+    self.flag.get().store_explicit(true, MemoryOrder::release);
+}
+
+/// True if cancellation has been requested.
+pub fn CancelToken.is_cancelled(): bool {
+    return self.flag.get().load_explicit(MemoryOrder::acquire);
+}
+
+/// Typed process execution specification (strictly separate argv, zero shell interpolation).
+pub struct ProcessSpec {
+    pub program: String;
+    pub args: ArrayList<String>;
+    pub cwd: String?;
+    pub env_overrides: ArrayList<EnvPair>;
+    pub env_clear: bool;
+    pub max_stdout_bytes: usize;
+    pub max_stderr_bytes: usize;
+    pub timeout_ms: u64;
+    pub kill_grace_ms: u64;
+}
+
+/// Creates a default bounded `ProcessSpec` (1 MiB stdout, 1 MiB stderr, 30s timeout).
+pub fn ProcessSpec::new(program: StringView): Self {
+    return ProcessSpec {
+        program: String::from(program),
+        args: ArrayList<String>::new(),
+        cwd: null,
+        env_overrides: ArrayList<EnvPair>::new(),
+        env_clear: false,
+        max_stdout_bytes: 1048576,
+        max_stderr_bytes: 1048576,
+        timeout_ms: 30000,
+        kill_grace_ms: 2000,
+    };
+}
+
+/// Appends one argument verbatim (never shell-parsed).
+pub mut fn ProcessSpec.arg(value: StringView) {
+    self.args.push(String::from(value));
+}
+
+/// Sets the child working directory.
+pub mut fn ProcessSpec.set_cwd(dir: StringView) {
+    self.cwd = String::from(dir);
+}
+
+/// Sets an environment override on the child process.
+pub mut fn ProcessSpec.set_env(key: StringView, value: StringView) {
+    self.env_overrides.push(
+        EnvPair { key: String::from(key), value: String::from(value) }
+    );
+}
+
+/// Captured stream result with bounded retention and explicit truncation metadata.
+pub struct StreamCapture {
+    pub bytes: ArrayList<u8>;
+    pub total_bytes: u64;
+    pub truncated: bool;
+    pub truncation_label: String;
+}
+
+/// Outcome of a completed, timed-out, cancelled, or failed child process run.
+pub struct ProcessResult {
+    pub pid: u32;
+    pub exit_code: i32?;
+    pub succeeded: bool;
+    pub timed_out: bool;
+    pub cancelled: bool;
+    pub stdout: StreamCapture;
+    pub stderr: StreamCapture;
+    pub elapsed_ms: u64;
+    pub reaped: bool;
+    pub error_message: String;
+}
+
+fn make_truncation_label(retained: usize, total: u64): String {
+    var s = String::from("[truncated: retained ");
+    s.push_str(&file_io::format_u64(retained as u64));
+    s.push_str(" of ");
+    s.push_str(&file_io::format_u64(total));
+    s.push_str(" bytes]");
+    return s;
+}
+
+fn contains_nul(bytes: Slice<u8>): bool {
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct RawDrain {
+    bytes: ArrayList<u8>;
+    total: u64;
+    truncated: bool;
+}
+
+fn drain_reader<R: Read>(reader: R, max_bytes: usize): RawDrain {
+    var r = move reader;
+    var retained = ArrayList<u8>::new();
+    var total: u64 = 0;
+    var truncated = false;
+    var buf: u8[8192] = [0; 8192];
+    while (true) {
+        match r.read(&mut buf) {
+            ok(n) => {
+                if (n == 0) {
+                    break;
+                }
+                total += n as u64;
+                let kept = retained.len();
+                if (kept < max_bytes) {
+                    let room = max_bytes - kept;
+                    let take = if (n < room) { n } else { room };
+                    retained.extend_from_slice(buf[0..take]);
+                    if (n > room) {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            },
+            err(_e) => {
+                break;
+            },
+        }
+    }
+    return RawDrain { bytes: move retained, total: total, truncated: truncated };
+}
+
+fn finalize_capture(d: RawDrain): StreamCapture {
+    let label = if (d.truncated) {
+        make_truncation_label(d.bytes.len(), d.total)
+    } else {
+        String::new()
+    };
+    return StreamCapture {
+        bytes: move d.bytes,
+        total_bytes: d.total,
+        truncated: d.truncated,
+        truncation_label: move label,
+    };
+}
+
+fn empty_result(err_msg: StringView): ProcessResult {
+    return ProcessResult {
+        pid: 0,
+        exit_code: null,
+        succeeded: false,
+        timed_out: false,
+        cancelled: false,
+        stdout: StreamCapture {
+            bytes: ArrayList<u8>::new(),
+            total_bytes: 0,
+            truncated: false,
+            truncation_label: String::new(),
+        },
+        stderr: StreamCapture {
+            bytes: ArrayList<u8>::new(),
+            total_bytes: 0,
+            truncated: false,
+            truncation_label: String::new(),
+        },
+        elapsed_ms: 0,
+        reaped: true,
+        error_message: String::from(err_msg),
+    };
+}
+
+/// Real child process runner using `std::process::Command` with separate argv.
+pub struct ProcessRunner {
+    default_timeout_ms: u64;
+    default_max_bytes: usize;
+}
+
+/// Constructs a `ProcessRunner`.
+pub fn ProcessRunner::new(): Self {
+    return ProcessRunner {
+        default_timeout_ms: 30000,
+        default_max_bytes: 1048576,
+    };
+}
+
+/// Executes `spec` ONLY if `trust_svc.authorize(workspace_root, action)` returns `.allowed`.
+/// Call `trust_svc.register_owned_service` / `unregister_owned_service` for long-lived async child processes.
+pub fn ProcessRunner.run_trusted(
+    spec: &ProcessSpec,
+    trust_svc: &mut trust::WorkspaceTrustService,
+    workspace_root: PathView,
+    action: trust::TrustAction,
+    cancel: &CancelToken?
+): ProcessResult {
+    let decision = trust_svc.authorize(workspace_root, action);
+    if (!decision.is_allowed()) {
+        return empty_result("process launch denied by WorkspaceTrustService");
+    }
+    var res = self.run_internal(spec, cancel);
+    return res;
+}
+
+/// Executes `spec` directly (for internal host/toolchain probing of known executables only).
+/// Uses `std::process::Command` with separate argv, independent stdout/stderr drain threads,
+/// bounded output retention, timeout, cancellation, and Job Object `kill_on_drop`.
+pub fn ProcessRunner.run_internal(
+    spec: &ProcessSpec,
+    cancel: &CancelToken?
+): ProcessResult {
+    if (spec.program.is_empty() || contains_nul(spec.program.as_bytes())) {
+        return empty_result("invalid program path (empty or contains NUL)");
+    }
+    var cmd = Command::new(&spec.program);
+    for (i in 0..spec.args.len()) {
+        let a = &spec.args[i];
+        if (contains_nul(a.as_bytes())) {
+            return empty_result("argument contains NUL byte");
+        }
+        var next_cmd = (move cmd).arg(a);
+        cmd = move next_cmd;
+    }
+    if (spec.env_clear) {
+        var next_cmd = (move cmd).env_clear();
+        cmd = move next_cmd;
+    }
+    for (i in 0..spec.env_overrides.len()) {
+        let p = &spec.env_overrides[i];
+        if (contains_nul(p.key.as_bytes()) || contains_nul(p.value.as_bytes())) {
+            return empty_result("environment entry contains NUL byte");
+        }
+        var next_cmd = (move cmd).env(&p.key, &p.value);
+        cmd = move next_cmd;
+    }
+    if let cwd_s = &spec.cwd {
+        if (contains_nul(cwd_s.as_bytes())) {
+            return empty_result("cwd contains NUL byte");
+        }
+        let cwd_view = PathView::new(cwd_s);
+        var next_cmd = (move cmd).cwd(cwd_view);
+        cmd = move next_cmd;
+    }
+    var final_cmd = (move cmd).stdin(.null_io).stdout(.piped).stderr(.piped);
+    cmd = move final_cmd;
+    // Attach Windows Job Object with kill_on_drop so no orphaned grandchildren survive.
+    discard cmd.with_resource_limits(ResourceLimits::none().with_kill_on_drop(true));
+
+    let started = Instant::now();
+    var pid: u32 = 0;
+    var timed_out = false;
+    var cancelled = false;
+    var exit_code: i32? = null;
+    var succeeded = false;
+    var reaped = false;
+    var err_msg = String::new();
+
+    let max_out = if (spec.max_stdout_bytes == 0) {
+        self.default_max_bytes
+    } else {
+        spec.max_stdout_bytes
+    };
+    let max_err = if (spec.max_stderr_bytes == 0) {
+        self.default_max_bytes
+    } else {
+        spec.max_stderr_bytes
+    };
+    let timeout_ms_eff = if (spec.timeout_ms == 0) {
+        self.default_timeout_ms
+    } else {
+        spec.timeout_ms
+    };
+    let deadline_eff = Duration::from_millis(timeout_ms_eff);
+
+    // Scope `child` strictly inside this block so `child` drops (closing the Win32 Job Object
+    // with KILL_ON_JOB_CLOSE and terminating any grandchild holding inherited pipes) BEFORE
+    // joining the stdout/stderr drain threads!
+    var out_pipe_opt: ChildStdout? = null;
+    var err_pipe_opt: ChildStderr? = null;
+    var out_handle_opt: thread::JoinHandle<RawDrain>? = null;
+    var err_handle_opt: thread::JoinHandle<RawDrain>? = null;
+    {
+        var child = match cmd.start() {
+            ok(c) => move c,
+            err(e) => {
+                return empty_result(e.description());
+            },
+        };
+        pid = child.id();
+        out_pipe_opt = child.take_stdout();
+        err_pipe_opt = child.take_stderr();
+        out_handle_opt = if let op = move out_pipe_opt {
+            thread::start(fn [move op, move max_out](): RawDrain {
+                return drain_reader(move op, max_out);
+            })
+        } else {
+            thread::start(fn(): RawDrain {
+                return RawDrain { bytes: ArrayList<u8>::new(), total: 0, truncated: false };
+            })
+        };
+        err_handle_opt = if let ep = move err_pipe_opt {
+            thread::start(fn [move ep, move max_err](): RawDrain {
+                return drain_reader(move ep, max_err);
+            })
+        } else {
+            thread::start(fn(): RawDrain {
+                return RawDrain { bytes: ArrayList<u8>::new(), total: 0, truncated: false };
+            })
+        };
+        while (true) {
+            match child.try_wait() {
+                ok(maybe_status) => {
+                    if let st = maybe_status {
+                        exit_code = st.code();
+                        succeeded = st.success();
+                        reaped = true;
+                        break;
+                    }
+                },
+                err(e) => {
+                    err_msg = String::from(e.description());
+                    discard child.kill();
+                    break;
+                },
+            }
+            if let tok = cancel {
+                if (tok.is_cancelled()) {
+                    cancelled = true;
+                    discard child.kill();
+                    break;
+                }
+            }
+            if (started.elapsed().as_millis() >= deadline_eff.as_millis()) {
+                timed_out = true;
+                discard child.kill();
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if (!reaped) {
+            match child.wait() {
+                ok(st) => {
+                    exit_code = st.code();
+                    succeeded = st.success() && !timed_out && !cancelled;
+                    reaped = true;
+                },
+                err(e) => {
+                    if (err_msg.is_empty()) {
+                        err_msg = String::from(e.description());
+                    }
+                },
+            }
+        }
+    }
+    // `child` is now dropped -> Win32 Job Object closed -> zero live grandchildren holding pipes.
+    let out_raw = if let oh = move out_handle_opt {
+        (move oh).join()
+    } else {
+        RawDrain { bytes: ArrayList<u8>::new(), total: 0, truncated: false }
+    };
+    let err_raw = if let eh = move err_handle_opt {
+        (move eh).join()
+    } else {
+        RawDrain { bytes: ArrayList<u8>::new(), total: 0, truncated: false }
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    return ProcessResult {
+        pid: pid,
+        exit_code: exit_code,
+        succeeded: succeeded,
+        timed_out: timed_out,
+        cancelled: cancelled,
+        stdout: finalize_capture(move out_raw),
+        stderr: finalize_capture(move err_raw),
+        elapsed_ms: elapsed_ms,
+        reaped: reaped,
+        error_message: move err_msg,
+    };
+}

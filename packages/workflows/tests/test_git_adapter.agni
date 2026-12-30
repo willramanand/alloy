@@ -1,0 +1,351 @@
+module test_git_adapter;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::io::stdio;
+import std::path::Path;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::time::instant::Instant;
+import studio_workflows::GitError;
+import studio_workflows::StatusEntryKind;
+import studio_workflows::capture_preview_guard;
+import studio_workflows::compute_virtual_diff;
+import studio_workflows::diff_base_index;
+import studio_workflows::diff_index_worktree;
+import studio_workflows::diff_unsaved_buffer;
+import studio_workflows::git_status;
+import studio_workflows::git_worktrees;
+import studio_workflows::parse_status_porcelain_v2_z;
+import studio_workflows::parse_unified_diff;
+import studio_workflows::run_git;
+import studio_workflows::stage_hunk_checked;
+import studio_workflows::unstage_hunk_checked;
+
+fn u64_to_str(val: u64): String {
+    if (val == 0) { return String::from("0"); }
+    var buf: u8[24] = [0; 24];
+    var pos: usize = 0;
+    var v = val;
+    while (v > 0) {
+        buf[pos] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        pos += 1;
+    }
+    var out = String::with_capacity(pos);
+    while (pos > 0) {
+        pos -= 1;
+        out.push_byte(buf[pos]);
+    }
+    return out;
+}
+
+fn push_str_bytes(out: &mut ArrayList<u8>, s: StringView) {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+fn join_p(base: PathView, rel: StringView): String {
+    var s = base.to_string_lossy();
+    if (!s.is_empty()) {
+        let last = s.as_bytes()[s.len() - 1];
+        if (last != 47 && last != 92) {
+            s.push_byte(47);
+        }
+    }
+    s.push_str(rel);
+    return s;
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn git_init_repo(repo_s: StringView) {
+    let rp = Path::from(repo_s);
+    match fs::create_dir_all(rp.as_path_view()) { ok() => {}, err(_e) => { assert(false, "mkdir repo"); }, }
+    let init_a: StringView[3] = ["init", "-b", "main"];
+    discard run_git(rp.as_path_view(), init_a[0..3]);
+    let cfg_n: StringView[3] = ["config", "user.name", "Agni Test"];
+    discard run_git(rp.as_path_view(), cfg_n[0..3]);
+    let cfg_e: StringView[3] = ["config", "user.email", "test@agni.local"];
+    discard run_git(rp.as_path_view(), cfg_e[0..3]);
+}
+
+fn test_porcelain_v2_z_edge_cases() {
+    // Tests spaces, tabs, embedded newline, non-ASCII UTF-8, rename, conflict, submodule, detached, ignored, untracked.
+    var raw = ArrayList<u8>::new();
+    push_str_bytes(&mut raw, "# branch.oid abcdef123456"); raw.push(0);
+    push_str_bytes(&mut raw, "# branch.head (detached)"); raw.push(0);
+    push_str_bytes(&mut raw, "1 MM N... 100644 100644 100644 1111 2222 dir/space file.txt"); raw.push(0);
+    push_str_bytes(&mut raw, "1 .M S.MU 160000 160000 160000 3333 3333 sub/mod"); raw.push(0);
+    push_str_bytes(&mut raw, "2 R. N... 100644 100644 100644 4444 5555 R095 new\tname\n日本語.txt"); raw.push(0);
+    push_str_bytes(&mut raw, "old name.txt"); raw.push(0);
+    push_str_bytes(&mut raw, "u UU N... 100644 100644 100644 100644 a1 b2 c3 conflict café.txt"); raw.push(0);
+    push_str_bytes(&mut raw, "? untracked file.txt"); raw.push(0);
+    push_str_bytes(&mut raw, "! target/build.out"); raw.push(0);
+
+    let st = match parse_status_porcelain_v2_z(raw.as_slice()) {
+        ok(s) => move s,
+        err(_e) => { assert(false, "parse v2 z failed"); return; },
+    };
+    assert(st.is_detached, "detached head");
+    assert(st.entries.len() == 6, "6 entries");
+
+    assert(st.entries[0].kind == .ordinary && st.entries[0].index_status == 77 && st.entries[0].worktree_status == 77, "MM");
+    assert(bytes_eq(st.entries[0].path_bytes.as_slice(), "dir/space file.txt".bytes()), "space path");
+
+    assert(st.entries[1].is_submodule && st.entries[1].submodule_tracked_changes && st.entries[1].submodule_untracked_changes, "submodule");
+
+    assert(st.entries[2].kind == .renamed_or_copied && st.entries[2].rename_score == 95, "rename score 95");
+    assert(bytes_eq(st.entries[2].orig_path_bytes.as_slice(), "old name.txt".bytes()), "orig rename path");
+    assert(bytes_eq(st.entries[2].path_bytes.as_slice(), "new\tname\n日本語.txt".bytes()), "tab+newline+unicode path");
+
+    assert(st.entries[3].kind == .unmerged && st.entries[3].index_status == 85 && st.entries[3].worktree_status == 85, "unmerged UU");
+    assert(bytes_eq(st.entries[3].path_bytes.as_slice(), "conflict café.txt".bytes()), "conflict unicode path");
+
+    assert(st.entries[4].kind == .untracked, "untracked");
+    assert(st.entries[5].kind == .ignored, "ignored");
+}
+
+fn test_real_git_fixtures_worktree_conflict_and_rename() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_e) => { assert(false, "tempdir"); return; }, };
+    let repo_s = join_p(tmp.path(), "repo_main");
+    let wt_s = join_p(tmp.path(), "repo_wt");
+    git_init_repo(repo_s.view());
+    let rp = Path::from(repo_s.view());
+
+    // Initial files including spaces & Unicode.
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "alpha.txt").view()).as_path_view(), "line1\nline2\n".bytes()) { ok() => {}, err(_e) => { assert(false, "w1"); }, }
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "café file.txt").view()).as_path_view(), "bonjour\n".bytes()) { ok() => {}, err(_e) => { assert(false, "w2"); }, }
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), ".gitignore").view()).as_path_view(), "ignored.log\n".bytes()) { ok() => {}, err(_e) => { assert(false, "w3"); }, }
+    let add_all: StringView[2] = ["add", "-A"];
+    discard run_git(rp.as_path_view(), add_all[0..2]);
+    let commit1: StringView[3] = ["commit", "-m", "init"];
+    discard run_git(rp.as_path_view(), commit1[0..3]);
+
+    // Rename + untracked + ignored + modified space/unicode file.
+    let mv_a: StringView[3] = ["mv", "alpha.txt", "renamed alpha.txt"];
+    discard run_git(rp.as_path_view(), mv_a[0..3]);
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "café file.txt").view()).as_path_view(), "bonjour monde\n".bytes()) { ok() => {}, err(_e) => { assert(false, "w4"); }, }
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "ignored.log").view()).as_path_view(), "secret\n".bytes()) { ok() => {}, err(_e) => { assert(false, "w5"); }, }
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "new untracked.txt").view()).as_path_view(), "hi\n".bytes()) { ok() => {}, err(_e) => { assert(false, "w6"); }, }
+
+    let st = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "git_status failed"); return; }, };
+    var saw_rename = false;
+    var saw_unicode = false;
+    var saw_ignored = false;
+    var saw_untracked = false;
+    var i: usize = 0;
+    while (i < st.entries.len()) {
+        let e = &st.entries[i];
+        if (e.kind == StatusEntryKind::renamed_or_copied) { saw_rename = true; }
+        if (bytes_eq(e.path_bytes.as_slice(), "café file.txt".bytes())) { saw_unicode = true; }
+        if (e.kind == StatusEntryKind::ignored && bytes_eq(e.path_bytes.as_slice(), "ignored.log".bytes())) { saw_ignored = true; }
+        if (e.kind == StatusEntryKind::untracked && bytes_eq(e.path_bytes.as_slice(), "new untracked.txt".bytes())) { saw_untracked = true; }
+        i += 1;
+    }
+    assert(saw_rename, "real git rename");
+    assert(saw_unicode, "real git unicode space file");
+    assert(saw_ignored, "real git ignored file");
+    assert(saw_untracked, "real git untracked file");
+
+    // Reset clean, add linked worktree, test merge conflict.
+    let reset_h: StringView[2] = ["reset", "--hard"];
+    discard run_git(rp.as_path_view(), reset_h[0..2]);
+    let wt_add: StringView[5] = ["worktree", "add", "-b", "wt-branch", wt_s.view()];
+    discard run_git(rp.as_path_view(), wt_add[0..5]);
+    let wts = match git_worktrees(rp.as_path_view()) { ok(w) => move w, err(_e) => { assert(false, "worktrees failed"); return; }, };
+    assert(wts.len() == 2, "expected 2 worktrees");
+
+    // Create real conflict on alpha.txt.
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "alpha.txt").view()).as_path_view(), "main-change\n".bytes()) { ok() => {}, err(_e) => { assert(false, "wc1"); }, }
+    let a1: StringView[2] = ["add", "alpha.txt"];
+    discard run_git(rp.as_path_view(), a1[0..2]);
+    let c_main: StringView[3] = ["commit", "-m", "main change"];
+    discard run_git(rp.as_path_view(), c_main[0..3]);
+
+    let wtp = Path::from(wt_s.view());
+    match fs::write_file(Path::from(join_p(wtp.as_path_view(), "alpha.txt").view()).as_path_view(), "wt-change\n".bytes()) { ok() => {}, err(_e) => { assert(false, "wc2"); }, }
+    discard run_git(wtp.as_path_view(), a1[0..2]);
+    let c_wt: StringView[3] = ["commit", "-m", "wt change"];
+    discard run_git(wtp.as_path_view(), c_wt[0..3]);
+
+    let merge_cmd: StringView[2] = ["merge", "wt-branch"];
+    discard run_git(rp.as_path_view(), merge_cmd[0..2]); // expected non-zero conflict
+    let st_conf = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "status conflict"); return; }, };
+    var saw_conflict = false;
+    i = 0;
+    while (i < st_conf.entries.len()) {
+        if (st_conf.entries[i].kind == StatusEntryKind::unmerged) { saw_conflict = true; }
+        i += 1;
+    }
+    assert(saw_conflict, "real git merge conflict detected");
+}
+
+fn test_selective_hunk_stage_unstage_and_stale_guard() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_e) => { assert(false, "tempdir"); return; }, };
+    let repo_s = join_p(tmp.path(), "hunk_repo");
+    git_init_repo(repo_s.view());
+    let rp = Path::from(repo_s.view());
+
+    var base = String::new();
+    var ln: usize = 1;
+    while (ln <= 30) {
+        base.push_str("line ");
+        base.push_str(u64_to_str(ln as u64).view());
+        base.push_byte(10);
+        ln += 1;
+    }
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "multi.txt").view()).as_path_view(), base.as_bytes()) { ok() => {}, err(_e) => { assert(false, "wm"); }, }
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "unrelated.txt").view()).as_path_view(), "orig\n".bytes()) { ok() => {}, err(_e) => { assert(false, "wu"); }, }
+    let add_all: StringView[2] = ["add", "-A"];
+    discard run_git(rp.as_path_view(), add_all[0..2]);
+    let c1: StringView[3] = ["commit", "-m", "base"];
+    discard run_git(rp.as_path_view(), c1[0..3]);
+
+    // Stage an unrelated change that MUST remain preserved.
+    match fs::write_file(Path::from(join_p(rp.as_path_view(), "unrelated.txt").view()).as_path_view(), "staged-unrelated\n".bytes()) { ok() => {}, err(_e) => { assert(false, "wu2"); }, }
+    let add_unrel: StringView[2] = ["add", "unrelated.txt"];
+    discard run_git(rp.as_path_view(), add_unrel[0..2]);
+
+    // Edit two far-apart lines in multi.txt -> 2 distinct hunks.
+    var edited = String::new();
+    ln = 1;
+    while (ln <= 30) {
+        if (ln == 2) {
+            edited.push_str("line 2 MODIFIED_HUNK_0\n");
+        } else if (ln == 28) {
+            edited.push_str("line 28 MODIFIED_HUNK_1\n");
+        } else {
+            edited.push_str("line ");
+            edited.push_str(u64_to_str(ln as u64).view());
+            edited.push_byte(10);
+        }
+        ln += 1;
+    }
+    let multi_path_s = join_p(rp.as_path_view(), "multi.txt");
+    match fs::write_file(Path::from(multi_path_s.view()).as_path_view(), edited.as_bytes()) { ok() => {}, err(_e) => { assert(false, "wm2"); }, }
+
+    let d_wt = match diff_index_worktree(rp.as_path_view(), "multi.txt") { ok(d) => move d, err(_e) => { assert(false, "diff wt"); return; }, };
+    assert(d_wt.hunks.len() == 2, "expected 2 hunks");
+    let guard = match capture_preview_guard(rp.as_path_view(), "multi.txt") { ok(g) => move g, err(_e) => { assert(false, "guard"); return; }, };
+
+    // Stage ONLY hunk 0.
+    match stage_hunk_checked(rp.as_path_view(), &d_wt, 0, &guard) {
+        ok() => {},
+        err(_e) => { assert(false, "stage hunk 0 failed"); return; },
+    }
+    // Check base/index has 1 hunk (hunk 0) and index/worktree has 1 hunk (hunk 1).
+    let d_idx_after = match diff_base_index(rp.as_path_view(), "multi.txt") { ok(d) => move d, err(_e) => { assert(false, "d_idx"); return; }, };
+    let d_wt_after = match diff_index_worktree(rp.as_path_view(), "multi.txt") { ok(d) => move d, err(_e) => { assert(false, "d_wt_after"); return; }, };
+    assert(d_idx_after.hunks.len() == 1, "index must have exactly 1 staged hunk");
+    assert(d_wt_after.hunks.len() == 1, "worktree must still have 1 unstaged hunk");
+
+    // Verify stale preview guard rejects applying with old guard!
+    match stage_hunk_checked(rp.as_path_view(), &d_wt, 1, &guard) {
+        ok() => { assert(false, "stale guard must fail"); },
+        err(e) => { assert(e == GitError::stale_preview, "expected stale_preview"); },
+    }
+
+    // Unstage hunk 0 using fresh guard.
+    let guard2 = match capture_preview_guard(rp.as_path_view(), "multi.txt") { ok(g) => move g, err(_e) => { assert(false, "guard2"); return; }, };
+    match unstage_hunk_checked(rp.as_path_view(), &d_idx_after, 0, &guard2) {
+        ok() => {},
+        err(_e) => { assert(false, "unstage hunk 0 failed"); return; },
+    }
+    let d_idx_final = match diff_base_index(rp.as_path_view(), "multi.txt") { ok(d) => move d, err(_e) => { assert(false, "d_idx_final"); return; }, };
+    assert(d_idx_final.hunks.len() == 0, "multi.txt fully unstaged again");
+
+    // Verify unrelated.txt stayed staged AND multi.txt worktree edits intact!
+    let st_final = match git_status(rp.as_path_view()) { ok(s) => move s, err(_e) => { assert(false, "st_final"); return; }, };
+    var unrel_still_staged = false;
+    var i: usize = 0;
+    while (i < st_final.entries.len()) {
+        if (bytes_eq(st_final.entries[i].path_bytes.as_slice(), "unrelated.txt".bytes()) && st_final.entries[i].index_status == 77) {
+            unrel_still_staged = true;
+        }
+        i += 1;
+    }
+    assert(unrel_still_staged, "unrelated staged entry preserved");
+
+    // Unsaved buffer diff check.
+    let buf_diff = match diff_unsaved_buffer(rp.as_path_view(), "multi.txt", base.as_bytes(), false) {
+        ok(v) => move v,
+        err(_e) => { assert(false, "unsaved buf diff"); return; },
+    };
+    assert(buf_diff.added_count == 2 && buf_diff.removed_count == 2, "unsaved diff detects 2 edits");
+
+    // Binary patch refusal check.
+    let bin_diff = parse_unified_diff("Binary files a/img.png and b/img.png differ\n".bytes(), .index_worktree, "img.png");
+    assert(bin_diff.is_binary, "binary detected");
+    match stage_hunk_checked(rp.as_path_view(), &bin_diff, 0, &guard2) {
+        ok() => { assert(false, "binary stage must fail"); },
+        err(e) => { assert(e == GitError::binary_or_ambiguous, "binary refused"); },
+    }
+}
+
+fn test_virtual_100k_line_diff() {
+    let lines: usize = 100000;
+    var old_buf = ArrayList<u8>::with_capacity(lines * 16);
+    var new_buf = ArrayList<u8>::with_capacity(lines * 16);
+    var i: usize = 0;
+    while (i < lines) {
+        let s = u64_to_str(i as u64);
+        push_str_bytes(&mut old_buf, "row_");
+        push_str_bytes(&mut old_buf, s.view());
+        old_buf.push(10);
+
+        if (i == 100 || i == 50000 || i == 99900) {
+            push_str_bytes(&mut new_buf, "CHANGED_");
+            push_str_bytes(&mut new_buf, s.view());
+            new_buf.push(10);
+        } else {
+            push_str_bytes(&mut new_buf, "row_");
+            push_str_bytes(&mut new_buf, s.view());
+            new_buf.push(10);
+        }
+        i += 1;
+    }
+
+    let t0 = Instant::now();
+    let vdiff = compute_virtual_diff(old_buf.as_slice(), new_buf.as_slice());
+    let compute_ms = t0.elapsed().as_millis();
+    assert(vdiff.added_count == 3 && vdiff.removed_count == 3 && vdiff.equal_count == 99997, "exact 100k diff counts");
+
+    let t_page = Instant::now();
+    let p0 = vdiff.page(0, 60);
+    let page_ms = t_page.elapsed().as_millis();
+    assert(p0.rows.len() == 60 && p0.total_rows == 100003, "first page O(viewport)");
+
+    let p_mid = vdiff.page(49995, 20);
+    assert(p_mid.rows.len() == 20, "mid page");
+    let sbs = vdiff.side_by_side_page(49995, 20);
+    assert(sbs.rows.len() == 20, "sbs page");
+
+    var msg = String::from("P12.2 100K_DIFF_MS=");
+    msg.push_str(u64_to_str(compute_ms).view());
+    msg.push_str(" FIRST_PAGE_MS=");
+    msg.push_str(u64_to_str(page_ms).view());
+    discard stdio::println(msg.view());
+    assert(page_ms < 100, "P12.2 first page must be <100ms");
+}
+
+fn main() {
+    test_porcelain_v2_z_edge_cases();
+    test_real_git_fixtures_worktree_conflict_and_rename();
+    test_selective_hunk_stage_unstage_and_stale_guard();
+    test_virtual_100k_line_diff();
+    discard stdio::println("TEST_GIT_ADAPTER: OK");
+}

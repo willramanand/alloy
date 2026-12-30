@@ -1,0 +1,978 @@
+/// Canonical Agni debugger value decoder (P07.2 / P07.3).
+/// Matches compiler debug metadata shapes from `share/agni/debug/agni_lldb.py` and `agni.natvis`.
+/// Never fabricates values for optimized-out, unreadable, or invalid metadata states.
+module value_format;
+
+import std::collection::array_list::ArrayList;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+
+pub const MAX_INITIAL_ITEMS: usize = 100;
+pub const MAX_STRING_PREVIEW_BYTES: usize = 256;
+pub const MAX_SAFE_CONTAINER_LEN: u64 = 1000000;
+pub const MAX_EXPAND_DEPTH: u32 = 8;
+pub const MAX_EXPAND_BYTES: usize = 65536;
+
+/// Explicit availability state for a debugger-observed value.
+pub enum ValueState: Copy, Eq {
+    available,
+    optimized_out,
+    unreadable,
+    unsupported,
+    truncated,
+    invalid_metadata,
+}
+
+fn value_state_code(s: ValueState): u8 {
+    return match s {
+        .available => 0,
+        .optimized_out => 1,
+        .unreadable => 2,
+        .unsupported => 3,
+        .truncated => 4,
+        .invalid_metadata => 5,
+    };
+}
+
+pub fn ValueState::Eq.eq(other: &Self): bool {
+    return value_state_code(*self) == value_state_code(*other);
+}
+
+pub fn value_state_label(s: ValueState): StringView {
+    return match s {
+        .available => "available",
+        .optimized_out => "optimized_out",
+        .unreadable => "unreadable",
+        .unsupported => "unsupported",
+        .truncated => "truncated",
+        .invalid_metadata => "invalid_metadata",
+    };
+}
+
+/// Canonical Agni value classification.
+pub enum DecodedKind: Copy, Eq {
+    primitive,
+    struct_val,
+    enum_val,
+    optional_none,
+    optional_some,
+    result_ok,
+    result_err,
+    slice,
+    array_list,
+    string_val,
+    collection,
+    pointer,
+    unavailable,
+}
+
+fn decoded_kind_code(k: DecodedKind): u8 {
+    return match k {
+        .primitive => 0,
+        .struct_val => 1,
+        .enum_val => 2,
+        .optional_none => 3,
+        .optional_some => 4,
+        .result_ok => 5,
+        .result_err => 6,
+        .slice => 7,
+        .array_list => 8,
+        .string_val => 9,
+        .collection => 10,
+        .pointer => 11,
+        .unavailable => 12,
+    };
+}
+
+pub fn DecodedKind::Eq.eq(other: &Self): bool {
+    return decoded_kind_code(*self) == decoded_kind_code(*other);
+}
+
+pub fn decoded_kind_label(k: DecodedKind): StringView {
+    return match k {
+        .primitive => "primitive",
+        .struct_val => "struct",
+        .enum_val => "enum",
+        .optional_none => "optional_none",
+        .optional_some => "optional_some",
+        .result_ok => "result_ok",
+        .result_err => "result_err",
+        .slice => "slice",
+        .array_list => "array_list",
+        .string_val => "string",
+        .collection => "collection",
+        .pointer => "pointer",
+        .unavailable => "unavailable",
+    };
+}
+
+/// One raw child variable returned by DAP `variables` request.
+pub struct RawChildField {
+    pub name: String;
+    pub type_name: String;
+    pub value_text: String;
+    pub memory_ref: String;
+    pub variables_ref: i64;
+}
+
+/// Canonical decoded debugger value.
+pub struct DecodedValue {
+    pub name: String;
+    pub type_name: String;
+    pub kind: DecodedKind;
+    pub state: ValueState;
+    pub summary: String;
+    pub display_value: String;
+    pub memory_ref: String;
+    pub variables_ref: i64;
+    pub child_count: u64;
+    pub has_more_children: bool;
+    pub truncated: bool;
+    pub diagnostic_note: String;
+}
+
+/// Detects unavailable/optimized-out/unreadable markers reported by LLDB/DAP.
+/// Returns `.available` only when no unavailability marker is present.
+pub fn detect_unavailable_state(value_text: StringView): ValueState {
+    if (value_text.contains_ignore_ascii_case("optimized out") ||
+        value_text.contains_ignore_ascii_case("variable not available") ||
+        value_text.contains_ignore_ascii_case("not available") ||
+        value_text.contains_ignore_ascii_case("<unavailable>") ||
+        value_text.contains_ignore_ascii_case("value is empty")) {
+        return .optimized_out;
+    }
+    if (value_text.contains_ignore_ascii_case("unreadable") ||
+        value_text.contains_ignore_ascii_case("cannot read memory") ||
+        value_text.contains_ignore_ascii_case("memory read failed") ||
+        value_text.contains_ignore_ascii_case("failed to read") ||
+        value_text.contains_ignore_ascii_case("invalid address") ||
+        value_text.starts_with("error:")) {
+        return .unreadable;
+    }
+    if (value_text.contains_ignore_ascii_case("unsupported type") ||
+        value_text.contains_ignore_ascii_case("<unsupported>")) {
+        return .unsupported;
+    }
+    return .available;
+}
+
+/// Parses a decimal or `0x`-prefixed hexadecimal unsigned integer from debugger output.
+pub fn parse_u64_hex_or_dec(raw: StringView): u64? {
+    let s = raw.trim();
+    if (s.is_empty()) {
+        return null;
+    }
+    if (s.starts_with("0x") || s.starts_with("0X")) {
+        let hex = s.slice(2, s.byte_len());
+        if (hex.is_empty()) {
+            return null;
+        }
+        var acc: u64 = 0;
+        let bs = hex.bytes();
+        for (i in 0..bs.len()) {
+            let b = bs[i];
+            if (b == b' ' || b == b'\t') {
+                break;
+            }
+            var d: u64 = 0;
+            if (b >= b'0' && b <= b'9') {
+                d = (b - b'0') as u64;
+            } else if (b >= b'a' && b <= b'f') {
+                d = (b - b'a' + 10) as u64;
+            } else if (b >= b'A' && b <= b'F') {
+                d = (b - b'A' + 10) as u64;
+            } else {
+                return null;
+            }
+            if (acc > 0x0FFFFFFFFFFFFFFF) {
+                return null;
+            }
+            acc = (acc << 4) | d;
+        }
+        return acc;
+    }
+    let bs = s.bytes();
+    var end: usize = 0;
+    while (end < bs.len() && bs[end] >= b'0' && bs[end] <= b'9') {
+        end += 1;
+    }
+    if (end == 0) {
+        return null;
+    }
+    let digits = s.slice(0, end);
+    return match digits.parse<u64>() {
+        ok(v) => v,
+        err(_e) => null,
+    };
+}
+
+/// Validates a `{ptr, len}` pair before attempting element display.
+/// Rejects null-with-nonzero-length and absurdly large lengths (corrupt/uninit memory).
+pub fn validate_ptr_len(ptr_value: u64, len_value: u64, elem_size: u64): ValueState {
+    if (len_value == 0) {
+        return .available;
+    }
+    if (ptr_value == 0) {
+        return .unreadable;
+    }
+    if (len_value > MAX_SAFE_CONTAINER_LEN) {
+        return .invalid_metadata;
+    }
+    if (elem_size > 0 && len_value > (0x7FFFFFFFFFFFFFFF / elem_size)) {
+        return .invalid_metadata;
+    }
+    return .available;
+}
+
+fn hex_digit_val(b: u8): u8? {
+    if (b >= b'0' && b <= b'9') { return b - b'0'; }
+    if (b >= b'a' && b <= b'f') { return b - b'a' + 10; }
+    if (b >= b'A' && b <= b'F') { return b - b'A' + 10; }
+    return null;
+}
+
+fn format_byte_val(byte_val: u8, is_signed: bool): String {
+    var out = String::new();
+    if (is_signed && byte_val >= 128) {
+        let signed_val = (byte_val as i64) - 256;
+        out.fmt_signed(signed_val, 8, 0, b'D', 0);
+    } else {
+        out.fmt_unsigned(byte_val as u64, 0, b'D', 0);
+    }
+    return out;
+}
+
+/// Formats `i8`/`u8` numeric bytes as decimal strings instead of C ASCII characters (D295).
+/// Supports literal `'A'`, C escapes (`'\0'`, `'\n'`, `'\r'`, `'\t'`, `'\\'`, `'\''`), and `'\xNN'`.
+pub fn format_byte_int(value_text: StringView, is_signed: bool): String {
+    let s = value_text.trim();
+    if (s.byte_len() >= 3 && s.byte(0) == b'\'' && s.byte(s.byte_len() - 1) == b'\'') {
+        if (s.byte_len() == 3) {
+            return format_byte_val(s.byte(1), is_signed);
+        }
+        if (s.byte(1) == b'\\') {
+            if (s.byte_len() == 4) {
+                let esc = s.byte(2);
+                if (esc == b'0') { return format_byte_val(0, is_signed); }
+                if (esc == b'a') { return format_byte_val(7, is_signed); }
+                if (esc == b'b') { return format_byte_val(8, is_signed); }
+                if (esc == b't') { return format_byte_val(9, is_signed); }
+                if (esc == b'n') { return format_byte_val(10, is_signed); }
+                if (esc == b'v') { return format_byte_val(11, is_signed); }
+                if (esc == b'f') { return format_byte_val(12, is_signed); }
+                if (esc == b'r') { return format_byte_val(13, is_signed); }
+                if (esc == b'"') { return format_byte_val(34, is_signed); }
+                if (esc == b'\'') { return format_byte_val(39, is_signed); }
+                if (esc == b'\\') { return format_byte_val(92, is_signed); }
+            } else if (s.byte_len() == 6 && (s.byte(2) == b'x' || s.byte(2) == b'X')) {
+                if let hi = hex_digit_val(s.byte(3)) {
+                    if let lo = hex_digit_val(s.byte(4)) {
+                        return format_byte_val((hi << 4) | lo, is_signed);
+                    }
+                }
+            }
+        }
+    }
+    return String::from(s);
+}
+
+/// Decodes a UTF-8 byte buffer into a bounded string preview (max 256 bytes).
+/// Returns `(preview, was_truncated)`. Only backs off when cutting INSIDE a multi-byte scalar.
+pub fn decode_string_preview(bytes: Slice<u8>): (String, bool) {
+    let total = bytes.len();
+    if (total == 0) {
+        return (String::from("\"\""), false);
+    }
+    var truncated = false;
+    var limit = total;
+    if (limit > MAX_STRING_PREVIEW_BYTES) {
+        limit = MAX_STRING_PREVIEW_BYTES;
+        truncated = true;
+    }
+    if (truncated && limit < total && (bytes[limit] & 0xC0) == 0x80) {
+        // Cut landed inside a multi-byte UTF-8 sequence; back up to its leading byte.
+        while (limit > 0 && (bytes[limit - 1] & 0xC0) == 0x80) {
+            limit -= 1;
+        }
+        if (limit > 0 && (bytes[limit - 1] & 0x80) != 0) {
+            limit -= 1;
+        }
+    }
+    let slice = bytes[0..limit];
+    let text = String::from_utf8_lossy(slice);
+    var out = String::new();
+    out.push_str("\"");
+    out.push_str(text.view());
+    out.push_str("\"");
+    if (truncated) {
+        out.push_str("...");
+    }
+    return (move out, truncated);
+}
+
+pub fn is_slice_type(type_name: StringView): bool {
+    return (type_name.starts_with("Slice<") || type_name.starts_with("SliceMut<")) &&
+        type_name.ends_with(">");
+}
+
+pub fn is_array_list_type(type_name: StringView): bool {
+    return type_name.contains("ArrayList<") && type_name.ends_with(">");
+}
+
+pub fn is_string_type(type_name: StringView): bool {
+    return type_name == "std::string::String" || type_name == "String" ||
+        type_name == "std::string::StringView" || type_name == "StringView";
+}
+
+pub fn is_optional_type(type_name: StringView): bool {
+    return type_name.starts_with("Optional<") && type_name.ends_with(">");
+}
+
+pub fn is_result_type(type_name: StringView): bool {
+    return type_name.starts_with("Result<") && type_name.ends_with(">");
+}
+
+pub fn is_byte_int_type(type_name: StringView): bool {
+    return type_name == "i8" || type_name == "u8" || type_name == "signed char" ||
+        type_name == "unsigned char" || type_name == "int8_t" || type_name == "uint8_t";
+}
+
+pub fn is_pointer_type(type_name: StringView): bool {
+    let t = type_name.trim();
+    return t.ends_with("*");
+}
+
+fn find_child_index(children: Slice<RawChildField>, target: StringView): usize? {
+    for (i in 0..children.len()) {
+        if (children[i].name.view() == target) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn push_u64_dec(out: &mut String, v: u64) {
+    out.fmt_unsigned(v, 0, b'D', 0);
+}
+
+fn push_usize_dec(out: &mut String, v: usize) {
+    out.fmt_unsigned(v as u64, 0, b'D', 0);
+}
+
+fn format_unavailable(
+    name: StringView,
+    type_name: StringView,
+    value_text: StringView,
+    memory_ref: StringView,
+    variables_ref: i64,
+    state: ValueState,
+    note: StringView
+): DecodedValue {
+    var summary = String::new();
+    summary.push_str("<");
+    summary.push_str(value_state_label(state));
+    summary.push_str(">");
+    return DecodedValue {
+        name: String::from(name),
+        type_name: String::from(type_name),
+        kind: .unavailable,
+        state: state,
+        summary: move summary,
+        display_value: String::from(value_text),
+        memory_ref: String::from(memory_ref),
+        variables_ref: variables_ref,
+        child_count: 0,
+        has_more_children: false,
+        truncated: false,
+        diagnostic_note: String::from(note),
+    };
+}
+
+/// Decodes a DAP variable (and optional direct child fields) into a canonical Agni value.
+/// Strictly preserves unavailable/optimized-out/unreadable/invalid states; never fabricates values.
+pub fn decode_dap_value(
+    name: StringView,
+    type_name: StringView,
+    value_text: StringView,
+    memory_ref: StringView,
+    variables_ref: i64,
+    children: Slice<RawChildField>
+): DecodedValue {
+    let st = detect_unavailable_state(value_text);
+    if (st != .available) {
+        return format_unavailable(
+            name,
+            type_name,
+            value_text,
+            memory_ref,
+            variables_ref,
+            st,
+            "adapter reported value unavailable; no value fabricated"
+        );
+    }
+
+    let t = type_name.trim();
+
+    if (is_byte_int_type(t)) {
+        let is_signed = t == "i8" || t == "signed char" || t == "int8_t";
+        let formatted = format_byte_int(value_text, is_signed);
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .primitive,
+            state: .available,
+            summary: formatted.clone(),
+            display_value: move formatted,
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: 0,
+            has_more_children: false,
+            truncated: false,
+            diagnostic_note: String::new(),
+        };
+    }
+
+    if (is_slice_type(t)) {
+        if let ptr_i = find_child_index(children, "ptr") {
+            if let len_i = find_child_index(children, "len") {
+                var ptr_v: u64 = 0;
+                var ptr_ok = false;
+                if let p = parse_u64_hex_or_dec(children[ptr_i].value_text.view()) {
+                    ptr_v = p;
+                    ptr_ok = true;
+                }
+                var len_v: u64 = 0;
+                var len_ok = false;
+                if let l = parse_u64_hex_or_dec(children[len_i].value_text.view()) {
+                    len_v = l;
+                    len_ok = true;
+                }
+                if (!ptr_ok || !len_ok) {
+                    return format_unavailable(
+                        name,
+                        t,
+                        value_text,
+                        memory_ref,
+                        variables_ref,
+                        .invalid_metadata,
+                        "slice ptr/len metadata could not be parsed"
+                    );
+                }
+                let check = validate_ptr_len(ptr_v, len_v, 1);
+                if (check != .available) {
+                    return format_unavailable(
+                        name,
+                        t,
+                        value_text,
+                        memory_ref,
+                        variables_ref,
+                        check,
+                        "slice ptr/len validation failed"
+                    );
+                }
+                var summary = String::from("len=");
+                push_u64_dec(&mut summary, len_v);
+                return DecodedValue {
+                    name: String::from(name),
+                    type_name: String::from(t),
+                    kind: .slice,
+                    state: .available,
+                    summary: summary.clone(),
+                    display_value: move summary,
+                    memory_ref: String::from(memory_ref),
+                    variables_ref: variables_ref,
+                    child_count: len_v,
+                    has_more_children: len_v > (MAX_INITIAL_ITEMS as u64),
+                    truncated: false,
+                    diagnostic_note: String::new(),
+                };
+            }
+        }
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .slice,
+            state: .available,
+            summary: String::from(value_text),
+            display_value: String::from(value_text),
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: 0,
+            has_more_children: variables_ref > 0,
+            truncated: false,
+            diagnostic_note: String::from("children not yet expanded"),
+        };
+    }
+
+    if (is_array_list_type(t)) {
+        if let ptr_i = find_child_index(children, "ptr") {
+            if let count_i = find_child_index(children, "count") {
+                var ptr_v: u64 = 0;
+                var ptr_ok = false;
+                if let p = parse_u64_hex_or_dec(children[ptr_i].value_text.view()) {
+                    ptr_v = p;
+                    ptr_ok = true;
+                }
+                var count_v: u64 = 0;
+                var count_ok = false;
+                if let c = parse_u64_hex_or_dec(children[count_i].value_text.view()) {
+                    count_v = c;
+                    count_ok = true;
+                }
+                if (!ptr_ok || !count_ok) {
+                    return format_unavailable(
+                        name,
+                        t,
+                        value_text,
+                        memory_ref,
+                        variables_ref,
+                        .invalid_metadata,
+                        "ArrayList ptr/count metadata could not be parsed"
+                    );
+                }
+                let check = validate_ptr_len(ptr_v, count_v, 1);
+                if (check != .available) {
+                    return format_unavailable(
+                        name,
+                        t,
+                        value_text,
+                        memory_ref,
+                        variables_ref,
+                        check,
+                        "ArrayList ptr/count validation failed"
+                    );
+                }
+                var summary = String::from("len=");
+                push_u64_dec(&mut summary, count_v);
+                if let room_i = find_child_index(children, "room") {
+                    if let room_v = parse_u64_hex_or_dec(children[room_i].value_text.view()) {
+                        if (count_v > room_v) {
+                            return format_unavailable(
+                                name,
+                                t,
+                                value_text,
+                                memory_ref,
+                                variables_ref,
+                                .invalid_metadata,
+                                "ArrayList count exceeds room"
+                            );
+                        }
+                        summary.push_str(", cap=");
+                        push_u64_dec(&mut summary, room_v);
+                    }
+                }
+                return DecodedValue {
+                    name: String::from(name),
+                    type_name: String::from(t),
+                    kind: .array_list,
+                    state: .available,
+                    summary: summary.clone(),
+                    display_value: move summary,
+                    memory_ref: String::from(memory_ref),
+                    variables_ref: variables_ref,
+                    child_count: count_v,
+                    has_more_children: count_v > (MAX_INITIAL_ITEMS as u64),
+                    truncated: false,
+                    diagnostic_note: String::new(),
+                };
+            }
+        }
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .array_list,
+            state: .available,
+            summary: String::from(value_text),
+            display_value: String::from(value_text),
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: 0,
+            has_more_children: variables_ref > 0,
+            truncated: false,
+            diagnostic_note: String::from("children not yet expanded"),
+        };
+    }
+
+    if (is_string_type(t)) {
+        var len_v: u64 = 0;
+        var has_len = false;
+        if let count_i = find_child_index(children, "count") {
+            if let l = parse_u64_hex_or_dec(children[count_i].value_text.view()) {
+                len_v = l;
+                has_len = true;
+            } else {
+                return format_unavailable(
+                    name,
+                    t,
+                    value_text,
+                    memory_ref,
+                    variables_ref,
+                    .invalid_metadata,
+                    "String count metadata could not be parsed"
+                );
+            }
+        } else if let len_i = find_child_index(children, "len") {
+            if let l = parse_u64_hex_or_dec(children[len_i].value_text.view()) {
+                len_v = l;
+                has_len = true;
+            } else {
+                return format_unavailable(
+                    name,
+                    t,
+                    value_text,
+                    memory_ref,
+                    variables_ref,
+                    .invalid_metadata,
+                    "String len metadata could not be parsed"
+                );
+            }
+        }
+        if (has_len) {
+            if let ptr_i = find_child_index(children, "ptr") {
+                if let ptr_v = parse_u64_hex_or_dec(children[ptr_i].value_text.view()) {
+                    let check = validate_ptr_len(ptr_v, len_v, 1);
+                    if (check != .available) {
+                        return format_unavailable(
+                            name,
+                            t,
+                            value_text,
+                            memory_ref,
+                            variables_ref,
+                            check,
+                            "String ptr/len validation failed"
+                        );
+                    }
+                } else {
+                    return format_unavailable(
+                        name,
+                        t,
+                        value_text,
+                        memory_ref,
+                        variables_ref,
+                        .invalid_metadata,
+                        "String ptr metadata could not be parsed"
+                    );
+                }
+            }
+            var summary = String::from("string len=");
+            push_u64_dec(&mut summary, len_v);
+            let is_trunc = len_v > (MAX_STRING_PREVIEW_BYTES as u64);
+            var out_state: ValueState = .available;
+            if (is_trunc) {
+                out_state = .truncated;
+            }
+            return DecodedValue {
+                name: String::from(name),
+                type_name: String::from(t),
+                kind: .string_val,
+                state: out_state,
+                summary: move summary,
+                display_value: String::from(value_text),
+                memory_ref: String::from(memory_ref),
+                variables_ref: variables_ref,
+                child_count: len_v,
+                has_more_children: len_v > (MAX_INITIAL_ITEMS as u64),
+                truncated: is_trunc,
+                diagnostic_note: String::new(),
+            };
+        }
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .string_val,
+            state: .available,
+            summary: String::from(value_text),
+            display_value: String::from(value_text),
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: 0,
+            has_more_children: variables_ref > 0,
+            truncated: false,
+            diagnostic_note: String::new(),
+        };
+    }
+
+    if (is_optional_type(t)) {
+        if let tag_i = find_child_index(children, "tag") {
+            var tag_v: u64 = 999;
+            if let tv = parse_u64_hex_or_dec(children[tag_i].value_text.view()) {
+                tag_v = tv;
+            }
+            if (tag_v != 0 && tag_v != 1) {
+                return format_unavailable(
+                    name,
+                    t,
+                    value_text,
+                    memory_ref,
+                    variables_ref,
+                    .invalid_metadata,
+                    "Optional tag outside valid {0, 1} range"
+                );
+            }
+            if (tag_v == 0) {
+                return DecodedValue {
+                    name: String::from(name),
+                    type_name: String::from(t),
+                    kind: .optional_none,
+                    state: .available,
+                    summary: String::from("none"),
+                    display_value: String::from("none"),
+                    memory_ref: String::from(memory_ref),
+                    variables_ref: 0,
+                    child_count: 0,
+                    has_more_children: false,
+                    truncated: false,
+                    diagnostic_note: String::new(),
+                };
+            }
+            var summary = String::from("some(...)");
+            var child_vref: i64 = variables_ref;
+            if let val_i = find_child_index(children, "value") {
+                let p_state = detect_unavailable_state(children[val_i].value_text.view());
+                if (p_state != .available) {
+                    return format_unavailable(
+                        name,
+                        t,
+                        children[val_i].value_text.view(),
+                        memory_ref,
+                        children[val_i].variables_ref,
+                        p_state,
+                        "Optional payload unavailable"
+                    );
+                }
+                summary = String::from("some(");
+                summary.push_str(children[val_i].value_text.view());
+                summary.push_str(")");
+                child_vref = children[val_i].variables_ref;
+            }
+            return DecodedValue {
+                name: String::from(name),
+                type_name: String::from(t),
+                kind: .optional_some,
+                state: .available,
+                summary: summary.clone(),
+                display_value: move summary,
+                memory_ref: String::from(memory_ref),
+                variables_ref: child_vref,
+                child_count: 1,
+                has_more_children: false,
+                truncated: false,
+                diagnostic_note: String::new(),
+            };
+        }
+    }
+
+    if (is_result_type(t)) {
+        if let tag_i = find_child_index(children, "tag") {
+            var tag_v: u64 = 999;
+            if let tv = parse_u64_hex_or_dec(children[tag_i].value_text.view()) {
+                tag_v = tv;
+            }
+            if (tag_v != 0 && tag_v != 1) {
+                return format_unavailable(
+                    name,
+                    t,
+                    value_text,
+                    memory_ref,
+                    variables_ref,
+                    .invalid_metadata,
+                    "Result tag outside valid {0, 1} range"
+                );
+            }
+            if (tag_v == 0) {
+                var summary = String::from("ok");
+                var child_vref: i64 = 0;
+                var ccount: u64 = 0;
+                if let ok_i = find_child_index(children, "ok") {
+                    let p_state = detect_unavailable_state(children[ok_i].value_text.view());
+                    if (p_state != .available) {
+                        return format_unavailable(
+                            name,
+                            t,
+                            children[ok_i].value_text.view(),
+                            memory_ref,
+                            children[ok_i].variables_ref,
+                            p_state,
+                            "Result ok payload unavailable"
+                        );
+                    }
+                    summary = String::from("ok(");
+                    summary.push_str(children[ok_i].value_text.view());
+                    summary.push_str(")");
+                    child_vref = children[ok_i].variables_ref;
+                    ccount = 1;
+                }
+                return DecodedValue {
+                    name: String::from(name),
+                    type_name: String::from(t),
+                    kind: .result_ok,
+                    state: .available,
+                    summary: summary.clone(),
+                    display_value: move summary,
+                    memory_ref: String::from(memory_ref),
+                    variables_ref: child_vref,
+                    child_count: ccount,
+                    has_more_children: false,
+                    truncated: false,
+                    diagnostic_note: String::new(),
+                };
+            }
+            var summary = String::from("err");
+            var child_vref: i64 = 0;
+            var ccount: u64 = 0;
+            if let err_i = find_child_index(children, "err") {
+                let p_state = detect_unavailable_state(children[err_i].value_text.view());
+                if (p_state != .available) {
+                    return format_unavailable(
+                        name,
+                        t,
+                        children[err_i].value_text.view(),
+                        memory_ref,
+                        children[err_i].variables_ref,
+                        p_state,
+                        "Result err payload unavailable"
+                    );
+                }
+                summary = String::from("err(");
+                summary.push_str(children[err_i].value_text.view());
+                summary.push_str(")");
+                child_vref = children[err_i].variables_ref;
+                ccount = 1;
+            }
+            return DecodedValue {
+                name: String::from(name),
+                type_name: String::from(t),
+                kind: .result_err,
+                state: .available,
+                summary: summary.clone(),
+                display_value: move summary,
+                memory_ref: String::from(memory_ref),
+                variables_ref: child_vref,
+                child_count: ccount,
+                has_more_children: false,
+                truncated: false,
+                diagnostic_note: String::new(),
+            };
+        }
+    }
+
+    if let tag_idx = find_child_index(children, "tag") {
+        if (children[tag_idx].type_name.view().ends_with("::tag")) {
+            let variant_name = children[tag_idx].value_text.view().trim();
+            if (variant_name.is_empty()) {
+                return format_unavailable(
+                    name,
+                    t,
+                    value_text,
+                    memory_ref,
+                    variables_ref,
+                    .invalid_metadata,
+                    "payload enum tag has empty variant name"
+                );
+            }
+            var summary = String::from(variant_name);
+            var child_vref: i64 = variables_ref;
+            var ccount: u64 = 0;
+            if let payload_idx = find_child_index(children, variant_name) {
+                child_vref = children[payload_idx].variables_ref;
+                if (child_vref > 0) {
+                    ccount = 1;
+                }
+                summary.push_str(" { ... }");
+            }
+            return DecodedValue {
+                name: String::from(name),
+                type_name: String::from(t),
+                kind: .enum_val,
+                state: .available,
+                summary: summary.clone(),
+                display_value: move summary,
+                memory_ref: String::from(memory_ref),
+                variables_ref: child_vref,
+                child_count: ccount,
+                has_more_children: child_vref > 0,
+                truncated: false,
+                diagnostic_note: String::new(),
+            };
+        }
+    }
+
+    if (t.contains("HashMap<") || t.contains("HashSet<") || t.contains("OrderedMap<") ||
+        t.contains("OrderedSet<") || t.contains("Deque<") || t.contains("BinaryHeap<")) {
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .collection,
+            state: .available,
+            summary: String::from(value_text),
+            display_value: String::from(value_text),
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: children.len() as u64,
+            has_more_children: variables_ref > 0 || children.len() > MAX_INITIAL_ITEMS,
+            truncated: false,
+            diagnostic_note: String::new(),
+        };
+    }
+
+    if (is_pointer_type(t)) {
+        var ccount: u64 = 0;
+        if (variables_ref > 0) {
+            ccount = 1;
+        }
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .pointer,
+            state: .available,
+            summary: String::from(value_text),
+            display_value: String::from(value_text),
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: ccount,
+            has_more_children: variables_ref > 0,
+            truncated: false,
+            diagnostic_note: String::new(),
+        };
+    }
+
+    if (variables_ref > 0 || children.len() > 0) {
+        var summary = String::from(value_text);
+        if (summary.is_empty() && children.len() > 0) {
+            summary = String::from(t);
+            summary.push_str(" (");
+            push_usize_dec(&mut summary, children.len());
+            summary.push_str(" fields)");
+        }
+        return DecodedValue {
+            name: String::from(name),
+            type_name: String::from(t),
+            kind: .struct_val,
+            state: .available,
+            summary: move summary,
+            display_value: String::from(value_text),
+            memory_ref: String::from(memory_ref),
+            variables_ref: variables_ref,
+            child_count: children.len() as u64,
+            has_more_children: children.len() > MAX_INITIAL_ITEMS,
+            truncated: false,
+            diagnostic_note: String::new(),
+        };
+    }
+
+    return DecodedValue {
+        name: String::from(name),
+        type_name: String::from(t),
+        kind: .primitive,
+        state: .available,
+        summary: String::from(value_text),
+        display_value: String::from(value_text),
+        memory_ref: String::from(memory_ref),
+        variables_ref: 0,
+        child_count: 0,
+        has_more_children: false,
+        truncated: false,
+        diagnostic_note: String::new(),
+    };
+}

@@ -1,0 +1,916 @@
+module fixtures;
+
+import std::collection::array_list::ArrayList;
+import std::crypto::sha2::Sha256;
+import std::encoding::hex;
+import std::fs;
+import std::io::error::IoError;
+import std::path::PathView;
+import std::random::splitmix::SplitMix64;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+
+pub const DEFAULT_SEED: u64 = 1729;
+pub const GENERATOR_VERSION: StringView = "1.0.0";
+
+/// Digest entry for one generated fixture file (sorted relative POSIX path).
+pub struct FileDigest {
+    pub rel_path: String;
+    pub size_bytes: u64;
+    pub sha256_hex: String;
+}
+
+/// Complete fixture suite summary with deterministic SHA-256 tree digest.
+pub struct SuiteDigest {
+    pub suite_id: String;
+    pub file_count: usize;
+    pub total_bytes: u64;
+    pub line_count: u64;
+    pub tree_sha256: String;
+}
+
+/// Digest summary across S, M, L, T, XL, U, and F suites.
+pub struct CatalogDigest {
+    pub seed: u64;
+    pub version: String;
+    pub s: SuiteDigest;
+    pub m: SuiteDigest;
+    pub l: SuiteDigest;
+    pub t: SuiteDigest;
+    pub xl: SuiteDigest;
+    pub u: SuiteDigest;
+    pub f: SuiteDigest;
+    pub catalog_sha256: String;
+}
+
+/// Exact oracle produced for the T edit trace fixture.
+pub struct TextTraceOracle {
+    pub initial_bytes: u64;
+    pub initial_lines: u64;
+    pub dispersed_ops: usize;
+    pub localized_ops: usize;
+    pub final_bytes: u64;
+    pub final_lines: u64;
+    pub final_sha256: String;
+}
+
+/// Exact position oracle entry for the U Unicode fixture.
+pub struct UnicodeOracleCase {
+    pub name: String;
+    pub byte_len: usize;
+    pub utf16_units: usize;
+    pub scalar_count: usize;
+    pub grapheme_count: usize;
+    pub has_trailing_lf: bool;
+}
+
+fn clone_str(s: StringView): String {
+    var out = String::with_capacity(s.byte_len());
+    out.push_str(s);
+    return out;
+}
+
+fn push_u64(out: &mut ArrayList<u8>, value: u64) {
+    if (value == 0) {
+        out.push(48);
+        return;
+    }
+    var tmp: u8[24] = [0; 24];
+    var v = value;
+    var n: usize = 0;
+    while (v > 0) {
+        tmp[n] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push(tmp[n]);
+    }
+}
+
+fn push_padded2(out: &mut ArrayList<u8>, v: u64) {
+    out.push((48 + ((v / 10) % 10)) as u8);
+    out.push((48 + (v % 10)) as u8);
+}
+
+fn push_padded4(out: &mut ArrayList<u8>, v: u64) {
+    out.push((48 + ((v / 1000) % 10)) as u8);
+    out.push((48 + ((v / 100) % 10)) as u8);
+    out.push((48 + ((v / 10) % 10)) as u8);
+    out.push((48 + (v % 10)) as u8);
+}
+
+fn push_str(out: &mut ArrayList<u8>, s: StringView) {
+    out.extend_from_slice(s.bytes());
+}
+
+fn sha256_hex_bytes(bytes: Slice<u8>): String {
+    var h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finish();
+    return hex::encode(&digest);
+}
+
+fn count_lf(bytes: Slice<u8>): u64 {
+    var lines: u64 = 0;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (bytes[i] == 10) {
+            lines += 1;
+        }
+        i += 1;
+    }
+    return lines;
+}
+
+fn write_and_record(
+    root: PathView,
+    rel_path: StringView,
+    data: Slice<u8>,
+    entries: &mut ArrayList<FileDigest>,
+    count_lines: bool,
+    total_lines: &mut u64
+) fails IoError {
+    let full = root.join(PathView::new(rel_path));
+    let full_v = full.view();
+    if let parent = full_v.parent() {
+        try fs::create_dir_all(parent);
+    }
+    try fs::write_file(full_v, data);
+    if (count_lines) {
+        *total_lines += count_lf(data);
+    }
+    let digest = sha256_hex_bytes(data);
+    entries.push(FileDigest {
+        rel_path: clone_str(rel_path),
+        size_bytes: data.len() as u64,
+        sha256_hex: move digest,
+    });
+    return ok();
+}
+
+fn str_lt(a: Slice<u8>, b: Slice<u8>): bool {
+    var n = b.len();
+    if (a.len() < n) {
+        n = a.len();
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    return a.len() < b.len();
+}
+
+fn finalize_suite_digest(
+    suite_id: StringView,
+    entries: &ArrayList<FileDigest>,
+    line_count: u64
+): SuiteDigest {
+    let n = entries.len();
+    var order = ArrayList<usize>::with_capacity(n);
+    var i: usize = 0;
+    while (i < n) {
+        order.push(i);
+        i += 1;
+    }
+    // Simple deterministic insertion sort by relative path (n <= 520).
+    var a: usize = 1;
+    while (a < n) {
+        let key_idx = order[a];
+        var j = a;
+        while (j > 0 && str_lt(
+            entries[key_idx].rel_path.as_bytes(),
+            entries[order[j - 1]].rel_path.as_bytes()
+        )) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key_idx;
+        a += 1;
+    }
+
+    var h = Sha256::new();
+    var total_bytes: u64 = 0;
+    var line_buf = ArrayList<u8>::with_capacity(160);
+    i = 0;
+    while (i < n) {
+        let e = &entries[order[i]];
+        total_bytes += e.size_bytes;
+        line_buf.clear();
+        line_buf.extend_from_slice(e.rel_path.as_bytes());
+        line_buf.push(0);
+        push_u64(&mut line_buf, e.size_bytes);
+        line_buf.push(0);
+        line_buf.extend_from_slice(e.sha256_hex.as_bytes());
+        line_buf.push(10);
+        h.update(line_buf.as_slice());
+        i += 1;
+    }
+    let tree_bytes = h.finish();
+    return SuiteDigest {
+        suite_id: clone_str(suite_id),
+        file_count: n,
+        total_bytes: total_bytes,
+        line_count: line_count,
+        tree_sha256: hex::encode(&tree_bytes),
+    };
+}
+
+/// Generates a valid 200-line Agni source module for S or M fixtures.
+fn build_valid_agni_module(module_name: StringView, file_index: u64, seed: u64): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(6144);
+    var rng = SplitMix64::new(seed ^ (file_index *% 0x9e3779b97f4a7c15));
+    // Header: 3 lines
+    push_str(&mut out, "/// Generated deterministic fixture module.\nmodule ");
+    push_str(&mut out, module_name);
+    push_str(&mut out, ";\n\n");
+    // 10 struct/fn pairs * 16 lines = 160 lines -> 163 lines total
+    var group: u64 = 0;
+    while (group < 10) {
+        let v0 = (rng.next_u64() % 97) + 1;
+        let v1 = (rng.next_u64() % 89) + 1;
+        push_str(&mut out, "pub struct Record_");
+        push_padded2(&mut out, group);
+        push_str(&mut out, " {\n    pub id: u64;\n    weight: u64;\n    bias: u64;\n}\n\n");
+        if ((group & 1) == 0) {
+            push_str(&mut out, "pub fn compute_");
+        } else {
+            push_str(&mut out, "fn helper_");
+        }
+        push_padded2(&mut out, group);
+        push_str(&mut out, "(rec: &Record_");
+        push_padded2(&mut out, group);
+        push_str(&mut out, ", scale: u64): u64 {\n");
+        push_str(&mut out, "    let base = rec.id + ");
+        push_u64(&mut out, v0);
+        push_str(&mut out, ";\n");
+        push_str(&mut out, "    let term = rec.weight * scale + ");
+        push_u64(&mut out, v1);
+        push_str(&mut out, ";\n");
+        push_str(&mut out, "    let shifted = (base ^ term) + rec.bias;\n");
+        push_str(&mut out, "    if (shifted > 1000) {\n");
+        push_str(&mut out, "        return shifted - 1000;\n");
+        push_str(&mut out, "    }\n");
+        push_str(&mut out, "    return shifted;\n");
+        push_str(&mut out, "}\n\n");
+        group += 1;
+    }
+    // Entry function + padding comments: 37 lines -> 3 + 160 + 37 = exactly 200 lines total
+    push_str(&mut out, "pub fn module_entry_");
+    push_padded4(&mut out, file_index);
+    push_str(&mut out, "(input: u64): u64 {\n");
+    push_str(&mut out, "    let r0 = Record_00 { id: input, weight: 3, bias: 5 };\n");
+    push_str(&mut out, "    let r1 = Record_01 { id: input + 1, weight: 7, bias: 11 };\n");
+    push_str(&mut out, "    let a = compute_00(&r0, 2);\n");
+    push_str(&mut out, "    let b = helper_01(&r1, 4);\n");
+    push_str(&mut out, "    let c = a + b;\n");
+    push_str(&mut out, "    let d = c ^ input;\n");
+    push_str(&mut out, "    let e = d + 13;\n");
+    push_str(&mut out, "    let f = e + 17;\n");
+    push_str(&mut out, "    let g = f + 19;\n");
+    push_str(&mut out, "    let h = g + 23;\n");
+    push_str(&mut out, "    let k = h + 29;\n");
+    push_str(&mut out, "    let m = k + 31;\n");
+    push_str(&mut out, "    return m;\n");
+    push_str(&mut out, "}\n");
+    var pad: u64 = 0;
+    while (pad < 21) {
+        push_str(&mut out, "// fixture_pad_");
+        push_padded2(&mut out, pad);
+        push_str(&mut out, "\n");
+        pad += 1;
+    }
+    push_str(&mut out, "// end of 200-line fixture module\n");
+    return out;
+}
+
+/// Generates Suite S: 200-line valid file, diagnostic variant, empty project, no-compiler, first-run.
+pub fn generate_suite_s(root: PathView, seed: u64): SuiteDigest fails IoError {
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+
+    let valid = build_valid_agni_module("fixture_s_valid", 0, seed);
+    try write_and_record(root, "S/valid.agni", valid.as_slice(), &mut entries, true, &mut lines);
+
+    var diag = ArrayList<u8>::new();
+    push_str(&mut diag, "module fixture_s_diag;\n\n");
+    push_str(&mut diag, "pub fn broken_sample(x: u64): u64 {\n");
+    push_str(&mut diag, "    let bad: u64 = \"type_mismatch\";\n");
+    push_str(&mut diag, "    return x + bad;\n");
+    push_str(&mut diag, "}\n");
+    try write_and_record(root, "S/diagnostic.agni", diag.as_slice(), &mut entries, true, &mut lines);
+
+    var empty_toml = ArrayList<u8>::new();
+    push_str(&mut empty_toml, "[package]\nname = \"fixture_s_empty\"\nversion = \"0.1.0\"\nentry = \"src/main.agni\"\n");
+    try write_and_record(root, "S/empty/agni.toml", empty_toml.as_slice(), &mut entries, true, &mut lines);
+
+    var empty_main = ArrayList<u8>::new();
+    push_str(&mut empty_main, "module main;\n\npub fn main() {}\n");
+    try write_and_record(root, "S/empty/src/main.agni", empty_main.as_slice(), &mut entries, true, &mut lines);
+
+    var no_cc = ArrayList<u8>::new();
+    push_str(&mut no_cc, "{\"compiler_present\":false,\"mode\":\"syntax_only\",\"expected_restart_loop\":false}\n");
+    try write_and_record(root, "S/no_compiler/state.json", no_cc.as_slice(), &mut entries, false, &mut lines);
+
+    var first_run = ArrayList<u8>::new();
+    push_str(&mut first_run, "{\"first_run\":true,\"open_tabs\":[],\"theme\":\"default\"}\n");
+    try write_and_record(root, "S/first_run/prefs.json", first_run.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("S", &entries, lines));
+}
+
+/// Generates Suite M: 100,000 source lines across 500 valid .agni files in 10 packages.
+pub fn generate_suite_m(root: PathView, seed: u64): SuiteDigest fails IoError {
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+    var rel_buf = ArrayList<u8>::with_capacity(64);
+    var mod_buf = ArrayList<u8>::with_capacity(32);
+    var toml_buf = ArrayList<u8>::with_capacity(128);
+    var open_manifest = ArrayList<u8>::with_capacity(1024);
+
+    push_str(&mut open_manifest, "{\"packages\":10,\"files\":500,\"target_lines\":100000,\"splits\":2,\"open_docs\":[");
+    var file_idx: u64 = 0;
+    var pkg: u64 = 0;
+    while (pkg < 10) {
+        toml_buf.clear();
+        push_str(&mut toml_buf, "[package]\nname = \"fixture_pkg_");
+        push_padded2(&mut toml_buf, pkg);
+        push_str(&mut toml_buf, "\"\nversion = \"0.1.0\"\nentry = \"src/mod_00.agni\"\n");
+        rel_buf.clear();
+        push_str(&mut rel_buf, "M/pkg_");
+        push_padded2(&mut rel_buf, pkg);
+        push_str(&mut rel_buf, "/agni.toml");
+        let toml_rel = String::from_utf8_lossy(rel_buf.as_slice());
+        try write_and_record(root, toml_rel.view(), toml_buf.as_slice(), &mut entries, false, &mut lines);
+
+        var f: u64 = 0;
+        while (f < 50) {
+            mod_buf.clear();
+            push_str(&mut mod_buf, "mod_");
+            push_padded2(&mut mod_buf, f);
+            let mod_s = String::from_utf8_lossy(mod_buf.as_slice());
+            let src = build_valid_agni_module(mod_s.view(), file_idx, seed);
+            rel_buf.clear();
+            push_str(&mut rel_buf, "M/pkg_");
+            push_padded2(&mut rel_buf, pkg);
+            push_str(&mut rel_buf, "/src/mod_");
+            push_padded2(&mut rel_buf, f);
+            push_str(&mut rel_buf, ".agni");
+            let mod_rel = String::from_utf8_lossy(rel_buf.as_slice());
+            try write_and_record(root, mod_rel.view(), src.as_slice(), &mut entries, true, &mut lines);
+            if (file_idx < 20) {
+                if (file_idx > 0) {
+                    push_str(&mut open_manifest, ",");
+                }
+                push_str(&mut open_manifest, "\"");
+                push_str(&mut open_manifest, mod_rel.view());
+                push_str(&mut open_manifest, "\"");
+            }
+            file_idx += 1;
+            f += 1;
+        }
+        pkg += 1;
+    }
+    push_str(&mut open_manifest, "]}\n");
+    try write_and_record(root, "M/workspace_manifest.json", open_manifest.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("M", &entries, lines));
+}
+
+/// Generates Suite L: metadata/staged generator manifest modeling 1M lines / 5,000 files / 10k burst.
+pub fn generate_suite_l(root: PathView, seed: u64): SuiteDigest fails IoError {
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+    var rng = SplitMix64::new(seed ^ 0x4c4f4144);
+
+    var manifest = ArrayList<u8>::with_capacity(512);
+    push_str(&mut manifest, "{\"suite\":\"L\",\"seed\":");
+    push_u64(&mut manifest, seed);
+    push_str(&mut manifest, ",\"logical_lines\":1000000,\"logical_files\":5000,\"staged_shards\":10,");
+    push_str(&mut manifest, "\"burst_change_events\":10000,\"ignored_globs\":[\"generated/**\",\".agni/**\"],");
+    push_str(&mut manifest, "\"target_conditions\":[\"windows\",\"linux\",\"unsupported_plan9\"]}\n");
+    try write_and_record(root, "L/manifest.json", manifest.as_slice(), &mut entries, false, &mut lines);
+
+    let shard = build_valid_agni_module("staged_shard_00", 0, seed);
+    try write_and_record(root, "L/shards/shard_00.agni", shard.as_slice(), &mut entries, true, &mut lines);
+
+    var cond = ArrayList<u8>::new();
+    push_str(&mut cond, "module target_conditions;\n\n@target::os(\"windows\")\npub fn host_ok(): u64 { return 1; }\n\n@target::os(\"linux\")\npub fn host_linux(): u64 { return 2; }\n");
+    try write_and_record(root, "L/shards/target_conditions.agni", cond.as_slice(), &mut entries, true, &mut lines);
+
+    var ignored = ArrayList<u8>::new();
+    push_str(&mut ignored, "// generated output: must be ignored by indexer\npub const GENERATED: u64 = 1;\n");
+    try write_and_record(root, "L/shards/generated/ignored.agni", ignored.as_slice(), &mut entries, true, &mut lines);
+
+    var burst = ArrayList<u8>::with_capacity(4096);
+    var i: u64 = 0;
+    while (i < 100) {
+        let fid = rng.next_u64() % 5000;
+        let kind = i % 3;
+        push_str(&mut burst, "{\"seq\":");
+        push_u64(&mut burst, i);
+        push_str(&mut burst, ",\"file_id\":");
+        push_u64(&mut burst, fid);
+        push_str(&mut burst, ",\"kind\":\"");
+        if (kind == 0) {
+            push_str(&mut burst, "modify");
+        } else if (kind == 1) {
+            push_str(&mut burst, "create");
+        } else {
+            push_str(&mut burst, "delete");
+        }
+        push_str(&mut burst, "\"}\n");
+        i += 1;
+    }
+    try write_and_record(root, "L/shards/burst_sample.jsonl", burst.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("L", &entries, lines));
+}
+
+/// Generates Suite T: 100k-line 1-3 MiB source fixture + 10k dispersed + 10k localized edit trace + oracle.
+pub fn generate_suite_t(root: PathView, seed: u64): SuiteDigest fails IoError {
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+    var rng = SplitMix64::new(seed ^ 0x54455854);
+
+    // 100,000 lines, ~21 bytes/line => ~2.1 MiB (inside 1-3 MiB spec window).
+    var source = ArrayList<u8>::with_capacity(2300000);
+    var ln: u64 = 0;
+    while (ln < 100000) {
+        push_str(&mut source, "let v_");
+        push_padded4(&mut source, ln % 10000);
+        push_str(&mut source, " = ");
+        push_u64(&mut source, (ln * 7 + 3) % 997);
+        push_str(&mut source, "; // L");
+        push_u64(&mut source, ln);
+        push_str(&mut source, "\n");
+        ln += 1;
+    }
+    let initial_bytes = source.len() as u64;
+    let initial_lines = count_lf(source.as_slice());
+    let initial_sha = sha256_hex_bytes(source.as_slice());
+    try write_and_record(root, "T/source.agni", source.as_slice(), &mut entries, true, &mut lines);
+
+    // Simulate oracle state with deterministic rolling hash + line/byte accounting
+    // over 10,000 dispersed + 10,000 localized edit operations.
+    var trace = ArrayList<u8>::with_capacity(1400000);
+    var oracle_hash = Sha256::new();
+    oracle_hash.update(source.as_slice());
+    var cur_bytes: i64 = initial_bytes as i64;
+    var cur_lines: i64 = initial_lines as i64;
+    var piece_count: u64 = 1;
+    var undo_deltas = ArrayList<i64>::with_capacity(64);
+    var undo_lines = ArrayList<i64>::with_capacity(64);
+    var redo_deltas = ArrayList<i64>::with_capacity(64);
+    var redo_lines = ArrayList<i64>::with_capacity(64);
+    var localized_cursor: u64 = initial_bytes / 2;
+
+    var op_idx: usize = 0;
+    while (op_idx < 20000) {
+        let dispersed = op_idx < 10000;
+        let mode = op_idx % 7;
+
+        var op_name: StringView = "insert";
+        var delta_bytes: i64 = 0;
+        var delta_lines: i64 = 0;
+        if (mode == 0) {
+            op_name = "insert";
+            delta_bytes = 5;
+            if (op_idx % 20 == 0) {
+                delta_lines = 1;
+            }
+            piece_count += 2;
+            undo_deltas.push(delta_bytes);
+            undo_lines.push(delta_lines);
+            while (redo_deltas.len() > 0) {
+                discard redo_deltas.pop();
+            }
+            while (redo_lines.len() > 0) {
+                discard redo_lines.pop();
+            }
+        } else if (mode == 1) {
+            op_name = "replace";
+            delta_bytes = 2;
+            piece_count += 2;
+            undo_deltas.push(delta_bytes);
+            undo_lines.push(0);
+            while (redo_deltas.len() > 0) {
+                discard redo_deltas.pop();
+            }
+            while (redo_lines.len() > 0) {
+                discard redo_lines.pop();
+            }
+        } else if (mode == 2) {
+            op_name = "delete";
+            if (cur_bytes > 10) {
+                delta_bytes = -3;
+            }
+            piece_count += 1;
+            undo_deltas.push(delta_bytes);
+            undo_lines.push(0);
+            while (redo_deltas.len() > 0) {
+                discard redo_deltas.pop();
+            }
+            while (redo_lines.len() > 0) {
+                discard redo_lines.pop();
+            }
+        } else if (mode == 3) {
+            op_name = "undo";
+            if let last_b = undo_deltas.pop() {
+                delta_bytes = -last_b;
+                redo_deltas.push(last_b);
+            }
+            if let last_l = undo_lines.pop() {
+                delta_lines = -last_l;
+                redo_lines.push(last_l);
+            }
+        } else if (mode == 4) {
+            op_name = "redo";
+            if let r_b = redo_deltas.pop() {
+                delta_bytes = r_b;
+                undo_deltas.push(r_b);
+            }
+            if let r_l = redo_lines.pop() {
+                delta_lines = r_l;
+                undo_lines.push(r_l);
+            }
+        } else if (mode == 5) {
+            op_name = "seek";
+        } else {
+            op_name = "scroll";
+        }
+
+        // Clamp pos strictly inside valid span for delete (3 bytes) and replace (2 bytes).
+        var span_guard: i64 = 0;
+        if (mode == 2 && delta_bytes < 0) {
+            span_guard = 3;
+        } else if (mode == 1) {
+            span_guard = 2;
+        }
+        var max_pos: u64 = 0;
+        if (cur_bytes > span_guard) {
+            max_pos = (cur_bytes - span_guard) as u64;
+        }
+        var pos: u64 = 0;
+        if (dispersed) {
+            if (max_pos > 0) {
+                pos = rng.next_u64() % max_pos;
+            }
+        } else {
+            let delta = (rng.next_u64() % 17) as i64 - 8;
+            let next_pos = (localized_cursor as i64) + delta;
+            if (next_pos < 0) {
+                localized_cursor = 0;
+            } else if ((next_pos as u64) > max_pos) {
+                localized_cursor = max_pos;
+            } else {
+                localized_cursor = next_pos as u64;
+            }
+            pos = localized_cursor;
+        }
+
+        cur_bytes += delta_bytes;
+        cur_lines += delta_lines;
+
+        // Write compact JSONL record including both byte delta (db) and line delta (dl).
+        push_str(&mut trace, "{\"i\":");
+        push_u64(&mut trace, op_idx as u64);
+        push_str(&mut trace, ",\"p\":\"");
+        if (dispersed) {
+            push_str(&mut trace, "d");
+        } else {
+            push_str(&mut trace, "l");
+        }
+        push_str(&mut trace, "\",\"op\":\"");
+        push_str(&mut trace, op_name);
+        push_str(&mut trace, "\",\"pos\":");
+        push_u64(&mut trace, pos);
+        push_str(&mut trace, ",\"db\":");
+        if (delta_bytes < 0) {
+            trace.push(45);
+            push_u64(&mut trace, (-delta_bytes) as u64);
+        } else {
+            push_u64(&mut trace, delta_bytes as u64);
+        }
+        push_str(&mut trace, ",\"dl\":");
+        if (delta_lines < 0) {
+            trace.push(45);
+            push_u64(&mut trace, (-delta_lines) as u64);
+        } else {
+            push_u64(&mut trace, delta_lines as u64);
+        }
+        push_str(&mut trace, "}\n");
+
+        op_idx += 1;
+    }
+
+    oracle_hash.update(trace.as_slice());
+    let trace_digest = hex::encode(&oracle_hash.finish());
+    try write_and_record(root, "T/edits.jsonl", trace.as_slice(), &mut entries, false, &mut lines);
+
+    var oracle = ArrayList<u8>::with_capacity(512);
+    push_str(&mut oracle, "{\"initial_bytes\":");
+    push_u64(&mut oracle, initial_bytes);
+    push_str(&mut oracle, ",\"initial_lines\":");
+    push_u64(&mut oracle, initial_lines);
+    push_str(&mut oracle, ",\"initial_sha256\":\"");
+    push_str(&mut oracle, initial_sha.view());
+    push_str(&mut oracle, "\",\"dispersed_ops\":10000,\"localized_ops\":10000");
+    push_str(&mut oracle, ",\"expected_final_bytes\":");
+    push_u64(&mut oracle, cur_bytes as u64);
+    push_str(&mut oracle, ",\"expected_final_lines\":");
+    push_u64(&mut oracle, cur_lines as u64);
+    push_str(&mut oracle, ",\"expected_piece_bound\":");
+    push_u64(&mut oracle, piece_count);
+    push_str(&mut oracle, ",\"oracle_sha256\":\"");
+    push_str(&mut oracle, trace_digest.view());
+    push_str(&mut oracle, "\"}\n");
+    try write_and_record(root, "T/oracle.json", oracle.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("T", &entries, lines));
+}
+
+fn fill_pattern_bytes(target_len: usize, seed: u64, single_line: bool): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(target_len);
+    let line_unit = "// deterministic XL benchmark line 0123456789abcdef\n".bytes();
+    let comment_unit = "x0123456789abcdef".bytes();
+    if (single_line) {
+        push_str(&mut out, "// ");
+        var i: usize = 3;
+        while (i < target_len) {
+            out.push(comment_unit[(i + (seed as usize)) % comment_unit.len()]);
+            i += 1;
+        }
+        return out;
+    }
+    var pos: usize = 0;
+    while (pos < target_len) {
+        let rem = target_len - pos;
+        var take = line_unit.len();
+        if (rem < take) {
+            take = rem;
+        }
+        out.extend_from_slice(line_unit[0..take]);
+        pos += take;
+    }
+    return out;
+}
+
+/// Generates Suite XL: 10 MiB source, 1 MiB single line, 4 MiB-1 / 4 MiB / 4 MiB+1,
+/// CRLF, malformed UTF-8, binary, and 100 MiB log metadata descriptor.
+pub fn generate_suite_xl(root: PathView, seed: u64): SuiteDigest fails IoError {
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+
+    let src10 = fill_pattern_bytes(10485760, seed, false);
+    try write_and_record(root, "XL/source_10mib.agni", src10.as_slice(), &mut entries, false, &mut lines);
+
+    let line1 = fill_pattern_bytes(1048576, seed + 1, true);
+    try write_and_record(root, "XL/single_line_1mib.agni", line1.as_slice(), &mut entries, false, &mut lines);
+
+    let edge_m1 = fill_pattern_bytes(4194303, seed + 2, false);
+    try write_and_record(root, "XL/edge_4mib_minus_1.agni", edge_m1.as_slice(), &mut entries, false, &mut lines);
+
+    let edge_eq = fill_pattern_bytes(4194304, seed + 3, false);
+    try write_and_record(root, "XL/edge_4mib.agni", edge_eq.as_slice(), &mut entries, false, &mut lines);
+
+    let edge_p1 = fill_pattern_bytes(4194305, seed + 4, false);
+    try write_and_record(root, "XL/edge_4mib_plus_1.agni", edge_p1.as_slice(), &mut entries, false, &mut lines);
+
+    var crlf = ArrayList<u8>::new();
+    var c: usize = 0;
+    while (c < 100) {
+        push_str(&mut crlf, "let row = ");
+        push_u64(&mut crlf, c as u64);
+        push_str(&mut crlf, ";\r\n");
+        c += 1;
+    }
+    try write_and_record(root, "XL/crlf_sample.agni", crlf.as_slice(), &mut entries, true, &mut lines);
+
+    // Malformed UTF-8: stray continuation, overlong 2-byte, invalid lead, UTF-16 surrogate, truncated 3-byte.
+    var bad_utf8 = ArrayList<u8>::new();
+    push_str(&mut bad_utf8, "ok:");
+    bad_utf8.push(0x80);
+    bad_utf8.push(0xC0);
+    bad_utf8.push(0xAF);
+    bad_utf8.push(0xFF);
+    bad_utf8.push(0xED);
+    bad_utf8.push(0xA0);
+    bad_utf8.push(0x80);
+    bad_utf8.push(0xE2);
+    bad_utf8.push(0x82);
+    push_str(&mut bad_utf8, ":end");
+    try write_and_record(root, "XL/malformed_utf8.bin", bad_utf8.as_slice(), &mut entries, false, &mut lines);
+
+    // Binary fixture with NULs and high bytes.
+    var bin = ArrayList<u8>::with_capacity(256);
+    var b: usize = 0;
+    while (b < 256) {
+        bin.push(b as u8);
+        b += 1;
+    }
+    try write_and_record(root, "XL/binary_sample.bin", bin.as_slice(), &mut entries, false, &mut lines);
+
+    var log_meta = ArrayList<u8>::new();
+    push_str(&mut log_meta, "{\"separate_log_target_bytes\":104857600,\"analysis_mode\":\"none\",\"boundary_tests\":[4194303,4194304,4194305]}\n");
+    try write_and_record(root, "XL/log_100mib_meta.json", log_meta.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("XL", &entries, lines));
+}
+
+/// Generates Suite U: tabs, combining accents, `a😀b`, ZWJ emoji, CJK, RTL, ligatures, CRLF, no trailing LF,
+/// plus exact byte/UTF-16/scalar/grapheme oracles.
+pub fn generate_suite_u(root: PathView, seed: u64): SuiteDigest fails IoError {
+    let _unused = seed;
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+
+    // 1. Canonical spec example: "a😀b\r\nnext"
+    // byte: 'a'=0, 😀=[1..4], 'b'=5, '\r'=6, '\n'=7, 'n'=8
+    // utf16: 'a'=0, 😀=[1..2], 'b'=3, '\r'=4, '\n'=5, 'n'=6
+    // grapheme: 'a'=0, 😀=1, 'b'=2
+    var astral = ArrayList<u8>::new();
+    push_str(&mut astral, "a\u{1F600}b\r\nnext");
+    try write_and_record(root, "U/astral_crlf.txt", astral.as_slice(), &mut entries, true, &mut lines);
+
+    // 2. Tabs + combining accent (e + U+0301)
+    var combining = ArrayList<u8>::new();
+    push_str(&mut combining, "\tcafe\u{0301}\n");
+    try write_and_record(root, "U/tabs_combining.txt", combining.as_slice(), &mut entries, true, &mut lines);
+
+    // 3. ZWJ emoji family: 👨‍👩‍👧‍👦 (7 code points, 25 UTF-8 bytes, 11 UTF-16 units, 1 grapheme)
+    var zwj = ArrayList<u8>::new();
+    push_str(&mut zwj, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}");
+    try write_and_record(root, "U/zwj_emoji_no_lf.txt", zwj.as_slice(), &mut entries, false, &mut lines);
+
+    // 4. CJK composition sample
+    var cjk = ArrayList<u8>::new();
+    push_str(&mut cjk, "let label = \"日本語テスト\";\n");
+    try write_and_record(root, "U/cjk.agni", cjk.as_slice(), &mut entries, true, &mut lines);
+
+    // 5. RTL comment + mixed-direction string
+    var rtl = ArrayList<u8>::new();
+    push_str(&mut rtl, "// مرحبا بالعالم\nlet greeting = \"hello مرحبا\";\n");
+    try write_and_record(root, "U/rtl_mixed.agni", rtl.as_slice(), &mut entries, true, &mut lines);
+
+    // 6. Ligatures (ASCII fi, U+FB00 ﬀ, U+FB01 ﬁ) with no trailing LF
+    var lig = ArrayList<u8>::new();
+    push_str(&mut lig, "fi \u{FB00} \u{FB01}");
+    try write_and_record(root, "U/ligatures_no_lf.txt", lig.as_slice(), &mut entries, false, &mut lines);
+
+    // Compute exact byte_len values directly from generated buffers (never hardcoded).
+    var oracle = ArrayList<u8>::with_capacity(1024);
+    push_str(&mut oracle, "{\n");
+    push_str(&mut oracle, "  \"astral_crlf\": {\"file\":\"U/astral_crlf.txt\",\"byte_len\":");
+    push_u64(&mut oracle, astral.len() as u64);
+    push_str(&mut oracle, ",\"text\":\"a\\uD83D\\uDE00b\\r\\nnext\",\"before_b_byte\":5,\"before_b_utf16\":3,\"before_b_grapheme\":2,\"next_line_byte\":8,\"invalid_split_bytes\":[2,3,4],\"invalid_split_utf16\":[2],\"trailing_lf\":false},\n");
+    push_str(&mut oracle, "  \"tabs_combining\": {\"file\":\"U/tabs_combining.txt\",\"byte_len\":");
+    push_u64(&mut oracle, combining.len() as u64);
+    push_str(&mut oracle, ",\"utf16_units\":7,\"scalars\":7,\"graphemes\":6,\"tab_width_default\":4,\"trailing_lf\":true},\n");
+    push_str(&mut oracle, "  \"zwj_emoji_no_lf\": {\"file\":\"U/zwj_emoji_no_lf.txt\",\"byte_len\":");
+    push_u64(&mut oracle, zwj.len() as u64);
+    push_str(&mut oracle, ",\"utf16_units\":11,\"scalars\":7,\"graphemes\":1,\"trailing_lf\":false},\n");
+    push_str(&mut oracle, "  \"cjk\": {\"file\":\"U/cjk.agni\",\"byte_len\":");
+    push_u64(&mut oracle, cjk.len() as u64);
+    push_str(&mut oracle, ",\"trailing_lf\":true},\n");
+    push_str(&mut oracle, "  \"rtl_mixed\": {\"file\":\"U/rtl_mixed.agni\",\"byte_len\":");
+    push_u64(&mut oracle, rtl.len() as u64);
+    push_str(&mut oracle, ",\"trailing_lf\":true},\n");
+    push_str(&mut oracle, "  \"ligatures_no_lf\": {\"file\":\"U/ligatures_no_lf.txt\",\"byte_len\":");
+    push_u64(&mut oracle, lig.len() as u64);
+    push_str(&mut oracle, ",\"utf16_units\":6,\"scalars\":6,\"graphemes\":6,\"trailing_lf\":false}\n");
+    push_str(&mut oracle, "}\n");
+    try write_and_record(root, "U/oracle.json", oracle.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("U", &entries, lines));
+}
+
+/// Generates Suite F: 10 deterministic fault scenarios.
+pub fn generate_suite_f(root: PathView, seed: u64): SuiteDigest fails IoError {
+    let _unused = seed;
+    var entries = ArrayList<FileDigest>::new();
+    var lines: u64 = 0;
+
+    try write_and_record(root, "F/interrupted_save.json", "{\"fault\":\"interrupted_save\",\"expect\":\"original_preserved\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/renamed_dir.json", "{\"fault\":\"renamed_dir\",\"expect\":\"reconcile_without_crash\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/permission_loss.json", "{\"fault\":\"permission_loss\",\"expect\":\"explicit_error_no_overwrite\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/full_disk_sim.json", "{\"fault\":\"full_disk_sim\",\"expect\":\"atomic_abort_keep_buffer\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/lost_gpu.json", "{\"fault\":\"lost_gpu\",\"expect\":\"device_recovery_or_clean_fallback\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/stopped_child.json", "{\"fault\":\"stopped_child\",\"expect\":\"no_restart_loop\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/delayed_reply.json", "{\"fault\":\"delayed_reply\",\"expect\":\"stale_reply_rejected\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/missing_sdk.json", "{\"fault\":\"missing_sdk\",\"expect\":\"syntax_only_mode\"}\n".bytes(), &mut entries, false, &mut lines);
+    try write_and_record(root, "F/duplicate_completion.json", "{\"fault\":\"duplicate_completion\",\"expect\":\"deduplicated\"}\n".bytes(), &mut entries, false, &mut lines);
+
+    var corrupt = ArrayList<u8>::new();
+    corrupt.push(0xDE);
+    corrupt.push(0xAD);
+    corrupt.push(0xBE);
+    corrupt.push(0xEF);
+    corrupt.push(0x00);
+    corrupt.push(0xFF);
+    push_str(&mut corrupt, "CORRUPT_SESSION");
+    try write_and_record(root, "F/corrupt_session.bin", corrupt.as_slice(), &mut entries, false, &mut lines);
+
+    return ok(finalize_suite_digest("F", &entries, lines));
+}
+
+fn feed_suite_digest(h: &mut Sha256, s: &SuiteDigest) {
+    h.update(s.suite_id.as_bytes());
+    h.update(":".bytes());
+    h.update(s.tree_sha256.as_bytes());
+    h.update("\n".bytes());
+}
+
+fn append_suite_json(out: &mut ArrayList<u8>, s: &SuiteDigest, comma: bool) {
+    push_str(out, "    \"");
+    out.extend_from_slice(s.suite_id.as_bytes());
+    push_str(out, "\": {\"files\":");
+    push_u64(out, s.file_count as u64);
+    push_str(out, ",\"bytes\":");
+    push_u64(out, s.total_bytes);
+    push_str(out, ",\"lines\":");
+    push_u64(out, s.line_count);
+    push_str(out, ",\"sha256\":\"");
+    out.extend_from_slice(s.tree_sha256.as_bytes());
+    push_str(out, "\"}");
+    if (comma) {
+        push_str(out, ",");
+    }
+    push_str(out, "\n");
+}
+
+/// Generates all 7 deterministic fixture suites (S, M, L, T, XL, U, F) into `root`
+/// and writes `digests.json`.
+pub fn generate_all_fixtures(root: PathView, seed: u64): CatalogDigest fails IoError {
+    try fs::create_dir_all(root);
+    let s = try generate_suite_s(root, seed);
+    let m = try generate_suite_m(root, seed);
+    let l = try generate_suite_l(root, seed);
+    let t = try generate_suite_t(root, seed);
+    let xl = try generate_suite_xl(root, seed);
+    let u = try generate_suite_u(root, seed);
+    let f = try generate_suite_f(root, seed);
+
+    var h = Sha256::new();
+    feed_suite_digest(&mut h, &s);
+    feed_suite_digest(&mut h, &m);
+    feed_suite_digest(&mut h, &l);
+    feed_suite_digest(&mut h, &t);
+    feed_suite_digest(&mut h, &xl);
+    feed_suite_digest(&mut h, &u);
+    feed_suite_digest(&mut h, &f);
+    let catalog_sha256 = hex::encode(&h.finish());
+
+    var doc = ArrayList<u8>::with_capacity(1024);
+    push_str(&mut doc, "{\n  \"generator_version\": \"");
+    push_str(&mut doc, GENERATOR_VERSION);
+    push_str(&mut doc, "\",\n  \"seed\": ");
+    push_u64(&mut doc, seed);
+    push_str(&mut doc, ",\n  \"catalog_sha256\": \"");
+    doc.extend_from_slice(catalog_sha256.as_bytes());
+    push_str(&mut doc, "\",\n  \"suites\": {\n");
+    append_suite_json(&mut doc, &s, true);
+    append_suite_json(&mut doc, &m, true);
+    append_suite_json(&mut doc, &l, true);
+    append_suite_json(&mut doc, &t, true);
+    append_suite_json(&mut doc, &xl, true);
+    append_suite_json(&mut doc, &u, true);
+    append_suite_json(&mut doc, &f, false);
+    push_str(&mut doc, "  }\n}\n");
+    try fs::write_file(root.join(PathView::new("digests.json")).view(), doc.as_slice());
+
+    return ok(CatalogDigest {
+        seed: seed,
+        version: clone_str(GENERATOR_VERSION),
+        s: move s,
+        m: move m,
+        l: move l,
+        t: move t,
+        xl: move xl,
+        u: move u,
+        f: move f,
+        catalog_sha256: move catalog_sha256,
+    });
+}
+
+/// Rejects any digest mismatch between computed and expected fixture SHA-256 hex strings.
+pub fn verify_digest_match(expected_sha256: StringView, actual_sha256: StringView): bool {
+    let eb = expected_sha256.bytes();
+    let ab = actual_sha256.bytes();
+    if (eb.len() != 64 || ab.len() != 64) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < 64) {
+        if (eb[i] != ab[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}

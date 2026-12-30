@@ -1,0 +1,465 @@
+/// Host debugger qualification probe (P07.1 / host compatibility matrix).
+/// Inspects real `lldb-dap.exe` (version, DAP `initialize` capabilities, Python DLL runtime),
+/// `agni.exe` debug capabilities, symbol format (PDB / DWARF), and formatter availability.
+module qualify;
+
+import std::collection::array_list::ArrayList;
+import std::env;
+import std::fs;
+import std::io::stream::Read;
+import std::io::stream::Write;
+import std::json::document as json;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::sync::mpsc;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+pub const DEFAULT_LLDB_DAP_WIN: StringView = "C:\\Program Files\\LLVM\\bin\\lldb-dap.exe";
+pub const DEFAULT_AGNI_EXE_WIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+pub const DEFAULT_NATVIS_WIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\share\\agni\\debug\\agni.natvis";
+pub const DEFAULT_LLDB_PY_WIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\share\\agni\\debug\\agni_lldb.py";
+
+/// Advertised DAP `initialize` capabilities parsed from the real adapter response.
+pub struct DapCapabilities {
+    pub adapter_version: String;
+    pub supports_configuration_done: bool;
+    pub supports_conditional_breakpoints: bool;
+    pub supports_hit_conditional_breakpoints: bool;
+    pub supports_log_points: bool;
+    pub supports_data_breakpoints: bool;
+    pub supports_read_memory: bool;
+    pub supports_write_memory: bool;
+    pub supports_disassemble: bool;
+    pub supports_evaluate_for_hovers: bool;
+    pub supports_stepping_granularity: bool;
+    pub supports_terminate_debuggee: bool;
+    pub supports_set_variable: bool;
+    pub supports_delayed_stack_trace: bool;
+    pub supports_cancel_request: bool;
+    pub supports_exception_info: bool;
+    pub supports_function_breakpoints: bool;
+}
+
+pub fn DapCapabilities::empty(): DapCapabilities {
+    return DapCapabilities {
+        adapter_version: String::new(),
+        supports_configuration_done: false,
+        supports_conditional_breakpoints: false,
+        supports_hit_conditional_breakpoints: false,
+        supports_log_points: false,
+        supports_data_breakpoints: false,
+        supports_read_memory: false,
+        supports_write_memory: false,
+        supports_disassemble: false,
+        supports_evaluate_for_hovers: false,
+        supports_stepping_granularity: false,
+        supports_terminate_debuggee: false,
+        supports_set_variable: false,
+        supports_delayed_stack_trace: false,
+        supports_cancel_request: false,
+        supports_exception_info: false,
+        supports_function_breakpoints: false,
+    };
+}
+
+/// Compatibility matrix entry for one `(debug_level, opt_profile)` pair.
+pub struct DebugCompatRow {
+    pub debug_level: String;
+    pub opt_profile: String;
+    pub symbol_format: String;
+    pub status: String;
+    pub note: String;
+}
+
+/// Complete host qualification record.
+pub struct QualificationReport {
+    pub host_os: String;
+    pub host_arch: String;
+    pub adapter_path: String;
+    pub adapter_found: bool;
+    pub adapter_version: String;
+    pub python_dll_dir: String;
+    pub python_runtime_found: bool;
+    pub agni_version: String;
+    pub symbol_format: String;
+    pub natvis_present: bool;
+    pub lldb_formatter_present: bool;
+    pub capabilities: DapCapabilities;
+    pub compat_matrix: ArrayList<DebugCompatRow>;
+    pub missing_capabilities: ArrayList<String>;
+    pub notes: ArrayList<String>;
+    pub qualified: bool;
+}
+
+fn path_exists_bool(path: StringView): bool {
+    return match fs::exists(path) {
+        ok(e) => e,
+        err(_e) => false,
+    };
+}
+
+fn env_var_opt(name: StringView): String? {
+    return match env::var_str(name) {
+        ok(v) => v,
+        err(_e) => null,
+    };
+}
+
+fn check_python_dir(base: StringView, version_dir: StringView): String? {
+    var dir = String::from(base);
+    dir.push_str("\\Programs\\Python\\");
+    dir.push_str(version_dir);
+    var dll = dir.clone();
+    dll.push_str("\\python3.dll");
+    if (path_exists_bool(dll.view())) {
+        return dir;
+    }
+    return null;
+}
+
+/// Locates a directory containing `python3.dll` required by LLVM Windows `lldb-dap.exe`.
+/// Checks PATH entries first, then standard user Python installations.
+pub fn find_python_runtime_dir(): String? {
+    if let pv = env_var_opt("PATH") {
+        let s = pv.view();
+        var start: usize = 0;
+        while (start < s.byte_len()) {
+            var end = start;
+            while (end < s.byte_len() && s.byte(end) != b';') {
+                end += 1;
+            }
+            let dir = s.slice(start, end).trim();
+            if (!dir.is_empty()) {
+                var candidate = String::from(dir);
+                candidate.push_str("\\python3.dll");
+                if (path_exists_bool(candidate.view())) {
+                    return String::from(dir);
+                }
+            }
+            if (end < s.byte_len()) {
+                start = end + 1;
+            } else {
+                start = s.byte_len();
+            }
+        }
+    }
+
+    if let base = env_var_opt("LOCALAPPDATA") {
+        if let p = check_python_dir(base.view(), "Python313") {
+            return p;
+        }
+        if let p = check_python_dir(base.view(), "Python312") {
+            return p;
+        }
+        if let p = check_python_dir(base.view(), "Python311") {
+            return p;
+        }
+        if let p = check_python_dir(base.view(), "Python310") {
+            return p;
+        }
+    }
+    return null;
+}
+
+/// Builds a child `PATH` string with `python_dir` prepended when present.
+pub fn build_adapter_path_env(python_dir: StringView): String {
+    var out = String::from(python_dir);
+    if let cur = env_var_opt("PATH") {
+        if (!out.is_empty()) {
+            out.push_str(";");
+        }
+        out.push_str(cur.view());
+    }
+    return out;
+}
+
+fn cap_bool(body: json::Value, key: StringView): bool {
+    if let b = body.get(key).as_bool() {
+        return b;
+    }
+    return false;
+}
+
+/// Parses DAP `initialize` response body into `DapCapabilities`.
+pub fn parse_capabilities_from_body(body: json::Value): DapCapabilities {
+    var ver_s = String::new();
+    if let ver = body.get("$__lldb_version").as_str() {
+        ver_s = String::from(ver);
+    }
+    return DapCapabilities {
+        adapter_version: move ver_s,
+        supports_configuration_done: cap_bool(body, "supportsConfigurationDoneRequest"),
+        supports_conditional_breakpoints: cap_bool(body, "supportsConditionalBreakpoints"),
+        supports_hit_conditional_breakpoints: cap_bool(body, "supportsHitConditionalBreakpoints"),
+        supports_log_points: cap_bool(body, "supportsLogPoints"),
+        supports_data_breakpoints: cap_bool(body, "supportsDataBreakpoints"),
+        supports_read_memory: cap_bool(body, "supportsReadMemoryRequest"),
+        supports_write_memory: cap_bool(body, "supportsWriteMemoryRequest"),
+        supports_disassemble: cap_bool(body, "supportsDisassembleRequest"),
+        supports_evaluate_for_hovers: cap_bool(body, "supportsEvaluateForHovers"),
+        supports_stepping_granularity: cap_bool(body, "supportsSteppingGranularity"),
+        supports_terminate_debuggee: cap_bool(body, "supportTerminateDebuggee"),
+        supports_set_variable: cap_bool(body, "supportsSetVariable"),
+        supports_delayed_stack_trace: cap_bool(body, "supportsDelayedStackTraceLoading"),
+        supports_cancel_request: cap_bool(body, "supportsCancelRequest"),
+        supports_exception_info: cap_bool(body, "supportsExceptionInfoRequest"),
+        supports_function_breakpoints: cap_bool(body, "supportsFunctionBreakpoints"),
+    };
+}
+
+fn probe_dap_initialize(adapter_path: StringView, python_dir: StringView): DapCapabilities fails String {
+    var cmd = Command::new(adapter_path)
+        .stdin(.piped)
+        .stdout(.piped)
+        .stderr(.null_io)
+        .env("LLDB_USE_LLDB_SERVER", "0");
+    if (!python_dir.is_empty()) {
+        let env_path = build_adapter_path_env(python_dir);
+        let cmd2 = (move cmd).env("PATH", env_path.view());
+        cmd = move cmd2;
+    }
+    var child = match cmd.start() {
+        ok(c) => move c,
+        err(_e) => { return err(String::from("failed to spawn adapter for initialize probe")); },
+    };
+    var cin_opt = child.take_stdin();
+    var cout_opt = child.take_stdout();
+    var resp_opt: String? = null;
+    if let cin_val = move cin_opt {
+        if let cout_val = move cout_opt {
+            var cin = move cin_val;
+            var cout = move cout_val;
+            var ch = mpsc::channel<String>(8);
+            var tx = move ch.sender;
+            let rx = move ch.receiver;
+            let _reader = thread::spawn_void(fn [move cout, move tx]() {
+                var buf = ArrayList<u8>::new();
+                var tmp = ArrayList<u8>::new();
+                tmp.resize(4096, 0);
+                var done = false;
+                while (!done) {
+                    let n = match cout.read(tmp.as_mut_slice()) {
+                        ok(cnt) => cnt,
+                        err(_e) => 0,
+                    };
+                    if (n == 0) {
+                        break;
+                    }
+                    buf.extend_from_slice(tmp.as_slice()[0..n]);
+                    let sl = buf.as_slice();
+                    var hdr_end: usize = 0;
+                    var found_hdr = false;
+                    if (sl.len() >= 4) {
+                        for (i in 0..sl.len() - 3) {
+                            if (sl[i] == b'\r' && sl[i + 1] == b'\n' && sl[i + 2] == b'\r' && sl[i + 3] == b'\n') {
+                                hdr_end = i + 4;
+                                found_hdr = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (found_hdr) {
+                        let hdr_text = String::from_utf8_lossy(sl[0..hdr_end]);
+                        if let cl_pos = hdr_text.view().find("Content-Length:") {
+                            let after = hdr_text.view().slice(cl_pos + 15, hdr_text.view().byte_len()).trim();
+                            var digits_end: usize = 0;
+                            while (digits_end < after.byte_len() && after.byte(digits_end) >= b'0' && after.byte(digits_end) <= b'9') {
+                                digits_end += 1;
+                            }
+                            let body_len = match after.slice(0, digits_end).parse<usize>() {
+                                ok(v) => v,
+                                err(_e) => 0,
+                            };
+                            if (body_len > 0 && sl.len() >= hdr_end + body_len) {
+                                let body = String::from_utf8_lossy(sl[hdr_end..hdr_end + body_len]);
+                                discard tx.try_send(move body);
+                                done = true;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let init_payload: StringView = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"clientID\":\"agni-studio-qualify\",\"adapterID\":\"lldb-dap\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"pathFormat\":\"path\"}}";
+            var frame = String::from("Content-Length: ");
+            frame.fmt_unsigned(init_payload.byte_len() as u64, 0, b'D', 0);
+            frame.push_str("\r\n\r\n");
+            frame.push_str(init_payload);
+            discard cin.write(frame.as_bytes());
+
+            let start = Instant::now();
+            while (start.elapsed().as_millis() < 5000) {
+                match rx.try_recv() {
+                    ok(msg) => {
+                        resp_opt = move msg;
+                        break;
+                    },
+                    err(_e) => {
+                        thread::sleep(Duration::from_millis(5));
+                    },
+                }
+            }
+
+            let disc_payload: StringView = "{\"seq\":2,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{\"terminateDebuggee\":true}}";
+            var dframe = String::from("Content-Length: ");
+            dframe.fmt_unsigned(disc_payload.byte_len() as u64, 0, b'D', 0);
+            dframe.push_str("\r\n\r\n");
+            dframe.push_str(disc_payload);
+            discard cin.write(dframe.as_bytes());
+        } else {
+            discard child.kill();
+            discard child.wait();
+            return err(String::from("adapter stdout pipe unavailable"));
+        }
+    } else {
+        discard child.kill();
+        discard child.wait();
+        return err(String::from("adapter stdin pipe unavailable"));
+    }
+
+    discard child.kill();
+    discard child.wait();
+
+    if let resp = move resp_opt {
+        let doc = match json::parse(resp.view()) {
+            ok(d) => move d,
+            err(_e) => { return err(String::from("failed to parse DAP initialize JSON")); },
+        };
+        let root = doc.root();
+        var is_ok = false;
+        if let ok_flag = root.get("success").as_bool() {
+            is_ok = ok_flag;
+        }
+        if (!is_ok) {
+            return err(String::from("DAP initialize returned success=false"));
+        }
+        return ok(parse_capabilities_from_body(root.get("body")));
+    }
+    return err(String::from("timeout waiting for DAP initialize response"));
+}
+
+/// Runs the real host debugger qualification probe against `adapter_path` and `agni_exe`.
+pub fn run_host_qualification(adapter_path: StringView, agni_exe: StringView): QualificationReport {
+    var notes = ArrayList<String>::new();
+    var missing = ArrayList<String>::new();
+    var compat = ArrayList<DebugCompatRow>::new();
+
+    let adapter_found = path_exists_bool(adapter_path);
+
+    var python_dir = String::new();
+    var python_found = false;
+    if let py = find_python_runtime_dir() {
+        python_dir = move py;
+        python_found = true;
+    } else {
+        notes.push(String::from("python3.dll not found on PATH or standard install dirs"));
+    }
+
+    var agni_ver = String::new();
+    match Command::new(agni_exe).arg("--version").stdout(.piped).stderr(.piped).output() {
+        ok(o) => {
+            if (o.status.success()) {
+                let raw_ver = String::from_utf8_lossy(o.stdout.as_slice());
+                agni_ver = String::from(raw_ver.view().trim());
+            }
+        },
+        err(_e) => {
+            notes.push(String::from("failed to query agni --version"));
+        },
+    }
+
+    let natvis_present = path_exists_bool(DEFAULT_NATVIS_WIN);
+    let lldb_py_present = path_exists_bool(DEFAULT_LLDB_PY_WIN);
+
+    var caps = DapCapabilities::empty();
+    var qualified = false;
+
+    if (!adapter_found) {
+        notes.push(String::from("DAP adapter binary not found at configured path"));
+    } else {
+        match probe_dap_initialize(adapter_path, python_dir.view()) {
+            ok(c) => {
+                caps = move c;
+                qualified = true;
+                if (!caps.supports_conditional_breakpoints) {
+                    missing.push(String::from("conditionalBreakpoints"));
+                }
+                if (!caps.supports_log_points) {
+                    missing.push(String::from("logPoints"));
+                }
+                if (!caps.supports_data_breakpoints) {
+                    missing.push(String::from("dataBreakpoints"));
+                }
+                if (!caps.supports_read_memory) {
+                    missing.push(String::from("readMemory"));
+                }
+                if (!caps.supports_disassemble) {
+                    missing.push(String::from("disassemble"));
+                }
+                notes.push(String::from("Windows LLVM 23 sets LLDB_USE_LLDB_SERVER=0 for clean non-terminating detach (avoids lldb-server 0xC0000354) and reaps adapter cleanly"));
+            },
+            err(msg) => {
+                notes.push(move msg);
+            },
+        }
+    }
+
+    var sym_fmt = String::from("PDB");
+    var host_os = String::from("windows");
+    @target::family("posix") {
+        sym_fmt = String::from("DWARF");
+        host_os = String::from("posix");
+    }
+
+    var full_status = String::from("unavailable");
+    var lines_status = String::from("unavailable");
+    if (qualified) {
+        full_status = String::from("qualified");
+        lines_status = String::from("partial");
+    }
+
+    compat.push(DebugCompatRow {
+        debug_level: String::from("full"),
+        opt_profile: String::from("dev (-O0)"),
+        symbol_format: sym_fmt.clone(),
+        status: move full_status,
+        note: String::from("Full locals, structs, enums, strings, slices, stepping, breakpoints"),
+    });
+    compat.push(DebugCompatRow {
+        debug_level: String::from("lines"),
+        opt_profile: String::from("release (-O2)"),
+        symbol_format: sym_fmt.clone(),
+        status: move lines_status,
+        note: String::from("Line stepping supported; locals may be optimized out"),
+    });
+    compat.push(DebugCompatRow {
+        debug_level: String::from("none"),
+        opt_profile: String::from("any"),
+        symbol_format: String::from("none"),
+        status: String::from("unsupported"),
+        note: String::from("No source symbol mapping"),
+    });
+
+    return QualificationReport {
+        host_os: move host_os,
+        host_arch: String::from("x86_64"),
+        adapter_path: String::from(adapter_path),
+        adapter_found: adapter_found,
+        adapter_version: caps.adapter_version.clone(),
+        python_dll_dir: move python_dir,
+        python_runtime_found: python_found,
+        agni_version: move agni_ver,
+        symbol_format: move sym_fmt,
+        natvis_present: natvis_present,
+        lldb_formatter_present: lldb_py_present,
+        capabilities: move caps,
+        compat_matrix: move compat,
+        missing_capabilities: move missing,
+        notes: move notes,
+        qualified: qualified,
+    };
+}

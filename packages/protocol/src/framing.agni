@@ -1,0 +1,507 @@
+module framing;
+
+import std::collection::array_list::ArrayList;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+
+/// Default maximum LSP/DAP framed message payload (16 MiB, spec P05).
+pub const MAX_FRAME_BYTES: usize = 16777216;
+/// Maximum allowed header block length before treating stream as malformed.
+pub const MAX_HEADER_BYTES: usize = 16384;
+
+pub enum FrameError: Eq, Copy {
+    none,
+    header_too_large,
+    malformed_header,
+    missing_content_length,
+    duplicate_content_length,
+    invalid_content_length,
+    message_too_large,
+    invalid_utf8,
+    truncated,
+}
+
+fn frame_error_code(e: FrameError): u32 {
+    return match e {
+        .none => 0,
+        .header_too_large => 1,
+        .malformed_header => 2,
+        .missing_content_length => 3,
+        .duplicate_content_length => 4,
+        .invalid_content_length => 5,
+        .message_too_large => 6,
+        .invalid_utf8 => 7,
+        .truncated => 8,
+    };
+}
+
+pub fn FrameError.eq(other: &Self): bool {
+    return frame_error_code(*self) == frame_error_code(*other);
+}
+
+pub enum FrameEventKind: Eq, Copy {
+    need_more,
+    message,
+    error,
+}
+
+fn frame_event_kind_code(k: FrameEventKind): u32 {
+    return match k {
+        .need_more => 0,
+        .message => 1,
+        .error => 2,
+    };
+}
+
+pub fn FrameEventKind.eq(other: &Self): bool {
+    return frame_event_kind_code(*self) == frame_event_kind_code(*other);
+}
+
+/// Result of attempting to pull one framed message from `ContentLengthFramer`.
+pub struct FrameEvent {
+    pub kind: FrameEventKind;
+    pub payload: ArrayList<u8>;
+    pub error: FrameError;
+    pub detail: String;
+}
+
+fn event_need_more(): FrameEvent {
+    return FrameEvent {
+        kind: .need_more,
+        payload: ArrayList<u8>::new(),
+        error: .none,
+        detail: String::new(),
+    };
+}
+
+fn event_message(payload: ArrayList<u8>): FrameEvent {
+    return FrameEvent {
+        kind: .message,
+        payload: move payload,
+        error: .none,
+        detail: String::new(),
+    };
+}
+
+fn event_error(err_kind: FrameError, detail: StringView): FrameEvent {
+    return FrameEvent {
+        kind: .error,
+        payload: ArrayList<u8>::new(),
+        error: err_kind,
+        detail: String::from(detail),
+    };
+}
+
+fn event_error_with_raw(err_kind: FrameError, detail: StringView, raw: ArrayList<u8>): FrameEvent {
+    return FrameEvent {
+        kind: .error,
+        payload: move raw,
+        error: err_kind,
+        detail: String::from(detail),
+    };
+}
+
+fn ascii_lower(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + 32;
+    }
+    return b;
+}
+
+fn slice_eq_ignore_ascii_case(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn trim_ascii_ws(s: Slice<u8>): Slice<u8> {
+    var start: usize = 0;
+    var end = s.len();
+    while (start < end && (s[start] == b' ' || s[start] == b'\t')) {
+        start += 1;
+    }
+    while (end > start && (s[end - 1] == b' ' || s[end - 1] == b'\t')) {
+        end -= 1;
+    }
+    return s[start..end];
+}
+
+fn parse_usize_strict(digits: Slice<u8>): usize? {
+    if (digits.is_empty()) {
+        return null;
+    }
+    var acc: usize = 0;
+    let max_val: usize = ~(0 as usize);
+    var i: usize = 0;
+    while (i < digits.len()) {
+        let ch = digits[i];
+        if (ch < b'0' || ch > b'9') {
+            return null;
+        }
+        let d = (ch - b'0') as usize;
+        if (acc > (max_val - d) / 10) {
+            return null;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return acc;
+}
+
+fn push_ascii_bytes(out: &mut ArrayList<u8>, text: StringView) {
+    let bytes = text.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+fn push_usize_decimal(out: &mut ArrayList<u8>, value: usize) {
+    if (value == 0) {
+        out.push(b'0');
+        return;
+    }
+    var tmp: u8[32] = [0; 32];
+    var v = value;
+    var n: usize = 0;
+    while (v > 0) {
+        tmp[n] = b'0' + ((v % 10) as u8);
+        v /= 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push(tmp[n]);
+    }
+}
+
+/// Encodes UTF-8/byte payload with strict `Content-Length: <n>\r\n\r\n` framing.
+pub fn encode_frame(payload: Slice<u8>, max_msg_bytes: usize): ArrayList<u8> fails FrameError {
+    if (payload.len() > max_msg_bytes) {
+        return err(.message_too_large);
+    }
+    var out = ArrayList<u8>::with_capacity(payload.len() + 36);
+    push_ascii_bytes(&mut out, "Content-Length: ");
+    push_usize_decimal(&mut out, payload.len());
+    push_ascii_bytes(&mut out, "\r\n\r\n");
+    var i: usize = 0;
+    while (i < payload.len()) {
+        out.push(payload[i]);
+        i += 1;
+    }
+    return ok(out);
+}
+
+pub fn encode_frame_str(text: StringView, max_msg_bytes: usize): ArrayList<u8> fails FrameError {
+    return encode_frame(text.bytes(), max_msg_bytes);
+}
+
+/// Byte-counted streaming `Content-Length` framer for LSP and DAP stdio streams.
+/// Handles chunked/byte-by-byte reads, multi-message buffers, case-insensitive headers,
+/// 16 MiB cap, malformed header recovery, and invalid UTF-8 without crashing.
+pub struct ContentLengthFramer {
+    buf: ArrayList<u8>;
+    read_pos: usize;
+    max_msg_bytes: usize;
+    max_header_bytes: usize;
+    in_body: bool;
+    expected_len: usize;
+    skip_remaining: usize;
+    decoded_count: u64;
+    error_count: u64;
+}
+
+pub fn ContentLengthFramer::new(): Self {
+    return ContentLengthFramer {
+        buf: ArrayList<u8>::new(),
+        read_pos: 0,
+        max_msg_bytes: MAX_FRAME_BYTES,
+        max_header_bytes: MAX_HEADER_BYTES,
+        in_body: false,
+        expected_len: 0,
+        skip_remaining: 0,
+        decoded_count: 0,
+        error_count: 0,
+    };
+}
+
+pub fn ContentLengthFramer::with_limits(max_msg_bytes: usize, max_header_bytes: usize): Self {
+    return ContentLengthFramer {
+        buf: ArrayList<u8>::new(),
+        read_pos: 0,
+        max_msg_bytes: max_msg_bytes,
+        max_header_bytes: max_header_bytes,
+        in_body: false,
+        expected_len: 0,
+        skip_remaining: 0,
+        decoded_count: 0,
+        error_count: 0,
+    };
+}
+
+pub fn ContentLengthFramer.buffered_bytes(): usize {
+    return self.buf.len() - self.read_pos;
+}
+
+pub fn ContentLengthFramer.frames_decoded(): u64 {
+    return self.decoded_count;
+}
+
+pub fn ContentLengthFramer.errors_seen(): u64 {
+    return self.error_count;
+}
+
+pub fn ContentLengthFramer.has_incomplete_frame(): bool {
+    return self.in_body || self.skip_remaining > 0 || self.buffered_bytes() > 0;
+}
+
+pub mut fn ContentLengthFramer.push(chunk: Slice<u8>) {
+    var i: usize = 0;
+    while (i < chunk.len()) {
+        self.buf.push(chunk[i]);
+        i += 1;
+    }
+}
+
+pub mut fn ContentLengthFramer.reset() {
+    self.buf.clear();
+    self.read_pos = 0;
+    self.in_body = false;
+    self.expected_len = 0;
+    self.skip_remaining = 0;
+}
+
+mut fn ContentLengthFramer.compact_if_needed() {
+    let total = self.buf.len();
+    if (self.read_pos == 0) {
+        return;
+    }
+    if (self.read_pos >= total) {
+        self.buf.clear();
+        self.read_pos = 0;
+        return;
+    }
+    if (self.read_pos >= 4096 && self.read_pos * 2 >= total) {
+        var remaining = total - self.read_pos;
+        var next = ArrayList<u8>::with_capacity(remaining);
+        var i: usize = 0;
+        while (i < remaining) {
+            next.push(self.buf[self.read_pos + i]);
+            i += 1;
+        }
+        self.buf = move next;
+        self.read_pos = 0;
+    }
+}
+
+/// Checks EOF truncation status when the underlying stream closes.
+pub mut fn ContentLengthFramer.finish_eof(): FrameEvent? {
+    if (self.in_body || self.skip_remaining > 0 || self.buffered_bytes() > 0) {
+        self.error_count += 1;
+        self.reset();
+        return event_error(.truncated, "EOF before framed message completed");
+    }
+    return null;
+}
+
+/// Attempts to decode the next frame from buffered bytes.
+/// On `.error`, the framer advances past the bad header/frame so subsequent valid frames recover.
+pub mut fn ContentLengthFramer.next_frame(): FrameEvent {
+    let cl_name = "content-length".bytes();
+
+    // Drain oversized body bytes across chunks without allocating payload storage.
+    if (self.skip_remaining > 0) {
+        let avail_skip = self.buffered_bytes();
+        if (avail_skip == 0) {
+            return event_need_more();
+        }
+        if (avail_skip < self.skip_remaining) {
+            self.read_pos += avail_skip;
+            self.skip_remaining -= avail_skip;
+            self.compact_if_needed();
+            return event_need_more();
+        }
+        self.read_pos += self.skip_remaining;
+        self.skip_remaining = 0;
+        self.compact_if_needed();
+    }
+
+    if (!self.in_body) {
+        let avail = self.buf.as_slice()[self.read_pos..self.buf.len()];
+        if (avail.len() < 4) {
+            if (avail.len() > self.max_header_bytes) {
+                self.read_pos = self.buf.len();
+                self.compact_if_needed();
+                self.error_count += 1;
+                return event_error(.header_too_large, "header exceeds maximum allowed size");
+            }
+            return event_need_more();
+        }
+
+        // Locate "\r\n\r\n" header terminator
+        var sep_pos: usize? = null;
+        let scan_limit = if (avail.len() > self.max_header_bytes) {
+            self.max_header_bytes
+        } else {
+            avail.len()
+        };
+        var i: usize = 0;
+        while (i + 3 < scan_limit) {
+            if (avail[i] == b'\r' && avail[i + 1] == b'\n' &&
+                avail[i + 2] == b'\r' && avail[i + 3] == b'\n') {
+                sep_pos = i;
+                break;
+            }
+            i += 1;
+        }
+
+        if (sep_pos == null) {
+            if (avail.len() >= self.max_header_bytes) {
+                // Skip past a resynchronization boundary if present, else drop header chunk.
+                self.read_pos += scan_limit;
+                self.compact_if_needed();
+                self.error_count += 1;
+                return event_error(.header_too_large, "header terminator not found within limit");
+            }
+            return event_need_more();
+        }
+
+        let header_end = sep_pos ?? 0;
+        let header_bytes = avail[0..header_end];
+        // Consume header + "\r\n\r\n"
+        self.read_pos += header_end + 4;
+
+        var parsed_len: usize? = null;
+        var line_start: usize = 0;
+        while (line_start <= header_bytes.len()) {
+            var line_end = line_start;
+            while (line_end < header_bytes.len() && header_bytes[line_end] != b'\r') {
+                if (header_bytes[line_end] == b'\n') {
+                    self.compact_if_needed();
+                    self.error_count += 1;
+                    return event_error(.malformed_header, "bare LF in header line");
+                }
+                line_end += 1;
+            }
+            if (line_end < header_bytes.len()) {
+                if (line_end + 1 >= header_bytes.len() || header_bytes[line_end + 1] != b'\n') {
+                    self.compact_if_needed();
+                    self.error_count += 1;
+                    return event_error(.malformed_header, "bare CR in header line");
+                }
+            }
+            let line = header_bytes[line_start..line_end];
+            if (!line.is_empty()) {
+                var colon: usize? = null;
+                var c: usize = 0;
+                while (c < line.len()) {
+                    if (line[c] == b':') {
+                        colon = c;
+                        break;
+                    }
+                    c += 1;
+                }
+                if (colon == null) {
+                    self.compact_if_needed();
+                    self.error_count += 1;
+                    return event_error(.malformed_header, "header line missing colon");
+                }
+                let colon_idx = colon ?? 0;
+                let key = trim_ascii_ws(line[0..colon_idx]);
+                let val = trim_ascii_ws(line[colon_idx + 1..line.len()]);
+                if (key.is_empty()) {
+                    self.compact_if_needed();
+                    self.error_count += 1;
+                    return event_error(.malformed_header, "empty header name");
+                }
+                if (slice_eq_ignore_ascii_case(key, cl_name)) {
+                    let parsed = parse_usize_strict(val);
+                    if (parsed == null) {
+                        self.compact_if_needed();
+                        self.error_count += 1;
+                        return event_error(.invalid_content_length, "Content-Length is not a valid non-negative integer");
+                    }
+                    let length_val = parsed ?? 0;
+                    if let prev = parsed_len {
+                        if (prev != length_val) {
+                            self.compact_if_needed();
+                            self.error_count += 1;
+                            return event_error(.duplicate_content_length, "conflicting duplicate Content-Length headers");
+                        }
+                    }
+                    parsed_len = length_val;
+                }
+            }
+            if (line_end >= header_bytes.len()) {
+                break;
+            }
+            line_start = line_end + 2;
+        }
+
+        if (parsed_len == null) {
+            self.compact_if_needed();
+            self.error_count += 1;
+            return event_error(.missing_content_length, "missing Content-Length header");
+        }
+        let body_len = parsed_len ?? 0;
+        if (body_len > self.max_msg_bytes) {
+            // Drain oversized body without allocating unbounded memory so valid frames recover.
+            let rem = self.buffered_bytes();
+            if (rem >= body_len) {
+                self.read_pos += body_len;
+                self.skip_remaining = 0;
+            } else {
+                self.read_pos += rem;
+                self.skip_remaining = body_len - rem;
+            }
+            self.compact_if_needed();
+            self.error_count += 1;
+            return event_error(.message_too_large, "Content-Length exceeds max message size cap");
+        }
+
+        self.expected_len = body_len;
+        self.in_body = true;
+    }
+
+    if (self.buffered_bytes() < self.expected_len) {
+        return event_need_more();
+    }
+
+    var body = ArrayList<u8>::with_capacity(self.expected_len);
+    var k: usize = 0;
+    while (k < self.expected_len) {
+        body.push(self.buf[self.read_pos + k]);
+        k += 1;
+    }
+    self.read_pos += self.expected_len;
+    self.in_body = false;
+    self.expected_len = 0;
+    self.compact_if_needed();
+
+    if (!utf8::validate(body.as_slice())) {
+        self.error_count += 1;
+        // Retain bounded raw sample (up to 256 bytes) for diagnostics.
+        let sample_len = if (body.len() > 256) { 256 } else { body.len() };
+        var sample = ArrayList<u8>::with_capacity(sample_len);
+        var s: usize = 0;
+        while (s < sample_len) {
+            sample.push(body[s]);
+            s += 1;
+        }
+        return event_error_with_raw(.invalid_utf8, "framed message contains invalid UTF-8", move sample);
+    }
+
+    self.decoded_count += 1;
+    return event_message(move body);
+}

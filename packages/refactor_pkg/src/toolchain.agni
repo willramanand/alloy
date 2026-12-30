@@ -1,0 +1,397 @@
+/// P10.4 real toolchain picker, pin validator, and isolated project/host switcher.
+module toolchain;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json::document::Document;
+import std::json::error::Options;
+import std::ops;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+
+/// Default installed Agni 0.18.0 executable path on Windows host.
+pub const DEFAULT_AGNI_018_PATH: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+/// Secondary installed Agni 0.5.0-prototype executable path (Cairn build).
+pub const DEFAULT_AGNI_05_PATH: StringView = "C:\\repos\\cairn\\build-release\\agni.exe";
+
+/// Provenance of a toolchain entry.
+pub enum ToolchainSource: Copy, ops::Eq {
+    detected,
+    pinned,
+    configured,
+}
+
+/// Equality for `ToolchainSource`.
+pub fn ToolchainSource.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.detected, .detected) => true,
+        (.pinned, .pinned) => true,
+        (.configured, .configured) => true,
+        _ => false,
+    };
+}
+
+/// Metadata for an installed or pinned Agni compiler toolchain.
+pub struct ToolchainInfo {
+    /// Stable identifier (e.g., `"0.18.0"` or `"0.5.0-prototype"`).
+    pub id: String;
+    /// Reported compiler version string (e.g., `"0.18.0"`).
+    pub version: String;
+    /// Absolute path to compiler executable.
+    pub executable_path: String;
+    /// Build ID reported by `agni context --format json` (empty if unsupported).
+    pub build_id: String;
+    /// True if executable exists and responded to `--version`.
+    pub is_available: bool;
+    /// True if listed in approved pins.
+    pub is_approved: bool;
+    /// True if toolchain supports `--format json` context queries.
+    pub supports_context_json: bool;
+    /// Separate SDK identifier for UIX/project builds (independent of Studio host!).
+    pub project_sdk_id: String;
+    /// How this toolchain was discovered.
+    pub source: ToolchainSource;
+}
+
+/// Clones a `ToolchainInfo`.
+pub fn ToolchainInfo.clone_info(): ToolchainInfo {
+    return ToolchainInfo {
+        id: self.id.clone(),
+        version: self.version.clone(),
+        executable_path: self.executable_path.clone(),
+        build_id: self.build_id.clone(),
+        is_available: self.is_available,
+        is_approved: self.is_approved,
+        supports_context_json: self.supports_context_json,
+        project_sdk_id: self.project_sdk_id.clone(),
+        source: self.source,
+    };
+}
+
+/// Result of attempting to switch the active project toolchain.
+pub struct SwitchResult {
+    /// True if active project toolchain changed cleanly.
+    pub switched: bool;
+    /// Resulting toolchain epoch (increments on every successful switch, including A->B->A).
+    pub epoch: u64;
+    /// Active project toolchain id after operation (unchanged on rollback).
+    pub active_id: String;
+    /// Studio host toolchain id (always isolated from project switches!).
+    pub host_id: String;
+    /// True when a missing SDK/binary triggered rollback.
+    pub rolled_back: bool;
+    /// Diagnostic explanation on refusal/rollback.
+    pub message: String;
+}
+
+/// Manages Studio host toolchain separately from the active project toolchain & SDK.
+pub struct ToolchainManager {
+    /// Host toolchain powering Studio itself (never altered by project switch).
+    pub host_toolchain: ToolchainInfo;
+    /// Active toolchain selected for the currently open project.
+    pub active_project: ToolchainInfo;
+    /// Active project UIX/build SDK id (tracked separately from compiler & host).
+    pub project_sdk_id: String;
+    /// Available discovered toolchains.
+    pub available: ArrayList<ToolchainInfo>;
+    /// Approved pin version strings.
+    pub approved_pins: ArrayList<String>;
+    /// Monotonic epoch incremented on each successful toolchain switch.
+    pub epoch: u64;
+    /// Last error or refusal message.
+    pub last_error: String;
+}
+
+/// Parses version token from `agni --version` stdout (e.g. `"agni 0.18.0\n"` -> `"0.18.0"`).
+fn parse_version_output(stdout: StringView): String {
+    let trimmed = stdout.trim();
+    if (trimmed.starts_with("agni ")) {
+        let rest = trimmed.slice(5, trimmed.byte_len()).trim();
+        if let sp = rest.find(" ") {
+            return String::from(rest.slice(0, sp));
+        }
+        return String::from(rest);
+    }
+    if (trimmed.starts_with("Agni ")) {
+        let rest = trimmed.slice(5, trimmed.byte_len()).trim();
+        if let sp = rest.find(" ") {
+            return String::from(rest.slice(0, sp));
+        }
+        return String::from(rest);
+    }
+    return String::from(trimmed);
+}
+
+/// Probes a real compiler executable on disk using `std::process::Command`.
+/// Never runs an in-place upgrade command.
+pub fn probe_executable(exe_path: StringView, source: ToolchainSource): ToolchainInfo {
+    var info = ToolchainInfo {
+        id: String::new(),
+        version: String::new(),
+        executable_path: String::from(exe_path),
+        build_id: String::new(),
+        is_available: false,
+        is_approved: false,
+        supports_context_json: false,
+        project_sdk_id: String::new(),
+        source: source,
+    };
+
+    let exists = match fs::exists(exe_path) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (!exists) {
+        info.id = String::from("missing");
+        return info;
+    }
+
+    let ver_out = match Command::new(exe_path).arg("--version").output() {
+        ok(o) => move o,
+        err(_) => { return info; },
+    };
+    if (!ver_out.status.success()) {
+        return info;
+    }
+
+    let ver_str = String::from_utf8_lossy(ver_out.stdout.as_slice());
+    let parsed_ver = parse_version_output(ver_str.view());
+    if (parsed_ver.is_empty()) {
+        return info;
+    }
+    info.version = parsed_ver.clone();
+    info.id = parsed_ver.clone();
+    info.is_available = true;
+    info.project_sdk_id = String::from("sdk-");
+    info.project_sdk_id.push_str(parsed_ver.view());
+
+    // Probe `context --format json` to read build_id if supported (0.18.0 supports it; 0.5.0 may not).
+    match Command::new(exe_path).arg("context").arg("--format").arg("json").output() {
+        ok(ctx_out) => {
+            if (ctx_out.status.success() && ctx_out.stdout.len() > 0) {
+                let opts = Options::default();
+                match Document::from_bytes(move ctx_out.stdout, &opts) {
+                    ok(doc) => {
+                        let bid = doc.root().pointer("/toolchain/build_id");
+                        if let bid_str = bid.as_str() {
+                            info.build_id = String::from(bid_str);
+                            info.supports_context_json = true;
+                        }
+                    },
+                    err(_) => {},
+                }
+            }
+        },
+        err(_) => {},
+    }
+
+    return info;
+}
+
+/// Checks if `version` is listed in `approved_pins`.
+fn is_pin_approved(approved_pins: &ArrayList<String>, version: StringView): bool {
+    var i: usize = 0;
+    while (i < approved_pins.len()) {
+        if (approved_pins[i].view() == version) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Creates a `ToolchainManager` probing known host compiler paths without mutating anything.
+pub fn ToolchainManager::detect_default(): ToolchainManager {
+    var approved = ArrayList<String>::new();
+    approved.push(String::from("0.18.0"));
+    approved.push(String::from("0.5.0-prototype"));
+
+    var available = ArrayList<ToolchainInfo>::new();
+    var p1 = probe_executable(DEFAULT_AGNI_018_PATH, .detected);
+    p1.is_approved = is_pin_approved(&approved, p1.version.view());
+    if (p1.is_available) {
+        available.push(p1.clone_info());
+    }
+
+    var p2 = probe_executable(DEFAULT_AGNI_05_PATH, .detected);
+    p2.is_approved = is_pin_approved(&approved, p2.version.view());
+    if (p2.is_available) {
+        available.push(p2.clone_info());
+    }
+
+    let host = if (p1.is_available) {
+        p1.clone_info()
+    } else if (available.len() > 0) {
+        available[0].clone_info()
+    } else {
+        probe_executable("agni", .detected)
+    };
+
+    let active = host.clone_info();
+    let sdk = active.project_sdk_id.clone();
+
+    return ToolchainManager {
+        host_toolchain: move host,
+        active_project: move active,
+        project_sdk_id: move sdk,
+        available: move available,
+        approved_pins: move approved,
+        epoch: 1,
+        last_error: String::new(),
+    };
+}
+
+/// Registers an explicit toolchain pin or candidate executable.
+pub mut fn ToolchainManager.register_toolchain(
+    exe_path: StringView,
+    required_sdk_id: StringView,
+    approve: bool
+): bool {
+    var info = probe_executable(exe_path, .pinned);
+    if (!required_sdk_id.is_empty()) {
+        info.project_sdk_id = String::from(required_sdk_id);
+    }
+    if (approve && !info.version.is_empty() && !is_pin_approved(&self.approved_pins, info.version.view())) {
+        self.approved_pins.push(info.version.clone());
+    }
+    info.is_approved = is_pin_approved(&self.approved_pins, info.version.view());
+    if (!info.is_available) {
+        self.last_error = String::from("toolchain executable unavailable");
+        return false;
+    }
+    // Replace existing entry with same id, or append.
+    var i: usize = 0;
+    while (i < self.available.len()) {
+        if (self.available[i].id.view() == info.id.view()) {
+            self.available[i] = move info;
+            return true;
+        }
+        i = i + 1;
+    }
+    self.available.push(move info);
+    return true;
+}
+
+/// Validates whether a pin matches an available approved installation.
+pub fn ToolchainManager.find_by_id(id: StringView): usize? {
+    var i: usize = 0;
+    while (i < self.available.len()) {
+        if (self.available[i].id.view() == id || self.available[i].version.view() == id) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+/// Switches the active project toolchain and optional separate SDK id.
+/// - Never alters `host_toolchain`.
+/// - On missing toolchain, unapproved pin, or missing required SDK path, rolls back cleanly
+///   keeping prior `active_project` and `epoch` untouched.
+/// - On success, increments `epoch` so A -> B -> A yields distinct epochs.
+pub mut fn ToolchainManager.switch_project(
+    target_id: StringView,
+    required_sdk_dir: StringView,
+    require_approved: bool
+): SwitchResult {
+    let idx_opt = self.find_by_id(target_id);
+    var idx: usize = 0;
+    if let found_idx = idx_opt {
+        idx = found_idx;
+    } else {
+        self.last_error = String::from("requested toolchain not found; rolled back");
+        return SwitchResult {
+            switched: false,
+            epoch: self.epoch,
+            active_id: self.active_project.id.clone(),
+            host_id: self.host_toolchain.id.clone(),
+            rolled_back: true,
+            message: self.last_error.clone(),
+        };
+    }
+
+    let candidate = self.available[idx].clone_info();
+    if (!candidate.is_available) {
+        self.last_error = String::from("requested toolchain executable missing; rolled back");
+        return SwitchResult {
+            switched: false,
+            epoch: self.epoch,
+            active_id: self.active_project.id.clone(),
+            host_id: self.host_toolchain.id.clone(),
+            rolled_back: true,
+            message: self.last_error.clone(),
+        };
+    }
+
+    if (require_approved && !is_pin_approved(&self.approved_pins, candidate.version.view())) {
+        self.last_error = String::from("toolchain pin is not approved; rolled back");
+        return SwitchResult {
+            switched: false,
+            epoch: self.epoch,
+            active_id: self.active_project.id.clone(),
+            host_id: self.host_toolchain.id.clone(),
+            rolled_back: true,
+            message: self.last_error.clone(),
+        };
+    }
+
+    // Re-probe executable existence right before switching.
+    let still_exists = match fs::exists(candidate.executable_path.view()) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (!still_exists) {
+        self.last_error = String::from("toolchain executable disappeared on disk; rolled back");
+        return SwitchResult {
+            switched: false,
+            epoch: self.epoch,
+            active_id: self.active_project.id.clone(),
+            host_id: self.host_toolchain.id.clone(),
+            rolled_back: true,
+            message: self.last_error.clone(),
+        };
+    }
+
+    // Validate separate project SDK directory if requested!
+    if (!required_sdk_dir.is_empty()) {
+        let sdk_exists = match fs::exists(required_sdk_dir) {
+            ok(v) => v,
+            err(_) => false,
+        };
+        if (!sdk_exists) {
+            self.last_error = String::from("required project SDK missing; rolled back to prior toolchain");
+            return SwitchResult {
+                switched: false,
+                epoch: self.epoch,
+                active_id: self.active_project.id.clone(),
+                host_id: self.host_toolchain.id.clone(),
+                rolled_back: true,
+                message: self.last_error.clone(),
+            };
+        }
+    }
+
+    self.active_project = candidate.clone_info();
+    self.project_sdk_id = candidate.project_sdk_id.clone();
+    self.epoch = self.epoch + 1;
+    self.last_error = String::new();
+
+    return SwitchResult {
+        switched: true,
+        epoch: self.epoch,
+        active_id: self.active_project.id.clone(),
+        host_id: self.host_toolchain.id.clone(),
+        rolled_back: false,
+        message: String::from("switched project toolchain without modifying Studio host"),
+    };
+}
+
+/// Checks whether a project manifest pin mismatches the active project toolchain.
+pub fn ToolchainManager.has_version_mismatch(pinned_version: StringView): bool {
+    if (pinned_version.is_empty()) {
+        return false;
+    }
+    return self.active_project.version.view() != pinned_version;
+}

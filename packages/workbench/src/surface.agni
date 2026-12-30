@@ -1,0 +1,1301 @@
+/// Native Veyl editor surface backed by `veyl::TextDocument` with bounded viewport
+/// slicing, `ShapedLineCache` (retaining shaped cluster geometry), huge single-line
+/// UTF-8 scalar-aligned windowing, multi-pane shared document support, scroll anchoring,
+/// mouse hit-testing, and instrumentation counters.
+module surface;
+
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import veyl::CanvasDrawList;
+import veyl::CanvasShapeStyle;
+import veyl::CanvasStroke;
+import veyl::CanvasTextOptions;
+import veyl::FontId;
+import veyl::ParagraphReq;
+import veyl::ShapedGlyph;
+import veyl::ShapedLine;
+import veyl::ShapedParagraph;
+import veyl::TextBackend;
+import veyl::TextDocument;
+import veyl::TokenSpan;
+import veyl::text::backend::decode_utf8_at;
+
+/// Default maximum bytes sliced/shaped per line when rendering very long unbroken lines (1 MiB+).
+pub const MAX_UNBROKEN_LINE_WINDOW_BYTES: usize = 4096;
+/// Default overscan lines shaped/sliced above and below the visible viewport.
+pub const DEFAULT_OVERSCAN_LINES: usize = 4;
+/// Default capacity of the retained per-viewport shaped line cache.
+pub const DEFAULT_LINE_CACHE_CAPACITY: usize = 512;
+
+/// Line ending style metadata preserved for display and editing rules.
+pub enum LineEndingMode: u8 impl Copy {
+    lf = 0,
+    crlf = 1,
+}
+
+/// Returns the human-readable status label for a `LineEndingMode`.
+pub fn LineEndingMode.label(): StringView {
+    return match self {
+        .lf => "LF",
+        .crlf => "CRLF",
+    };
+}
+
+/// Explicit surface and layout telemetry counters for P03/P04 verification.
+pub struct SurfaceCounters: Copy {
+    /// Total UTF-8 bytes sliced from `TextDocument` during viewport painting/hit-testing.
+    pub bytes_sliced: u64;
+    /// Total paragraph shaping runs executed on cache misses.
+    pub runs_shaped: u64;
+    /// Total shaped line cache hits.
+    pub cache_hits: u64;
+    /// Total shaped line cache misses.
+    pub cache_misses: u64;
+    /// Total `CanvasDrawList` draw commands emitted.
+    pub draw_calls: u64;
+    /// Total committed user inputs accepted by this surface.
+    pub committed_inputs: u64;
+    /// Total full-document serializations executed (target during paint: 0).
+    pub full_doc_serializations: u64;
+    /// Total paint passes executed.
+    pub frames_painted: u64;
+}
+
+/// Creates zeroed surface counters.
+pub fn SurfaceCounters::zero(): SurfaceCounters {
+    return {
+        bytes_sliced: 0,
+        runs_shaped: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        draw_calls: 0,
+        committed_inputs: 0,
+        full_doc_serializations: 0,
+        frames_painted: 0,
+    };
+}
+
+/// Resets per-run instrumentation counters to zero.
+pub mut fn SurfaceCounters.reset() {
+    self.bytes_sliced = 0;
+    self.runs_shaped = 0;
+    self.cache_hits = 0;
+    self.cache_misses = 0;
+    self.draw_calls = 0;
+    self.committed_inputs = 0;
+    self.full_doc_serializations = 0;
+    self.frames_painted = 0;
+}
+
+/// Stable shared document container owning a `veyl::TextDocument` and identity metadata.
+/// Multiple `EditorViewport` instances share one `EditorDocument` with independent state.
+pub struct EditorDocument {
+    /// Logical document identifier within the session.
+    pub doc_id: u64;
+    /// Monotonic generation bumped on reopen of the same path.
+    pub open_generation: u64;
+    /// Monotonic content revision bumped once per committed mutation.
+    pub revision: u64;
+    /// Revision last acknowledged as saved.
+    pub saved_revision: u64;
+    /// True when `revision != saved_revision`.
+    pub dirty: bool;
+    /// Underlying Veyl piece-table text document.
+    pub doc: TextDocument;
+    /// Display path or untitled name.
+    pub path: String;
+    /// Display encoding label (default `"UTF-8"`).
+    pub encoding: String;
+    /// Detected or selected line ending mode.
+    pub line_ending: LineEndingMode;
+    /// Count of explicit full-document reads (never incremented by paint).
+    pub full_doc_serializations: u64;
+}
+
+fn detect_line_ending(b: Slice<u8>): LineEndingMode {
+    let lim = if (b.len() > 8192) { 8192 } else { b.len() };
+    for (var i: usize = 0; i + 1 < lim; i += 1) {
+        if (b[i] == b'\r' && b[i + 1] == b'\n') {
+            return LineEndingMode::crlf;
+        }
+    }
+    return LineEndingMode::lf;
+}
+
+/// Creates a new `EditorDocument` initialized with `initial_text`.
+pub fn EditorDocument::new(
+    doc_id: u64,
+    open_generation: u64,
+    path: StringView,
+    initial_text: StringView,
+): EditorDocument {
+    let ending = detect_line_ending(initial_text.bytes());
+    return EditorDocument {
+        doc_id: doc_id,
+        open_generation: open_generation,
+        revision: 1,
+        saved_revision: 1,
+        dirty: false,
+        doc: TextDocument::from_str(initial_text),
+        path: String::from(path),
+        encoding: String::from("UTF-8"),
+        line_ending: ending,
+        full_doc_serializations: 0,
+    };
+}
+
+/// Returns total byte length without flattening pieces.
+pub fn EditorDocument.byte_len(): usize => self.doc.byte_len();
+
+/// Returns total line count (1-based count of logical lines).
+pub fn EditorDocument.line_count(): usize => self.doc.line_count();
+
+/// Returns the starting byte offset of 0-based `line`.
+pub fn EditorDocument.line_start_byte(line: usize): usize => self.doc.line_start_byte(line);
+
+/// Returns the exclusive end byte offset of 0-based `line` (excluding trailing LF/CRLF).
+pub fn EditorDocument.line_end_byte_no_eol(line: usize): usize {
+    let lc = self.doc.line_count();
+    let start = self.doc.line_start_byte(line);
+    var raw_end = self.doc.byte_len();
+    if (line + 1 < lc) {
+        let next_start = self.doc.line_start_byte(line + 1);
+        if (next_start > start) {
+            raw_end = next_start - 1;
+        } else {
+            raw_end = start;
+        }
+    }
+    if (raw_end > start) {
+        let tail = self.doc.slice_range(raw_end - 1, raw_end);
+        if (tail.view().bytes().len() == 1 && tail.view().bytes()[0] == b'\r') {
+            raw_end -= 1;
+        }
+    }
+    return raw_end;
+}
+
+/// Counts LF bytes inside `text`.
+fn count_lf_bytes(text: StringView): i64 {
+    let b = text.bytes();
+    var c: i64 = 0;
+    for (i in 0..b.len()) {
+        if (b[i] == b'\n') {
+            c += 1;
+        }
+    }
+    return c;
+}
+
+/// Inserts `text` at `byte_off`, incrementing `revision` once and marking `dirty`.
+pub mut fn EditorDocument.insert(byte_off: usize, text: StringView): bool {
+    let ok = self.doc.insert(byte_off, text);
+    if (ok) {
+        self.revision += 1;
+        self.dirty = self.revision != self.saved_revision;
+    }
+    return ok;
+}
+
+/// Deletes half-open byte range `[start, end)`, incrementing `revision` once.
+pub mut fn EditorDocument.delete(start: usize, end: usize): bool {
+    let ok = self.doc.delete(start, end);
+    if (ok) {
+        self.revision += 1;
+        self.dirty = self.revision != self.saved_revision;
+    }
+    return ok;
+}
+
+/// Undoes the latest edit, incrementing `revision` so consumers observe a fresh revision.
+pub mut fn EditorDocument.undo(): bool {
+    let ok = self.doc.undo();
+    if (ok) {
+        self.revision += 1;
+        self.dirty = self.revision != self.saved_revision;
+    }
+    return ok;
+}
+
+/// Redoes the latest undone edit, incrementing `revision`.
+pub mut fn EditorDocument.redo(): bool {
+    let ok = self.doc.redo();
+    if (ok) {
+        self.revision += 1;
+        self.dirty = self.revision != self.saved_revision;
+    }
+    return ok;
+}
+
+/// Marks the specified `saved_rev` as durable. Preserves `dirty` if newer edits exist.
+pub mut fn EditorDocument.mark_saved(saved_rev: u64) {
+    self.saved_revision = saved_rev;
+    self.dirty = self.revision != self.saved_revision;
+}
+
+/// Explicit full-document export (for save/tests only). Increments `full_doc_serializations`.
+pub mut fn EditorDocument.serialize_full_for_io(): String {
+    self.full_doc_serializations += 1;
+    return self.doc.text();
+}
+
+/// Replaces syntax token overlays without mutating text revision.
+pub mut fn EditorDocument.set_tokens(toks: ArrayList<TokenSpan>) {
+    self.doc.set_tokens(move toks);
+}
+
+/// Probes `doc` forward from `offset` (up to 4 bytes) to read the next complete valid UTF-8 scalar.
+/// Because `TextDocument.slice_range` drops invalid partial fragments, probing `len = 1..=4`
+/// finds the exact scalar boundary at `[offset, offset + len)` without returning empty on multi-byte chars.
+fn probe_next_scalar_len(doc: &TextDocument, offset: usize, limit: usize): usize {
+    if (offset >= limit) {
+        return 0;
+    }
+    for (var k: usize = 1; k <= 4; k += 1) {
+        if (offset + k > limit) {
+            break;
+        }
+        let s = doc.slice_range(offset, offset + k);
+        if (s.view().bytes().len() == k) {
+            return k;
+        }
+    }
+    return 1;
+}
+
+/// Probes `doc` backward from `offset` (up to 4 bytes) to find the previous complete valid UTF-8 scalar.
+fn probe_prev_scalar_len(doc: &TextDocument, offset: usize, floor: usize): usize {
+    if (offset <= floor) {
+        return 0;
+    }
+    for (var k: usize = 1; k <= 4; k += 1) {
+        if (offset < floor + k) {
+            break;
+        }
+        let s = doc.slice_range(offset - k, offset);
+        if (s.view().bytes().len() == k) {
+            return k;
+        }
+    }
+    return 1;
+}
+
+/// Finds a scalar-aligned start offset >= `target` (never moving past `limit`).
+fn align_start_forward(doc: &TextDocument, target: usize, floor: usize, limit: usize): usize {
+    if (target <= floor) {
+        return floor;
+    }
+    for (var fwd: usize = 0; fwd <= 3; fwd += 1) {
+        let cand = target + fwd;
+        if (cand >= limit) {
+            return limit;
+        }
+        let step = probe_next_scalar_len(doc, cand, limit);
+        if (step > 0) {
+            let s = doc.slice_range(cand, cand + step);
+            if (s.view().bytes().len() == step) {
+                return cand;
+            }
+        }
+    }
+    return target;
+}
+
+/// Finds a scalar-aligned end offset <= `target` (never retreating below `floor`).
+fn align_end_backward(doc: &TextDocument, target: usize, floor: usize, limit: usize): usize {
+    if (target >= limit) {
+        return limit;
+    }
+    for (var back: usize = 0; back <= 3; back += 1) {
+        if (target < floor + back) {
+            return floor;
+        }
+        let cand = target - back;
+        if (cand <= floor) {
+            return floor;
+        }
+        let step = probe_prev_scalar_len(doc, cand, floor);
+        if (step > 0) {
+            let s = doc.slice_range(cand - step, cand);
+            if (s.view().bytes().len() == step) {
+                return cand;
+            }
+        }
+    }
+    return floor;
+}
+
+/// Slices a bounded byte window of a logical line aligned to UTF-8 scalar boundaries.
+pub struct LineWindow {
+    /// Logical 0-based line index.
+    pub line: usize;
+    /// Document byte offset of the first byte on this line.
+    pub line_start_byte: usize;
+    /// Document byte offset of the exclusive end of this line (excluding EOL).
+    pub line_end_byte: usize;
+    /// Document byte offset where `text` starts.
+    pub window_start_byte: usize;
+    /// Exclusive document byte offset where `text` ends.
+    pub window_end_byte: usize;
+    /// True when the line exceeds `max_bytes` and degraded horizontal windowing is active.
+    pub degraded_wrap: bool;
+    /// UTF-8 slice for the bounded window only (never full unbroken 1 MiB line).
+    pub text: String;
+}
+
+/// Slices a bounded scalar-aligned window around `focus_byte` for `line`.
+/// Never drops a trailing valid UTF-8 character and never passes unaligned edges into `slice_range`.
+pub fn slice_bounded_line_window(
+    doc: &EditorDocument,
+    line: usize,
+    focus_byte: usize,
+    max_bytes: usize,
+): LineWindow {
+    let lc = doc.line_count();
+    var safe_line = line;
+    if (safe_line >= lc) {
+        safe_line = if (lc > 0) { lc - 1 } else { 0 };
+    }
+    let ls = doc.line_start_byte(safe_line);
+    let le = doc.line_end_byte_no_eol(safe_line);
+    let line_len = le - ls;
+
+    let cap = if (max_bytes < 64) { 64 } else { max_bytes };
+    if (line_len <= cap) {
+        let sliced = doc.doc.slice_range(ls, le);
+        return LineWindow {
+            line: safe_line,
+            line_start_byte: ls,
+            line_end_byte: le,
+            window_start_byte: ls,
+            window_end_byte: le,
+            degraded_wrap: false,
+            text: move sliced,
+        };
+    }
+
+    // Line exceeds cap (e.g. 1 MiB unbroken line): center window near `focus_byte`.
+    var clamped_focus = focus_byte;
+    if (clamped_focus < ls) {
+        clamped_focus = ls;
+    }
+    if (clamped_focus > le) {
+        clamped_focus = le;
+    }
+    let half = cap / 2;
+    var ws = if (clamped_focus > ls + half) { clamped_focus - half } else { ls };
+    if (ws + cap > le) {
+        if (le > cap) {
+            ws = le - cap;
+        } else {
+            ws = ls;
+        }
+    }
+    var we = ws + cap;
+    if (we > le) {
+        we = le;
+    }
+
+    let exact_s = align_start_forward(&doc.doc, ws, ls, le);
+    let exact_e = align_end_backward(&doc.doc, we, exact_s, le);
+    var win_text = String::new();
+    if (exact_e > exact_s) {
+        win_text = doc.doc.slice_range(exact_s, exact_e);
+    }
+    return LineWindow {
+        line: safe_line,
+        line_start_byte: ls,
+        line_end_byte: le,
+        window_start_byte: exact_s,
+        window_end_byte: exact_e,
+        degraded_wrap: true,
+        text: move win_text,
+    };
+}
+
+/// FNV-1a 64-bit hash for text cache keys.
+fn fnv1a_64(bytes: Slice<u8>): u64 {
+    var h: u64 = 14695981039346656037;
+    for (i in 0..bytes.len()) {
+        h = h ^ (bytes[i] as u64);
+        h = h *% 1099511628211;
+    }
+    return h;
+}
+
+/// Cache key combining text segment identity, DPI, wrap width, tab width, and font size.
+pub struct ShapedLineKey: Copy {
+    pub text_hash: u64;
+    pub text_len: usize;
+    pub dpi_x1000: u32;
+    pub wrap_width_px: u32;
+    pub tab_width: u32;
+    pub font_size_x100: u32;
+}
+
+/// Equality check for `ShapedLineKey`.
+pub fn ShapedLineKey.eq(other: &ShapedLineKey): bool {
+    return self.text_hash == other.text_hash &&
+        self.text_len == other.text_len &&
+        self.dpi_x1000 == other.dpi_x1000 &&
+        self.wrap_width_px == other.wrap_width_px &&
+        self.tab_width == other.tab_width &&
+        self.font_size_x100 == other.font_size_x100;
+}
+
+/// Cached shaped metrics AND cluster advances for a single rendered line segment.
+pub struct CachedShapedLine {
+    pub key: ShapedLineKey;
+    pub width: f32;
+    pub height: f32;
+    pub glyph_count: u32;
+    pub visual_lines: u32;
+    pub lines: ArrayList<ShapedLine>;
+    pub glyphs: ArrayList<ShapedGlyph>;
+}
+
+/// Maps a local UTF-8 byte offset within a cached line to its visual `(line_idx, caret_x)`.
+pub fn CachedShapedLine.caret_pos(byte_offset: usize): (usize, f32) {
+    if (self.lines.is_empty()) {
+        return (0, 0.0);
+    }
+    var chosen: usize = self.lines.len() - 1;
+    for (i in 0..self.lines.len()) {
+        let ln = self.lines[i];
+        if (byte_offset <= (ln.byte_end as usize)) {
+            chosen = i;
+            break;
+        }
+    }
+    let line = self.lines[chosen];
+    var acc: f32 = 0.0;
+    let g_start = line.glyph_start as usize;
+    var g_end = g_start + (line.glyph_count as usize);
+    if (g_end > self.glyphs.len()) {
+        g_end = self.glyphs.len();
+    }
+    for (var gi = g_start; gi < g_end; gi += 1) {
+        if ((self.glyphs[gi].cluster as usize) >= byte_offset) {
+            return (chosen, acc);
+        }
+        acc += self.glyphs[gi].x_advance;
+    }
+    return (chosen, acc);
+}
+
+fn clone_shaped_entry(
+    key: ShapedLineKey,
+    para: &ShapedParagraph,
+): CachedShapedLine {
+    var lines = ArrayList<ShapedLine>::with_capacity(para.lines.len());
+    for (i in 0..para.lines.len()) {
+        lines.push(para.lines[i]);
+    }
+    var glyphs = ArrayList<ShapedGlyph>::with_capacity(para.glyphs.len());
+    for (i in 0..para.glyphs.len()) {
+        glyphs.push(para.glyphs[i]);
+    }
+    let vl: u32 = if (lines.is_empty()) { 1 } else { lines.len() as u32 };
+    return CachedShapedLine {
+        key: key,
+        width: para.width,
+        height: para.height,
+        glyph_count: glyphs.len() as u32,
+        visual_lines: vl,
+        lines: move lines,
+        glyphs: move glyphs,
+    };
+}
+
+/// Bounded ring-evicting cache of shaped line segments keyed by text + DPI + wrap + tab width.
+pub struct ShapedLineCache {
+    entries: ArrayList<CachedShapedLine>;
+    capacity: usize;
+    write_cursor: usize;
+    pub hits: u64;
+    pub misses: u64;
+}
+
+/// Creates a `ShapedLineCache` bounded to `capacity` entries.
+pub fn ShapedLineCache::new(capacity: usize): ShapedLineCache {
+    let cap = if (capacity == 0) { 64 } else { capacity };
+    return ShapedLineCache {
+        entries: ArrayList<CachedShapedLine>::new(),
+        capacity: cap,
+        write_cursor: 0,
+        hits: 0,
+        misses: 0,
+    };
+}
+
+/// Computes a deterministic `ShapedLineKey`.
+pub fn make_shaped_line_key(
+    text: StringView,
+    dpi_scale: f32,
+    wrap_width: f32,
+    tab_width: u32,
+    font_size: f32,
+): ShapedLineKey {
+    let dpi_i = if (dpi_scale <= 0.0) { 1000 } else { ((dpi_scale * 1000.0) + 0.5) as u32 };
+    let wrap_i = if (wrap_width <= 0.0) { 0 } else { (wrap_width + 0.5) as u32 };
+    let fs_i = if (font_size <= 0.0) { 1400 } else { ((font_size * 100.0) + 0.5) as u32 };
+    return ShapedLineKey {
+        text_hash: fnv1a_64(text.bytes()),
+        text_len: text.bytes().len(),
+        dpi_x1000: dpi_i,
+        wrap_width_px: wrap_i,
+        tab_width: tab_width,
+        font_size_x100: fs_i,
+    };
+}
+
+/// Looks up cached shaped entry index for `key`.
+pub mut fn ShapedLineCache.lookup_index(key: &ShapedLineKey): usize? {
+    for (i in 0..self.entries.len()) {
+        if (self.entries[i].key.eq(key)) {
+            self.hits += 1;
+            return i;
+        }
+    }
+    self.misses += 1;
+    return null;
+}
+
+/// Borrows cached shaped entry at `idx`.
+pub fn ShapedLineCache.get(idx: usize): &CachedShapedLine => &self.entries[idx];
+
+/// Inserts or replaces an entry in the bounded ring cache and returns its slot index.
+pub mut fn ShapedLineCache.insert(entry: CachedShapedLine): usize {
+    for (i in 0..self.entries.len()) {
+        if (self.entries[i].key.eq(&entry.key)) {
+            self.entries[i] = move entry;
+            return i;
+        }
+    }
+    if (self.entries.len() < self.capacity) {
+        let idx = self.entries.len();
+        self.entries.push(move entry);
+        return idx;
+    }
+    let idx = self.write_cursor % self.capacity;
+    self.entries[idx] = move entry;
+    self.write_cursor += 1;
+    return idx;
+}
+
+/// Clears all cached shaped entries.
+pub mut fn ShapedLineCache.clear() {
+    self.entries.clear();
+    self.write_cursor = 0;
+}
+
+/// Returns current number of cached shaped lines.
+pub fn ShapedLineCache.len(): usize => self.entries.len();
+
+/// Formats a non-negative `usize` as ASCII decimal without heap overhead.
+fn append_usize_dec(out: &mut String, var n: usize) {
+    if (n == 0) {
+        out.push('0');
+        return;
+    }
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (n > 0) {
+        buf[len] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        out.push_byte(buf[len]);
+    }
+}
+
+/// Converts a byte column on a line window to visual column expanding tabs by `tab_width`.
+pub fn byte_col_to_visual_col(line_bytes: Slice<u8>, target_col: usize, tab_width: u32): usize {
+    let tw = if (tab_width == 0) { 4 } else { tab_width as usize };
+    let lim = if (target_col > line_bytes.len()) { line_bytes.len() } else { target_col };
+    var vcol: usize = 0;
+    var i: usize = 0;
+    while (i < lim) {
+        if (line_bytes[i] == b'\t') {
+            vcol = vcol + (tw - (vcol % tw));
+            i += 1;
+        } else {
+            let step = decode_utf8_at(line_bytes, i)[1] as usize;
+            i += if (step == 0) { 1 } else { step };
+            vcol += 1;
+        }
+    }
+    return vcol;
+}
+
+/// Converts a visual column back to a scalar-aligned byte offset within `line_bytes`.
+pub fn visual_col_to_byte_col(line_bytes: Slice<u8>, target_vcol: usize, tab_width: u32): usize {
+    let tw = if (tab_width == 0) { 4 } else { tab_width as usize };
+    var vcol: usize = 0;
+    var i: usize = 0;
+    while (i < line_bytes.len() && vcol < target_vcol) {
+        if (line_bytes[i] == b'\t') {
+            let next_v = vcol + (tw - (vcol % tw));
+            if (target_vcol < next_v) {
+                return i;
+            }
+            vcol = next_v;
+            i += 1;
+        } else {
+            let step = decode_utf8_at(line_bytes, i)[1] as usize;
+            i += if (step == 0) { 1 } else { step };
+            vcol += 1;
+        }
+    }
+    return i;
+}
+
+/// Metadata describing an edit applied to an `EditorDocument` so sibling panes can anchor scroll/carets.
+pub struct EditDelta: Copy {
+    pub doc_id: u64;
+    pub edit_byte: usize;
+    pub old_len: usize;
+    pub new_len: usize;
+    pub edit_line: usize;
+    pub line_delta: i64;
+}
+
+/// Per-pane editor viewport state. Two `EditorViewport` instances can view the same
+/// `EditorDocument` with completely independent carets, selections, scroll offsets, and caches.
+pub struct EditorViewport {
+    /// Stable pane identifier.
+    pub pane_id: u64;
+    /// Logical document ID currently displayed in this pane.
+    pub doc_id: u64;
+    /// Viewport logical width in DIPs.
+    pub viewport_w: f32;
+    /// Viewport logical height in DIPs.
+    pub viewport_h: f32;
+    /// Line height in logical pixels.
+    pub line_height: f32;
+    /// Font size in logical pixels.
+    pub font_size: f32;
+    /// Logical-to-device DPI scale factor.
+    pub dpi_scale: f32;
+    /// Tab stop width in columns.
+    pub tab_width: u32;
+    /// Whether soft wrapping is enabled.
+    pub wrap_enabled: bool;
+    /// Gutter width reserved for line numbers in logical pixels.
+    pub gutter_width: f32;
+    /// Number of overscan lines shaped above/below the visible range.
+    pub overscan_lines: usize;
+    /// Maximum bytes sliced per line (guards 1 MiB+ unbroken lines).
+    pub max_line_window_bytes: usize;
+    /// First visible logical line (scroll anchor line).
+    pub scroll_line: usize;
+    /// Sub-line vertical scroll pixel offset within `[0, line_height)`.
+    pub scroll_sub_y: f32;
+    /// Horizontal scroll pixel offset.
+    pub scroll_x: f32;
+    /// Active caret UTF-8 byte offset in document.
+    pub caret_byte: usize;
+    /// Selection anchor UTF-8 byte offset (equal to `caret_byte` when collapsed).
+    pub sel_anchor_byte: usize;
+    /// Preferred visual column preserved across vertical navigation.
+    pub preferred_visual_col: usize;
+    /// Last computed inclusive-start visible line.
+    pub first_visible_line: usize;
+    /// Last computed exclusive-end visible line.
+    pub last_visible_line: usize;
+    /// True when the last rendered line window activated degraded wrapping for a huge line.
+    pub last_frame_degraded_wrap: bool;
+    /// Retained shaped-line cache scoped to this pane.
+    pub line_cache: ShapedLineCache;
+    /// Instrumentation counters.
+    pub counters: SurfaceCounters;
+}
+
+/// Creates an `EditorViewport` for `pane_id` viewing `doc_id`.
+pub fn EditorViewport::new(
+    pane_id: u64,
+    doc_id: u64,
+    viewport_w: f32,
+    viewport_h: f32,
+): EditorViewport {
+    return EditorViewport {
+        pane_id: pane_id,
+        doc_id: doc_id,
+        viewport_w: if (viewport_w > 1.0) { viewport_w } else { 800.0 },
+        viewport_h: if (viewport_h > 1.0) { viewport_h } else { 600.0 },
+        line_height: 20.0,
+        font_size: 13.0,
+        dpi_scale: 1.0,
+        tab_width: 4,
+        wrap_enabled: false,
+        gutter_width: 56.0,
+        overscan_lines: DEFAULT_OVERSCAN_LINES,
+        max_line_window_bytes: MAX_UNBROKEN_LINE_WINDOW_BYTES,
+        scroll_line: 0,
+        scroll_sub_y: 0.0,
+        scroll_x: 0.0,
+        caret_byte: 0,
+        sel_anchor_byte: 0,
+        preferred_visual_col: 0,
+        first_visible_line: 0,
+        last_visible_line: 0,
+        last_frame_degraded_wrap: false,
+        line_cache: ShapedLineCache::new(DEFAULT_LINE_CACHE_CAPACITY),
+        counters: SurfaceCounters::zero(),
+    };
+}
+
+/// Updates viewport size and clears stale geometry only when width changes under wrap or DPI changes.
+pub mut fn EditorViewport.resize(width: f32, height: f32, dpi_scale: f32) {
+    let new_w = if (width > 1.0) { width } else { 1.0 };
+    let new_h = if (height > 1.0) { height } else { 1.0 };
+    let new_dpi = if (dpi_scale > 0.0) { dpi_scale } else { 1.0 };
+    let dpi_diff = if (new_dpi > self.dpi_scale) {
+        new_dpi - self.dpi_scale
+    } else {
+        self.dpi_scale - new_dpi
+    };
+    if (dpi_diff > 0.001 || (self.wrap_enabled && new_w != self.viewport_w)) {
+        self.line_cache.clear();
+    }
+    self.viewport_w = new_w;
+    self.viewport_h = new_h;
+    self.dpi_scale = new_dpi;
+}
+
+/// Returns the number of visible lines that fit inside `viewport_h`.
+pub fn EditorViewport.visible_line_capacity(): usize {
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    let rows = (self.viewport_h / lh) as usize;
+    return if (rows == 0) { 1 } else { rows + 1 };
+}
+
+/// Computes `(start_line, end_line_exclusive)` including bounded overscan.
+pub fn EditorViewport.visible_range_with_overscan(doc: &EditorDocument): usize[2] {
+    let lc = doc.line_count();
+    if (lc == 0) {
+        return [0, 0];
+    }
+    var first = self.scroll_line;
+    if (first >= lc) {
+        first = lc - 1;
+    }
+    let cap = self.visible_line_capacity();
+    var last = first + cap;
+    if (last > lc) {
+        last = lc;
+    }
+    let ov_s = if (first > self.overscan_lines) { first - self.overscan_lines } else { 0 };
+    var ov_e = last + self.overscan_lines;
+    if (ov_e > lc) {
+        ov_e = lc;
+    }
+    return [ov_s, ov_e];
+}
+
+/// Scrolls vertically by `delta_lines` (positive scrolls down, negative scrolls up).
+pub mut fn EditorViewport.scroll_by_lines(doc: &EditorDocument, delta_lines: i64) {
+    let lc = doc.line_count();
+    if (lc == 0) {
+        self.scroll_line = 0;
+        self.scroll_sub_y = 0.0;
+        return;
+    }
+    let max_scroll = if (lc > 1) { lc - 1 } else { 0 };
+    var target: i64 = (self.scroll_line as i64) + delta_lines;
+    if (target < 0) {
+        target = 0;
+    }
+    if (target > (max_scroll as i64)) {
+        target = max_scroll as i64;
+    }
+    self.scroll_line = target as usize;
+    self.scroll_sub_y = 0.0;
+}
+
+/// Scrolls vertically by pixel delta `dy` (positive moves viewport down).
+pub mut fn EditorViewport.scroll_by_pixels(doc: &EditorDocument, dy: f32) {
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    var total_y = (self.scroll_line as f32) * lh + self.scroll_sub_y + dy;
+    if (total_y < 0.0) {
+        total_y = 0.0;
+    }
+    let lc = doc.line_count();
+    let max_line = if (lc > 1) { lc - 1 } else { 0 };
+    let max_y = (max_line as f32) * lh;
+    if (total_y > max_y) {
+        total_y = max_y;
+    }
+    let line = (total_y / lh) as usize;
+    self.scroll_line = if (line > max_line) { max_line } else { line };
+    self.scroll_sub_y = total_y - (self.scroll_line as f32) * lh;
+}
+
+/// Anchors scroll position and caret through an edit at `edit_byte`.
+pub mut fn EditorViewport.adjust_for_edit(
+    edit_byte: usize,
+    old_len: usize,
+    new_len: usize,
+    edit_line: usize,
+    line_delta: i64,
+) {
+    if (edit_line < self.scroll_line && line_delta != 0) {
+        var next_scroll = (self.scroll_line as i64) + line_delta;
+        if (next_scroll < 0) {
+            next_scroll = 0;
+        }
+        self.scroll_line = next_scroll as usize;
+    }
+    if (self.caret_byte >= edit_byte + old_len) {
+        self.caret_byte = self.caret_byte - old_len + new_len;
+    } else if (self.caret_byte > edit_byte) {
+        self.caret_byte = edit_byte + new_len;
+    }
+    if (self.sel_anchor_byte >= edit_byte + old_len) {
+        self.sel_anchor_byte = self.sel_anchor_byte - old_len + new_len;
+    } else if (self.sel_anchor_byte > edit_byte) {
+        self.sel_anchor_byte = edit_byte + new_len;
+    }
+}
+
+mut fn EditorViewport.refresh_preferred_visual_col(doc: &EditorDocument) {
+    let lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let win = slice_bounded_line_window(doc, lc[0], self.caret_byte, self.max_line_window_bytes);
+    let rel = if (self.caret_byte >= win.window_start_byte) {
+        self.caret_byte - win.window_start_byte
+    } else {
+        0
+    };
+    self.preferred_visual_col = byte_col_to_visual_col(
+        win.text.view().bytes(),
+        rel,
+        self.tab_width,
+    );
+}
+
+/// Sets collapsed caret position clamped to `[0, doc.byte_len()]` and updates preferred visual column.
+pub mut fn EditorViewport.set_caret(doc: &EditorDocument, byte_off: usize) {
+    let lim = doc.byte_len();
+    self.caret_byte = if (byte_off > lim) { lim } else { byte_off };
+    self.sel_anchor_byte = self.caret_byte;
+    self.refresh_preferred_visual_col(doc);
+}
+
+/// Sets an active selection range `(anchor, active)`.
+pub mut fn EditorViewport.set_selection(doc: &EditorDocument, anchor: usize, active: usize) {
+    let lim = doc.byte_len();
+    self.sel_anchor_byte = if (anchor > lim) { lim } else { anchor };
+    self.caret_byte = if (active > lim) { lim } else { active };
+}
+
+/// Returns normalized half-open selection range `[start, end]`.
+pub fn EditorViewport.selected_range(): usize[2] {
+    if (self.sel_anchor_byte <= self.caret_byte) {
+        return [self.sel_anchor_byte, self.caret_byte];
+    }
+    return [self.caret_byte, self.sel_anchor_byte];
+}
+
+/// Ensures the caret's logical line falls inside the visible viewport.
+pub mut fn EditorViewport.ensure_caret_visible(doc: &EditorDocument) {
+    let lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let caret_line = lc[0];
+    let cap = self.visible_line_capacity();
+    if (caret_line < self.scroll_line) {
+        self.scroll_line = caret_line;
+        self.scroll_sub_y = 0.0;
+    } else if (caret_line >= self.scroll_line + cap - 1) {
+        let shift = if (cap > 2) { cap - 2 } else { 0 };
+        self.scroll_line = if (caret_line > shift) { caret_line - shift } else { 0 };
+        self.scroll_sub_y = 0.0;
+    }
+}
+
+/// Moves caret vertically by `dir` (`-1` up, `+1` down) preserving `preferred_visual_col`.
+pub mut fn EditorViewport.move_vertical(doc: &EditorDocument, dir: i64, extend_selection: bool) {
+    let lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let line_count = doc.line_count();
+    if (line_count == 0) {
+        return;
+    }
+    var target: i64 = (lc[0] as i64) + dir;
+    if (target < 0) {
+        target = 0;
+    }
+    if (target >= (line_count as i64)) {
+        target = (line_count as i64) - 1;
+    }
+    let next_line = target as usize;
+    let ls = doc.line_start_byte(next_line);
+    let win = slice_bounded_line_window(doc, next_line, ls, self.max_line_window_bytes);
+    let byte_col = visual_col_to_byte_col(
+        win.text.view().bytes(),
+        self.preferred_visual_col,
+        self.tab_width,
+    );
+    let next_caret = win.window_start_byte + byte_col;
+    self.caret_byte = next_caret;
+    if (!extend_selection) {
+        self.sel_anchor_byte = next_caret;
+    }
+    self.ensure_caret_visible(doc);
+}
+
+/// Moves caret left by one valid UTF-8 scalar boundary (never landing inside CR/LF).
+pub mut fn EditorViewport.move_left(doc: &EditorDocument, extend_selection: bool) {
+    if (self.caret_byte == 0) {
+        if (!extend_selection) {
+            self.sel_anchor_byte = 0;
+        }
+        return;
+    }
+    var step = probe_prev_scalar_len(&doc.doc, self.caret_byte, 0);
+    // Avoid landing between CR and LF.
+    if (step == 1 && self.caret_byte >= 2) {
+        let cur_b = doc.doc.slice_range(self.caret_byte - 1, self.caret_byte);
+        let prev_b = doc.doc.slice_range(self.caret_byte - 2, self.caret_byte - 1);
+        if (cur_b.view() == "\n" && prev_b.view() == "\r") {
+            step = 2;
+        }
+    }
+    let next_caret = if (self.caret_byte > step) { self.caret_byte - step } else { 0 };
+    self.caret_byte = next_caret;
+    if (!extend_selection) {
+        self.sel_anchor_byte = next_caret;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Moves caret right by one valid UTF-8 scalar boundary (never landing inside CR/LF).
+pub mut fn EditorViewport.move_right(doc: &EditorDocument, extend_selection: bool) {
+    let lim = doc.byte_len();
+    if (self.caret_byte >= lim) {
+        if (!extend_selection) {
+            self.sel_anchor_byte = lim;
+        }
+        return;
+    }
+    var step = probe_next_scalar_len(&doc.doc, self.caret_byte, lim);
+    // Step over CRLF atomically.
+    if (step == 1 && self.caret_byte + 2 <= lim) {
+        let cur_b = doc.doc.slice_range(self.caret_byte, self.caret_byte + 1);
+        let next_b = doc.doc.slice_range(self.caret_byte + 1, self.caret_byte + 2);
+        if (cur_b.view() == "\r" && next_b.view() == "\n") {
+            step = 2;
+        }
+    }
+    let next_caret = self.caret_byte + step;
+    self.caret_byte = if (next_caret > lim) { lim } else { next_caret };
+    if (!extend_selection) {
+        self.sel_anchor_byte = self.caret_byte;
+    }
+    self.refresh_preferred_visual_col(doc);
+    self.ensure_caret_visible(doc);
+}
+
+/// Hit-tests a local pointer coordinate `(local_x, local_y)` into a UTF-8 byte offset.
+pub mut fn EditorViewport.hit_test_point<B: TextBackend>(
+    doc: &EditorDocument,
+    local_x: f32,
+    local_y: f32,
+    backend: &mut B,
+): usize {
+    let lc = doc.line_count();
+    if (lc == 0) {
+        return 0;
+    }
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    var y = local_y + self.scroll_sub_y;
+    if (y < 0.0) {
+        y = 0.0;
+    }
+    let row = (y / lh) as usize;
+    var line = self.scroll_line + row;
+    if (line >= lc) {
+        line = lc - 1;
+    }
+    var rel_x = local_x - self.gutter_width - 8.0 + self.scroll_x;
+    if (rel_x < 0.0) {
+        rel_x = 0.0;
+    }
+    let win = slice_bounded_line_window(doc, line, doc.line_start_byte(line), self.max_line_window_bytes);
+    self.counters.bytes_sliced += win.text.view().bytes().len() as u64;
+
+    var para = ShapedParagraph::new();
+    let req = ParagraphReq {
+        text: win.text.view(),
+        font_id: FontId::default_ui(),
+        font_size: self.font_size,
+        line_height: self.line_height,
+        max_width: if (self.wrap_enabled) { self.viewport_w - self.gutter_width } else { null },
+        nowrap: !self.wrap_enabled,
+        dpi_scale: self.dpi_scale,
+    };
+    backend.shape_paragraph(&req, &mut para);
+    self.counters.runs_shaped += 1;
+    if (para.lines.is_empty()) {
+        return win.window_start_byte;
+    }
+    let rel_byte = para.hit_test_line_x(0, rel_x) as usize;
+    let clamped = if (rel_byte > win.text.view().bytes().len()) {
+        win.text.view().bytes().len()
+    } else {
+        rel_byte
+    };
+    return win.window_start_byte + clamped;
+}
+
+/// Commits an insertion into `doc` through this viewport, replacing any active selection,
+/// and returns an `EditDelta` so sibling panes sharing `doc` stay anchored.
+pub mut fn EditorViewport.commit_insert_with_delta(
+    doc: &mut EditorDocument,
+    text: StringView,
+): EditDelta? {
+    let sel = self.selected_range();
+    let has_sel = sel[0] < sel[1];
+    let ins_len = text.bytes().len();
+    if (ins_len == 0 && !has_sel) {
+        return null;
+    }
+    let at = if (sel[0] > doc.byte_len()) { doc.byte_len() } else { sel[0] };
+    let old_len = if (has_sel) { sel[1] - sel[0] } else { 0 };
+    let old_lc = doc.doc.byte_to_line_col(at);
+    var del_lfs: i64 = 0;
+    if (has_sel) {
+        let deleted_txt = doc.doc.slice_range(sel[0], sel[1]);
+        del_lfs = count_lf_bytes(deleted_txt.view());
+        discard doc.delete(sel[0], sel[1]);
+        self.caret_byte = sel[0];
+        self.sel_anchor_byte = sel[0];
+    }
+    var added_lfs: i64 = 0;
+    if (ins_len > 0) {
+        added_lfs = count_lf_bytes(text);
+        if (!doc.insert(at, text)) {
+            return null;
+        }
+    }
+    let line_delta = added_lfs - del_lfs;
+    self.counters.committed_inputs += 1;
+    self.caret_byte = at + ins_len;
+    self.sel_anchor_byte = self.caret_byte;
+    if (line_delta != 0) {
+        self.ensure_caret_visible(doc);
+    }
+    self.refresh_preferred_visual_col(doc);
+    return EditDelta {
+        doc_id: doc.doc_id,
+        edit_byte: at,
+        old_len: old_len,
+        new_len: ins_len,
+        edit_line: old_lc[0],
+        line_delta: line_delta,
+    };
+}
+
+/// Convenience wrapper for `commit_insert_with_delta` returning `bool`.
+pub mut fn EditorViewport.commit_insert(doc: &mut EditorDocument, text: StringView): bool {
+    return self.commit_insert_with_delta(doc, text) != null;
+}
+
+/// Paints ONLY visible lines + bounded overscan into `dl` using `ShapedLineCache`.
+/// Caret, selection, and preedit X coordinates are derived from shaped glyph cluster advances,
+/// and wrapped paragraphs advance vertically by `visual_lines * line_height`.
+/// NEVER calls `doc.doc.text()` or serializes the full document.
+pub mut fn EditorViewport.paint_into_canvas<B: TextBackend>(
+    doc: &EditorDocument,
+    dl: &mut CanvasDrawList,
+    preedit_text: StringView,
+    preedit_active: bool,
+    focused: bool,
+    backend: &mut B,
+) {
+    dl.clear();
+    let bg_style = CanvasShapeStyle { fill_rgba: 0x0F17_2AFF, stroke_rgba: 0, stroke_w: 0.0 };
+    let gutter_style = CanvasShapeStyle { fill_rgba: 0x111C_30FF, stroke_rgba: 0, stroke_w: 0.0 };
+    let cur_line_style = CanvasShapeStyle { fill_rgba: 0x1E29_3BFF, stroke_rgba: 0, stroke_w: 0.0 };
+    let sel_style = CanvasShapeStyle { fill_rgba: 0x2563_EB66, stroke_rgba: 0, stroke_w: 0.0 };
+    let caret_style = CanvasShapeStyle {
+        fill_rgba: if (focused) { 0x38BD_F8FF } else { 0x6474_8BAA },
+        stroke_rgba: 0,
+        stroke_w: 0.0,
+    };
+
+    dl.rect([0.0, 0.0, self.viewport_w, self.viewport_h], bg_style);
+    dl.rect([0.0, 0.0, self.gutter_width, self.viewport_h], gutter_style);
+    self.counters.draw_calls += 2;
+
+    let range = self.visible_range_with_overscan(doc);
+    self.first_visible_line = range[0];
+    self.last_visible_line = range[1];
+    self.last_frame_degraded_wrap = false;
+
+    let caret_lc = doc.doc.byte_to_line_col(self.caret_byte);
+    let caret_line = caret_lc[0];
+    let sel = self.selected_range();
+    let has_sel = sel[0] < sel[1];
+    let lh = if (self.line_height > 1.0) { self.line_height } else { 20.0 };
+    let wrap_w: f32 = if (self.wrap_enabled && self.viewport_w > self.gutter_width) {
+        self.viewport_w - self.gutter_width - 16.0
+    } else {
+        0.0
+    };
+
+    var scratch_para = ShapedParagraph::new();
+    var line_num_buf = String::with_capacity(16);
+    var cur_y: f32 = ((range[0] as i64) - (self.scroll_line as i64)) as f32 * lh - self.scroll_sub_y;
+
+    for (var line = range[0]; line < range[1]; line += 1) {
+        let focus_b = if (line == caret_line) { self.caret_byte } else { doc.line_start_byte(line) };
+        let win = slice_bounded_line_window(doc, line, focus_b, self.max_line_window_bytes);
+        if (win.degraded_wrap) {
+            self.last_frame_degraded_wrap = true;
+        }
+        self.counters.bytes_sliced += win.text.view().bytes().len() as u64;
+
+        let key = make_shaped_line_key(
+            win.text.view(),
+            self.dpi_scale,
+            wrap_w,
+            self.tab_width,
+            self.font_size,
+        );
+        var cache_idx: usize = 0;
+        if let hit_idx = self.line_cache.lookup_index(&key) {
+            self.counters.cache_hits += 1;
+            cache_idx = hit_idx;
+        } else {
+            self.counters.cache_misses += 1;
+            let req = ParagraphReq {
+                text: win.text.view(),
+                font_id: FontId::default_ui(),
+                font_size: self.font_size,
+                line_height: lh,
+                max_width: if (wrap_w > 0.0) { wrap_w } else { null },
+                nowrap: !self.wrap_enabled,
+                dpi_scale: self.dpi_scale,
+            };
+            backend.shape_paragraph(&req, &mut scratch_para);
+            self.counters.runs_shaped += 1;
+            cache_idx = self.line_cache.insert(clone_shaped_entry(key, &scratch_para));
+        }
+        let cached = self.line_cache.get(cache_idx);
+        let vis_lines: usize = if (cached.visual_lines == 0) { 1 } else { cached.visual_lines as usize };
+        let para_h = (vis_lines as f32) * lh;
+
+        if (line == caret_line) {
+            dl.rect([self.gutter_width, cur_y, self.viewport_w - self.gutter_width, para_h], cur_line_style);
+            self.counters.draw_calls += 1;
+        }
+
+        // Line number in gutter
+        line_num_buf.clear();
+        append_usize_dec(&mut line_num_buf, line + 1);
+        dl.text_ex(
+            [8.0, cur_y + 3.0],
+            line_num_buf.view(),
+            self.font_size,
+            0x6474_8BFF,
+            CanvasTextOptions { .. },
+        );
+        self.counters.draw_calls += 1;
+
+        // Selection highlight computed from shaped cluster advances per visual line.
+        if (has_sel && sel[1] > win.window_start_byte && sel[0] < win.window_end_byte) {
+            let s0 = if (sel[0] > win.window_start_byte) { sel[0] - win.window_start_byte } else { 0 };
+            let s1 = if (sel[1] < win.window_end_byte) { sel[1] - win.window_start_byte } else { win.text.view().bytes().len() };
+            let p0 = cached.caret_pos(s0);
+            let p1 = cached.caret_pos(s1);
+            if (p0.0 == p1.0) {
+                let sx = self.gutter_width + 8.0 + p0.1 - self.scroll_x;
+                let sw = p1.1 - p0.1;
+                dl.rect([sx, cur_y + (p0.0 as f32) * lh, if (sw > 4.0) { sw } else { 4.0 }, lh], sel_style);
+                self.counters.draw_calls += 1;
+            } else {
+                for (var vi = p0.0; vi <= p1.0; vi += 1) {
+                    let row_y = cur_y + (vi as f32) * lh;
+                    let row_x0 = if (vi == p0.0) { p0.1 } else { 0.0 };
+                    let row_x1 = if (vi == p1.0) { p1.1 } else if (vi < cached.lines.len()) { cached.lines[vi].width } else { 4.0 };
+                    let sw = row_x1 - row_x0;
+                    dl.rect([self.gutter_width + 8.0 + row_x0 - self.scroll_x, row_y, if (sw > 4.0) { sw } else { 4.0 }, lh], sel_style);
+                    self.counters.draw_calls += 1;
+                }
+            }
+        }
+
+        // Draw each shaped visual line segment cleanly under wrap.
+        if (!win.text.is_empty()) {
+            let tlen = win.text.view().bytes().len();
+            if (self.wrap_enabled && cached.lines.len() > 1) {
+                for (vi in 0..cached.lines.len()) {
+                    let ln = cached.lines[vi];
+                    let b0 = if ((ln.byte_start as usize) > tlen) { tlen } else { ln.byte_start as usize };
+                    let b1 = if ((ln.byte_end as usize) > tlen) { tlen } else { ln.byte_end as usize };
+                    if (b1 > b0) {
+                        dl.text_ex(
+                            [self.gutter_width + 8.0 - self.scroll_x, cur_y + (vi as f32) * lh + 3.0],
+                            win.text.view().slice(b0, b1),
+                            self.font_size,
+                            0xE2E8_F0FF,
+                            CanvasTextOptions { .. },
+                        );
+                        self.counters.draw_calls += 1;
+                    }
+                }
+            } else {
+                dl.text_ex(
+                    [self.gutter_width + 8.0 - self.scroll_x, cur_y + 3.0],
+                    win.text.view(),
+                    self.font_size,
+                    0xE2E8_F0FF,
+                    CanvasTextOptions { .. },
+                );
+                self.counters.draw_calls += 1;
+            }
+        }
+
+        // Caret & view-local IME preedit overlay derived from shaped cluster advances.
+        if (line == caret_line && self.caret_byte >= win.window_start_byte && self.caret_byte <= win.window_end_byte) {
+            let rel_c = self.caret_byte - win.window_start_byte;
+            let cpos = cached.caret_pos(rel_c);
+            let cx = self.gutter_width + 8.0 + cpos.1 - self.scroll_x;
+            let cy = cur_y + (cpos.0 as f32) * lh;
+            if (preedit_active && !preedit_text.is_empty()) {
+                let pre_req = ParagraphReq {
+                    text: preedit_text,
+                    font_id: FontId::default_ui(),
+                    font_size: self.font_size,
+                    line_height: lh,
+                    max_width: null,
+                    nowrap: true,
+                    dpi_scale: self.dpi_scale,
+                };
+                backend.shape_paragraph(&pre_req, &mut scratch_para);
+                let pw = if (scratch_para.width > 4.0) { scratch_para.width } else { 4.0 };
+                dl.text_ex(
+                    [cx, cy + 3.0],
+                    preedit_text,
+                    self.font_size,
+                    0xFDE0_47FF,
+                    CanvasTextOptions { .. },
+                );
+                dl.line(
+                    [cx, cy + lh - 2.0],
+                    [cx + pw, cy + lh - 2.0],
+                    CanvasStroke { width: 1.5, color_rgba: 0xFDE0_47FF },
+                );
+                self.counters.draw_calls += 2;
+            }
+            dl.rect([cx, cy + 2.0, 2.0, lh - 4.0], caret_style);
+            self.counters.draw_calls += 1;
+        }
+
+        cur_y += para_h;
+    }
+
+    self.counters.frames_painted += 1;
+}

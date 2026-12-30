@@ -1,0 +1,494 @@
+/// P04.1 differential fuzz oracle test:
+/// Compares `DocumentBuffer` (`StudioDocument` AVL piece tree + multi-cursor `Transaction` +
+/// grouped undo/redo + left/right anchors) against the independent flat `ByteOracle`.
+module main;
+
+import std::collection::ArrayList;
+import std::option;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import studio_editor_model as em;
+
+struct Rng {
+    state: u64;
+}
+
+mut fn Rng.next_u64(): u64 {
+    self.state = self.state +% 0x9E3779B97F4A7C15;
+    var z = self.state;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+mut fn Rng.range(max_excl: usize): usize {
+    if (max_excl == 0) {
+        return 0;
+    }
+    return (self.next_u64() as usize) % max_excl;
+}
+
+/// Picks a valid UTF-8 snippet from a rich Unicode + ASCII + CRLF corpus.
+fn sample_snippet(idx: usize): StringView {
+    let k = idx % 14;
+    if (k == 0) { return "a"; }
+    if (k == 1) { return "xyz"; }
+    if (k == 2) { return "\n"; }
+    if (k == 3) { return "\r\n"; }
+    if (k == 4) { return "e\u{0301}"; } // combining accent
+    if (k == 5) { return "\u{1F600}"; } // astral emoji
+    if (k == 6) { return "a\u{1F600}b"; } // spec 6.2 token
+    if (k == 7) { return "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"; } // ZWJ
+    if (k == 8) { return "\u{65E5}\u{672C}"; } // CJK
+    if (k == 9) { return "fn foo() "; }
+    if (k == 10) { return "\t"; }
+    if (k == 11) { return "\r"; }
+    if (k == 12) { return "\u{0645}\u{0631}"; } // RTL Arabic
+    return "012345";
+}
+
+/// Collects all valid cursor boundary offsets in `oracle` up to its end.
+fn valid_boundaries(ora: &em::ByteOracle): ArrayList<usize> {
+    var out = ArrayList<usize>::new();
+    let n = ora.byte_len();
+    var i: usize = 0;
+    while (i <= n) {
+        if (ora.is_cursor_boundary(i)) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+struct TrackedAnchor {
+    id: u64;
+    offset: usize;
+    affinity: em::AnchorAffinity;
+}
+
+struct OracleSnapshot {
+    data: ArrayList<u8>;
+    anchors: ArrayList<usize>;
+    before_carets: ArrayList<em::Caret>;
+    after_carets: ArrayList<em::Caret>;
+}
+
+fn clone_bytes(sl: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::new();
+    out.reserve(sl.len());
+    var i: usize = 0;
+    while (i < sl.len()) {
+        out.push(sl[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn clone_caret_vec(src: Slice<em::Caret>): ArrayList<em::Caret> {
+    var out = ArrayList<em::Caret>::new();
+    out.reserve(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn carets_equal(a: Slice<em::Caret>, b: Slice<em::Caret>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (!(a[i] == b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn snapshot_oracle(
+    ora: &em::ByteOracle,
+    anchors: Slice<TrackedAnchor>,
+    bc: Slice<em::Caret>,
+    ac: Slice<em::Caret>
+): OracleSnapshot {
+    var ao = ArrayList<usize>::new();
+    var i: usize = 0;
+    while (i < anchors.len()) {
+        ao.push(anchors[i].offset);
+        i += 1;
+    }
+    return OracleSnapshot {
+        data: clone_bytes(ora.bytes()),
+        anchors: move ao,
+        before_carets: clone_caret_vec(bc),
+        after_carets: clone_caret_vec(ac),
+    };
+}
+
+fn min_sz(a: usize, b: usize): usize {
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+fn run_single_trace(seed: u64, ops: usize) {
+    var rng = Rng { state: seed };
+    let initial: StringView = "start\r\na\u{1F600}b\ne\u{0301} ok\n";
+    let key = em::DocumentKey { workspace_id: 1, file_id: seed, open_generation: 1 };
+    var buf = em::DocumentBuffer::from_str(key, initial);
+    var ora = em::ByteOracle::from_str(initial);
+
+    // Register 4 persistent anchors covering both left and right affinity.
+    var tracked = ArrayList<TrackedAnchor>::new();
+    let init_offs: usize[4] = [0, 7, 12, ora.byte_len()];
+    let init_affs: em::AnchorAffinity[4] = [.left, .right, .left, .right];
+    var ai: usize = 0;
+    while (ai < 4) {
+        let aid = buf.add_anchor(init_offs[ai], init_affs[ai]).expect("add anchor");
+        tracked.push(TrackedAnchor { id: aid, offset: init_offs[ai], affinity: init_affs[ai] });
+        ai += 1;
+    }
+
+    var ora_undo = ArrayList<OracleSnapshot>::new();
+    var ora_redo = ArrayList<OracleSnapshot>::new();
+
+    var ts: u64 = 1000;
+    var step: usize = 0;
+    while (step < ops) {
+        ts += 1000;
+        let action = rng.range(100);
+        let bounds = valid_boundaries(&ora);
+        let nb = bounds.len();
+
+        if (action < 12 && !ora_undo.is_empty()) {
+            let prev = ora_undo.pop().expect("ora undo");
+            ora_redo.push(snapshot_oracle(
+                &ora,
+                tracked.as_slice(),
+                prev.before_carets.as_slice(),
+                prev.after_carets.as_slice()
+            ));
+            ora = em::ByteOracle::from_bytes(prev.data.as_slice());
+            var k: usize = 0;
+            while (k < tracked.len()) {
+                var ta = tracked[k];
+                ta.offset = prev.anchors[k];
+                tracked[k] = ta;
+                k += 1;
+            }
+            let restored = buf.undo().expect("buf undo");
+            assert(carets_equal(restored.as_slice(), prev.before_carets.as_slice()), "undo restored merged carets");
+        } else if (action < 20 && !ora_redo.is_empty()) {
+            let next = ora_redo.pop().expect("ora redo");
+            ora_undo.push(snapshot_oracle(
+                &ora,
+                tracked.as_slice(),
+                next.before_carets.as_slice(),
+                next.after_carets.as_slice()
+            ));
+            ora = em::ByteOracle::from_bytes(next.data.as_slice());
+            var k: usize = 0;
+            while (k < tracked.len()) {
+                var ta = tracked[k];
+                ta.offset = next.anchors[k];
+                tracked[k] = ta;
+                k += 1;
+            }
+            let redone = buf.redo().expect("buf redo");
+            assert(carets_equal(redone.as_slice(), next.after_carets.as_slice()), "redo restored merged carets");
+        } else if (action < 26 && ora.byte_len() >= 2) {
+            let rev_before = buf.revision();
+            var bad_off: usize = 0;
+            var found_bad = false;
+            var bi: usize = 1;
+            while (bi < ora.byte_len()) {
+                if (!ora.is_cursor_boundary(bi)) {
+                    bad_off = bi;
+                    found_bad = true;
+                    break;
+                }
+                bi += 1;
+            }
+            if (found_bad) {
+                var bad_ch = ArrayList<em::TextChange>::new();
+                bad_ch.push(em::TextChange {
+                    start_byte: bad_off,
+                    end_byte_exclusive: bad_off,
+                    inserted: String::from("X"),
+                });
+                let tx = buf.make_tx(
+                    .command,
+                    move bad_ch,
+                    ArrayList<em::Caret>::new(),
+                    ArrayList<em::Caret>::new(),
+                    ts
+                );
+                match buf.apply(move tx) {
+                    ok(_) => {
+                        assert(false, "invalid boundary edit must be rejected");
+                    },
+                    err(_) => {},
+                };
+                assert(buf.revision() == rev_before, "rejected edit kept revision");
+            }
+        } else if (action < 42 && nb >= 4) {
+            let i0 = rng.range(nb / 2);
+            var i1 = i0 + rng.range((nb / 2) - i0);
+            if (i1 >= nb / 2) {
+                i1 = (nb / 2) - 1;
+            }
+            let j0 = (nb / 2) + rng.range(nb - (nb / 2));
+            let j1 = j0 + rng.range(nb - j0);
+            let s0 = bounds[i0];
+            let e0 = bounds[i1];
+            let s1 = bounds[j0];
+            let e1 = bounds[j1];
+            if (e0 < s1) {
+                let ins0 = sample_snippet(rng.range(14));
+                let ins1 = sample_snippet(rng.range(14));
+                let keep0 = ora.byte_len() < 1200 || (e0 - s0) >= ins0.bytes().len();
+                let keep1 = ora.byte_len() < 1200 || (e1 - s1) >= ins1.bytes().len();
+                let text0: StringView = if (keep0) { ins0 } else { "" };
+                let text1: StringView = if (keep1) { ins1 } else { "" };
+                if (!(s0 == e0 && text0.bytes().is_empty()) || !(s1 == e1 && text1.bytes().is_empty())) {
+                    var b_carets = ArrayList<em::Caret>::new();
+                    b_carets.push(em::Caret { anchor: s0, head: e0 });
+                    b_carets.push(em::Caret { anchor: s0, head: e0 });
+                    b_carets.push(em::Caret { anchor: s1, head: e1 });
+                    let expected_before = em::merge_duplicate_carets(b_carets.as_slice());
+
+                    var a_pos = s0;
+                    if (a_pos > 0) {
+                        let prev_b = ora.bytes()[a_pos - 1];
+                        var next_b: u8 = 0;
+                        if (!text0.bytes().is_empty()) {
+                            next_b = text0.bytes()[0];
+                        } else if (e0 < ora.byte_len()) {
+                            next_b = ora.bytes()[e0];
+                        }
+                        if (prev_b == 13 && next_b == 10) {
+                            a_pos -= 1;
+                        }
+                    }
+                    var a_carets = ArrayList<em::Caret>::new();
+                    a_carets.push(em::Caret { anchor: a_pos, head: a_pos });
+                    a_carets.push(em::Caret { anchor: a_pos, head: a_pos });
+                    let expected_after = em::merge_duplicate_carets(a_carets.as_slice());
+
+                    ora_undo.push(snapshot_oracle(
+                        &ora,
+                        tracked.as_slice(),
+                        expected_before.as_slice(),
+                        expected_after.as_slice()
+                    ));
+                    ora_redo.clear();
+
+                    var chs = ArrayList<em::TextChange>::new();
+                    chs.push(em::TextChange {
+                        start_byte: s1,
+                        end_byte_exclusive: e1,
+                        inserted: String::from(text1),
+                    });
+                    chs.push(em::TextChange {
+                        start_byte: s0,
+                        end_byte_exclusive: e0,
+                        inserted: String::from(text0),
+                    });
+
+                    let tx = buf.make_tx(.command, move chs, move b_carets, move a_carets, ts);
+                    discard buf.apply(move tx).expect("multi-cursor tx");
+
+                    discard ora.apply_splice(s1, e1, text1).expect("ora s1");
+                    var k: usize = 0;
+                    while (k < tracked.len()) {
+                        var ta = tracked[k];
+                        ta.offset = em::remap_anchor_offset(ta.offset, ta.affinity, s1, e1, text1.bytes().len());
+                        tracked[k] = ta;
+                        k += 1;
+                    }
+                    discard ora.apply_splice(s0, e0, text0).expect("ora s0");
+                    var k2: usize = 0;
+                    while (k2 < tracked.len()) {
+                        var ta = tracked[k2];
+                        ta.offset = em::remap_anchor_offset(ta.offset, ta.affinity, s0, e0, text0.bytes().len());
+                        tracked[k2] = ta;
+                        k2 += 1;
+                    }
+                }
+            }
+        } else {
+            let i0 = rng.range(nb);
+            var i1 = i0;
+            if (action >= 70 && i0 + 1 < nb) {
+                let span = 1 + rng.range(min_sz(6, nb - i0 - 1));
+                i1 = i0 + span;
+            }
+            let s = bounds[i0];
+            let e = bounds[i1];
+            let raw_ins = sample_snippet(rng.range(14));
+            let force_del = ora.byte_len() > 1400 && e > s;
+            let ins: StringView = if (force_del) { "" } else if (action >= 85 && e > s) { "" } else { raw_ins };
+            if (!(s == e && ins.bytes().is_empty())) {
+                var empty_c = ArrayList<em::Caret>::new();
+                ora_undo.push(snapshot_oracle(
+                    &ora,
+                    tracked.as_slice(),
+                    empty_c.as_slice(),
+                    empty_c.as_slice()
+                ));
+                ora_redo.clear();
+
+                var chs = ArrayList<em::TextChange>::new();
+                chs.push(em::TextChange {
+                    start_byte: s,
+                    end_byte_exclusive: e,
+                    inserted: String::from(ins),
+                });
+                let tx = buf.make_tx(.command, move chs, ArrayList<em::Caret>::new(), ArrayList<em::Caret>::new(), ts);
+                discard buf.apply(move tx).expect("single tx");
+
+                discard ora.apply_splice(s, e, ins).expect("ora splice");
+                var k: usize = 0;
+                while (k < tracked.len()) {
+                    var ta = tracked[k];
+                    ta.offset = em::remap_anchor_offset(ta.offset, ta.affinity, s, e, ins.bytes().len());
+                    tracked[k] = ta;
+                    k += 1;
+                }
+            }
+        }
+
+        assert(buf.doc.byte_len() == ora.byte_len(), "byte_len mismatch");
+        assert(buf.doc.line_count() == ora.line_count(), "line_count mismatch");
+        var ak: usize = 0;
+        while (ak < tracked.len()) {
+            let got_a = buf.anchor_offset(tracked[ak].id).expect("anchor");
+            if (got_a != tracked[ak].offset) {
+                assert(false, "anchor mismatch");
+            }
+            ak += 1;
+        }
+
+        if ((step % 50) == 0 || step + 1 == ops) {
+            assert(buf.doc.check_invariants(), "AVL invariants violated");
+            let doc_bytes = buf.doc.to_bytes();
+            assert(ora.equals_bytes(doc_bytes.as_slice()), "content byte mismatch vs oracle");
+
+            let line = rng.range(ora.line_count());
+            assert(buf.doc.line_start_byte(line) == ora.line_start_byte(line), "line_start_byte mismatch");
+            let cb = valid_boundaries(&ora);
+            let probe = cb[rng.range(cb.len())];
+            let d_lc = buf.doc.byte_to_line_col(probe);
+            let o_lc = ora.byte_to_line_col(probe);
+            assert(d_lc.line == o_lc.line && d_lc.col == o_lc.col, "byte_to_line_col mismatch");
+            let d_u16 = buf.doc.byte_to_line_utf16(probe).expect("doc u16");
+            let o_u16 = ora.byte_to_line_utf16(probe).expect("ora u16");
+            assert(d_u16.line == o_u16.line && d_u16.col == o_u16.col, "byte_to_line_utf16 mismatch");
+            assert(buf.doc.line_utf16_to_byte(d_u16.line, d_u16.col).expect("u16->byte") == probe, "utf16 roundtrip");
+        }
+
+        step += 1;
+    }
+
+    // Full inverse undo replay back to the exact initial document & anchors.
+    while (!ora_undo.is_empty()) {
+        let prev = ora_undo.pop().expect("final ora undo");
+        ora = em::ByteOracle::from_bytes(prev.data.as_slice());
+        discard buf.undo().expect("final buf undo");
+    }
+    assert(buf.undo_depth() == 0, "undo stack drained");
+    assert(buf.doc.check_invariants(), "AVL invariants after full undo");
+    let final_bytes = buf.doc.to_bytes();
+    assert(ora.equals_bytes(final_bytes.as_slice()), "full undo restored initial oracle bytes");
+    assert(final_bytes.as_slice().len() == initial.bytes().len(), "restored initial byte len");
+    var fi: usize = 0;
+    while (fi < 4) {
+        assert(buf.anchor_offset(tracked[fi].id).expect("final anchor") == init_offs[fi], "anchor restored after full undo");
+        fi += 1;
+    }
+}
+
+fn test_grouped_undo_and_forward_delete_vs_oracle() {
+    let initial: StringView = "ab\u{1F600}e\u{0301}cd\r\n";
+    let key = em::DocumentKey { workspace_id: 2, file_id: 99, open_generation: 1 };
+    var buf = em::DocumentBuffer::from_str(key, initial);
+    var ora = em::ByteOracle::from_str(initial);
+    let a_l = buf.add_anchor(2, .left).expect("a_l");
+    let a_r = buf.add_anchor(2, .right).expect("a_r");
+
+    // 1. Grouped typing burst within 500ms coalesces into 1 undo group matching oracle.
+    let typed: StringView[3] = ["X", "Y", "Z"];
+    var off: usize = 2;
+    var ts: u64 = 100;
+    var i: usize = 0;
+    while (i < 3) {
+        var chs = ArrayList<em::TextChange>::new();
+        chs.push(em::TextChange {
+            start_byte: off,
+            end_byte_exclusive: off,
+            inserted: String::from(typed[i]),
+        });
+        let tx = buf.make_tx(.user_typing, move chs, ArrayList<em::Caret>::new(), ArrayList<em::Caret>::new(), ts);
+        discard buf.apply(move tx).expect("grouped type");
+        discard ora.apply_splice(off, off, typed[i]).expect("ora type");
+        off += typed[i].bytes().len();
+        ts += 100;
+        i += 1;
+    }
+    assert(buf.undo_depth() == 1, "typing burst coalesced");
+    assert(ora.equals_bytes(buf.doc.to_bytes().as_slice()), "doc matches oracle after typing burst");
+    assert(buf.anchor_offset(a_l).expect("a_l") == 2, "left anchor stayed before XYZ");
+    assert(buf.anchor_offset(a_r).expect("a_r") == 5, "right anchor moved after XYZ");
+
+    // 2. Contiguous forward-delete burst (deletes 😀 [4B], e+acute [3B], c [1B]) at offset 5.
+    buf.break_undo_group();
+    let del_lens: usize[3] = [4, 3, 1];
+    var di: usize = 0;
+    while (di < 3) {
+        var dchs = ArrayList<em::TextChange>::new();
+        dchs.push(em::TextChange {
+            start_byte: 5,
+            end_byte_exclusive: 5 + del_lens[di],
+            inserted: String::new(),
+        });
+        let dtx = buf.make_tx(.user_delete, move dchs, ArrayList<em::Caret>::new(), ArrayList<em::Caret>::new(), ts);
+        discard buf.apply(move dtx).expect("fwd delete");
+        discard ora.apply_splice(5, 5 + del_lens[di], "").expect("ora fwd delete");
+        ts += 80;
+        di += 1;
+    }
+    assert(buf.undo_depth() == 2, "forward-delete burst coalesced into 1 undo group");
+    assert(ora.equals_bytes(buf.doc.to_bytes().as_slice()), "doc matches oracle after fwd delete");
+    let after_fwd = buf.doc.to_bytes();
+
+    // Undo forward-delete group restores 😀é c cleanly.
+    discard buf.undo().expect("undo fwd delete");
+    assert(buf.doc.text() == "abXYZ\u{1F600}e\u{0301}cd\r\n", "undo fwd delete exact");
+    // Redo forward-delete group matches oracle snapshot.
+    discard buf.redo().expect("redo fwd delete");
+    assert(buf.doc.text() == String::from_utf8_lossy(after_fwd.as_slice()).view(), "redo fwd delete exact");
+    // Undo twice returns to EXACT initial document & anchors.
+    discard buf.undo().expect("undo fwd 2");
+    discard buf.undo().expect("undo typing burst");
+    assert(buf.doc.text() == initial, "exact initial restored");
+    assert(buf.anchor_offset(a_l).expect("a_l") == 2, "a_l restored");
+    assert(buf.anchor_offset(a_r).expect("a_r") == 2, "a_r restored");
+}
+
+fn main() {
+    test_grouped_undo_and_forward_delete_vs_oracle();
+    var seed: u64 = 1729;
+    var t: usize = 0;
+    while (t < 100) {
+        run_single_trace(seed, 1000);
+        seed += 7919;
+        t += 1;
+    }
+}

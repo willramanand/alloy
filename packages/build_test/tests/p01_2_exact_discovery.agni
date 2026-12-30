@@ -1,0 +1,338 @@
+/// P01.2 real end-to-end verification:
+/// - Discover 100 tests with overlapping names across modules & standalone programs
+/// - Verify comments/strings are ignored, no user tests execute during discovery
+/// - Verify `studio.test-discovery/1` JSON output parses cleanly
+/// - Verify line insertions shift line numbers while preserving stable opaque IDs
+/// - Verify stale revision, missing ID, duplicate ID, context mismatch fail closed (0 started)
+/// - Verify EXACTLY 1 overlapping inline test executes (proven via side-effect marker files!)
+/// - Verify EXACTLY 1 overlapping program test executes (proven via side-effect marker files!)
+/// - Verify compatible substring filter mode runs the overlapping group labelled `"substring-group"`
+module p01_2_exact_discovery;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import studio_build_test::discovery;
+import studio_build_test::exact_runner;
+import studio_build_test::reports;
+
+const AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn write_str(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing fixture file");
+}
+
+fn find_id_by_qual(disc: &discovery::TestDiscovery, qual: StringView, kind: discovery::TestKind): String {
+    let ts = disc.tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        if (ts[i].qualified_name.view() == qual && ts[i].kind.eq(kind)) {
+            return ts[i].id.clone();
+        }
+        i += 1;
+    }
+    assert(false, "expected test not found in discovery");
+    return String::new();
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "failed creating tempdir");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let root_pv = PathView::new(root.view());
+    let src_dir = root_pv.join("src");
+    let tests_dir = root_pv.join("tests");
+    let markers_dir = root_pv.join("markers");
+    discard fs::create_dir_all(&src_dir);
+    discard fs::create_dir_all(&tests_dir);
+    discard fs::create_dir_all(&markers_dir);
+
+    let manifest_p = root_pv.join("agni.toml");
+    let manifest_pv = manifest_p.as_path_view();
+    write_str(
+        &manifest_pv,
+        "[package]\nname = \"overlap_fixture\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+
+    // Marker path helper (use forward slashes for Agni string literals)
+    var markers_escaped = String::new();
+    let mb = markers_dir.as_path_view().to_string_lossy();
+    let mbs = mb.as_bytes();
+    var mi: usize = 0;
+    while (mi < mbs.len()) {
+        if (mbs[mi] == b'\\') {
+            markers_escaped.push_byte(b'/');
+        } else {
+            markers_escaped.push_byte(mbs[mi]);
+        }
+        mi += 1;
+    }
+
+    // Build src/lib.agni importing 4 sub-modules and defining 18 inline tests
+    var lib_src = String::from(
+        "module lib;\nimport std::fs;\nimport std::string::StringView;\nimport storage;\nimport storage_v2;\nimport alpha;\nimport beta;\n\n"
+    );
+    lib_src.push_str("// test \"commented_fake\" { assert(false); }\n");
+    lib_src.push_str("pub fn decoy(): StringView { return \"test \\\"string_fake\\\"\"; }\n\n");
+    let lib_names = [
+        "open", "open_slow", "open_fast", "open_v2", "open_ro",
+        "close", "close_all", "close_force", "read", "read_all",
+        "read_exact", "write", "write_all", "write_sync", "flush",
+        "flush_all", "sync", "sync_data"
+    ];
+    var i: usize = 0;
+    while (i < 18) {
+        lib_src.push_str("@test::tag(\"unit\", \"lib\")\ntest \"");
+        lib_src.push_str(lib_names[i]);
+        lib_src.push_str("\" {\n    assert(true);\n}\n\n");
+        i += 1;
+    }
+    let lib_p = src_dir.as_path_view().join("lib.agni");
+    let lib_pv = lib_p.as_path_view();
+    write_str(&lib_pv, lib_src.view());
+
+    // Build src/storage.agni with 20 overlapping tests that write side-effect marker files!
+    var storage_src = String::from("module storage;\nimport std::fs;\n\n");
+    let storage_names = [
+        "open", "open_slow", "open_fast", "open_read", "open_write",
+        "open_create", "open_trunc", "open_append", "open_excl", "open_sync",
+        "close", "close_slow", "close_fast", "close_graceful", "close_force",
+        "stat", "stat_link", "stat_dir", "stat_file", "stat_meta"
+    ];
+    i = 0;
+    while (i < 20) {
+        if (i == 1) {
+            storage_src.push_str("@test::serial\n");
+        }
+        storage_src.push_str("@test::tag(\"storage\")\ntest \"");
+        storage_src.push_str(storage_names[i]);
+        storage_src.push_str("\" {\n");
+        // Write marker file for open / open_slow / open_fast so we prove exact execution!
+        if (i < 3) {
+            storage_src.push_str("    discard fs::write_file(\"");
+            storage_src.push_str(markers_escaped.view());
+            storage_src.push_str("/storage_");
+            storage_src.push_str(storage_names[i]);
+            storage_src.push_str(".ran\", b\"1\");\n");
+        }
+        storage_src.push_str("    assert(1 + 1 == 2);\n}\n\n");
+        i += 1;
+    }
+    let storage_p = src_dir.as_path_view().join("storage.agni");
+    let storage_pv = storage_p.as_path_view();
+    write_str(&storage_pv, storage_src.view());
+
+    // Build src/storage_v2.agni (20 tests), src/alpha.agni (18 tests), src/beta.agni (18 tests)
+    // Total inline = 18 + 20 + 20 + 18 + 18 = 94 inline tests
+    let extra_mods = ["storage_v2", "alpha", "beta"];
+    let extra_counts: usize[3] = [20, 18, 18];
+    var m: usize = 0;
+    while (m < 3) {
+        var mod_src = String::from("module ");
+        mod_src.push_str(extra_mods[m]);
+        mod_src.push_str(";\nimport std::fs;\n\n");
+        var ti: usize = 0;
+        while (ti < extra_counts[m]) {
+            let nm = if (ti == 0) {
+                String::from("open")
+            } else if (ti == 1) {
+                String::from("open_slow")
+            } else if (ti == 2) {
+                String::from("open_fast")
+            } else {
+                var s = String::from("case_");
+                s.push_str(discovery::format_usize(ti).view());
+                move s
+            };
+            mod_src.push_str("test \"");
+            mod_src.push_str(nm.view());
+            mod_src.push_str("\" {\n");
+            if (m == 0 && ti == 0) {
+                mod_src.push_str("    discard fs::write_file(\"");
+                mod_src.push_str(markers_escaped.view());
+                mod_src.push_str("/storage_v2_open.ran\", b\"1\");\n");
+            }
+            mod_src.push_str("    assert(true);\n}\n\n");
+            ti += 1;
+        }
+        var fname = String::from(extra_mods[m]);
+        fname.push_str(".agni");
+        let mp = src_dir.as_path_view().join(fname.view());
+        let mpv = mp.as_path_view();
+        write_str(&mpv, mod_src.view());
+        m += 1;
+    }
+
+    // Build 6 standalone test programs in tests/*.agni (total = 94 + 6 = 100 tests!)
+    let prog_stems = ["open", "open_slow", "open_fast", "close", "read", "write"];
+    i = 0;
+    while (i < 6) {
+        var psrc = String::from("module ");
+        psrc.push_str(prog_stems[i]);
+        psrc.push_str(";\nimport std::fs;\nfn main() {\n");
+        if (i < 3) {
+            psrc.push_str("    discard fs::write_file(\"");
+            psrc.push_str(markers_escaped.view());
+            psrc.push_str("/prog_");
+            psrc.push_str(prog_stems[i]);
+            psrc.push_str(".ran\", b\"1\");\n");
+        }
+        psrc.push_str("    assert(true);\n}\n");
+        var pfile = String::from(prog_stems[i]);
+        pfile.push_str(".agni");
+        let pp = tests_dir.as_path_view().join(pfile.view());
+        let ppv = pp.as_path_view();
+        write_str(&ppv, psrc.view());
+        i += 1;
+    }
+
+    // 1. Discover all 100 tests WITHOUT executing user code
+    let disc1 = discovery::discover_package(root.view(), "ctx-1");
+    assert(disc1.complete, "discovery should be complete");
+    assert(disc1.tests.len() == 100, "expected exactly 100 discovered tests (94 inline + 6 programs)");
+
+    // No marker file may exist after discovery!
+    let m_open = markers_dir.as_path_view().join("storage_open.ran");
+    let m_open_exists = match fs::exists(&m_open) {
+        ok(v) => v,
+        err(_) => true,
+    };
+    assert(!m_open_exists, "discovery must NOT execute user tests");
+
+    // Verify studio.test-discovery/1 JSON is valid
+    let disc_json = disc1.to_json();
+    var parsed_ok = false;
+    match json::parse(disc_json.view()) {
+        ok(doc) => {
+            let r = doc.root();
+            parsed_ok = (r.get("schema").as_str() ?? "") == "studio.test-discovery/1" &&
+                r.get("tests").len() == 100;
+        },
+        err(_) => {},
+    }
+    assert(parsed_ok, "studio.test-discovery/1 JSON must parse with 100 entries");
+
+    // Verify tags and serial parsed properly
+    let id_storage_open = find_id_by_qual(&disc1, "storage::open", discovery::TestKind::inline_test);
+    let id_storage_open_slow = find_id_by_qual(&disc1, "storage::open_slow", discovery::TestKind::inline_test);
+    let id_prog_open = find_id_by_qual(&disc1, "open", discovery::TestKind::program_test);
+    assert(id_storage_open.view() != id_storage_open_slow.view(), "overlapping tests must have distinct IDs");
+
+    let hits_slow = disc1.find_indices_by_id(id_storage_open_slow.view());
+    assert(hits_slow.len() == 1, "expected unique hit for storage::open_slow");
+    assert(disc1.tests.as_slice()[hits_slow.as_slice()[0]].serial, "expected @test::serial preserved");
+    let hits_open = disc1.find_indices_by_id(id_storage_open.view());
+    let orig_line = disc1.tests.as_slice()[hits_open.as_slice()[0]].range.line;
+    assert(disc1.tests.as_slice()[hits_open.as_slice()[0]].tags.len() == 1, "expected @test::tag preserved");
+
+    // 2. Insert 10 unrelated lines at top of src/storage.agni -> IDs MUST survive, line shifts +10!
+    var shifted_storage = String::from("// line1\n// line2\n// line3\n// line4\n// line5\n// line6\n// line7\n// line8\n// line9\n// line10\n");
+    shifted_storage.push_str(storage_src.view());
+    write_str(&storage_pv, shifted_storage.view());
+
+    let disc2 = discovery::discover_package(root.view(), "ctx-1");
+    assert(disc2.complete, "re-discovery should be complete");
+    assert(disc2.tests.len() == 100, "re-discovery count should remain 100");
+    assert(disc2.revision.view() != disc1.revision.view(), "revision must change on file edit");
+    let id_storage_open_after = find_id_by_qual(&disc2, "storage::open", discovery::TestKind::inline_test);
+    assert(id_storage_open_after.view() == id_storage_open.view(), "stable ID must survive line insertions");
+    let hits_open2 = disc2.find_indices_by_id(id_storage_open_after.view());
+    let shifted_line = disc2.tests.as_slice()[hits_open2.as_slice()[0]].range.line;
+    assert(shifted_line == orig_line + 10, "line number must shift by +10");
+
+    let base_opts = reports::AgniInvocationOptions::default();
+
+    // 3. Fail-closed checks: stale revision, missing ID, duplicate ID, context mismatch
+    var req_stale = ArrayList<String>::new();
+    req_stale.push(id_storage_open.clone());
+    let r_stale = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc2, "ctx-1", disc1.revision.view(), &req_stale, "inv-stale", &base_opts
+    );
+    assert(r_stale.exit_code != 0, "stale revision must fail closed");
+    assert(r_stale.started_count == 0, "stale revision must start 0 tests");
+    assert(r_stale.rejected.len() == 1, "stale revision must populate rejected set");
+
+    var req_miss = ArrayList<String>::new();
+    req_miss.push(String::from("tid_does_not_exist"));
+    let r_miss = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc2, "ctx-1", disc2.revision.view(), &req_miss, "inv-miss", &base_opts
+    );
+    assert(r_miss.started_count == 0 && r_miss.rejected.len() == 1, "missing ID must fail closed");
+
+    var req_dup = ArrayList<String>::new();
+    req_dup.push(id_storage_open.clone());
+    req_dup.push(id_storage_open.clone());
+    let r_dup = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc2, "ctx-1", disc2.revision.view(), &req_dup, "inv-dup", &base_opts
+    );
+    assert(r_dup.started_count == 0 && r_dup.rejected.len() == 1, "duplicate ID must fail closed");
+
+    let r_ctx = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc2, "wrong-ctx", disc2.revision.view(), &req_stale, "inv-ctx", &base_opts
+    );
+    assert(r_ctx.started_count == 0 && r_ctx.rejected.len() == 1, "context mismatch must fail closed");
+
+    // 4. Exact execution of ONLY `storage::open` (real agni 0.18.0!)
+    var req_one = ArrayList<String>::new();
+    req_one.push(id_storage_open_after.clone());
+    let r_one = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc2, "ctx-1", disc2.revision.view(), &req_one, "inv-exact-1", &base_opts
+    );
+    assert(r_one.exit_code == 0, "exact storage::open must succeed");
+    assert(r_one.mode_label.view() == "exact", "mode must be labelled exact");
+    assert(r_one.selected_count == 1 && r_one.started_count == 1 && r_one.finished_count == 1, "exactly 1 test must run");
+    assert(r_one.passed_count == 1 && r_one.failed_count == 0, "storage::open must pass");
+
+    // Verify side-effect markers: ONLY storage_open.ran exists!
+    let s_open_path = markers_dir.as_path_view().join("storage_open.ran");
+    let s_slow_path = markers_dir.as_path_view().join("storage_open_slow.ran");
+    let s_fast_path = markers_dir.as_path_view().join("storage_open_fast.ran");
+    let s_v2_path = markers_dir.as_path_view().join("storage_v2_open.ran");
+    let p_open_path = markers_dir.as_path_view().join("prog_open.ran");
+    let s_open_ran = match fs::exists(&s_open_path) { ok(v) => v, err(_) => false, };
+    let s_slow_ran = match fs::exists(&s_slow_path) { ok(v) => v, err(_) => true, };
+    let s_fast_ran = match fs::exists(&s_fast_path) { ok(v) => v, err(_) => true, };
+    let s_v2_ran = match fs::exists(&s_v2_path) { ok(v) => v, err(_) => true, };
+    let p_open_pre = match fs::exists(&p_open_path) { ok(v) => v, err(_) => true, };
+    assert(s_open_ran, "storage_open must have executed");
+    assert(!s_slow_ran, "storage_open_slow must NOT have executed");
+    assert(!s_fast_ran, "storage_open_fast must NOT have executed");
+    assert(!s_v2_ran, "storage_v2_open must NOT have executed");
+    assert(!p_open_pre, "prog_open must NOT have executed");
+
+    // 5. Exact execution of ONLY standalone program `tests/open.agni`
+    var req_prog = ArrayList<String>::new();
+    req_prog.push(move id_prog_open);
+    let r_prog = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc2, "ctx-1", disc2.revision.view(), &req_prog, "inv-exact-prog", &base_opts
+    );
+    assert(r_prog.exit_code == 0, "exact program open.agni must succeed");
+    assert(r_prog.selected_count == 1 && r_prog.passed_count == 1, "exactly 1 program must pass");
+    let p_slow_path = markers_dir.as_path_view().join("prog_open_slow.ran");
+    let p_fast_path = markers_dir.as_path_view().join("prog_open_fast.ran");
+    let p_open_ran = match fs::exists(&p_open_path) { ok(v) => v, err(_) => false, };
+    let p_slow_ran = match fs::exists(&p_slow_path) { ok(v) => v, err(_) => true, };
+    let p_fast_ran = match fs::exists(&p_fast_path) { ok(v) => v, err(_) => true, };
+    assert(p_open_ran, "prog_open must have executed");
+    assert(!p_slow_ran, "prog_open_slow must NOT have executed");
+    assert(!p_fast_ran, "prog_open_fast must NOT have executed");
+
+    // 6. Compatible substring filter mode explicitly labelled `"substring-group"`
+    let r_sub = exact_runner::run_substring_filter(
+        AGNI_BIN, &disc2, "storage::open", "inv-sub-1", &base_opts
+    );
+    assert(r_sub.mode_label.view() == "substring-group", "substring mode must be labelled substring-group");
+    assert(r_sub.passed_count == 10, "substring 'storage::open' must match all 10 storage::open* tests");
+}

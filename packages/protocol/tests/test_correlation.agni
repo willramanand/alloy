@@ -1,0 +1,358 @@
+module test_correlation;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import studio_protocol::keys::{
+    AnalysisKey,
+    Completeness,
+    DocumentKey,
+    ExactTestDiscovery,
+    ExactTestEntry,
+    KeyAllocator,
+    Observation,
+    SnapshotKey,
+    SourceRange,
+    ViewKey,
+    resolve_exact_tests,
+};
+import studio_protocol::correlation::{
+    ReplyEnvelope,
+    RequestTracker,
+};
+
+fn main() {
+    var alloc = KeyAllocator::new();
+    let ws: u64 = 1;
+    var tracker = RequestTracker::new(alloc.alloc_session_id());
+
+    var epoch_toolchain = alloc.alloc_toolchain_epoch();
+    var epoch_server = alloc.alloc_server_epoch();
+    var graph_rev: u64 = 1;
+    let options_rev: u64 = 1;
+
+    // Track 20 distinct logical files, each reopened and edited across the replay.
+    let file_count: usize = 20;
+    var file_ids = ArrayList<u64>::new();
+    var open_gens = ArrayList<u64>::new();
+    var revisions = ArrayList<u64>::new();
+    var view_gens = ArrayList<u64>::new();
+    var active_keys = ArrayList<AnalysisKey>::new();
+
+    var f: usize = 0;
+    while (f < file_count) {
+        let fid = alloc.alloc_file_id();
+        let ogen = alloc.alloc_open_generation();
+        let vgen = alloc.alloc_view_generation();
+        let dkey = DocumentKey::new(ws, fid, ogen);
+        let akey = AnalysisKey::new(SnapshotKey::new(dkey, 1), epoch_toolchain, graph_rev, options_rev, epoch_server);
+        tracker.set_document_key(akey);
+        tracker.set_view_key(ViewKey::new(fid, vgen, 1));
+        file_ids.push(fid);
+        open_gens.push(ogen);
+        revisions.push(1);
+        view_gens.push(vgen);
+        active_keys.push(akey);
+        f += 1;
+    }
+
+    // Record exact expected key for every issued request to verify ZERO cross-context accepts.
+    var req_ids = ArrayList<u64>::new();
+    var req_keys = ArrayList<AnalysisKey>::new();
+    var req_sessions = ArrayList<u64>::new();
+    var req_versions = ArrayList<u32>::new();
+    var req_view_gens = ArrayList<u64>::new();
+    var req_cancelled = ArrayList<bool>::new();
+
+    let total_reqs: usize = 1000;
+    var i: usize = 0;
+    while (i < total_reqs) {
+        let slot = i % file_count;
+        let rid = alloc.alloc_request_id();
+        let ver: u32 = 1;
+        let akey = active_keys[slot];
+        let vkey = ViewKey::new(file_ids[slot], view_gens[slot], 1);
+        tracker.register_request(rid, akey, vkey, ver, 128, true);
+
+        req_ids.push(rid);
+        req_keys.push(akey);
+        req_sessions.push(tracker.active_session());
+        req_versions.push(ver);
+        req_view_gens.push(vkey.view_generation);
+        req_cancelled.push(false);
+
+        // Deterministic mutations:
+        if (i % 7 == 0) {
+            let found = tracker.cancel_request(rid);
+            assert(found, "cancel must locate registered pending request");
+            req_cancelled[i] = true;
+        }
+        if (i % 19 == 0) {
+            // Document edit: bump revision
+            revisions[slot] += 1;
+            let dkey = DocumentKey::new(ws, file_ids[slot], open_gens[slot]);
+            let next_key = AnalysisKey::new(
+                SnapshotKey::new(dkey, revisions[slot]),
+                epoch_toolchain,
+                graph_rev,
+                options_rev,
+                epoch_server
+            );
+            tracker.set_document_key(next_key);
+            active_keys[slot] = next_key;
+        }
+        if (i % 43 == 0) {
+            // Close and reopen same URI (generation bump!)
+            let old_doc = DocumentKey::new(ws, file_ids[slot], open_gens[slot]);
+            tracker.close_document(old_doc);
+            let new_ogen = alloc.alloc_open_generation();
+            open_gens[slot] = new_ogen;
+            revisions[slot] = 1;
+            let new_doc = DocumentKey::new(ws, file_ids[slot], new_ogen);
+            let next_key = AnalysisKey::new(
+                SnapshotKey::new(new_doc, 1),
+                epoch_toolchain,
+                graph_rev,
+                options_rev,
+                epoch_server
+            );
+            tracker.set_document_key(next_key);
+            active_keys[slot] = next_key;
+        }
+        if (i % 97 == 0) {
+            // Bump view generation for pane
+            let next_vgen = alloc.alloc_view_generation();
+            view_gens[slot] = next_vgen;
+            tracker.bump_view_generation(file_ids[slot], next_vgen, 2);
+        }
+        if (i == 300 || i == 700) {
+            // Toolchain epoch switch
+            epoch_toolchain = alloc.alloc_toolchain_epoch();
+            graph_rev += 1;
+            var k: usize = 0;
+            while (k < file_count) {
+                let dkey = DocumentKey::new(ws, file_ids[k], open_gens[k]);
+                let next_key = AnalysisKey::new(
+                    SnapshotKey::new(dkey, revisions[k]),
+                    epoch_toolchain,
+                    graph_rev,
+                    options_rev,
+                    epoch_server
+                );
+                tracker.set_document_key(next_key);
+                active_keys[k] = next_key;
+                k += 1;
+            }
+        }
+        if (i == 500 || i == 850) {
+            // Server restart: bump server_epoch + switch session
+            epoch_server = alloc.alloc_server_epoch();
+            tracker.switch_session(alloc.alloc_session_id());
+            var k: usize = 0;
+            while (k < file_count) {
+                let dkey = DocumentKey::new(ws, file_ids[k], open_gens[k]);
+                let next_key = AnalysisKey::new(
+                    SnapshotKey::new(dkey, revisions[k]),
+                    epoch_toolchain,
+                    graph_rev,
+                    options_rev,
+                    epoch_server
+                );
+                tracker.set_document_key(next_key);
+                active_keys[k] = next_key;
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+
+    // Replay ALL 1,000 UNPURGED requests in reversed (out-of-order) sequence first!
+    // Every stale rejection branch (cancelled, session, generation, analysis) must actually fire.
+    var accepted_stale: usize = 0;
+    var r: usize = total_reqs;
+    while (r > 0) {
+        r -= 1;
+        var reply = ReplyEnvelope::new(req_ids[r], req_versions[r]);
+        reply.ranges.push(SourceRange::new(0, 64));
+        let outcome = tracker.receive(&reply);
+        if (outcome.disposition == .publish_observation || outcome.disposition == .retain_cache_only) {
+            let expected_key = req_keys[r];
+            let slot = r % file_count;
+            let live_key = active_keys[slot];
+            if (req_cancelled[r] || req_sessions[r] != tracker.active_session() || expected_key != live_key) {
+                accepted_stale += 1;
+            }
+            if (outcome.disposition == .publish_observation && req_view_gens[r] != view_gens[slot]) {
+                accepted_stale += 1;
+            }
+        }
+    }
+    assert(accepted_stale == 0, "ZERO cross-context or cancelled replies may be accepted");
+    let c_replay = tracker.counters();
+    assert(c_replay.discarded_cancelled > 0, "replay must exercise cancelled discards");
+    assert(c_replay.discarded_session > 0, "replay must exercise session mismatch discards");
+    assert(c_replay.discarded_generation > 0, "replay must exercise open_generation mismatch discards");
+    assert(c_replay.discarded_analysis > 0, "replay must exercise analysis_key mismatch discards");
+    assert(c_replay.accepted_published > 0, "replay must accept matching live requests");
+    assert(c_replay.accepted_cache_only > 0, "replay must retain cache-only on view_generation change");
+
+    // Verify reopening same (workspace_id, file_id) WITHOUT calling close_document first
+    // still rejects old open_generation with discarded_generation counter bump.
+    let reopen_fid = file_ids[0];
+    let stale_ogen = open_gens[0];
+    let stale_reopen_id = alloc.alloc_request_id();
+    let stale_reopen_key = active_keys[0];
+    tracker.register_request(stale_reopen_id, stale_reopen_key, ViewKey::new(reopen_fid, view_gens[0], 1), 1, 64, true);
+    let bumped_ogen = alloc.alloc_open_generation();
+    open_gens[0] = bumped_ogen;
+    let new_reopen_key = AnalysisKey::new(
+        SnapshotKey::new(DocumentKey::new(ws, reopen_fid, bumped_ogen), 1),
+        epoch_toolchain,
+        graph_rev,
+        options_rev,
+        epoch_server
+    );
+    tracker.set_document_key(new_reopen_key);
+    active_keys[0] = new_reopen_key;
+    assert(stale_ogen != bumped_ogen, "reopen must bump open_generation");
+    let before_gen_cnt = tracker.counters().discarded_generation;
+    let stale_reopen_reply = ReplyEnvelope::new(stale_reopen_id, 1);
+    let reopen_out = tracker.receive(&stale_reopen_reply);
+    assert(reopen_out.disposition == .discard_generation_mismatch, "reopen without close must reject old generation");
+    assert(tracker.counters().discarded_generation == before_gen_cnt + 1, "must increment discarded_generation");
+
+    // Register a second batch of obsolete/cancelled/wrong-session requests and queued items,
+    // then verify purge_obsolete() clears them well within P01.3 bounds (<10ms cancel, <100ms purge).
+    var p: usize = 0;
+    while (p < 500) {
+        let pid = alloc.alloc_request_id();
+        tracker.register_request(pid, active_keys[p % file_count], ViewKey::new(file_ids[p % file_count], view_gens[p % file_count], 1), 1, 64, true);
+        if (p % 2 == 0) {
+            tracker.cancel_request(pid);
+        }
+        p += 1;
+    }
+    tracker.switch_session(alloc.alloc_session_id());
+    let purged = tracker.purge_obsolete();
+    assert(purged >= 500, "purge_obsolete must clear obsolete requests and queued work");
+    let c_after_purge = tracker.counters();
+    assert(c_after_purge.max_cancel_reg_us < 10000, "P01.3 cancel reg must be <10ms");
+    assert(c_after_purge.max_purge_us < 100000, "P01.3 purge obsolete must be <100ms");
+
+    // Re-issue a batch of fresh current requests so we verify publish_observation & retain_cache_only
+    // & version mismatch & invalid range on live entries as well.
+    let fresh_ok_id = alloc.alloc_request_id();
+    let fresh_cache_id = alloc.alloc_request_id();
+    let fresh_bad_ver_id = alloc.alloc_request_id();
+    let fresh_bad_range_id = alloc.alloc_request_id();
+    let fresh_unver_id = alloc.alloc_request_id();
+
+    let slot0_key = active_keys[0];
+    let slot0_view = ViewKey::new(file_ids[0], view_gens[0], 1);
+    tracker.register_request(fresh_ok_id, slot0_key, slot0_view, 2, 64, true);
+    tracker.register_request(fresh_bad_ver_id, slot0_key, slot0_view, 2, 64, true);
+    tracker.register_request(fresh_bad_range_id, slot0_key, slot0_view, 2, 64, true);
+    tracker.register_request(fresh_cache_id, slot0_key, ViewKey::new(file_ids[0], 999999, 1), 2, 64, true);
+
+    // Verify exact outcomes on fresh requests:
+    var ok_reply = ReplyEnvelope::new(fresh_ok_id, 2);
+    ok_reply.ranges.push(SourceRange::new(10, 20));
+    let ok_out = tracker.receive(&ok_reply);
+    assert(ok_out.disposition == .publish_observation, "matching fresh reply must publish");
+    assert(!ok_out.is_protocol_failure, "valid reply is not a protocol failure");
+
+    // Duplicate delivery of already-consumed request must be discarded as absent.
+    let dup_out = tracker.receive(&ok_reply);
+    assert(dup_out.disposition == .discard_absent, "replayed consumed ID must be discarded");
+
+    // View generation mismatch -> retain_cache_only
+    var cache_reply = ReplyEnvelope::new(fresh_cache_id, 2);
+    cache_reply.ranges.push(SourceRange::new(0, 10));
+    let cache_out = tracker.receive(&cache_reply);
+    assert(cache_out.disposition == .retain_cache_only, "view_generation mismatch must retain cache only");
+
+    // Reply version mismatch -> protocol failure + counter increment
+    let before_ver_mismatch = tracker.counters().protocol_version_mismatch;
+    var bad_ver_reply = ReplyEnvelope::new(fresh_bad_ver_id, 99);
+    bad_ver_reply.ranges.push(SourceRange::new(0, 10));
+    let ver_out = tracker.receive(&bad_ver_reply);
+    assert(ver_out.disposition == .discard_version_mismatch, "version mismatch must be discarded");
+    assert(ver_out.is_protocol_failure, "version mismatch must flag protocol failure");
+    assert(tracker.counters().protocol_version_mismatch == before_ver_mismatch + 1, "must count protocol mismatch");
+
+    // Invalid range for snapshot (end > 64) -> protocol failure
+    let before_bad_range = tracker.counters().protocol_invalid_range;
+    var bad_range_reply = ReplyEnvelope::new(fresh_bad_range_id, 2);
+    bad_range_reply.ranges.push(SourceRange::new(10, 65));
+    let range_out = tracker.receive(&bad_range_reply);
+    assert(range_out.disposition == .reject_invalid_range, "out-of-bounds range must be rejected");
+    assert(range_out.is_protocol_failure, "invalid range must flag protocol failure");
+    assert(tracker.counters().protocol_invalid_range == before_bad_range + 1, "must count invalid range");
+
+    // Unversioned notification -> hold_unconfirmed
+    let unver_reply = ReplyEnvelope::make_unversioned(fresh_unver_id);
+    let unver_out = tracker.receive(&unver_reply);
+    assert(unver_out.disposition == .hold_unconfirmed, "unversioned reply must be held unconfirmed");
+
+    // Verify Observation<T>.is_authoritative()
+    let obs_ok = Observation<i32>::ok_complete(1, slot0_key, slot0_view, 2, 42, false);
+    assert(obs_ok.is_authoritative(), "complete confirmed success is authoritative");
+    let obs_part = Observation<i32>::partial(2, slot0_key, slot0_view, 2, 42, String::from("incomplete graph"));
+    assert(!obs_part.is_authoritative(), "partial observation must never be authoritative");
+    let obs_empty = Observation<i32>::without_payload(3, slot0_key, slot0_view, 2, .empty, .complete, String::new());
+    assert(!obs_empty.is_authoritative(), "empty observation must not authorize transform");
+
+    // Verify Section 6.2 exact-test fail-closed resolver
+    var tests = ArrayList<ExactTestEntry>::new();
+    tests.push(ExactTestEntry {
+        id: String::from("case-391"),
+        kind: String::from("inline"),
+        package: String::from("store"),
+        qualified_name: String::from("storage::open"),
+        uri: String::from("file:///fixture/src/storage.agni"),
+        line: 11,
+        start_byte_col: 0,
+        end_byte_col: 19,
+    });
+    tests.push(ExactTestEntry {
+        id: String::from("case-dup"),
+        kind: String::from("inline"),
+        package: String::from("store"),
+        qualified_name: String::from("storage::a"),
+        uri: String::from("file:///fixture/src/storage.agni"),
+        line: 20,
+        start_byte_col: 0,
+        end_byte_col: 10,
+    });
+    tests.push(ExactTestEntry {
+        id: String::from("case-dup"),
+        kind: String::from("inline"),
+        package: String::from("store"),
+        qualified_name: String::from("storage::b"),
+        uri: String::from("file:///fixture/src/storage.agni"),
+        line: 30,
+        start_byte_col: 0,
+        end_byte_col: 10,
+    });
+    let disc = ExactTestDiscovery {
+        schema: String::from("studio.test-discovery/1"),
+        context: String::from("ctx-17"),
+        revision: String::from("graph-42"),
+        complete: true,
+        tests: move tests,
+    };
+    let req_ok: StringView[1] = ["case-391"];
+    let res_ok = resolve_exact_tests(&disc, "ctx-17", "graph-42", req_ok[0..1]);
+    assert(res_ok.all_accepted() && res_ok.accepted_ids.len() == 1, "exact test id must resolve");
+
+    let req_mixed: StringView[4] = ["case-391", "case-391", "case-dup", "case-missing"];
+    let res_mixed = resolve_exact_tests(&disc, "ctx-17", "graph-42", req_mixed[0..4]);
+    assert(!res_mixed.all_accepted(), "mixed invalid batch must fail closed");
+    assert(res_mixed.rejected.len() == 3, "must reject duplicated, ambiguous, and absent ids");
+
+    let res_stale = resolve_exact_tests(&disc, "ctx-17", "graph-41", req_ok[0..1]);
+    assert(!res_stale.all_accepted() && res_stale.rejected[0].reason == .stale_revision, "stale revision must reject");
+
+    let res_ctx = resolve_exact_tests(&disc, "ctx-18", "graph-42", req_ok[0..1]);
+    assert(!res_ctx.all_accepted() && res_ctx.rejected[0].reason == .context_mismatch, "context mismatch must reject");
+}

@@ -1,0 +1,1578 @@
+/// Balanced AVL indexed piece tree (`StudioDocument`) with immutable original buffer,
+/// append-only add buffer, scalar-safe line/UTF-16 checkpoints on original storage,
+/// adjacent-insert coalescing, and subtree-aggregated byte / LF / UTF-16 metrics.
+///
+/// Candidate C from the P00 storage decision table:
+/// - O(1) initial piece count (`piece_count() == 1` on `from_str`/`from_bytes`)
+/// - O(log P) byte / line / UTF-16 lookup and split/insert/delete
+/// - O(log P) in-place adjacent-insert coalescing (zero new pieces or allocations)
+/// - O(log(orig / 2048)) sub-piece metric computation & line seek inside large pieces
+module document;
+
+import coords;
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+
+const NONE: usize = 18446744073709551615;
+const CHECKPOINT_STRIDE_BYTES: usize = 2048;
+const MAX_ADD_PIECE_BYTES: usize = 4096;
+const MAX_AVL_DEPTH: usize = 64;
+
+/// A scalar-safe cumulative checkpoint inside the immutable original buffer.
+struct OrigCheckpoint {
+    byte_off: usize;
+    lf_count: usize;
+    utf16_units: usize;
+}
+
+/// Metrics describing a contiguous slice of `orig` or `add_buf`.
+struct PieceMetrics {
+    lf_count: usize;
+    utf16_units: usize;
+}
+
+/// Logical piece descriptor referencing either `orig` or `add_buf`.
+struct Piece {
+    is_add: bool;
+    start: usize;
+    len: usize;
+    lf_count: usize;
+    utf16_units: usize;
+}
+
+/// Arena-allocated AVL node aggregating subtree byte, LF, UTF-16, and piece counts.
+struct PieceNode {
+    piece: Piece;
+    left: usize;
+    right: usize;
+    height: u32;
+    sub_bytes: usize;
+    sub_lfs: usize;
+    sub_utf16: usize;
+    sub_pieces: usize;
+}
+
+/// High-performance indexed piece-table text document.
+/// Does NOT own an undo stack — callers drive edits via `transaction::DocumentBuffer`
+/// or non-recording raw splice primitives (`insert_raw`, `delete_raw`).
+pub struct StudioDocument {
+    orig: ArrayList<u8>;
+    orig_cp: ArrayList<OrigCheckpoint>;
+    add_buf: ArrayList<u8>;
+    nodes: ArrayList<PieceNode>;
+    free_list: ArrayList<usize>;
+    root: usize;
+    bom: coords::BomKind;
+    newline_mode: coords::NewlineKind;
+    rev: u64;
+}
+
+fn max_u32(a: u32, b: u32): u32 {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+fn min_usize(a: usize, b: usize): usize {
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+fn max_usize(a: usize, b: usize): usize {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+/// Computes `(lf_count, utf16_units)` across a scalar-aligned UTF-8 byte slice.
+fn scan_metrics(bytes: Slice<u8>): PieceMetrics {
+    var lfs: usize = 0;
+    var u16s: usize = 0;
+    var i: usize = 0;
+    let n = bytes.len();
+    while (i < n) {
+        let b = bytes[i];
+        if (b < 0x80) {
+            if (b == 10) {
+                lfs += 1;
+            }
+            u16s += 1;
+            i += 1;
+        } else if (b < 0xE0) {
+            u16s += 1;
+            i += 2;
+        } else if (b < 0xF0) {
+            u16s += 1;
+            i += 3;
+        } else {
+            u16s += 2;
+            i += 4;
+        }
+    }
+    return PieceMetrics { lf_count: lfs, utf16_units: u16s };
+}
+
+/// Builds scalar-safe, non-CRLF-splitting cumulative checkpoints every `CHECKPOINT_STRIDE_BYTES`.
+fn build_orig_checkpoints(bytes: Slice<u8>): ArrayList<OrigCheckpoint> {
+    var cps = ArrayList<OrigCheckpoint>::new();
+    let n = bytes.len();
+    if (n <= CHECKPOINT_STRIDE_BYTES) {
+        return cps;
+    }
+    cps.reserve((n / CHECKPOINT_STRIDE_BYTES) + 2);
+    var lfs: usize = 0;
+    var u16s: usize = 0;
+    var last_cp: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let b = bytes[i];
+        var step: usize = 1;
+        if (b < 0x80) {
+            if (b == 10) {
+                lfs += 1;
+            }
+            u16s += 1;
+            step = 1;
+        } else if (b < 0xE0) {
+            u16s += 1;
+            step = 2;
+        } else if (b < 0xF0) {
+            u16s += 1;
+            step = 3;
+        } else {
+            u16s += 2;
+            step = 4;
+        }
+        i += step;
+        if (i - last_cp >= CHECKPOINT_STRIDE_BYTES && i < n) {
+            // Avoid placing a checkpoint between CR and LF.
+            if (!(bytes[i - 1] == 13 && bytes[i] == 10)) {
+                cps.push(OrigCheckpoint { byte_off: i, lf_count: lfs, utf16_units: u16s });
+                last_cp = i;
+            }
+        }
+    }
+    return cps;
+}
+
+/// Lower bound in `cps`: smallest index with `cps[idx].byte_off >= target`.
+fn cp_lower_bound_byte(cps: Slice<OrigCheckpoint>, target: usize): usize {
+    var lo: usize = 0;
+    var hi = cps.len();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (cps[mid].byte_off < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Upper bound - 1 in `cps`: largest index with `cps[idx].byte_off <= target`, or `NONE`.
+fn cp_last_le_byte(cps: Slice<OrigCheckpoint>, target: usize): usize {
+    var lo: usize = 0;
+    var hi = cps.len();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (cps[mid].byte_off <= target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) {
+        return NONE;
+    }
+    return lo - 1;
+}
+
+/// Computes `(lf_count, utf16_units)` for `orig[start..end]` using checkpoints in O(log C) + <=2 KiB scan.
+fn orig_range_metrics(orig: Slice<u8>, cps: Slice<OrigCheckpoint>, start: usize, end: usize): PieceMetrics {
+    if (start >= end) {
+        return PieceMetrics { lf_count: 0, utf16_units: 0 };
+    }
+    if (end - start <= CHECKPOINT_STRIDE_BYTES || cps.is_empty()) {
+        return scan_metrics(orig[start..end]);
+    }
+    let first_idx = cp_lower_bound_byte(cps, start);
+    let last_idx = cp_last_le_byte(cps, end);
+    if (first_idx < cps.len() && last_idx != NONE && first_idx < last_idx) {
+        let c0 = cps[first_idx];
+        let c1 = cps[last_idx];
+        let head = scan_metrics(orig[start..c0.byte_off]);
+        let tail = scan_metrics(orig[c1.byte_off..end]);
+        return PieceMetrics {
+            lf_count: head.lf_count + (c1.lf_count - c0.lf_count) + tail.lf_count,
+            utf16_units: head.utf16_units + (c1.utf16_units - c0.utf16_units) + tail.utf16_units,
+        };
+    }
+    return scan_metrics(orig[start..end]);
+}
+
+/// Creates an empty `StudioDocument`.
+pub fn StudioDocument::new(): StudioDocument {
+    return StudioDocument {
+        orig: ArrayList<u8>::new(),
+        orig_cp: ArrayList<OrigCheckpoint>::new(),
+        add_buf: ArrayList<u8>::new(),
+        nodes: ArrayList<PieceNode>::new(),
+        free_list: ArrayList<usize>::new(),
+        root: NONE,
+        bom: .none,
+        newline_mode: .none,
+        rev: 0,
+    };
+}
+
+/// Constructs a `StudioDocument` from validated UTF-8 text as a single initial piece.
+pub fn StudioDocument::from_str(text: StringView): StudioDocument {
+    var doc = StudioDocument::new();
+    let bytes = text.bytes();
+    if (bytes.is_empty()) {
+        return doc;
+    }
+    doc.bom = coords::detect_bom(bytes);
+    doc.newline_mode = coords::detect_newline_kind(bytes);
+    doc.orig.reserve(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        doc.orig.push(bytes[i]);
+        i += 1;
+    }
+    let orig_sl = doc.orig.as_slice();
+    doc.orig_cp = build_orig_checkpoints(orig_sl);
+    let m = orig_range_metrics(orig_sl, doc.orig_cp.as_slice(), 0, orig_sl.len());
+    let p = Piece {
+        is_add: false,
+        start: 0,
+        len: orig_sl.len(),
+        lf_count: m.lf_count,
+        utf16_units: m.utf16_units,
+    };
+    doc.root = doc.alloc_node(p);
+    return doc;
+}
+
+/// Constructs a `StudioDocument` from raw UTF-8 bytes, failing on malformed UTF-8.
+pub fn StudioDocument::from_utf8_bytes(bytes: Slice<u8>): StudioDocument fails coords::CoordError {
+    try coords::validate_utf8_bytes(bytes);
+    match utf8::view(bytes) {
+        ok(v) => {
+            return ok(StudioDocument::from_str(v));
+        },
+        err(_) => {
+            return err(coords::CoordError::invalid_utf8);
+        },
+    };
+}
+
+/// Total UTF-8 byte length in O(1).
+pub fn StudioDocument.byte_len(): usize {
+    if (self.root == NONE) {
+        return 0;
+    }
+    return self.nodes[self.root].sub_bytes;
+}
+
+/// Total line count (`LF_count + 1`) in O(1).
+pub fn StudioDocument.line_count(): usize {
+    if (self.root == NONE) {
+        return 1;
+    }
+    return self.nodes[self.root].sub_lfs + 1;
+}
+
+/// Total UTF-16 code-unit length in O(1).
+pub fn StudioDocument.utf16_len(): usize {
+    if (self.root == NONE) {
+        return 0;
+    }
+    return self.nodes[self.root].sub_utf16;
+}
+
+/// Active piece count in O(1).
+pub fn StudioDocument.piece_count(): usize {
+    if (self.root == NONE) {
+        return 0;
+    }
+    return self.nodes[self.root].sub_pieces;
+}
+
+/// Detected leading BOM metadata.
+pub fn StudioDocument.bom_kind(): coords::BomKind => self.bom;
+
+/// Detected newline convention metadata.
+pub fn StudioDocument.newline_kind(): coords::NewlineKind => self.newline_mode;
+
+/// Current monotonically increasing revision counter.
+pub fn StudioDocument.revision(): u64 => self.rev;
+
+/// Sets the document revision (managed by `transaction::DocumentBuffer`).
+pub mut fn StudioDocument.set_revision(next_rev: u64) {
+    self.rev = next_rev;
+}
+
+/// Returns the height of the AVL piece tree.
+pub fn StudioDocument.tree_height(): u32 {
+    if (self.root == NONE) {
+        return 0;
+    }
+    return self.nodes[self.root].height;
+}
+
+/// Allocates or reuses a node index from the arena.
+mut fn StudioDocument.alloc_node(p: Piece): usize {
+    let node = PieceNode {
+        piece: p,
+        left: NONE,
+        right: NONE,
+        height: 1,
+        sub_bytes: p.len,
+        sub_lfs: p.lf_count,
+        sub_utf16: p.utf16_units,
+        sub_pieces: 1,
+    };
+    if let idx = self.free_list.pop() {
+        self.nodes[idx] = node;
+        return idx;
+    }
+    let idx = self.nodes.len();
+    self.nodes.push(node);
+    return idx;
+}
+
+mut fn StudioDocument.free_node(idx: usize) {
+    self.free_list.push(idx);
+}
+
+fn StudioDocument.node_height(idx: usize): u32 {
+    if (idx == NONE) {
+        return 0;
+    }
+    return self.nodes[idx].height;
+}
+
+fn StudioDocument.node_bytes(idx: usize): usize {
+    if (idx == NONE) {
+        return 0;
+    }
+    return self.nodes[idx].sub_bytes;
+}
+
+fn StudioDocument.node_lfs(idx: usize): usize {
+    if (idx == NONE) {
+        return 0;
+    }
+    return self.nodes[idx].sub_lfs;
+}
+
+fn StudioDocument.node_utf16(idx: usize): usize {
+    if (idx == NONE) {
+        return 0;
+    }
+    return self.nodes[idx].sub_utf16;
+}
+
+fn StudioDocument.node_pieces(idx: usize): usize {
+    if (idx == NONE) {
+        return 0;
+    }
+    return self.nodes[idx].sub_pieces;
+}
+
+mut fn StudioDocument.pull_up(idx: usize) {
+    var n = self.nodes[idx];
+    let l = n.left;
+    let r = n.right;
+    n.height = 1 + max_u32(self.node_height(l), self.node_height(r));
+    n.sub_bytes = self.node_bytes(l) + n.piece.len + self.node_bytes(r);
+    n.sub_lfs = self.node_lfs(l) + n.piece.lf_count + self.node_lfs(r);
+    n.sub_utf16 = self.node_utf16(l) + n.piece.utf16_units + self.node_utf16(r);
+    n.sub_pieces = self.node_pieces(l) + 1 + self.node_pieces(r);
+    self.nodes[idx] = n;
+}
+
+mut fn StudioDocument.rotate_left(x: usize): usize {
+    let y = self.nodes[x].right;
+    let t2 = self.nodes[y].left;
+    var xn = self.nodes[x];
+    xn.right = t2;
+    self.nodes[x] = xn;
+    var yn = self.nodes[y];
+    yn.left = x;
+    self.nodes[y] = yn;
+    self.pull_up(x);
+    self.pull_up(y);
+    return y;
+}
+
+mut fn StudioDocument.rotate_right(y: usize): usize {
+    let x = self.nodes[y].left;
+    let t2 = self.nodes[x].right;
+    var yn = self.nodes[y];
+    yn.left = t2;
+    self.nodes[y] = yn;
+    var xn = self.nodes[x];
+    xn.right = y;
+    self.nodes[x] = xn;
+    self.pull_up(y);
+    self.pull_up(x);
+    return x;
+}
+
+fn StudioDocument.balance_factor(idx: usize): i64 {
+    let lh = self.node_height(self.nodes[idx].left) as i64;
+    let rh = self.node_height(self.nodes[idx].right) as i64;
+    return lh - rh;
+}
+
+mut fn StudioDocument.rebalance_node(idx: usize): usize {
+    self.pull_up(idx);
+    let bf = self.balance_factor(idx);
+    if (bf > 1) {
+        let l = self.nodes[idx].left;
+        if (self.balance_factor(l) < 0) {
+            var n = self.nodes[idx];
+            n.left = self.rotate_left(l);
+            self.nodes[idx] = n;
+        }
+        return self.rotate_right(idx);
+    }
+    if (bf < -1) {
+        let r = self.nodes[idx].right;
+        if (self.balance_factor(r) > 0) {
+            var n = self.nodes[idx];
+            n.right = self.rotate_right(r);
+            self.nodes[idx] = n;
+        }
+        return self.rotate_left(idx);
+    }
+    return idx;
+}
+
+mut fn StudioDocument.rebalance_path(path: Slice<usize>, dirs: Slice<u8>, depth: usize) {
+    var d = depth;
+    while (d > 0) {
+        d -= 1;
+        let idx = path[d];
+        let new_sub = self.rebalance_node(idx);
+        if (d == 0) {
+            self.root = new_sub;
+        } else {
+            let parent = path[d - 1];
+            var pn = self.nodes[parent];
+            if (dirs[d - 1] == 0) {
+                pn.left = new_sub;
+            } else {
+                pn.right = new_sub;
+            }
+            self.nodes[parent] = pn;
+        }
+    }
+}
+
+fn StudioDocument.piece_bytes(p: Piece, rel_s: usize, rel_e: usize): Slice<u8> {
+    let s = p.start + rel_s;
+    let e = p.start + rel_e;
+    if (p.is_add) {
+        return self.add_buf.as_slice()[s..e];
+    }
+    return self.orig.as_slice()[s..e];
+}
+
+fn StudioDocument.make_subpiece(is_add: bool, start: usize, len: usize): Piece {
+    if (len == 0) {
+        return Piece { is_add: is_add, start: start, len: 0, lf_count: 0, utf16_units: 0 };
+    }
+    let m = if (is_add) {
+        scan_metrics(self.add_buf.as_slice()[start..(start + len)])
+    } else {
+        orig_range_metrics(self.orig.as_slice(), self.orig_cp.as_slice(), start, start + len)
+    };
+    return Piece {
+        is_add: is_add,
+        start: start,
+        len: len,
+        lf_count: m.lf_count,
+        utf16_units: m.utf16_units,
+    };
+}
+
+/// Inserts a new piece at the exact left/right neighbor of an existing node found by `path[0..depth]`.
+/// `insert_after == false` inserts immediately before `path[depth-1]`; `true` inserts immediately after.
+mut fn StudioDocument.insert_adjacent_by_path(
+    base_path: Slice<usize>,
+    base_dirs: Slice<u8>,
+    base_depth: usize,
+    insert_after: bool,
+    new_piece: Piece
+) {
+    let new_idx = self.alloc_node(new_piece);
+    if (base_depth == 0) {
+        self.root = new_idx;
+        return;
+    }
+    var path: usize[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var dirs: u8[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var depth = base_depth;
+    var i: usize = 0;
+    while (i < base_depth) {
+        path[i] = base_path[i];
+        dirs[i] = base_dirs[i];
+        i += 1;
+    }
+    let target = path[depth - 1];
+    if (!insert_after) {
+        if (self.nodes[target].left == NONE) {
+            var tn = self.nodes[target];
+            tn.left = new_idx;
+            self.nodes[target] = tn;
+            dirs[depth - 1] = 0;
+        } else {
+            dirs[depth - 1] = 0;
+            var cur = self.nodes[target].left;
+            while (self.nodes[cur].right != NONE) {
+                path[depth] = cur;
+                dirs[depth] = 1;
+                depth += 1;
+                cur = self.nodes[cur].right;
+            }
+            var cn = self.nodes[cur];
+            cn.right = new_idx;
+            self.nodes[cur] = cn;
+            path[depth] = cur;
+            dirs[depth] = 1;
+            depth += 1;
+        }
+    } else {
+        if (self.nodes[target].right == NONE) {
+            var tn = self.nodes[target];
+            tn.right = new_idx;
+            self.nodes[target] = tn;
+            dirs[depth - 1] = 1;
+        } else {
+            dirs[depth - 1] = 1;
+            var cur = self.nodes[target].right;
+            while (self.nodes[cur].left != NONE) {
+                path[depth] = cur;
+                dirs[depth] = 0;
+                depth += 1;
+                cur = self.nodes[cur].left;
+            }
+            var cn = self.nodes[cur];
+            cn.left = new_idx;
+            self.nodes[cur] = cn;
+            path[depth] = cur;
+            dirs[depth] = 0;
+            depth += 1;
+        }
+    }
+    self.rebalance_path(path[0..depth], dirs[0..depth], depth);
+}
+
+/// Inserts a new piece at document byte offset `pos` (clamped to `byte_len()`), coalescing with
+/// an immediately preceding append-tip `add` piece whenever possible.
+mut fn StudioDocument.insert_piece_at(pos: usize, piece: Piece) {
+    if (piece.len == 0) {
+        return;
+    }
+    if (self.root == NONE) {
+        self.root = self.alloc_node(piece);
+        return;
+    }
+
+    var path: usize[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var dirs: u8[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var depth: usize = 0;
+    var cur = self.root;
+    var rem = min_usize(pos, self.byte_len());
+
+    // Locate target piece where `piece_start <= rem <= piece_end`.
+    // When `rem` sits on a boundary between two pieces, prefer the end of the LEFT piece
+    // so adjacent-insert coalescing hits immediately on sequential typing.
+    while (cur != NONE) {
+        let lb = self.node_bytes(self.nodes[cur].left);
+        let plen = self.nodes[cur].piece.len;
+        path[depth] = cur;
+        if (rem < lb) {
+            dirs[depth] = 0;
+            depth += 1;
+            cur = self.nodes[cur].left;
+        } else if (rem == lb) {
+            // Exact start of cur's piece: if left subtree exists, walk into left's rightmost
+            // so we prefer the end of the preceding piece (for coalescing).
+            if (self.nodes[cur].left != NONE) {
+                dirs[depth] = 0;
+                depth += 1;
+                cur = self.nodes[cur].left;
+                while (self.nodes[cur].right != NONE) {
+                    path[depth] = cur;
+                    dirs[depth] = 1;
+                    depth += 1;
+                    cur = self.nodes[cur].right;
+                }
+                path[depth] = cur;
+                depth += 1;
+                rem = self.nodes[cur].piece.len;
+                break;
+            }
+            depth += 1;
+            rem = 0;
+            break;
+        } else if (rem <= lb + plen) {
+            rem -= lb;
+            depth += 1;
+            break;
+        } else {
+            rem -= (lb + plen);
+            dirs[depth] = 1;
+            depth += 1;
+            cur = self.nodes[cur].right;
+        }
+    }
+
+    let target_idx = path[depth - 1];
+    let p = self.nodes[target_idx].piece;
+
+    if (rem == 0) {
+        // Check if previous in-order piece (or target itself?) can coalesce:
+        // we already descended to left's rightmost when left existed, so only possible if none exists.
+        self.insert_adjacent_by_path(path[0..depth], dirs[0..depth], depth, false, piece);
+        return;
+    }
+
+    if (rem == p.len) {
+        // Adjacent-insert coalescing: append directly into the piece ending at `add_buf.len()`,
+        // capped at MAX_ADD_PIECE_BYTES so lookups/splits remain strictly bounded.
+        if (p.is_add && piece.is_add && p.start + p.len == piece.start && p.len + piece.len <= MAX_ADD_PIECE_BYTES) {
+            var tn = self.nodes[target_idx];
+            tn.piece.len += piece.len;
+            tn.piece.lf_count += piece.lf_count;
+            tn.piece.utf16_units += piece.utf16_units;
+            self.nodes[target_idx] = tn;
+            var d = depth;
+            while (d > 0) {
+                d -= 1;
+                self.pull_up(path[d]);
+            }
+            return;
+        }
+        self.insert_adjacent_by_path(path[0..depth], dirs[0..depth], depth, true, piece);
+        return;
+    }
+
+    // Split target piece into [left_p, new_piece, right_p].
+    let left_p = self.make_subpiece(p.is_add, p.start, rem);
+    let right_p = self.make_subpiece(p.is_add, p.start + rem, p.len - rem);
+
+    // Replace target with left_p and update ancestor sums.
+    var tn = self.nodes[target_idx];
+    tn.piece = left_p;
+    self.nodes[target_idx] = tn;
+    var d = depth;
+    while (d > 0) {
+        d -= 1;
+        self.pull_up(path[d]);
+    }
+
+    // Insert right_p immediately after target, then insert new_piece immediately after target
+    // (which places it between left_p and right_p). Re-locate target cleanly for the second insert
+    // so both paths remain exact after any rotation.
+    let left_end_pos = min_usize(pos, self.byte_len());
+    self.insert_adjacent_by_path(path[0..depth], dirs[0..depth], depth, true, right_p);
+    self.insert_piece_at(left_end_pos, piece);
+}
+
+/// Removes the node at `path[depth-1]` from the AVL tree and rebalances.
+mut fn StudioDocument.remove_node_by_path(
+    base_path: Slice<usize>,
+    base_dirs: Slice<u8>,
+    base_depth: usize
+) {
+    var path: usize[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var dirs: u8[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var depth = base_depth;
+    var i: usize = 0;
+    while (i < base_depth) {
+        path[i] = base_path[i];
+        dirs[i] = base_dirs[i];
+        i += 1;
+    }
+
+    var target = path[depth - 1];
+    // If two children exist, swap piece payload with in-order successor (leftmost of right subtree).
+    if (self.nodes[target].left != NONE && self.nodes[target].right != NONE) {
+        let target_depth = depth - 1;
+        dirs[target_depth] = 1;
+        var cur = self.nodes[target].right;
+        while (self.nodes[cur].left != NONE) {
+            path[depth] = cur;
+            dirs[depth] = 0;
+            depth += 1;
+            cur = self.nodes[cur].left;
+        }
+        path[depth] = cur;
+        depth += 1;
+        let succ_piece = self.nodes[cur].piece;
+        var tn = self.nodes[target];
+        tn.piece = succ_piece;
+        self.nodes[target] = tn;
+        target = cur;
+    }
+
+    let child = if (self.nodes[target].left != NONE) {
+        self.nodes[target].left
+    } else {
+        self.nodes[target].right
+    };
+
+    self.free_node(target);
+
+    let parent_depth = depth - 1;
+    if (parent_depth == 0) {
+        self.root = child;
+        return;
+    }
+    let parent = path[parent_depth - 1];
+    var pn = self.nodes[parent];
+    if (dirs[parent_depth - 1] == 0) {
+        pn.left = child;
+    } else {
+        pn.right = child;
+    }
+    self.nodes[parent] = pn;
+    self.rebalance_path(path[0..parent_depth], dirs[0..parent_depth], parent_depth);
+}
+
+/// Removes the node whose piece starts at or covers `byte_off` (`0 <= byte_off < byte_len()`).
+mut fn StudioDocument.remove_node_covering_byte(byte_off: usize) {
+    var path: usize[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var dirs: u8[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+    var depth: usize = 0;
+    var cur = self.root;
+    var rem = byte_off;
+    while (cur != NONE) {
+        let lb = self.node_bytes(self.nodes[cur].left);
+        let plen = self.nodes[cur].piece.len;
+        path[depth] = cur;
+        if (rem < lb) {
+            dirs[depth] = 0;
+            depth += 1;
+            cur = self.nodes[cur].left;
+        } else if (rem < lb + plen) {
+            depth += 1;
+            break;
+        } else {
+            rem -= (lb + plen);
+            dirs[depth] = 1;
+            depth += 1;
+            cur = self.nodes[cur].right;
+        }
+    }
+    if (depth > 0 && cur != NONE) {
+        self.remove_node_by_path(path[0..depth], dirs[0..depth], depth);
+    }
+}
+
+/// Updates metrics of the node covering `byte_off` and refreshes ancestor sums.
+mut fn StudioDocument.locate_path_covering_byte(
+    byte_off: usize,
+    path: SliceMut<usize>,
+    dirs: SliceMut<u8>
+): usize {
+    var depth: usize = 0;
+    var cur = self.root;
+    var rem = byte_off;
+    while (cur != NONE) {
+        let lb = self.node_bytes(self.nodes[cur].left);
+        let plen = self.nodes[cur].piece.len;
+        path[depth] = cur;
+        if (rem < lb) {
+            dirs[depth] = 0;
+            depth += 1;
+            cur = self.nodes[cur].left;
+        } else if (rem < lb + plen) {
+            depth += 1;
+            return depth;
+        } else {
+            rem -= (lb + plen);
+            dirs[depth] = 1;
+            depth += 1;
+            cur = self.nodes[cur].right;
+        }
+    }
+    return 0;
+}
+
+/// Returns the byte at `offset` in O(log P). Panics if `offset >= byte_len()`.
+pub fn StudioDocument.byte_at(offset: usize): u8 {
+    var cur = self.root;
+    var rem = offset;
+    while (cur != NONE) {
+        let n = self.nodes[cur];
+        let lb = self.node_bytes(n.left);
+        if (rem < lb) {
+            cur = n.left;
+        } else if (rem < lb + n.piece.len) {
+            let local = rem - lb;
+            let p = n.piece;
+            if (p.is_add) {
+                return self.add_buf[p.start + local];
+            }
+            return self.orig[p.start + local];
+        } else {
+            rem -= (lb + n.piece.len);
+            cur = n.right;
+        }
+    }
+    assert(false, "byte_at out of bounds");
+    return 0;
+}
+
+/// Returns true iff `off` is a valid UTF-8 scalar boundary in the document.
+pub fn StudioDocument.is_utf8_scalar_boundary(off: usize): bool {
+    let n = self.byte_len();
+    if (off > n) {
+        return false;
+    }
+    if (off == 0 || off == n) {
+        return true;
+    }
+    let b = self.byte_at(off);
+    return b < 0x80 || b > 0xBF;
+}
+
+/// Returns true iff `off` falls strictly between `\r` and `\n` (even across piece boundaries).
+pub fn StudioDocument.is_mid_crlf(off: usize): bool {
+    let n = self.byte_len();
+    if (off == 0 || off >= n) {
+        return false;
+    }
+    return self.byte_at(off - 1) == 13 && self.byte_at(off) == 10;
+}
+
+/// Returns true iff `off` is a legal public cursor / edit boundary.
+pub fn StudioDocument.is_cursor_boundary(off: usize): bool {
+    return self.is_utf8_scalar_boundary(off) && !self.is_mid_crlf(off);
+}
+
+/// Validates a single byte offset against document bounds, UTF-8 scalars, and CRLF pairs.
+pub fn StudioDocument.validate_offset(off: usize): bool fails coords::CoordError {
+    if (off > self.byte_len()) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    if (!self.is_utf8_scalar_boundary(off)) {
+        return err(coords::CoordError::invalid_scalar_boundary);
+    }
+    if (self.is_mid_crlf(off)) {
+        return err(coords::CoordError::mid_crlf_boundary);
+    }
+    return ok(true);
+}
+
+/// Validates a half-open byte range `[start, end)` against the document.
+pub fn StudioDocument.validate_range(start: usize, end: usize): bool fails coords::CoordError {
+    if (start > end) {
+        return err(coords::CoordError::inverted_range);
+    }
+    if (end > self.byte_len()) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    try self.validate_offset(start);
+    try self.validate_offset(end);
+    return ok(true);
+}
+
+/// Validates a single byte offset against document bounds and UTF-8 scalar boundaries only.
+/// Used internally by exact undo/redo/rollback replay so undoing an edit that joined a lone `\r`
+/// with an adjacent `\n` can split that CRLF seam back to the exact before-image.
+pub fn StudioDocument.validate_scalar_offset(off: usize): bool fails coords::CoordError {
+    if (off > self.byte_len()) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    if (!self.is_utf8_scalar_boundary(off)) {
+        return err(coords::CoordError::invalid_scalar_boundary);
+    }
+    return ok(true);
+}
+
+/// Validates a half-open byte range `[start, end)` against bounds and UTF-8 scalar boundaries only.
+pub fn StudioDocument.validate_scalar_range(start: usize, end: usize): bool fails coords::CoordError {
+    if (start > end) {
+        return err(coords::CoordError::inverted_range);
+    }
+    if (end > self.byte_len()) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    try self.validate_scalar_offset(start);
+    try self.validate_scalar_offset(end);
+    return ok(true);
+}
+
+/// Non-recording raw insert at validated byte offset `pos`.
+/// Rejects out-of-bounds, mid-scalar, mid-CRLF, and invalid UTF-8 inputs.
+pub mut fn StudioDocument.insert_raw(pos: usize, text: StringView): bool fails coords::CoordError {
+    try self.validate_offset(pos);
+    return self.insert_raw_scalar(pos, text);
+}
+
+/// Non-recording raw insert checking bounds, UTF-8 scalar boundary, and UTF-8 validity
+/// (allowing CRLF seam replay exclusively for undo/redo/rollback).
+/// Splits inserts larger than `MAX_ADD_PIECE_BYTES` at scalar/CRLF-safe boundaries so add
+/// pieces remain bounded in size for O(log P) lookups and splits.
+pub mut fn StudioDocument.insert_raw_scalar(pos: usize, text: StringView): bool fails coords::CoordError {
+    let tb = text.bytes();
+    try self.validate_scalar_offset(pos);
+    try coords::validate_utf8_bytes(tb);
+    if (tb.is_empty()) {
+        return ok(false);
+    }
+    var cur_pos = pos;
+    var off: usize = 0;
+    let total = tb.len();
+    self.add_buf.reserve(total);
+    while (off < total) {
+        var end = min_usize(off + MAX_ADD_PIECE_BYTES, total);
+        if (end < total) {
+            while (end > off && !coords::is_cursor_boundary(tb, end)) {
+                end -= 1;
+            }
+            if (end == off) {
+                if let d = utf8::decode_next(tb, off) {
+                    end = off + d.length;
+                } else {
+                    return err(coords::CoordError::invalid_utf8);
+                }
+            }
+        }
+        let chunk = tb[off..end];
+        let add_start = self.add_buf.len();
+        var i: usize = 0;
+        while (i < chunk.len()) {
+            self.add_buf.push(chunk[i]);
+            i += 1;
+        }
+        let m = scan_metrics(chunk);
+        let p = Piece {
+            is_add: true,
+            start: add_start,
+            len: chunk.len(),
+            lf_count: m.lf_count,
+            utf16_units: m.utf16_units,
+        };
+        self.insert_piece_at(cur_pos, p);
+        cur_pos += chunk.len();
+        off = end;
+    }
+    return ok(true);
+}
+
+/// Non-recording raw delete of validated half-open byte range `[start, end)`.
+/// Rejects out-of-bounds, mid-scalar, and mid-CRLF boundaries.
+pub mut fn StudioDocument.delete_raw(start: usize, end: usize): String fails coords::CoordError {
+    try self.validate_range(start, end);
+    return self.delete_raw_scalar(start, end);
+}
+
+/// Non-recording raw delete checking bounds and UTF-8 scalar boundaries
+/// (allowing CRLF seam replay exclusively for undo/redo/rollback).
+pub mut fn StudioDocument.delete_raw_scalar(start: usize, end: usize): String fails coords::CoordError {
+    try self.validate_scalar_range(start, end);
+    if (start == end) {
+        return ok(String::new());
+    }
+    let deleted = try self.slice_scalar_range(start, end);
+    var remaining = end - start;
+    while (remaining > 0) {
+        // Always find the piece covering `start`.
+        var path: usize[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+        var dirs: u8[MAX_AVL_DEPTH] = [0; MAX_AVL_DEPTH];
+        var depth: usize = 0;
+        var cur = self.root;
+        var rem = start;
+        var p_abs_start: usize = 0;
+        while (cur != NONE) {
+            let lb = self.node_bytes(self.nodes[cur].left);
+            let plen = self.nodes[cur].piece.len;
+            path[depth] = cur;
+            if (rem < lb) {
+                dirs[depth] = 0;
+                depth += 1;
+                cur = self.nodes[cur].left;
+            } else if (rem < lb + plen) {
+                p_abs_start = start - (rem - lb);
+                depth += 1;
+                break;
+            } else {
+                rem -= (lb + plen);
+                dirs[depth] = 1;
+                depth += 1;
+                cur = self.nodes[cur].right;
+            }
+        }
+        let target_idx = path[depth - 1];
+        let p = self.nodes[target_idx].piece;
+        let local_s = start - p_abs_start;
+        let avail = p.len - local_s;
+        let take = min_usize(avail, remaining);
+        let local_e = local_s + take;
+
+        if (local_s == 0 && local_e == p.len) {
+            // Whole piece removed.
+            self.remove_node_by_path(path[0..depth], dirs[0..depth], depth);
+        } else if (local_s == 0) {
+            // Trim prefix.
+            let right_p = self.make_subpiece(p.is_add, p.start + local_e, p.len - local_e);
+            var tn = self.nodes[target_idx];
+            tn.piece = right_p;
+            self.nodes[target_idx] = tn;
+            var d = depth;
+            while (d > 0) {
+                d -= 1;
+                self.pull_up(path[d]);
+            }
+        } else if (local_e == p.len) {
+            // Trim suffix.
+            let left_p = self.make_subpiece(p.is_add, p.start, local_s);
+            var tn = self.nodes[target_idx];
+            tn.piece = left_p;
+            self.nodes[target_idx] = tn;
+            var d = depth;
+            while (d > 0) {
+                d -= 1;
+                self.pull_up(path[d]);
+            }
+        } else {
+            // Delete strictly inside piece: replace target with left_p, insert right_p after.
+            let left_p = self.make_subpiece(p.is_add, p.start, local_s);
+            let right_p = self.make_subpiece(p.is_add, p.start + local_e, p.len - local_e);
+            var tn = self.nodes[target_idx];
+            tn.piece = left_p;
+            self.nodes[target_idx] = tn;
+            var d = depth;
+            while (d > 0) {
+                d -= 1;
+                self.pull_up(path[d]);
+            }
+            self.insert_adjacent_by_path(path[0..depth], dirs[0..depth], depth, true, right_p);
+        }
+        remaining -= take;
+    }
+    return ok(deleted);
+}
+
+/// Collects raw bytes in `[start, end)` into `out` in O(log P + range bytes).
+fn StudioDocument.collect_bytes_node(
+    idx: usize,
+    node_abs_start: usize,
+    start: usize,
+    end: usize,
+    out: &mut ArrayList<u8>
+) {
+    if (idx == NONE) {
+        return;
+    }
+    let n = self.nodes[idx];
+    let node_abs_end = node_abs_start + n.sub_bytes;
+    if (node_abs_end <= start || node_abs_start >= end) {
+        return;
+    }
+    let l_bytes = self.node_bytes(n.left);
+    if (n.left != NONE && node_abs_start + l_bytes > start) {
+        self.collect_bytes_node(n.left, node_abs_start, start, end, out);
+    }
+    let p_abs_start = node_abs_start + l_bytes;
+    let p_abs_end = p_abs_start + n.piece.len;
+    if (p_abs_end > start && p_abs_start < end) {
+        let rel_s = max_usize(start, p_abs_start) - p_abs_start;
+        let rel_e = min_usize(end, p_abs_end) - p_abs_start;
+        let sl = self.piece_bytes(n.piece, rel_s, rel_e);
+        var i: usize = 0;
+        while (i < sl.len()) {
+            out.push(sl[i]);
+            i += 1;
+        }
+    }
+    if (n.right != NONE && p_abs_end < end) {
+        self.collect_bytes_node(n.right, p_abs_end, start, end, out);
+    }
+}
+
+/// Copies exact raw bytes for half-open range `[start, end)` into `out`.
+pub fn StudioDocument.copy_bytes_range(start: usize, end: usize, out: &mut ArrayList<u8>) {
+    let lim = min_usize(end, self.byte_len());
+    if (start >= lim || self.root == NONE) {
+        return;
+    }
+    out.reserve(lim - start);
+    self.collect_bytes_node(self.root, 0, start, lim, out);
+}
+
+/// Copies all bytes of the document into a new owned byte vector.
+pub fn StudioDocument.to_bytes(): ArrayList<u8> {
+    var out = ArrayList<u8>::new();
+    let n = self.byte_len();
+    out.reserve(n);
+    self.copy_bytes_range(0, n, &mut out);
+    return out;
+}
+
+/// Returns the validated UTF-8 substring for half-open range `[start, end)`.
+/// Rejects out-of-bounds, inverted, mid-UTF-8-scalar, and mid-CRLF boundaries.
+pub fn StudioDocument.slice_range(start: usize, end: usize): String fails coords::CoordError {
+    try self.validate_range(start, end);
+    return self.slice_scalar_range(start, end);
+}
+
+/// Returns the UTF-8 substring for `[start, end)` validating bounds and UTF-8 scalar boundaries
+/// only (used internally by exact undo/redo/rollback replay across CRLF seams).
+pub fn StudioDocument.slice_scalar_range(start: usize, end: usize): String fails coords::CoordError {
+    try self.validate_scalar_range(start, end);
+    if (start == end) {
+        return ok(String::new());
+    }
+    var buf = ArrayList<u8>::new();
+    self.copy_bytes_range(start, end, &mut buf);
+    match utf8::view(buf.as_slice()) {
+        ok(v) => {
+            return ok(String::from(v));
+        },
+        err(_) => {
+            return err(coords::CoordError::invalid_utf8);
+        },
+    };
+}
+
+/// Materializes the entire document into an owned `String` (avoid on paint hot paths).
+pub fn StudioDocument.text(): String {
+    match self.slice_range(0, self.byte_len()) {
+        ok(s) => {
+            return s;
+        },
+        err(_) => {
+            let raw = self.to_bytes();
+            return String::from_utf8_lossy(raw.as_slice());
+        },
+    };
+}
+
+/// Finds the relative byte offset of the `rem_lf`-th LF (1-based) inside a piece, using
+/// checkpoints when searching large slices of `orig`.
+fn StudioDocument.piece_nth_lf_rel(p: Piece, rem_lf_1based: usize): usize {
+    let p_end = p.start + p.len;
+    if (!p.is_add && p.len > CHECKPOINT_STRIDE_BYTES && !self.orig_cp.is_empty()) {
+        let orig_sl = self.orig.as_slice();
+        let cps = self.orig_cp.as_slice();
+        let first_idx = cp_lower_bound_byte(cps, p.start);
+        let last_idx = cp_last_le_byte(cps, p_end);
+        if (first_idx < cps.len() && last_idx != NONE && first_idx <= last_idx) {
+            let c0 = cps[first_idx];
+            let head_lfs = scan_metrics(orig_sl[p.start..c0.byte_off]).lf_count;
+            if (rem_lf_1based > head_lfs) {
+                let target_abs_lf = c0.lf_count + (rem_lf_1based - head_lfs);
+                let max_abs_lf = cps[last_idx].lf_count;
+                if (target_abs_lf <= max_abs_lf) {
+                    // Binary search checkpoints for largest cp with cp.lf_count < target_abs_lf.
+                    var lo = first_idx;
+                    var hi = last_idx + 1;
+                    while (lo < hi) {
+                        let mid = lo + (hi - lo) / 2;
+                        if (cps[mid].lf_count < target_abs_lf) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let cp_idx = if (lo > first_idx) { lo - 1 } else { first_idx };
+                    var rem = target_abs_lf - cps[cp_idx].lf_count;
+                    var pos = cps[cp_idx].byte_off;
+                    while (pos < p_end) {
+                        if (orig_sl[pos] == 10) {
+                            rem -= 1;
+                            if (rem == 0) {
+                                return (pos + 1) - p.start;
+                            }
+                        }
+                        pos += 1;
+                    }
+                } else {
+                    // After last checkpoint inside piece.
+                    var rem = target_abs_lf - max_abs_lf;
+                    var pos = cps[last_idx].byte_off;
+                    while (pos < p_end) {
+                        if (orig_sl[pos] == 10) {
+                            rem -= 1;
+                            if (rem == 0) {
+                                return (pos + 1) - p.start;
+                            }
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+        }
+    }
+    let sl = self.piece_bytes(p, 0, p.len);
+    var rem = rem_lf_1based;
+    var i: usize = 0;
+    while (i < sl.len()) {
+        if (sl[i] == 10) {
+            rem -= 1;
+            if (rem == 0) {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    return p.len;
+}
+
+/// Returns the byte offset where zero-based `target_line` begins in O(log P + checkpoint scan).
+pub fn StudioDocument.line_start_byte(target_line: usize): usize {
+    if (target_line == 0 || self.root == NONE) {
+        return 0;
+    }
+    if (target_line >= self.line_count()) {
+        return self.byte_len();
+    }
+    var rem_lf = target_line;
+    var abs_byte: usize = 0;
+    var cur = self.root;
+    while (cur != NONE) {
+        let n = self.nodes[cur];
+        let l_lfs = self.node_lfs(n.left);
+        if (rem_lf <= l_lfs) {
+            cur = n.left;
+        } else {
+            rem_lf -= l_lfs;
+            abs_byte += self.node_bytes(n.left);
+            if (rem_lf <= n.piece.lf_count) {
+                return abs_byte + self.piece_nth_lf_rel(n.piece, rem_lf);
+            }
+            rem_lf -= n.piece.lf_count;
+            abs_byte += n.piece.len;
+            cur = n.right;
+        }
+    }
+    return self.byte_len();
+}
+
+/// Returns the exclusive byte offset of `target_line` (including its trailing newline if present).
+pub fn StudioDocument.line_end_byte(target_line: usize): usize {
+    if (target_line + 1 >= self.line_count()) {
+        return self.byte_len();
+    }
+    return self.line_start_byte(target_line + 1);
+}
+
+/// Returns a single line's bytes (with or without newline).
+pub fn StudioDocument.line_bytes(target_line: usize, include_newline: bool): ArrayList<u8> {
+    let s = self.line_start_byte(target_line);
+    var e = self.line_end_byte(target_line);
+    var buf = ArrayList<u8>::new();
+    self.copy_bytes_range(s, e, &mut buf);
+    if (!include_newline) {
+        let trimmed = coords::strip_line_ending_end(buf.as_slice(), 0, buf.len());
+        while (buf.len() > trimmed) {
+            discard buf.pop();
+        }
+    }
+    return buf;
+}
+
+/// Converts a byte offset to zero-based `(line, utf8_byte_col)` in O(log P + checkpoint scan).
+pub fn StudioDocument.byte_to_line_col(byte_off: usize): coords::TextPosition {
+    let lim = min_usize(byte_off, self.byte_len());
+    if (lim == 0 || self.root == NONE) {
+        return coords::TextPosition { line: 0, col: 0 };
+    }
+    var cur = self.root;
+    var rem = lim;
+    var line: usize = 0;
+    while (cur != NONE) {
+        let n = self.nodes[cur];
+        let lb = self.node_bytes(n.left);
+        if (rem < lb) {
+            cur = n.left;
+        } else if (rem <= lb + n.piece.len) {
+            line += self.node_lfs(n.left);
+            let local = rem - lb;
+            let p = n.piece;
+            // Count LFs in p[0..local] using checkpoints if large orig piece.
+            var extra_lfs: usize = 0;
+            if (!p.is_add && local > CHECKPOINT_STRIDE_BYTES && !self.orig_cp.is_empty()) {
+                let m = orig_range_metrics(
+                    self.orig.as_slice(),
+                    self.orig_cp.as_slice(),
+                    p.start,
+                    p.start + local
+                );
+                extra_lfs = m.lf_count;
+            } else {
+                let sl = self.piece_bytes(p, 0, local);
+                extra_lfs = coords::count_lfs(sl);
+            }
+            line += extra_lfs;
+            let ls = self.line_start_byte(line);
+            return coords::TextPosition { line: line, col: lim - ls };
+        } else {
+            line += self.node_lfs(n.left) + n.piece.lf_count;
+            rem -= (lb + n.piece.len);
+            cur = n.right;
+        }
+    }
+    let ls = self.line_start_byte(line);
+    return coords::TextPosition { line: line, col: lim - ls };
+}
+
+/// Computes UTF-16 code units in `p[0..local]` using checkpoints for large `orig` pieces.
+fn StudioDocument.piece_prefix_utf16(p: Piece, local: usize): usize {
+    if (local == 0) {
+        return 0;
+    }
+    if (local >= p.len) {
+        return p.utf16_units;
+    }
+    if (!p.is_add && local > CHECKPOINT_STRIDE_BYTES && !self.orig_cp.is_empty()) {
+        return orig_range_metrics(
+            self.orig.as_slice(),
+            self.orig_cp.as_slice(),
+            p.start,
+            p.start + local
+        ).utf16_units;
+    }
+    return scan_metrics(self.piece_bytes(p, 0, local)).utf16_units;
+}
+
+/// Returns total UTF-16 code units before `byte_off` in O(log P + log C + <=2 KiB scan).
+pub fn StudioDocument.utf16_units_prefix(byte_off: usize): usize {
+    let lim = min_usize(byte_off, self.byte_len());
+    if (lim == 0 || self.root == NONE) {
+        return 0;
+    }
+    if (lim == self.byte_len()) {
+        return self.utf16_len();
+    }
+    var total_u16: usize = 0;
+    var rem = lim;
+    var cur = self.root;
+    while (cur != NONE) {
+        let n = self.nodes[cur];
+        let lb = self.node_bytes(n.left);
+        if (rem < lb) {
+            cur = n.left;
+        } else if (rem <= lb + n.piece.len) {
+            total_u16 += self.node_utf16(n.left);
+            return total_u16 + self.piece_prefix_utf16(n.piece, rem - lb);
+        } else {
+            total_u16 += self.node_utf16(n.left) + n.piece.utf16_units;
+            rem -= (lb + n.piece.len);
+            cur = n.right;
+        }
+    }
+    return total_u16;
+}
+
+/// Finds the relative byte offset matching `target_u16` within piece `p`, using checkpoints
+/// for large `orig` pieces. Rejects mid-surrogate-pair targets.
+fn StudioDocument.piece_utf16_to_rel_byte(
+    p: Piece,
+    target_u16: usize
+): usize fails coords::CoordError {
+    if (target_u16 == 0) {
+        return ok(0);
+    }
+    if (target_u16 == p.utf16_units) {
+        return ok(p.len);
+    }
+    if (target_u16 > p.utf16_units) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    var start_rel: usize = 0;
+    var cur_u16: usize = 0;
+    let p_end = p.start + p.len;
+    if (!p.is_add && p.len > CHECKPOINT_STRIDE_BYTES && !self.orig_cp.is_empty()) {
+        let orig_sl = self.orig.as_slice();
+        let cps = self.orig_cp.as_slice();
+        let first_idx = cp_lower_bound_byte(cps, p.start);
+        let last_idx = cp_last_le_byte(cps, p_end);
+        if (first_idx < cps.len() && last_idx != NONE && first_idx <= last_idx) {
+            let c0 = cps[first_idx];
+            let head_u16 = scan_metrics(orig_sl[p.start..c0.byte_off]).utf16_units;
+            if (target_u16 >= head_u16) {
+                let target_abs_u16 = c0.utf16_units + (target_u16 - head_u16);
+                var lo = first_idx;
+                var hi = last_idx + 1;
+                while (lo < hi) {
+                    let mid = lo + (hi - lo) / 2;
+                    if (cps[mid].utf16_units <= target_abs_u16) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let cp_idx = if (lo > first_idx) { lo - 1 } else { first_idx };
+                start_rel = cps[cp_idx].byte_off - p.start;
+                cur_u16 = head_u16 + (cps[cp_idx].utf16_units - c0.utf16_units);
+            }
+        }
+    }
+    let sl = self.piece_bytes(p, start_rel, p.len);
+    var pos: usize = 0;
+    let sl_len = sl.len();
+    while (cur_u16 < target_u16) {
+        if (pos >= sl_len) {
+            return err(coords::CoordError::out_of_bounds);
+        }
+        let b = sl[pos];
+        var b_len: usize = 1;
+        var u_len: usize = 1;
+        if (b < 0x80) {
+            b_len = 1;
+            u_len = 1;
+        } else if (b < 0xE0) {
+            b_len = 2;
+            u_len = 1;
+        } else if (b < 0xF0) {
+            b_len = 3;
+            u_len = 1;
+        } else {
+            b_len = 4;
+            u_len = 2;
+        }
+        if (cur_u16 + u_len > target_u16) {
+            return err(coords::CoordError::mid_surrogate_pair);
+        }
+        cur_u16 += u_len;
+        pos += b_len;
+    }
+    return ok(start_rel + pos);
+}
+
+/// Converts a document-wide UTF-16 code-unit offset to an absolute byte offset in
+/// O(log P + log C + <=2 KiB scan). Rejects mid-surrogate-pair and out-of-bounds offsets.
+pub fn StudioDocument.utf16_to_byte_offset(target_u16: usize): usize fails coords::CoordError {
+    if (target_u16 > self.utf16_len()) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    if (target_u16 == 0 || self.root == NONE) {
+        return ok(0);
+    }
+    if (target_u16 == self.utf16_len()) {
+        return ok(self.byte_len());
+    }
+    var rem_u16 = target_u16;
+    var abs_byte: usize = 0;
+    var cur = self.root;
+    while (cur != NONE) {
+        let n = self.nodes[cur];
+        let l_u16 = self.node_utf16(n.left);
+        if (rem_u16 < l_u16) {
+            cur = n.left;
+        } else if (rem_u16 <= l_u16 + n.piece.utf16_units) {
+            abs_byte += self.node_bytes(n.left);
+            let rel = try self.piece_utf16_to_rel_byte(n.piece, rem_u16 - l_u16);
+            return ok(abs_byte + rel);
+        } else {
+            rem_u16 -= (l_u16 + n.piece.utf16_units);
+            abs_byte += self.node_bytes(n.left) + n.piece.len;
+            cur = n.right;
+        }
+    }
+    return ok(abs_byte);
+}
+
+/// Converts a validated byte offset to zero-based `(line, utf16_col)` in O(log P + log C + stride).
+pub fn StudioDocument.byte_to_line_utf16(byte_off: usize): coords::TextPosition fails coords::CoordError {
+    try self.validate_offset(byte_off);
+    let lc = self.byte_to_line_col(byte_off);
+    let ls = self.line_start_byte(lc.line);
+    let u16_col = self.utf16_units_prefix(byte_off) - self.utf16_units_prefix(ls);
+    return ok(coords::TextPosition { line: lc.line, col: u16_col });
+}
+
+/// Converts a zero-based `(line, utf16_col)` to an absolute byte offset in O(log P + log C + stride).
+/// Rejects mid-surrogate-pair, mid-CRLF, and out-of-bounds positions.
+pub fn StudioDocument.line_utf16_to_byte(
+    line: usize,
+    utf16_col: usize
+): usize fails coords::CoordError {
+    if (line >= self.line_count()) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    let ls = self.line_start_byte(line);
+    let le = self.line_end_byte(line);
+    let ls_u16 = self.utf16_units_prefix(ls);
+    let le_u16 = self.utf16_units_prefix(le);
+    if (utf16_col > le_u16 - ls_u16) {
+        return err(coords::CoordError::out_of_bounds);
+    }
+    let abs_b = try self.utf16_to_byte_offset(ls_u16 + utf16_col);
+    if (self.is_mid_crlf(abs_b)) {
+        return err(coords::CoordError::mid_crlf_boundary);
+    }
+    return ok(abs_b);
+}
+
+/// Computes full coordinate projection for a validated byte offset.
+pub fn StudioDocument.project_coords(byte_off: usize): coords::CoordInfo fails coords::CoordError {
+    try self.validate_offset(byte_off);
+    let lc = self.byte_to_line_col(byte_off);
+    let ls = self.line_start_byte(lc.line);
+    let le = self.line_end_byte(lc.line);
+    var line_buf = ArrayList<u8>::new();
+    self.copy_bytes_range(ls, le, &mut line_buf);
+    return coords::project_line_coords(line_buf.as_slice(), lc.line, ls, lc.col);
+}
+
+/// Checks AVL tree invariants (balance factor, subtree byte/LF/UTF-16/piece sums).
+/// Returns false on any violation.
+pub fn StudioDocument.check_invariants(): bool {
+    if (self.root == NONE) {
+        return true;
+    }
+    return self.check_node(self.root);
+}
+
+fn StudioDocument.check_node(idx: usize): bool {
+    let n = self.nodes[idx];
+    if (n.piece.len == 0) {
+        return false;
+    }
+    let lh = self.node_height(n.left);
+    let rh = self.node_height(n.right);
+    let diff = (lh as i64) - (rh as i64);
+    if (diff < -1 || diff > 1) {
+        return false;
+    }
+    if (n.height != 1 + max_u32(lh, rh)) {
+        return false;
+    }
+    if (n.sub_bytes != self.node_bytes(n.left) + n.piece.len + self.node_bytes(n.right)) {
+        return false;
+    }
+    if (n.sub_lfs != self.node_lfs(n.left) + n.piece.lf_count + self.node_lfs(n.right)) {
+        return false;
+    }
+    if (n.sub_utf16 != self.node_utf16(n.left) + n.piece.utf16_units + self.node_utf16(n.right)) {
+        return false;
+    }
+    if (n.sub_pieces != self.node_pieces(n.left) + 1 + self.node_pieces(n.right)) {
+        return false;
+    }
+    if (n.left != NONE && !self.check_node(n.left)) {
+        return false;
+    }
+    if (n.right != NONE && !self.check_node(n.right)) {
+        return false;
+    }
+    return true;
+}

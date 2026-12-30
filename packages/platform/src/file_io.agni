@@ -1,0 +1,1262 @@
+/// Real OS file identity, baseline digest, symlink/junction/hardlink detection,
+/// destination-scope recheck, and durable same-directory temp-file atomic replace.
+module file_io;
+
+import std::collection::array_list::ArrayList;
+import std::crypto::sha2;
+import std::fs;
+import std::fs::OpenOptions;
+import std::io::error as io_error;
+import std::io::stream as io_stream;
+import std::path::Path;
+import std::path::PathView;
+import std::random::os as os_random;
+import std::string::String;
+import std::string::StringView;
+@target::os("windows")
+import std::string::utf16;
+import std::time::system::SystemTime;
+
+// ---- Windows native metadata & durable replace FFI ----
+
+@target::os("windows")
+extern C fn CreateFileW(
+    name: const u16*,
+    access: u32,
+    share: u32,
+    security: c_size,
+    disposition: u32,
+    flags: u32,
+    template_file: c_size
+): c_size;
+
+@target::os("windows")
+extern C fn GetFileInformationByHandle(handle: c_size, info: u32*): c_int;
+
+@target::os("windows")
+extern C fn GetFileInformationByHandleEx(
+    handle: c_size,
+    info_class: i32,
+    info: u32*,
+    buf_size: u32
+): c_int;
+
+@target::os("windows")
+extern C fn CloseHandle(handle: c_size): c_int;
+
+@target::os("windows")
+extern C fn MoveFileExW(
+    existing_name: const u16*,
+    new_name: const u16*,
+    flags: u32
+): c_int;
+
+@target::os("windows")
+extern C fn GetLastError(): u32;
+
+@target::os("windows")
+const WIN_INVALID_HANDLE: usize = 18446744073709551615;
+@target::os("windows")
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+@target::os("windows")
+const FILE_SHARE_ALL: u32 = 0x00000007;
+@target::os("windows")
+const OPEN_EXISTING: u32 = 3;
+@target::os("windows")
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+@target::os("windows")
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+@target::os("windows")
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+@target::os("windows")
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+@target::os("windows")
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
+@target::os("windows")
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
+@target::os("windows")
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
+@target::os("windows")
+const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008;
+@target::os("windows")
+const ERROR_NOT_SAME_DEVICE: u32 = 17;
+
+// ---- Shared platform error & helpers ----
+
+/// Platform-layer error with explicit kind and message.
+pub struct PlatformError {
+    pub code: i32;
+    pub message: String;
+}
+
+/// Constructs a `PlatformError`.
+pub fn PlatformError::new(code: i32, msg: StringView): Self {
+    return PlatformError { code: code, message: String::from(msg) };
+}
+
+/// Converts an `io::IoError` into a `PlatformError`.
+pub fn PlatformError::from_io(e: io_error::IoError): Self {
+    return PlatformError { code: e.code, message: String::from(e.description()) };
+}
+
+/// Current Unix wall-clock timestamp in milliseconds.
+pub fn now_unix_ms(): u64 {
+    if let d = SystemTime::now().duration_since_epoch() {
+        return d.as_millis() as u64;
+    }
+    return 0;
+}
+
+/// Formats a `u64` as decimal ASCII.
+pub fn format_u64(v: u64): String {
+    if (v == 0) {
+        return String::from("0");
+    }
+    var buf: u8[20] = [0; 20];
+    var i: usize = 20;
+    var n = v;
+    while (n > 0) {
+        i -= 1;
+        buf[i] = 48 + ((n % 10) as u8);
+        n = n / 10;
+    }
+    var out = ArrayList<u8>::new();
+    out.extend_from_slice(buf[i..20]);
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_e) => String::from("0"),
+    };
+}
+
+/// Encodes `bytes` as lowercase hex.
+pub fn bytes_to_hex(bytes: Slice<u8>): String {
+    let hex: Slice<u8> = "0123456789abcdef".bytes();
+    var out = ArrayList<u8>::new();
+    for (i in 0..bytes.len()) {
+        let b = bytes[i];
+        out.push(hex[(b >> 4) as usize]);
+        out.push(hex[(b & 0x0F) as usize]);
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_e) => String::new(),
+    };
+}
+
+fn hex_nibble(b: u8): u8? {
+    if (b >= 48 && b <= 57) {
+        return b - 48;
+    }
+    if (b >= 97 && b <= 102) {
+        return b - 87;
+    }
+    if (b >= 65 && b <= 70) {
+        return b - 55;
+    }
+    return null;
+}
+
+/// Clones a `String` slice safely.
+pub fn clone_bytes(src: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::new();
+    out.extend_from_slice(src);
+    return out;
+}
+
+/// Byte-wise equality check.
+pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    for (i in 0..a.len()) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- SHA-256 content digest ----
+
+/// 32-byte SHA-256 content digest.
+pub struct ContentDigest: Copy {
+    pub bytes: u8[32];
+}
+
+/// Computes SHA-256 of `data`.
+pub fn sha256_bytes(data: Slice<u8>): ContentDigest {
+    return ContentDigest { bytes: sha2::sha256(data) };
+}
+
+/// Lowercase 64-char hex representation.
+pub fn ContentDigest.to_hex(): String {
+    let s: Slice<u8> = &self.bytes;
+    return bytes_to_hex(s);
+}
+
+/// Equality check across all 32 bytes.
+pub fn ContentDigest.eq(other: &ContentDigest): bool {
+    for (i in 0..32) {
+        if (self.bytes[i] != other.bytes[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Parses a 64-char hex string into a `ContentDigest`.
+pub fn ContentDigest::from_hex(text: StringView): ContentDigest? {
+    let b = text.bytes();
+    if (b.len() != 64) {
+        return null;
+    }
+    var out: u8[32] = [0; 32];
+    for (i in 0..32) {
+        let hi = hex_nibble(b[i * 2]) ?? return null;
+        let lo = hex_nibble(b[i * 2 + 1]) ?? return null;
+        out[i] = (hi << 4) | lo;
+    }
+    return ContentDigest { bytes: out };
+}
+
+// ---- Encoding & newline metadata ----
+
+/// Detected file text encoding.
+pub enum EncodingKind: Copy {
+    utf8,
+    utf8_bom,
+    utf16_le,
+    utf16_be,
+    unknown_readonly,
+}
+
+/// Human-readable encoding label.
+pub fn EncodingKind.label(): StringView {
+    return match self {
+        .utf8 => "utf-8",
+        .utf8_bom => "utf-8-bom",
+        .utf16_le => "utf-16-le",
+        .utf16_be => "utf-16-be",
+        .unknown_readonly => "unknown-readonly",
+    };
+}
+
+/// Detected newline convention.
+pub enum NewlineKind: Copy {
+    none,
+    lf,
+    crlf,
+    cr,
+    mixed,
+}
+
+/// Human-readable newline label.
+pub fn NewlineKind.label(): StringView {
+    return match self {
+        .none => "none",
+        .lf => "lf",
+        .crlf => "crlf",
+        .cr => "cr",
+        .mixed => "mixed",
+    };
+}
+
+/// Inspects BOM and UTF-8 validity of `bytes`.
+pub fn detect_encoding(bytes: Slice<u8>): EncodingKind {
+    if (bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+        return .utf8_bom;
+    }
+    if (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        return .utf16_le;
+    }
+    if (bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+        return .utf16_be;
+    }
+    // Check UTF-8 validity by trying copy decode.
+    let copy = clone_bytes(bytes);
+    return match String::from_utf8(move copy) {
+        ok(_s) => .utf8,
+        err(_e) => .unknown_readonly,
+    };
+}
+
+/// Counts lines and detects newline style and trailing newline.
+pub fn detect_newlines(bytes: Slice<u8>): (NewlineKind, bool, usize) {
+    var lf_count: usize = 0;
+    var crlf_count: usize = 0;
+    var cr_count: usize = 0;
+    var i: usize = 0;
+    let n = bytes.len();
+    while (i < n) {
+        let b = bytes[i];
+        if (b == 13) {
+            if (i + 1 < n && bytes[i + 1] == 10) {
+                crlf_count += 1;
+                i += 2;
+                continue;
+            }
+            cr_count += 1;
+        } else if (b == 10) {
+            lf_count += 1;
+        }
+        i += 1;
+    }
+    let total_breaks = lf_count + crlf_count + cr_count;
+    let kind: NewlineKind = if (total_breaks == 0) {
+        .none
+    } else if (crlf_count > 0 && lf_count == 0 && cr_count == 0) {
+        .crlf
+    } else if (lf_count > 0 && crlf_count == 0 && cr_count == 0) {
+        .lf
+    } else if (cr_count > 0 && lf_count == 0 && crlf_count == 0) {
+        .cr
+    } else {
+        .mixed
+    };
+    let has_final = n > 0 && (bytes[n - 1] == 10 || bytes[n - 1] == 13);
+    let lines = if (n == 0) {
+        0
+    } else if (has_final) {
+        total_breaks
+    } else {
+        total_breaks + 1
+    };
+    return (kind, has_final, lines);
+}
+
+// ---- OS FileIdentity & Baseline ----
+
+/// OS-level file identity including link/reparse detection.
+pub struct FileIdentity: Copy {
+    pub volume_id: u64;
+    pub file_id: u64;
+    pub link_count: u32;
+    pub size: u64;
+    pub modified_sec: i64;
+    pub modified_nsec: u32;
+    pub is_symlink: bool;
+    pub is_junction: bool;
+    pub is_hardlink: bool;
+    pub is_reparse_point: bool;
+    pub is_dir: bool;
+    pub is_regular: bool;
+}
+
+/// True when two identities name the same underlying OS file object.
+pub fn FileIdentity.same_object(other: &FileIdentity): bool {
+    if (self.volume_id == 0 && self.file_id == 0) {
+        return false;
+    }
+    return self.volume_id == other.volume_id && self.file_id == other.file_id;
+}
+
+/// Baseline snapshot of a file on disk (`FileBaseline` from Section 2.3).
+pub struct FileBaseline {
+    pub canonical_target: String;
+    pub identity: FileIdentity;
+    pub digest: ContentDigest;
+    pub encoding: EncodingKind;
+    pub newline: NewlineKind;
+    pub has_final_newline: bool;
+    pub line_count: usize;
+}
+
+@target::os("windows")
+fn to_utf16_nul(path_bytes: Slice<u8>): ArrayList<u16> fails PlatformError {
+    var out = ArrayList<u16>::new();
+    match utf16::from_wtf8(path_bytes, &mut out) {
+        ok() => {},
+        err(_e) => {
+            return err(PlatformError::new(-1, "invalid path encoding for UTF-16"));
+        },
+    }
+    out.push(0);
+    return ok(out);
+}
+
+/// Probes OS `FileIdentity` without following symlinks or junctions.
+@target::os("windows")
+pub fn probe_file_identity(path: PathView): FileIdentity fails PlatformError {
+    let raw = path.as_bytes();
+    if (raw.is_empty()) {
+        return err(PlatformError::new(2, "empty path"));
+    }
+    let wpath = try to_utf16_nul(raw);
+    let wslice = wpath.as_slice();
+    var handle: usize = WIN_INVALID_HANDLE;
+    var err_code: u32 = 0;
+    /// SAFETY(ffi): `wslice` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` inspects links/dirs without following.
+    unsafe {
+        handle = CreateFileW(
+            &raw wslice[0],
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            0,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0
+        );
+        if (handle == WIN_INVALID_HANDLE) {
+            err_code = GetLastError();
+        }
+    }
+    if (handle == WIN_INVALID_HANDLE) {
+        return err(PlatformError::new(err_code as i32, "CreateFileW failed probing identity"));
+    }
+    var info: u32[13] = [0; 13];
+    var ok_info: c_int = 0;
+    /// SAFETY(ffi): `info` is 52 bytes (4-byte aligned) for `BY_HANDLE_FILE_INFORMATION` on live `handle`.
+    unsafe {
+        ok_info = GetFileInformationByHandle(handle, &raw mut info[0]);
+        if (ok_info == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (ok_info == 0) {
+        /// SAFETY(ffi): Closes owned `handle` on error path.
+        unsafe {
+            CloseHandle(handle);
+        }
+        return err(PlatformError::new(err_code as i32, "GetFileInformationByHandle failed"));
+    }
+    let attrs = info[0];
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    var is_symlink = false;
+    var is_junction = false;
+    if (is_reparse) {
+        var tag_info: u32[2] = [0; 2];
+        var got_tag: c_int = 0;
+        /// SAFETY(ffi): `tag_info` is 8 bytes (4-byte aligned) for `FileAttributeTagInfo` (class 9).
+        unsafe {
+            got_tag = GetFileInformationByHandleEx(handle, 9, &raw mut tag_info[0], 8);
+        }
+        if (got_tag != 0) {
+            let tag = tag_info[1];
+            if (tag == IO_REPARSE_TAG_SYMLINK) {
+                is_symlink = true;
+            } else if (tag == IO_REPARSE_TAG_MOUNT_POINT) {
+                is_junction = true;
+            }
+        }
+    }
+    /// SAFETY(ffi): Closes uniquely owned `handle`.
+    unsafe {
+        CloseHandle(handle);
+    }
+    let write_time = (info[5] as u64) | ((info[6] as u64) << 32);
+    let ticks = (write_time & 9223372036854775807) as i64 - 116444736000000000;
+    var mod_sec = ticks / 10000000;
+    var mod_rem = ticks % 10000000;
+    if (mod_rem < 0) {
+        mod_sec -= 1;
+        mod_rem += 10000000;
+    }
+    let vol = info[7] as u64;
+    let size = ((info[8] as u64) << 32) | (info[9] as u64);
+    let nlinks = info[10];
+    let file_id = ((info[11] as u64) << 32) | (info[12] as u64);
+    let is_regular = !is_dir && !is_reparse;
+    let is_hardlink = is_regular && nlinks > 1;
+    return ok(
+        FileIdentity {
+            volume_id: vol,
+            file_id: file_id,
+            link_count: nlinks,
+            size: size,
+            modified_sec: mod_sec,
+            modified_nsec: (mod_rem as u32) * 100,
+            is_symlink: is_symlink,
+            is_junction: is_junction,
+            is_hardlink: is_hardlink,
+            is_reparse_point: is_reparse,
+            is_dir: is_dir,
+            is_regular: is_regular,
+        }
+    );
+}
+
+/// POSIX fallback using `std::fs::symlink_metadata`.
+@target::family("posix")
+pub fn probe_file_identity(path: PathView): FileIdentity fails PlatformError {
+    let meta = match fs::symlink_metadata(path) {
+        ok(m) => m,
+        err(e) => {
+            return err(PlatformError::from_io(e));
+        },
+    };
+    return ok(
+        FileIdentity {
+            volume_id: 0,
+            file_id: 0,
+            link_count: 1,
+            size: meta.size,
+            modified_sec: meta.modified_sec,
+            modified_nsec: meta.modified_nsec,
+            is_symlink: meta.is_symlink(),
+            is_junction: false,
+            is_hardlink: false,
+            is_reparse_point: meta.is_symlink(),
+            is_dir: meta.is_dir(),
+            is_regular: meta.is_file(),
+        }
+    );
+}
+
+/// Captures a complete `FileBaseline` from an existing file on disk.
+pub fn capture_baseline(path: PathView): FileBaseline fails PlatformError {
+    let canon = match fs::canonical(path) {
+        ok(p) => move p,
+        err(e) => {
+            return err(PlatformError::from_io(e));
+        },
+    };
+    let identity = try probe_file_identity(path);
+    let bytes = match fs::read_file(path) {
+        ok(b) => move b,
+        err(e) => {
+            return err(PlatformError::from_io(e));
+        },
+    };
+    let digest = sha256_bytes(bytes.as_slice());
+    let encoding = detect_encoding(bytes.as_slice());
+    let nl = detect_newlines(bytes.as_slice());
+    return ok(
+        FileBaseline {
+            canonical_target: String::from_utf8_lossy(canon.as_bytes()),
+            identity: identity,
+            digest: digest,
+            encoding: encoding,
+            newline: nl.0,
+            has_final_newline: nl.1,
+            line_count: nl.2,
+        }
+    );
+}
+
+// ---- Path normalization & scope containment ----
+
+fn is_win_platform(): bool {
+    @target::os("windows") {
+        return true;
+    }
+    @target::family("posix") {
+        return false;
+    }
+}
+
+fn norm_path_byte(b: u8, win: bool): u8 {
+    if (win) {
+        if (b == 47) {
+            return 92; // '/' -> '\'
+        }
+        if (b >= 65 && b <= 90) {
+            return b + 32; // ASCII lowercase for Windows comparisons
+        }
+    }
+    return b;
+}
+
+/// Strips Windows `\\?\` verbatim prefix for display/containment comparison.
+pub fn strip_verbatim_prefix(path_text: StringView): String {
+    let b = path_text.bytes();
+    if (b.len() >= 4 && b[0] == 92 && b[1] == 92 && b[2] == 63 && b[3] == 92) {
+        return String::from_utf8_lossy(b[4..b.len()]);
+    }
+    return String::from(path_text);
+}
+
+/// Checks whether `target` is inside `root` at a clean path-component boundary.
+/// Rejects NUL bytes and any `..` segment in either path. Handles POSIX root `/`.
+pub fn path_is_within_root(root_canon: StringView, target_canon: StringView): bool {
+    if (
+        contains_traversal_or_nul(root_canon.bytes()) ||
+            contains_traversal_or_nul(target_canon.bytes())
+    ) {
+        return false;
+    }
+    let win = is_win_platform();
+    let r_clean = strip_verbatim_prefix(root_canon);
+    let t_clean = strip_verbatim_prefix(target_canon);
+    let rb = r_clean.as_bytes();
+    let tb = t_clean.as_bytes();
+    var rlen = rb.len();
+    while (rlen > 1 && (rb[rlen - 1] == 92 || rb[rlen - 1] == 47)) {
+        rlen -= 1;
+    }
+    if (rlen == 0 || tb.len() < rlen) {
+        return false;
+    }
+    // POSIX root-only `/` prefix contains every absolute path starting with `/`.
+    if (rlen == 1 && rb[0] == 47) {
+        return tb[0] == 47;
+    }
+    for (i in 0..rlen) {
+        if (norm_path_byte(rb[i], win) != norm_path_byte(tb[i], win)) {
+            return false;
+        }
+    }
+    if (tb.len() == rlen) {
+        return true;
+    }
+    let next = tb[rlen];
+    return next == 92 || next == 47;
+}
+
+fn contains_traversal_or_nul(bytes: Slice<u8>): bool {
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 0) {
+            return true;
+        }
+    }
+    var seg_start: usize = 0;
+    let n = bytes.len();
+    for (i in 0..=n) {
+        let is_sep = i < n && (bytes[i] == 47 || bytes[i] == 92);
+        if (i < n && !is_sep) {
+            continue;
+        }
+        let seg = bytes[seg_start..i];
+        if (seg.len() == 2 && seg[0] == 46 && seg[1] == 46) {
+            return true;
+        }
+        seg_start = i + 1;
+    }
+    return false;
+}
+
+/// Kind of filesystem link detected on a destination.
+pub enum LinkKind: Copy {
+    none,
+    symlink,
+    junction,
+    hardlink,
+    reparse_other,
+}
+
+/// Human-readable label for `LinkKind`.
+pub fn LinkKind.label(): StringView {
+    return match self {
+        .none => "none",
+        .symlink => "symlink",
+        .junction => "junction",
+        .hardlink => "hardlink",
+        .reparse_other => "reparse_point",
+    };
+}
+
+/// Result of verifying that a target path stays within a workspace root and inspecting links.
+pub struct ScopeCheckResult {
+    pub allowed: bool;
+    pub canonical_root: String;
+    pub canonical_target: String;
+    pub has_symlink_component: bool;
+    pub is_junction: bool;
+    pub is_hardlink: bool;
+    pub link_kind: LinkKind;
+    pub reason: String;
+}
+
+/// Verifies destination scope against `root` before any write, detecting traversal, symlinks,
+/// junctions, reparse points, and hardlinks.
+pub fn verify_destination_scope(
+    root: PathView,
+    target: PathView,
+    allow_links: bool
+): ScopeCheckResult {
+    if (contains_traversal_or_nul(target.as_bytes())) {
+        return ScopeCheckResult {
+            allowed: false,
+            canonical_root: String::new(),
+            canonical_target: String::new(),
+            has_symlink_component: false,
+            is_junction: false,
+            is_hardlink: false,
+            link_kind: .none,
+            reason: String::from("path contains traversal ('..') or NUL byte"),
+        };
+    }
+    let root_canon_p = match fs::canonical(root) {
+        ok(p) => move p,
+        err(e) => {
+            return ScopeCheckResult {
+                allowed: false,
+                canonical_root: String::new(),
+                canonical_target: String::new(),
+                has_symlink_component: false,
+                is_junction: false,
+                is_hardlink: false,
+                link_kind: .none,
+                reason: String::from(e.description()),
+            };
+        },
+    };
+    let root_canon = String::from_utf8_lossy(root_canon_p.as_bytes());
+    // Resolve canonical target: if target exists, canonicalize directly; otherwise canonicalize
+    // parent and join leaf name.
+    var target_canon = String::new();
+    match fs::canonical(target) {
+        ok(tp) => {
+            target_canon = String::from_utf8_lossy(tp.as_bytes());
+        },
+        err(_e) => {
+            if let parent = target.parent() {
+                if let leaf = target.file_name() {
+                    match fs::canonical(parent) {
+                        ok(pp) => {
+                            let joined = pp.view().join(leaf);
+                            target_canon = String::from_utf8_lossy(joined.as_bytes());
+                        },
+                        err(pe) => {
+                            return ScopeCheckResult {
+                                allowed: false,
+                                canonical_root: move root_canon,
+                                canonical_target: String::new(),
+                                has_symlink_component: false,
+                                is_junction: false,
+                                is_hardlink: false,
+                                link_kind: .none,
+                                reason: String::from(pe.description()),
+                            };
+                        },
+                    }
+                } else {
+                    return ScopeCheckResult {
+                        allowed: false,
+                        canonical_root: move root_canon,
+                        canonical_target: String::new(),
+                        has_symlink_component: false,
+                        is_junction: false,
+                        is_hardlink: false,
+                        link_kind: .none,
+                        reason: String::from("target path has no leaf file name"),
+                    };
+                }
+            } else {
+                return ScopeCheckResult {
+                    allowed: false,
+                    canonical_root: move root_canon,
+                    canonical_target: String::new(),
+                    has_symlink_component: false,
+                    is_junction: false,
+                    is_hardlink: false,
+                    link_kind: .none,
+                    reason: String::from("target path has no existing parent directory"),
+                };
+            }
+        },
+    }
+    if (!path_is_within_root(&root_canon, &target_canon)) {
+        return ScopeCheckResult {
+            allowed: false,
+            canonical_root: move root_canon,
+            canonical_target: move target_canon,
+            has_symlink_component: false,
+            is_junction: false,
+            is_hardlink: false,
+            link_kind: .none,
+            reason: String::from("destination resolves outside workspace root"),
+        };
+    }
+    // Check existing target and every ancestor up to root for symlink/junction/reparse/hardlink.
+    var has_sym = false;
+    var has_junc = false;
+    var is_hard = false;
+    var lkind: LinkKind = .none;
+    var probe_cur = target.to_path();
+    let max_walk: usize = 64;
+    var steps: usize = 0;
+    while (steps < max_walk) {
+        steps += 1;
+        match probe_file_identity(probe_cur.view()) {
+            ok(id) => {
+                if (id.is_symlink) {
+                    has_sym = true;
+                    lkind = .symlink;
+                } else if (id.is_junction) {
+                    has_junc = true;
+                    lkind = .junction;
+                } else if (id.is_reparse_point) {
+                    has_sym = true;
+                    lkind = .reparse_other;
+                } else if (steps == 1 && id.is_hardlink) {
+                    is_hard = true;
+                    lkind = .hardlink;
+                }
+            },
+            err(_e) => {},
+        }
+        // Stop once we reach the workspace root directory.
+        match fs::canonical(probe_cur.view()) {
+            ok(cp) => {
+                let cp_s = String::from_utf8_lossy(cp.as_bytes());
+                let rc_s = strip_verbatim_prefix(&root_canon);
+                let cc_s = strip_verbatim_prefix(&cp_s);
+                if (path_is_within_root(&rc_s, &cc_s) && path_is_within_root(&cc_s, &rc_s)) {
+                    break;
+                }
+            },
+            err(_e) => {},
+        }
+        var next_par: Path? = null;
+        {
+            let pv = probe_cur.view();
+            if let par = pv.parent() {
+                next_par = par.to_path();
+            }
+        }
+        if let par_p = move next_par {
+            if (bytes_eq(par_p.as_bytes(), probe_cur.as_bytes())) {
+                break;
+            }
+            probe_cur = move par_p;
+        } else {
+            break;
+        }
+    }
+    if (!allow_links && (has_sym || has_junc)) {
+        return ScopeCheckResult {
+            allowed: false,
+            canonical_root: move root_canon,
+            canonical_target: move target_canon,
+            has_symlink_component: has_sym,
+            is_junction: has_junc,
+            is_hardlink: is_hard,
+            link_kind: lkind,
+            reason: String::from("symlink or junction detected on destination path"),
+        };
+    }
+    return ScopeCheckResult {
+        allowed: true,
+        canonical_root: move root_canon,
+        canonical_target: move target_canon,
+        has_symlink_component: has_sym,
+        is_junction: has_junc,
+        is_hardlink: is_hard,
+        link_kind: lkind,
+        reason: String::new(),
+    };
+}
+
+// ---- Save state machine & durable atomic replace ----
+
+/// Recovery state machine stages (Section 6.2).
+pub enum SaveStage: Copy {
+    planned,
+    validated,
+    staged,
+    journal_durable,
+    replacing,
+    committed,
+    cleaned,
+}
+
+/// Human-readable stage label.
+pub fn SaveStage.label(): StringView {
+    return match self {
+        .planned => "planned",
+        .validated => "validated",
+        .staged => "staged",
+        .journal_durable => "journal_durable",
+        .replacing => "replacing",
+        .committed => "committed",
+        .cleaned => "cleaned",
+    };
+}
+
+/// Explicit durability guarantee reported after save.
+pub enum DurabilityStatus: Copy {
+    durable_synced,
+    pending_durability,
+    atomic_unsupported,
+}
+
+/// Human-readable durability label.
+pub fn DurabilityStatus.label(): StringView {
+    return match self {
+        .durable_synced => "durable_synced",
+        .pending_durability => "pending_durability",
+        .atomic_unsupported => "atomic_unsupported",
+    };
+}
+
+/// Explicit fault-injection hook for P04.3 durability verification. Always `.none` in normal saves.
+pub enum SaveFaultPoint: Copy {
+    none,
+    after_temp_write,
+    before_replace,
+    after_replace_before_journal,
+    after_journal_before_cleanup,
+    simulate_atomic_unsupported,
+}
+
+/// Outcome of `save_document_atomic`.
+pub enum SaveOutcome {
+    saved {
+        pub baseline: FileBaseline,
+        pub saved_revision: u64,
+        pub still_dirty: bool,
+        pub durability: DurabilityStatus,
+        pub stage: SaveStage,
+    },
+    conflict {
+        pub reason: String,
+        pub expected_digest: String,
+        pub disk_digest: String,
+        pub stage: SaveStage,
+    },
+    link_disclosure {
+        pub kind: LinkKind,
+        pub target: String,
+        pub message: String,
+    },
+    scope_denied {
+        pub reason: String,
+    },
+    failed {
+        pub stage: SaveStage,
+        pub message: String,
+        pub temp_path: String?,
+        pub replaced: bool,
+        pub durability: DurabilityStatus,
+    },
+}
+
+fn make_temp_beside(target: PathView, salt: u64): Path fails PlatformError {
+    let leaf = target.file_name() ?? return err(PlatformError::new(-1, "target has no file name"));
+    var rnd: u8[8] = [0; 8];
+    match os_random::try_fill(&mut rnd[..]) {
+        ok() => {},
+        err(_e) => {
+            return err(PlatformError::new(-1, "CSPRNG unavailable for temp file name"));
+        },
+    }
+    var fname = ArrayList<u8>::new();
+    fname.push(46); // '.'
+    fname.extend_from_slice(leaf.as_bytes());
+    fname.push(46); // '.'
+    let rhex = bytes_to_hex(&rnd[..]);
+    fname.extend_from_slice(rhex.as_bytes());
+    fname.push(46);
+    let shex = format_u64(salt);
+    fname.extend_from_slice(shex.as_bytes());
+    fname.extend_from_slice(".studio.tmp".bytes());
+    let temp_leaf = PathView::with_style_bytes(fname.as_slice(), target.style());
+    if let parent = target.parent() {
+        return ok(parent.join(temp_leaf));
+    }
+    return ok(temp_leaf.to_path());
+}
+
+@target::os("windows")
+fn replace_durable_os(src: PathView, dst: PathView): DurabilityStatus fails PlatformError {
+    let wsrc = try to_utf16_nul(src.as_bytes());
+    let wdst = try to_utf16_nul(dst.as_bytes());
+    let sslice = wsrc.as_slice();
+    let dslice = wdst.as_slice();
+    var ok_move: c_int = 0;
+    var err_code: u32 = 0;
+    /// SAFETY(ffi): Both UTF-16 paths are NUL-terminated; `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` atomically replaces and flushes metadata.
+    unsafe {
+        ok_move = MoveFileExW(
+            &raw sslice[0],
+            &raw dslice[0],
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        );
+        if (ok_move == 0) {
+            err_code = GetLastError();
+        }
+    }
+    if (ok_move == 0) {
+        if (err_code == ERROR_NOT_SAME_DEVICE) {
+            return err(
+                PlatformError::new(
+                    err_code as i32,
+                    "atomic replace unsupported across volumes; use Save As"
+                )
+            );
+        }
+        return err(PlatformError::new(err_code as i32, "MoveFileExW durable replace failed"));
+    }
+    return ok(.durable_synced);
+}
+
+@target::family("posix")
+fn replace_durable_os(src: PathView, dst: PathView): DurabilityStatus fails PlatformError {
+    match fs::rename(src, dst) {
+        ok() => {},
+        err(e) => {
+            return err(PlatformError::from_io(e));
+        },
+    }
+    if let parent = dst.parent() {
+        match fs::sync_dir(parent) {
+            ok() => {
+                return ok(.durable_synced);
+            },
+            err(_e) => {
+                return ok(.pending_durability);
+            },
+        }
+    }
+    return ok(.pending_durability);
+}
+
+fn check_disk_matches_expected(
+    target: PathView,
+    expected: &FileBaseline?
+): (bool, String, String) {
+    if let exp = expected {
+        match capture_baseline(target) {
+            ok(cur) => {
+                if (!cur.digest.eq(&exp.digest)) {
+                    return (false, exp.digest.to_hex(), cur.digest.to_hex());
+                }
+                if (
+                    exp.identity.volume_id != 0 && cur.identity.volume_id != 0 &&
+                        !cur.identity.same_object(&exp.identity)
+                ) {
+                    return (false, exp.digest.to_hex(), cur.digest.to_hex());
+                }
+                return (true, exp.digest.to_hex(), cur.digest.to_hex());
+            },
+            err(_e) => {
+                return (false, exp.digest.to_hex(), String::from("<missing>"));
+            },
+        }
+    }
+    return (true, String::new(), String::new());
+}
+
+/// Durable same-directory temp-file write + flush + external-conflict recheck + atomic replace.
+/// Preserves dirty state whenever `current_revision > saving_revision`.
+pub fn save_document_atomic(
+    root: PathView,
+    target: PathView,
+    bytes: Slice<u8>,
+    expected: &FileBaseline?,
+    saving_revision: u64,
+    current_revision: u64,
+    fault: SaveFaultPoint
+): SaveOutcome {
+    // Stage 1: planned -> validated (scope + link check)
+    let scope = verify_destination_scope(root, target, false);
+    if (!scope.allowed) {
+        if (scope.has_symlink_component || scope.is_junction) {
+            return .link_disclosure {
+                kind: scope.link_kind,
+                target: String::from_utf8_lossy(target.as_bytes()),
+                message: move scope.reason,
+            };
+        }
+        return .scope_denied { reason: move scope.reason };
+    }
+    // Never silently sever hardlinks; disclose and offer Save As.
+    if (scope.is_hardlink) {
+        return .link_disclosure {
+            kind: .hardlink,
+            target: move scope.canonical_target,
+            message: String::from(
+                "destination is a hard link (nlink > 1); atomic replace would sever links — use Save As"
+            ),
+        };
+    }
+    // Pre-stage external conflict check.
+    let pre_cmp = check_disk_matches_expected(target, expected);
+    if (!pre_cmp.0) {
+        return .conflict {
+            reason: String::from("external modification detected before staging"),
+            expected_digest: move pre_cmp.1,
+            disk_digest: move pre_cmp.2,
+            stage: .validated,
+        };
+    }
+    // Stage 2: create exclusive same-directory temp file, write, and sync_all().
+    var temp_path = Path::from("");
+    var created = false;
+    var attempt: u64 = 0;
+    while (attempt < 16 && !created) {
+        attempt += 1;
+        let cand = match make_temp_beside(target, attempt) {
+            ok(p) => move p,
+            err(e) => {
+                return .failed {
+                    stage: .validated,
+                    message: move e.message,
+                    temp_path: null,
+                    replaced: false,
+                    durability: .pending_durability,
+                };
+            },
+        };
+        var opts = OpenOptions::new();
+        opts.write = true;
+        opts.create_new = true;
+        match fs::File::open_with(cand.view(), &opts) {
+            ok(file) => {
+                var write_err: String? = null;
+                {
+                    var f = move file;
+                    match io_stream::write_all(&mut f, bytes) {
+                        ok() => {
+                            match f.sync_all() {
+                                ok() => {},
+                                err(e) => {
+                                    write_err = String::from(e.description());
+                                },
+                            }
+                        },
+                        err(e) => {
+                            write_err = String::from(e.description());
+                        },
+                    }
+                }
+                if let msg = move write_err {
+                    discard fs::remove_file(cand.view());
+                    return .failed {
+                        stage: .staged,
+                        message: move msg,
+                        temp_path: null,
+                        replaced: false,
+                        durability: .pending_durability,
+                    };
+                }
+                temp_path = move cand;
+                created = true;
+            },
+            err(_e) => {},
+        }
+    }
+    if (!created) {
+        return .failed {
+            stage: .validated,
+            message: String::from("could not create unique staging temp file"),
+            temp_path: null,
+            replaced: false,
+            durability: .pending_durability,
+        };
+    }
+    let temp_str = String::from_utf8_lossy(temp_path.as_bytes());
+    match fault {
+        .after_temp_write => {
+            return .failed {
+                stage: .staged,
+                message: String::from("injected fault after temp file write"),
+                temp_path: move temp_str,
+                replaced: false,
+                durability: .pending_durability,
+            };
+        },
+        _ => {},
+    }
+    // Stage 3: immediate pre-replace scope + link + external-conflict recheck.
+    let recheck = verify_destination_scope(root, target, false);
+    if (!recheck.allowed) {
+        discard fs::remove_file(temp_path.view());
+        if (recheck.has_symlink_component || recheck.is_junction) {
+            return .link_disclosure {
+                kind: recheck.link_kind,
+                target: String::from_utf8_lossy(target.as_bytes()),
+                message: move recheck.reason,
+            };
+        }
+        return .scope_denied { reason: move recheck.reason };
+    }
+    if (recheck.is_hardlink) {
+        discard fs::remove_file(temp_path.view());
+        return .link_disclosure {
+            kind: .hardlink,
+            target: move recheck.canonical_target,
+            message: String::from("destination became a hard link before replace"),
+        };
+    }
+    let mid_cmp = check_disk_matches_expected(target, expected);
+    if (!mid_cmp.0) {
+        discard fs::remove_file(temp_path.view());
+        return .conflict {
+            reason: String::from("external modification detected immediately before replace"),
+            expected_digest: move mid_cmp.1,
+            disk_digest: move mid_cmp.2,
+            stage: .journal_durable,
+        };
+    }
+    match fault {
+        .before_replace => {
+            return .failed {
+                stage: .journal_durable,
+                message: String::from("injected fault before atomic replace"),
+                temp_path: move temp_str,
+                replaced: false,
+                durability: .pending_durability,
+            };
+        },
+        .simulate_atomic_unsupported => {
+            discard fs::remove_file(temp_path.view());
+            return .failed {
+                stage: .replacing,
+                message: String::from(
+                    "atomic replace unsupported on target filesystem; original preserved — use Save As"
+                ),
+                temp_path: null,
+                replaced: false,
+                durability: .atomic_unsupported,
+            };
+        },
+        _ => {},
+    }
+    // Stage 4: replacing -> committed.
+    let durability = match replace_durable_os(temp_path.view(), target) {
+        ok(d) => d,
+        err(e) => {
+            discard fs::remove_file(temp_path.view());
+            let dur: DurabilityStatus = if (e.code == 17 || e.code == 18) {
+                .atomic_unsupported
+            } else {
+                .pending_durability
+            };
+            return .failed {
+                stage: .replacing,
+                message: move e.message,
+                temp_path: null,
+                replaced: false,
+                durability: dur,
+            };
+        },
+    };
+    match fault {
+        .after_replace_before_journal => {
+            return .failed {
+                stage: .replacing,
+                message: String::from("injected fault after replace before journal commit"),
+                temp_path: null,
+                replaced: true,
+                durability: durability,
+            };
+        },
+        _ => {},
+    }
+    let new_baseline = match capture_baseline(target) {
+        ok(b) => move b,
+        err(e) => {
+            return .failed {
+                stage: .committed,
+                message: move e.message,
+                temp_path: null,
+                replaced: true,
+                durability: durability,
+            };
+        },
+    };
+    let still_dirty = current_revision > saving_revision;
+    let final_stage: SaveStage = match fault {
+        .after_journal_before_cleanup => .committed,
+        _ => .cleaned,
+    };
+    return .saved {
+        baseline: move new_baseline,
+        saved_revision: saving_revision,
+        still_dirty: still_dirty,
+        durability: durability,
+        stage: final_stage,
+    };
+}

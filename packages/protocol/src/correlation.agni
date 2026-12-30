@@ -1,0 +1,556 @@
+module correlation;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::collection::hash_set::Set;
+import std::hash::Hash;
+import std::hash::SipHash13;
+import std::ops::Eq;
+import std::time::Instant;
+import keys::AnalysisKey;
+import keys::DocumentKey;
+import keys::SnapshotKey;
+import keys::SourceRange;
+import keys::ViewKey;
+
+/// Logical document identity independent of `open_generation`.
+pub struct DocIdentity: Eq, Hash, Copy {
+    pub workspace_id: u64;
+    pub file_id: u64;
+}
+
+pub fn DocIdentity::from_doc(doc: DocumentKey): Self {
+    return DocIdentity { workspace_id: doc.workspace_id, file_id: doc.file_id };
+}
+
+pub fn DocIdentity.eq(other: &Self): bool {
+    return self.workspace_id == other.workspace_id && self.file_id == other.file_id;
+}
+
+pub fn DocIdentity.hash(state: &mut SipHash13) {
+    self.workspace_id.hash(state);
+    self.file_id.hash(state);
+}
+
+pub enum RequestState: Eq, Copy {
+    pending,
+    cancelled,
+}
+
+fn req_state_code(s: RequestState): u32 {
+    return match s {
+        .pending => 0,
+        .cancelled => 1,
+    };
+}
+
+pub fn RequestState.eq(other: &Self): bool {
+    return req_state_code(*self) == req_state_code(*other);
+}
+
+pub struct PendingRequest: Copy {
+    pub id: u64;
+    pub session_id: u64;
+    pub analysis_key: AnalysisKey;
+    pub view_key: ViewKey;
+    pub version: u32;
+    pub snapshot_byte_len: usize;
+    pub state: RequestState;
+    pub registered_at: Instant;
+    pub cancelled_at: Instant?;
+}
+
+pub struct QueuedWorkItem: Copy {
+    pub request_id: u64;
+    pub session_id: u64;
+    pub analysis_key: AnalysisKey;
+}
+
+/// Incoming reply metadata fed into `RequestTracker.receive`.
+pub struct ReplyEnvelope {
+    pub id: u64;
+    pub has_version: bool;
+    pub version: u32;
+    pub unversioned: bool;
+    pub valid_ranges_flag: bool;
+    pub ranges: ArrayList<SourceRange>;
+    pub has_cache_facts: bool;
+}
+
+pub fn ReplyEnvelope::new(id: u64, version: u32): Self {
+    return ReplyEnvelope {
+        id: id,
+        has_version: true,
+        version: version,
+        unversioned: false,
+        valid_ranges_flag: true,
+        ranges: ArrayList<SourceRange>::new(),
+        has_cache_facts: true,
+    };
+}
+
+pub fn ReplyEnvelope::make_unversioned(id: u64): Self {
+    return ReplyEnvelope {
+        id: id,
+        has_version: false,
+        version: 0,
+        unversioned: true,
+        valid_ranges_flag: true,
+        ranges: ArrayList<SourceRange>::new(),
+        has_cache_facts: false,
+    };
+}
+
+pub enum AcceptDisposition: Eq, Copy {
+    publish_observation,
+    retain_cache_only,
+    discard_absent,
+    discard_cancelled,
+    discard_session_mismatch,
+    discard_generation_mismatch,
+    discard_analysis_mismatch,
+    discard_version_mismatch,
+    reject_invalid_range,
+    hold_unconfirmed,
+}
+
+fn disp_code(d: AcceptDisposition): u32 {
+    return match d {
+        .publish_observation => 0,
+        .retain_cache_only => 1,
+        .discard_absent => 2,
+        .discard_cancelled => 3,
+        .discard_session_mismatch => 4,
+        .discard_generation_mismatch => 5,
+        .discard_analysis_mismatch => 6,
+        .discard_version_mismatch => 7,
+        .reject_invalid_range => 8,
+        .hold_unconfirmed => 9,
+    };
+}
+
+pub fn AcceptDisposition.eq(other: &Self): bool {
+    return disp_code(*self) == disp_code(*other);
+}
+
+pub struct AcceptOutcome: Copy {
+    pub disposition: AcceptDisposition;
+    pub request_id: u64;
+    pub is_protocol_failure: bool;
+    pub doc_key: DocumentKey?;
+    pub accepted_key: AnalysisKey?;
+}
+
+pub struct ProtocolCounters: Copy {
+    pub registered: u64;
+    pub accepted_published: u64;
+    pub accepted_cache_only: u64;
+    pub discarded_absent: u64;
+    pub discarded_cancelled: u64;
+    pub discarded_session: u64;
+    pub discarded_generation: u64;
+    pub discarded_analysis: u64;
+    pub protocol_version_mismatch: u64;
+    pub protocol_invalid_range: u64;
+    pub held_unconfirmed: u64;
+    pub obsolete_requests_purged: u64;
+    pub obsolete_queued_purged: u64;
+    pub max_cancel_reg_us: u64;
+    pub last_cancel_reg_us: u64;
+    pub max_purge_us: u64;
+    pub last_purge_us: u64;
+}
+
+pub fn ProtocolCounters::zero(): Self {
+    return ProtocolCounters {
+        registered: 0,
+        accepted_published: 0,
+        accepted_cache_only: 0,
+        discarded_absent: 0,
+        discarded_cancelled: 0,
+        discarded_session: 0,
+        discarded_generation: 0,
+        discarded_analysis: 0,
+        protocol_version_mismatch: 0,
+        protocol_invalid_range: 0,
+        held_unconfirmed: 0,
+        obsolete_requests_purged: 0,
+        obsolete_queued_purged: 0,
+        max_cancel_reg_us: 0,
+        last_cancel_reg_us: 0,
+        max_purge_us: 0,
+        last_purge_us: 0,
+    };
+}
+
+/// Validates every reply range is half-open and within `[0, snapshot_byte_len]`.
+pub fn ranges_valid_for_snapshot(ranges: Slice<SourceRange>, snapshot_byte_len: usize): bool {
+    var i: usize = 0;
+    while (i < ranges.len()) {
+        if (!ranges[i].is_valid_for_len(snapshot_byte_len)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Owns in-flight semantic requests, active context keys, local cancellation state,
+/// obsolete work queue purging, and Section 6.2 stale-reply validation.
+pub struct RequestTracker {
+    cur_session: u64;
+    pending: Map<u64, PendingRequest>;
+    cancelled_ids: Set<u64>;
+    current_keys: Map<DocIdentity, AnalysisKey>;
+    current_views: Map<u64, ViewKey>;
+    queued_work: ArrayList<QueuedWorkItem>;
+    stats: ProtocolCounters;
+}
+
+pub fn RequestTracker::new(initial_session: u64): Self {
+    return RequestTracker {
+        cur_session: initial_session,
+        pending: Map<u64, PendingRequest>::new(),
+        cancelled_ids: Set<u64>::new(),
+        current_keys: Map<DocIdentity, AnalysisKey>::new(),
+        current_views: Map<u64, ViewKey>::new(),
+        queued_work: ArrayList<QueuedWorkItem>::new(),
+        stats: ProtocolCounters::zero(),
+    };
+}
+
+pub fn RequestTracker.active_session(): u64 {
+    return self.cur_session;
+}
+
+pub fn RequestTracker.pending_count(): usize {
+    return self.pending.len();
+}
+
+pub fn RequestTracker.queued_count(): usize {
+    return self.queued_work.len();
+}
+
+pub fn RequestTracker.counters(): ProtocolCounters {
+    return self.stats;
+}
+
+pub mut fn RequestTracker.set_document_key(key: AnalysisKey) {
+    let ident = DocIdentity::from_doc(key.snapshot.doc);
+    self.current_keys.insert(ident, key);
+}
+
+pub fn RequestTracker.current_key(doc: DocumentKey): AnalysisKey? {
+    let ident = DocIdentity::from_doc(doc);
+    if let k = self.current_keys.get(&ident) {
+        if (k.snapshot.doc.open_generation == doc.open_generation) {
+            return *k;
+        }
+    }
+    return null;
+}
+
+pub mut fn RequestTracker.close_document(doc: DocumentKey) {
+    let ident = DocIdentity::from_doc(doc);
+    if let cur = self.current_keys.get(&ident) {
+        if (cur.snapshot.doc.open_generation == doc.open_generation) {
+            self.current_keys.remove(&ident);
+        }
+    }
+}
+
+pub mut fn RequestTracker.set_view_key(view: ViewKey) {
+    self.current_views.insert(view.pane_id, view);
+}
+
+pub mut fn RequestTracker.bump_view_generation(pane_id: u64, next_gen: u64, layout_rev: u64) {
+    self.current_views.insert(pane_id, ViewKey::new(pane_id, next_gen, layout_rev));
+}
+
+/// Switches the active session (e.g. server restart or toolchain epoch switch).
+/// Call `purge_obsolete()` afterward to clear queued work from the old session.
+pub mut fn RequestTracker.switch_session(new_session: u64) {
+    self.cur_session = new_session;
+}
+
+/// Registers an outgoing request and optionally enqueues its background work token.
+pub mut fn RequestTracker.register_request(
+    id: u64,
+    analysis_key: AnalysisKey,
+    view_key: ViewKey,
+    version: u32,
+    snapshot_byte_len: usize,
+    enqueue_work: bool
+) {
+    let now = Instant::now();
+    let req = PendingRequest {
+        id: id,
+        session_id: self.cur_session,
+        analysis_key: analysis_key,
+        view_key: view_key,
+        version: version,
+        snapshot_byte_len: snapshot_byte_len,
+        state: .pending,
+        registered_at: now,
+        cancelled_at: null,
+    };
+    self.pending.insert(id, req);
+    if (enqueue_work) {
+        self.queued_work.push(QueuedWorkItem {
+            request_id: id,
+            session_id: self.cur_session,
+            analysis_key: analysis_key,
+        });
+    }
+    self.stats.registered += 1;
+}
+
+/// Registers local cancellation for `request_id` and records latency (P01.3: <10ms).
+pub mut fn RequestTracker.cancel_request(request_id: u64): bool {
+    let started = Instant::now();
+    var found = false;
+    self.cancelled_ids.insert(request_id);
+    if let req = self.pending.get_mut(&request_id) {
+        req.state = .cancelled;
+        req.cancelled_at = started;
+        found = true;
+    }
+    let elapsed_us = started.elapsed().as_micros();
+    self.stats.last_cancel_reg_us = elapsed_us;
+    if (elapsed_us > self.stats.max_cancel_reg_us) {
+        self.stats.max_cancel_reg_us = elapsed_us;
+    }
+    return found;
+}
+
+/// Purges cancelled requests, wrong-session entries, and stale-analysis-key queued work.
+/// Records real purge latency (P01.3: <100ms).
+pub mut fn RequestTracker.purge_obsolete(): u64 {
+    let started = Instant::now();
+    var removed_requests: u64 = 0;
+
+    var stale_ids = ArrayList<u64>::new();
+    for (entry in self.pending.iter()) {
+        let req = entry.value;
+        var obsolete = false;
+        if (req.state == .cancelled || self.cancelled_ids.contains(&req.id)) {
+            obsolete = true;
+        } else if (req.session_id != self.cur_session) {
+            obsolete = true;
+        } else if let cur = self.current_keys.get(&DocIdentity::from_doc(req.analysis_key.snapshot.doc)) {
+            if (*cur != req.analysis_key) {
+                obsolete = true;
+            }
+        } else {
+            obsolete = true;
+        }
+        if (obsolete) {
+            stale_ids.push(req.id);
+        }
+    }
+
+    var i: usize = 0;
+    while (i < stale_ids.len()) {
+        let rid = stale_ids[i];
+        self.pending.remove(&rid);
+        self.cancelled_ids.remove(&rid);
+        removed_requests += 1;
+        i += 1;
+    }
+
+    var kept_work = ArrayList<QueuedWorkItem>::new();
+    var removed_work: u64 = 0;
+    var j: usize = 0;
+    while (j < self.queued_work.len()) {
+        let item = self.queued_work[j];
+        var obsolete = false;
+        if (item.session_id != self.cur_session) {
+            obsolete = true;
+        } else if (self.cancelled_ids.contains(&item.request_id)) {
+            obsolete = true;
+        } else if (!self.pending.contains_key(&item.request_id)) {
+            obsolete = true;
+        } else if let cur = self.current_keys.get(&DocIdentity::from_doc(item.analysis_key.snapshot.doc)) {
+            if (*cur != item.analysis_key) {
+                obsolete = true;
+            }
+        } else {
+            obsolete = true;
+        }
+        if (obsolete) {
+            removed_work += 1;
+        } else {
+            kept_work.push(item);
+        }
+        j += 1;
+    }
+    self.queued_work = move kept_work;
+
+    let elapsed_us = started.elapsed().as_micros();
+    self.stats.obsolete_requests_purged += removed_requests;
+    self.stats.obsolete_queued_purged += removed_work;
+    self.stats.last_purge_us = elapsed_us;
+    if (elapsed_us > self.stats.max_purge_us) {
+        self.stats.max_purge_us = elapsed_us;
+    }
+    return removed_requests + removed_work;
+}
+
+/// Implements spec Section 6.2 stale-reply acceptance pseudocode verbatim:
+///   pending = requests.remove(reply.id)
+///   if pending is absent or cancelled -> discard
+///   if pending.session != active_session -> discard
+///   if pending.analysis_key != current_key(pending.document) -> discard
+///   if reply carries a version and it differs from pending.version -> discard + count mismatch
+///   if reply ranges are invalid for pending.snapshot -> protocol failure, do not mutate
+///   if pending.view_generation changed -> retain only reusable, correctly keyed cache facts
+///   otherwise -> publish read-only observation
+pub mut fn RequestTracker.receive(reply: &ReplyEnvelope): AcceptOutcome {
+    if (reply.unversioned) {
+        self.stats.held_unconfirmed += 1;
+        return AcceptOutcome {
+            disposition: .hold_unconfirmed,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: null,
+            accepted_key: null,
+        };
+    }
+
+    let removed = self.pending.remove(&reply.id);
+    if (removed == null) {
+        self.cancelled_ids.remove(&reply.id);
+        self.stats.discarded_absent += 1;
+        return AcceptOutcome {
+            disposition: .discard_absent,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: null,
+            accepted_key: null,
+        };
+    }
+
+    let pending = removed ?? PendingRequest {
+        id: 0,
+        session_id: 0,
+        analysis_key: AnalysisKey {
+            snapshot: SnapshotKey::new(DocumentKey::new(0, 0, 0), 0),
+            toolchain_epoch: 0,
+            graph_revision: 0,
+            options_revision: 0,
+            server_epoch: 0,
+        },
+        view_key: ViewKey::new(0, 0, 0),
+        version: 0,
+        snapshot_byte_len: 0,
+        state: .cancelled,
+        registered_at: Instant::now(),
+        cancelled_at: null,
+    };
+
+    let was_cancelled = pending.state == .cancelled || self.cancelled_ids.remove(&reply.id);
+    if (was_cancelled) {
+        self.stats.discarded_cancelled += 1;
+        return AcceptOutcome {
+            disposition: .discard_cancelled,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: null,
+        };
+    }
+
+    if (pending.session_id != self.cur_session) {
+        self.stats.discarded_session += 1;
+        return AcceptOutcome {
+            disposition: .discard_session_mismatch,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: null,
+        };
+    }
+
+    var gen_mismatch = false;
+    var key_matches = false;
+    let ident = DocIdentity::from_doc(pending.analysis_key.snapshot.doc);
+    if let cur = self.current_keys.get(&ident) {
+        if (cur.snapshot.doc.open_generation != pending.analysis_key.snapshot.doc.open_generation) {
+            gen_mismatch = true;
+        } else {
+            key_matches = (*cur == pending.analysis_key);
+        }
+    } else {
+        gen_mismatch = true;
+    }
+    if (gen_mismatch) {
+        self.stats.discarded_generation += 1;
+        return AcceptOutcome {
+            disposition: .discard_generation_mismatch,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: null,
+        };
+    }
+    if (!key_matches) {
+        self.stats.discarded_analysis += 1;
+        return AcceptOutcome {
+            disposition: .discard_analysis_mismatch,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: null,
+        };
+    }
+
+    if (reply.has_version && reply.version != pending.version) {
+        self.stats.protocol_version_mismatch += 1;
+        return AcceptOutcome {
+            disposition: .discard_version_mismatch,
+            request_id: reply.id,
+            is_protocol_failure: true,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: null,
+        };
+    }
+
+    if (!reply.valid_ranges_flag ||
+        !ranges_valid_for_snapshot(reply.ranges.as_slice(), pending.snapshot_byte_len)) {
+        self.stats.protocol_invalid_range += 1;
+        return AcceptOutcome {
+            disposition: .reject_invalid_range,
+            request_id: reply.id,
+            is_protocol_failure: true,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: null,
+        };
+    }
+
+    var view_changed = false;
+    if let cur_view = self.current_views.get(&pending.view_key.pane_id) {
+        if (cur_view.view_generation != pending.view_key.view_generation) {
+            view_changed = true;
+        }
+    }
+
+    if (view_changed) {
+        self.stats.accepted_cache_only += 1;
+        return AcceptOutcome {
+            disposition: .retain_cache_only,
+            request_id: reply.id,
+            is_protocol_failure: false,
+            doc_key: pending.analysis_key.snapshot.doc,
+            accepted_key: pending.analysis_key,
+        };
+    }
+
+    self.stats.accepted_published += 1;
+    return AcceptOutcome {
+        disposition: .publish_observation,
+        request_id: reply.id,
+        is_protocol_failure: false,
+        doc_key: pending.analysis_key.snapshot.doc,
+        accepted_key: pending.analysis_key,
+    };
+}

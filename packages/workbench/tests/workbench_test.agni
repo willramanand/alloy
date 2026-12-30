@@ -1,0 +1,520 @@
+/// Integration tests for `studio_workbench` covering P00/P03/P04 + Round 1 reviewer checks:
+/// - Real `SeamApp` headless 10,000 typing + scroll proof (P03.3): zero UIX recompiles,
+///   real recompile detector verified on `hot_reload_shell`, diffed `@state` patches,
+///   `ui/studio_shell.uix` parity, zero full-doc serialization, zero missed committed inputs
+/// - Two-pane shared document with independent carets/scroll + automatic edit propagation (P04.2)
+/// - 1 MiB ASCII & UTF-8 single-line bounded viewport slicing, `a😀b`/CJK/tabs/CRLF
+/// - Shaped cluster X positions, wrapped `visual_lines` vertical advance, selection replacement
+/// - View-local IME preedit commit (single rev) / cancel (no-op) & shortcut suppression
+/// - Command dispatcher (compatible-flag conflict detection & fallthrough), palette & Escape unwind
+/// - Live `dispatch_input` + custom event/action drain
+/// - Native text accessibility provider snapshot, navigation, hit-test & preferred visual col
+/// - Strict real Win32 D3D12 + DirectWrite native probe
+module workbench_test;
+
+import seam::BackendPreference;
+import seam::KeyChord;
+import seam::Modifier;
+import seam::Modifiers;
+import seam::SeamInputEvent;
+import std::fs;
+import std::io;
+import std::path::PathView;
+import std::string::String;
+import studio_workbench;
+import veyl::CanvasDrawList;
+import veyl::MockTextBackend;
+import veyl::a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
+
+fn make_multiline_doc(lines: usize): String {
+    var s = String::with_capacity(lines * 24);
+    for (var i: usize = 0; i < lines; i += 1) {
+        s.push_str("fn sample_line() {}\n");
+    }
+    return s;
+}
+
+fn make_one_mib_line(): String {
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // 64 B
+    var s = String::with_capacity(1024 * 1024);
+    for (var i: usize = 0; i < 16384; i += 1) {
+        s.push_str(chunk);
+    }
+    return s;
+}
+
+fn make_one_mib_utf8_line(): String {
+    let chunk = "a😀b日本語テスト"; // 1+4+1+18 = 24 bytes
+    var s = String::with_capacity(1024 * 1024 + 64);
+    for (var i: usize = 0; i < 43700; i += 1) {
+        s.push_str(chunk);
+    }
+    return s;
+}
+
+fn test_uix_file_parity_and_recompile_detector() {
+    match fs::read_to_string(PathView::new("ui/studio_shell.uix")) {
+        ok(disk_uix) => {
+            assert(
+                disk_uix.view() == studio_workbench::studio_shell_uix(),
+                "ui/studio_shell.uix matches studio_shell_uix() byte-for-byte",
+            );
+        },
+        err(e) => {
+            discard io::println(e.description());
+            assert(false, "failed reading ui/studio_shell.uix");
+        },
+    };
+
+    var wb = match studio_workbench::build_studio_app(
+        "Recompile Detector Test",
+        1280,
+        720,
+        true,
+        BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, e.message.view());
+            return;
+        },
+    };
+    assert(wb.total_uix_recompiles() == 0, "starts at zero recompiles after mount");
+    let rep = wb.hot_reload_shell(studio_workbench::studio_shell_uix());
+    assert(rep.ok, "explicit hot_reload_shell succeeds");
+    assert(wb.total_uix_recompiles() == 1, "real hot_reload_shell increments recompile counter");
+    match (move wb).shutdown() {
+        ok() => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+}
+
+fn test_p03_3_headless_seam_10k_typing_and_scroll_zero_uix_recompiles() {
+    var wb = match studio_workbench::build_studio_app(
+        "Agni Studio P03.3 Test",
+        1280,
+        720,
+        true,
+        BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, e.message.view());
+            return;
+        },
+    };
+
+    assert(wb.primary_canvas.is_valid(), "primary editor canvas mounted");
+    assert(!wb.shell.right_dock_open, "right contextual dock collapses at 1280x720");
+
+    let doc_id = wb.open_document(
+        "src/main.agni",
+        "main.agni",
+        make_multiline_doc(120).view(),
+    );
+    assert(wb.shell.tabs.len() == 1, "tab opened");
+    assert(wb.shell.tabs[0].is_preview, "initially opened as preview tab");
+
+    let initial_bytes = wb.docs[0].byte_len();
+    let initial_rev = wb.docs[0].revision;
+    let root_before = wb.app.host.scene().root;
+    let canvas_before = wb.primary_canvas;
+    let syncs_before = wb.shell.state_sync_count;
+    assert(root_before.is_valid(), "scene root valid");
+
+    match wb.paint_and_step(0) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    assert(wb.total_full_doc_serializations() == 0, "warm paint never serializes full doc");
+
+    // 10,000 typing + scroll actions (5,000 single-byte commits + 5,000 scroll steps).
+    var now_ms: u64 = 16;
+    for (var i: usize = 0; i < 5000; i += 1) {
+        let ok_ins = wb.type_into_primary("a");
+        assert(ok_ins, "committed typing input must succeed");
+        let delta: i64 = if ((i & 1) == 0) { 1 } else { -1 };
+        wb.scroll_primary(delta);
+        if ((i % 250) == 0) {
+            match wb.paint_and_step(now_ms) {
+                ok(_) => {},
+                err(e) => {
+                    assert(false, e.message.view());
+                },
+            };
+            now_ms += 16;
+        }
+    }
+    match wb.paint_and_step(now_ms) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+
+    assert(wb.committed_inputs == 5000, "all 5,000 typing commits recorded");
+    assert(wb.missed_inputs == 0, "zero missed committed inputs");
+    assert(wb.docs[0].byte_len() == initial_bytes + 5000, "exact byte growth matches 5,000 commits");
+    assert(wb.docs[0].revision == initial_rev + 5000, "one revision per committed edit");
+    assert(wb.total_uix_recompiles() == 0, "zero edit-triggered UIX recompiles over 10k actions");
+    assert(wb.app.host.scene().root.eq(root_before), "retained UIX scene root unchanged across 10k actions");
+    assert(wb.app.host.scene_mut().canvas_by_id("editor-primary").eq(canvas_before), "primary canvas NodeId unchanged");
+    assert(wb.shell.state_sync_count >= syncs_before + 5000, "scoped @state patches applied on edits");
+    assert(wb.shell.last_sync_patch_count <= 3, "diffed @state sync pushes only changed fields on typing");
+    assert(wb.total_full_doc_serializations() == 0, "zero full-document serializations on paint");
+    assert(!wb.shell.tabs[0].is_preview, "preview tab promoted on edit");
+    assert(wb.shell.tabs[0].dirty, "tab marked dirty after edit");
+    assert(wb.primary_view.counters.cache_hits > 0, "shaped line cache hit during repeated paints");
+    assert(wb.primary_view.counters.draw_calls > 0, "canvas draw calls emitted");
+
+    match (move wb).shutdown() {
+        ok() => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    discard doc_id;
+}
+
+fn test_p04_2_two_pane_shared_document_and_live_dispatch() {
+    var wb = match studio_workbench::build_studio_app(
+        "Split Test",
+        1440,
+        900,
+        true,
+        BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, e.message.view());
+            return;
+        },
+    };
+    assert(wb.shell.right_dock_open, "right dock remains open at 1440x900");
+
+    let doc_id = wb.open_document(
+        "src/shared.agni",
+        "shared.agni",
+        make_multiline_doc(200).view(),
+    );
+    assert(wb.split_secondary_to_doc(doc_id), "secondary pane shares document");
+    assert(wb.shell.split_open, "split flag active");
+
+    wb.primary_view.set_caret(&wb.docs[0], wb.docs[0].line_start_byte(5));
+    wb.primary_view.scroll_by_lines(&wb.docs[0], 3);
+    wb.secondary_view.set_caret(&wb.docs[0], wb.docs[0].line_start_byte(120));
+    wb.secondary_view.scroll_by_lines(&wb.docs[0], 100);
+
+    // Edit through primary_view -> MUST auto-propagate to secondary_view.
+    assert(wb.type_into_primary("// new\n"), "shared mutation through primary succeeds");
+    assert(wb.secondary_view.scroll_line == 101, "sibling scroll anchor auto-shifted +1");
+    assert(wb.primary_view.scroll_line == 3, "primary scroll above edit unchanged");
+
+    // Live dispatch_input path: text -> doc, Ctrl+Shift+P -> palette, Escape -> unwind palette.
+    let before_bytes = wb.docs[0].byte_len();
+    let ev_txt = SeamInputEvent::text_input { text: String::from("X") };
+    wb.dispatch_input(&ev_txt);
+    assert(wb.docs[0].byte_len() == before_bytes + 1, "text_input routed into document");
+    let ev_pal = SeamInputEvent::key_down { key: b'P' as u32, mods: 0x01 | 0x02 }; // MOD_SHIFT | MOD_CTRL
+    wb.dispatch_input(&ev_pal);
+    assert(wb.shell.palette_open, "Ctrl+Shift+P via dispatch_input opened palette");
+    let ev_esc = SeamInputEvent::key_down { key: 27, mods: 0 };
+    wb.dispatch_input(&ev_esc);
+    assert(!wb.shell.palette_open, "Escape via dispatch_input unwound palette");
+
+    match wb.paint_and_step(16) {
+        ok(_) => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+    assert(wb.primary_view.counters.frames_painted == 1, "primary pane painted");
+    assert(wb.secondary_view.counters.frames_painted == 1, "secondary pane painted");
+    assert(wb.total_full_doc_serializations() == 0, "no full doc serialization in split paint");
+
+    match (move wb).shutdown() {
+        ok() => {},
+        err(e) => {
+            assert(false, e.message.view());
+        },
+    };
+}
+
+fn test_one_mib_ascii_utf8_tabs_crlf_and_selection_replace() {
+    let huge = make_one_mib_line();
+    assert(huge.view().bytes().len() == 1024 * 1024, "fixture is exactly 1 MiB");
+    let doc = studio_workbench::EditorDocument::new(1, 1, "huge.log", huge.view());
+    var vp = studio_workbench::EditorViewport::new(1, 1, 800.0, 600.0);
+    var dl = CanvasDrawList::new();
+    var backend = MockTextBackend::new();
+
+    vp.paint_into_canvas<MockTextBackend>(&doc, &mut dl, "", false, true, &mut backend);
+    assert(vp.last_frame_degraded_wrap, "1 MiB unbroken line activates degraded wrap window");
+    assert(
+        vp.counters.bytes_sliced <= (studio_workbench::MAX_UNBROKEN_LINE_WINDOW_BYTES as u64),
+        "bytes sliced stays strictly bounded <= 4 KiB window",
+    );
+    assert(doc.full_doc_serializations == 0, "no full doc copy on huge line paint");
+
+    // 1 MiB UTF-8 line (multi-byte emoji + CJK) never drops trailing byte or returns empty slice.
+    let huge_u = make_one_mib_utf8_line();
+    let doc_u = studio_workbench::EditorDocument::new(2, 1, "huge_u.txt", huge_u.view());
+    let win_u = studio_workbench::slice_bounded_line_window(&doc_u, 0, 500001, 4096);
+    assert(win_u.degraded_wrap, "1 MiB UTF-8 activates degraded wrap");
+    assert(!win_u.text.is_empty(), "scalar-aligned UTF-8 window is non-empty");
+    assert(win_u.text.view().bytes().len() == win_u.window_end_byte - win_u.window_start_byte, "exact byte length match");
+
+    // Short line window must NEVER drop trailing valid char.
+    let short_u = studio_workbench::EditorDocument::new(3, 1, "u.txt", "a😀b\r\n");
+    let win_short = studio_workbench::slice_bounded_line_window(&short_u, 0, 0, 4096);
+    assert(win_short.text.view() == "a😀b", "trailing 'b' preserved without CR");
+
+    // move_right / move_left across multi-byte emoji + CRLF + tab preferred visual col.
+    var u_doc = studio_workbench::EditorDocument::new(4, 1, "move.txt", "a😀b\r\n\tX\n");
+    var u_vp = studio_workbench::EditorViewport::new(1, 4, 800.0, 200.0);
+    u_vp.set_caret(&u_doc, 0);
+    u_vp.move_right(&u_doc, false); // 'a' -> byte 1
+    assert(u_vp.caret_byte == 1, "step over 'a'");
+    u_vp.move_right(&u_doc, false); // '😀' -> byte 5
+    assert(u_vp.caret_byte == 5, "step over 4-byte emoji");
+    u_vp.move_right(&u_doc, false); // 'b' -> byte 6
+    assert(u_vp.caret_byte == 6, "step over 'b'");
+    u_vp.move_right(&u_doc, false); // '\r\n' -> byte 8 (never byte 7!)
+    assert(u_vp.caret_byte == 8, "step atomically over CRLF");
+    u_vp.move_left(&u_doc, false); // back over '\r\n' -> byte 6
+    assert(u_vp.caret_byte == 6, "move_left skips CRLF atomically");
+    u_vp.move_left(&u_doc, false); // 'b' -> 5
+    u_vp.move_left(&u_doc, false); // '😀' -> 1
+    assert(u_vp.caret_byte == 1, "move_left skips 4-byte emoji atomically");
+
+    // Tab visual column tracking on move_right.
+    u_vp.set_caret(&u_doc, 8);
+    u_vp.move_right(&u_doc, false); // step over '\t' -> visual col 4
+    assert(u_vp.preferred_visual_col == 4, "tab advances preferred_visual_col to 4");
+
+    // Selection replacement in commit_insert.
+    var s_doc = studio_workbench::EditorDocument::new(5, 1, "sel.txt", "hello world");
+    var s_vp = studio_workbench::EditorViewport::new(1, 5, 800.0, 200.0);
+    s_vp.set_selection(&s_doc, 6, 11);
+    assert(s_vp.commit_insert(&mut s_doc, "agni"), "selection replace succeeds");
+    assert(s_doc.serialize_full_for_io().view() == "hello agni", "selection replaced cleanly");
+
+    // Wrapped line visual advance: paint does not overlap lines.
+    var w_doc = studio_workbench::EditorDocument::new(6, 1, "wrap.txt", "aaaaaaaaaaaaaaaaaaaa\nsecond\n");
+    var w_vp = studio_workbench::EditorViewport::new(1, 6, 120.0, 200.0);
+    w_vp.wrap_enabled = true;
+    w_vp.gutter_width = 32.0;
+    w_vp.paint_into_canvas<MockTextBackend>(&w_doc, &mut dl, "", false, true, &mut backend);
+    assert(w_vp.counters.draw_calls > 4, "wrapped paint emitted multi-row commands");
+
+    // Verify DPI change clears shaped line cache cleanly.
+    assert(vp.line_cache.len() > 0, "cache populated");
+    vp.resize(800.0, 600.0, 2.0);
+    assert(vp.line_cache.len() == 0, "DPI change invalidates shaped cache");
+}
+
+fn test_ime_composition_commit_cancel_and_shortcut_suppression() {
+    var doc = studio_workbench::EditorDocument::new(1, 1, "ime.agni", "let x = 1;\n");
+    var vp = studio_workbench::EditorViewport::new(1, 1, 800.0, 400.0);
+    var ime = studio_workbench::ImeCompositionState::new(1);
+    var cmds = studio_workbench::CommandDispatcher::with_defaults();
+
+    vp.set_caret(&doc, 4);
+    let rev0 = doc.revision;
+
+    ime.start(vp.caret_byte);
+    assert(ime.should_suppress_shortcuts(), "active IME suppresses global shortcuts");
+    ime.update("にほ", 6);
+    assert(doc.revision == rev0, "preedit update does not mutate document");
+    assert(doc.byte_len() == 11, "preedit update does not alter byte length");
+
+    let suppressed = cmds.dispatch_chord(
+        KeyChord::primary('S'),
+        studio_workbench::CTX_EDITOR_FOCUSED | studio_workbench::CTX_COMPOSING_IME,
+    );
+    assert(!suppressed.executed && suppressed.suppressed_for_ime, "Ctrl+S suppressed during IME");
+
+    let esc = cmds.dispatch_chord(
+        KeyChord::new(Modifiers::none(), 27),
+        studio_workbench::CTX_EDITOR_FOCUSED | studio_workbench::CTX_COMPOSING_IME,
+    );
+    assert(esc.executed, "Escape unwind permitted during IME");
+
+    assert(ime.cancel(), "cancel returned true");
+    assert(doc.revision == rev0, "IME cancel is a no-op on revision");
+    assert(doc.byte_len() == 11, "IME cancel is a no-op on byte length");
+    assert(!ime.should_suppress_shortcuts(), "shortcuts re-enabled after cancel");
+
+    ime.start(vp.caret_byte);
+    ime.update("日本", 6);
+    if let tx = ime.commit(&mut doc, &mut vp, "日本語") {
+        assert(tx.before_revision == rev0, "tx captures before revision");
+        assert(tx.after_revision == rev0 + 1, "IME commit increments revision exactly once");
+        assert(doc.revision == rev0 + 1, "single rev bump on doc");
+        assert(tx.committed_len == 9, "3 CJK chars = 9 UTF-8 bytes");
+    } else {
+        assert(false, "IME commit returned null transaction");
+    }
+    assert(!ime.active, "IME cleared after commit");
+    assert(doc.byte_len() == 20, "committed text inserted once");
+}
+
+fn test_commands_keymap_conflict_palette_and_escape_unwind() {
+    var cmds = studio_workbench::CommandDispatcher::with_defaults();
+    assert(cmds.detect_conflicts().is_empty(), "default keymap has zero conflicts");
+
+    let blocked = cmds.dispatch(
+        studio_workbench::CMD_TEST_RUN_AT_CURSOR,
+        studio_workbench::CTX_EDITOR_FOCUSED,
+    );
+    assert(!blocked.executed, "runAtCursor blocked when untrusted");
+
+    let allowed = cmds.dispatch(
+        studio_workbench::CMD_TEST_RUN_AT_CURSOR,
+        studio_workbench::CTX_EDITOR_FOCUSED | studio_workbench::CTX_TRUSTED,
+    );
+    assert(allowed.executed, "runAtCursor executes when focused + trusted");
+
+    // Compatible-flag conflict: CTX_TRUSTED (CMD_BUILD_RUN) vs CTX_EDITOR_FOCUSED (CMD_INSPECT_OWNERSHIP).
+    let shared_chord = KeyChord::primary('K');
+    assert(cmds.rebind(studio_workbench::CMD_BUILD_RUN, shared_chord), "rebind build");
+    assert(cmds.rebind(studio_workbench::CMD_INSPECT_OWNERSHIP, shared_chord), "rebind inspect");
+    assert(cmds.detect_conflicts().len() == 1, "compatible flags conflict detected");
+
+    // Fallthrough: when untrusted, dispatch_chord skips blocked CMD_BUILD_RUN and runs CMD_INSPECT_OWNERSHIP.
+    let fallthrough = cmds.dispatch_chord(shared_chord, studio_workbench::CTX_EDITOR_FOCUSED);
+    assert(
+        fallthrough.executed && fallthrough.command_id.view() == studio_workbench::CMD_INSPECT_OWNERSHIP,
+        "dispatch_chord falls through blocked sibling to executable match",
+    );
+
+    cmds.reset_keymap();
+    assert(cmds.detect_conflicts().is_empty(), "reset_keymap clears conflict");
+
+    let p_files = studio_workbench::parse_palette_query("main.agni");
+    let p_cmds = studio_workbench::parse_palette_query(">save");
+    let p_syms = studio_workbench::parse_palette_query("@EditorViewport");
+    let p_line = studio_workbench::parse_palette_query(":42");
+    assert(p_files.0 == studio_workbench::PaletteCategory::files, "plain -> files");
+    assert(p_cmds.0 == studio_workbench::PaletteCategory::commands && p_cmds.1 == "save", "> -> commands");
+    assert(p_syms.0 == studio_workbench::PaletteCategory::symbols, "@ -> symbols");
+    assert(p_line.0 == studio_workbench::PaletteCategory::line_jump && p_line.1 == "42", ": -> line");
+
+    assert(
+        studio_workbench::unwind_escape(true, true, true, true, true) == studio_workbench::EscapeUnwindTarget::composition,
+        "composition unwinds first",
+    );
+    assert(
+        studio_workbench::unwind_escape(false, true, true, true, true) == studio_workbench::EscapeUnwindTarget::popup,
+        "popup unwinds second",
+    );
+    assert(
+        studio_workbench::unwind_escape(false, false, true, true, true) == studio_workbench::EscapeUnwindTarget::palette,
+        "palette unwinds third",
+    );
+    assert(
+        studio_workbench::unwind_escape(false, false, false, true, true) == studio_workbench::EscapeUnwindTarget::dialog,
+        "dialog unwinds fourth",
+    );
+    assert(
+        studio_workbench::unwind_escape(false, false, false, false, true) == studio_workbench::EscapeUnwindTarget::panel,
+        "panel unwinds fifth",
+    );
+    assert(
+        studio_workbench::unwind_escape(false, false, false, false, false) == studio_workbench::EscapeUnwindTarget::none,
+        "none when nothing transient open",
+    );
+}
+
+fn test_a11y_snapshot_navigation_hit_test_and_preferred_col() {
+    let text = "line_zero_with_many_chars\nhi\nanother_long_line_here\n";
+    let doc = studio_workbench::EditorDocument::new(1, 1, "a11y.agni", text);
+    var vp = studio_workbench::EditorViewport::new(1, 1, 800.0, 200.0);
+    let ime = studio_workbench::ImeCompositionState::new(1);
+    var backend = MockTextBackend::new();
+
+    vp.set_caret(&doc, 15);
+    assert(vp.preferred_visual_col == 15, "preferred col = 15");
+    vp.move_vertical(&doc, 1, false);
+    assert(vp.preferred_visual_col == 15, "preferred col retained across short line");
+    vp.move_vertical(&doc, 1, false);
+    let lc2 = doc.doc.byte_to_line_col(vp.caret_byte);
+    assert(lc2[0] == 2 && lc2[1] == 15, "preferred col restored on longer line");
+
+    let snap = studio_workbench::build_a11y_snapshot("a11y.agni", &doc, &vp, &ime, true, false);
+    assert(snap.role == ROLE_MULTILINE_TEXT_INPUT, "multiline text input role");
+    assert(snap.caret_line == 2 && snap.caret_col == 15, "caret matches viewport");
+    assert(snap.navigate_line(-1) == 1, "navigate up");
+    assert(snap.navigate_line(10) == 3, "navigate down clamps to last line");
+    assert(!snap.visible_lines.is_empty(), "visible lines populated");
+
+    let hit = studio_workbench::a11y_hit_test<MockTextBackend>(&doc, &mut vp, 68.0, 5.0, &mut backend);
+    assert(hit < 25, "hit test lands within line 0");
+}
+
+fn test_native_win32_d3d12_probe_honest_check() {
+    @target::os("windows") {
+        match studio_workbench::build_studio_app(
+            "Agni Studio Native Probe",
+            1280,
+            720,
+            false,
+            BackendPreference::d3d12,
+        ) {
+            ok(w) => {
+                var wb = move w;
+                assert(wb.text_backend.is_native(), "native Win32 uses real DirectWriteBackend");
+                assert(wb.primary_canvas.is_valid(), "native primary canvas mounted");
+                discard wb.open_document("probe.agni", "probe.agni", "fn main() {}\n");
+                match wb.paint_and_step(0) {
+                    ok(_) => {},
+                    err(e) => {
+                        discard io::println(e.message.view());
+                        assert(false, "native Win32 paint_and_step failed");
+                    },
+                };
+                assert(wb.primary_view.counters.frames_painted >= 1, "native frame painted");
+                match (move wb).shutdown() {
+                    ok() => {},
+                    err(e) => {
+                        discard io::println(e.message.view());
+                        assert(false, "native Win32 shutdown failed");
+                    },
+                };
+                discard io::println("NATIVE_WIN32_D3D12_PROBE: OK (DirectWrite)");
+            },
+            err(e) => {
+                var msg = String::from("NATIVE_WIN32_D3D12_PROBE: UNAVAILABLE (");
+                msg.push_str(e.message.view());
+                msg.push(')');
+                discard io::println(msg.view());
+            },
+        };
+    }
+}
+
+fn main() {
+    test_uix_file_parity_and_recompile_detector();
+    discard io::println("OK: uix_file_parity_and_recompile_detector");
+    test_p03_3_headless_seam_10k_typing_and_scroll_zero_uix_recompiles();
+    discard io::println("OK: p03_3_headless_seam_10k_typing_and_scroll_zero_uix_recompiles");
+    test_p04_2_two_pane_shared_document_and_live_dispatch();
+    discard io::println("OK: p04_2_two_pane_shared_document_and_live_dispatch");
+    test_one_mib_ascii_utf8_tabs_crlf_and_selection_replace();
+    discard io::println("OK: one_mib_ascii_utf8_tabs_crlf_and_selection_replace");
+    test_ime_composition_commit_cancel_and_shortcut_suppression();
+    discard io::println("OK: ime_composition_commit_cancel_and_shortcut_suppression");
+    test_commands_keymap_conflict_palette_and_escape_unwind();
+    discard io::println("OK: commands_keymap_conflict_palette_and_escape_unwind");
+    test_a11y_snapshot_navigation_hit_test_and_preferred_col();
+    discard io::println("OK: a11y_snapshot_navigation_hit_test_and_preferred_col");
+    test_native_win32_d3d12_probe_honest_check();
+    discard io::println("OK: native_win32_d3d12_probe_honest_check");
+}

@@ -1,0 +1,2085 @@
+/// P08 semantic refactoring planner, isolated overlay rechecker, and linter surfacing.
+module refactor;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json::document::Document;
+import std::json::error::Options;
+import std::ops;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import tx_journal;
+
+/// P08 delivery tier classification.
+pub enum DeliveryTier: Copy, ops::Eq {
+    tier_a,
+    tier_b,
+    tier_c,
+    tier_d,
+}
+
+/// Equality for `DeliveryTier`.
+pub fn DeliveryTier.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.tier_a, .tier_a) => true,
+        (.tier_b, .tier_b) => true,
+        (.tier_c, .tier_c) => true,
+        (.tier_d, .tier_d) => true,
+        _ => false,
+    };
+}
+
+/// Supported refactoring operation kind.
+pub enum RefactorKind: Copy, ops::Eq {
+    rename,
+    organize_imports,
+    add_import,
+    complete_match,
+    extract_local,
+    inline_local,
+    introduce_constant,
+    extract_function,
+    change_signature,
+}
+
+/// Equality for `RefactorKind`.
+pub fn RefactorKind.eq(other: &Self): bool {
+    return self.code() == other.code();
+}
+
+/// Numeric code for `RefactorKind`.
+pub fn RefactorKind.code(): u32 {
+    return match *self {
+        .rename => 0,
+        .organize_imports => 1,
+        .add_import => 2,
+        .complete_match => 3,
+        .extract_local => 4,
+        .inline_local => 5,
+        .introduce_constant => 6,
+        .extract_function => 7,
+        .change_signature => 8,
+    };
+}
+
+/// Outcome status of refactoring plan construction.
+pub enum RefactorStatus: Copy, ops::Eq {
+    planned,
+    refused,
+    preview_only,
+    applied,
+}
+
+/// Equality for `RefactorStatus`.
+pub fn RefactorStatus.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.planned, .planned) => true,
+        (.refused, .refused) => true,
+        (.preview_only, .preview_only) => true,
+        (.applied, .applied) => true,
+        _ => false,
+    };
+}
+
+/// Unsaved/dirty in-memory editor overlay for a file.
+pub struct OverlayEntry {
+    /// Absolute or workspace-relative file path.
+    pub path: String;
+    /// Current buffer text.
+    pub content: String;
+    /// Monotonic editor buffer revision.
+    pub version: u64;
+    /// Expected on-disk SHA-256 when overlay was created (empty if unchecked).
+    pub disk_baseline_sha256: String;
+    /// True if buffer has unsaved edits.
+    pub dirty: bool;
+}
+
+/// Constructs an `OverlayEntry`.
+pub fn OverlayEntry::new(
+    path: StringView,
+    content: StringView,
+    version: u64,
+    disk_baseline_sha256: StringView,
+    dirty: bool
+): OverlayEntry {
+    return OverlayEntry {
+        path: String::from(path),
+        content: String::from(content),
+        version: version,
+        disk_baseline_sha256: String::from(disk_baseline_sha256),
+        dirty: dirty,
+    };
+}
+
+/// Diagnostic emitted during isolated overlay recheck or lint check.
+pub struct RefactorDiagnostic {
+    /// Compiler or linter diagnostic code (e.g. `E0202`, `W0700`).
+    pub code: String;
+    /// Severity string (`error`, `warning`, `note`).
+    pub severity: String;
+    /// File path reported.
+    pub path: String;
+    /// 1-based line number.
+    pub line: usize;
+    /// Diagnostic message.
+    pub message: String;
+    /// True if diagnostic already existed before the refactoring edits.
+    pub is_preexisting: bool;
+}
+
+/// Result of running `agni check --lint` / `agni lint` on a file or workspace.
+pub struct LintFinding {
+    /// Rule/warning code (e.g. `W0700`).
+    pub code: String;
+    /// File path.
+    pub path: String;
+    /// 1-based line number.
+    pub line: usize;
+    /// Diagnostic message.
+    pub message: String;
+    /// Policy scope (`project`, `file`).
+    pub policy_scope: String;
+    /// Label separating proven analysis findings from heuristics.
+    pub analysis_kind: String;
+}
+
+/// Complete P08 refactoring plan with preview diff, coverage, and safety classification.
+pub struct RefactorPlan {
+    /// Operation performed.
+    pub kind: RefactorKind;
+    /// Delivery tier (A..D).
+    pub tier: DeliveryTier;
+    /// Plan status (`planned`, `refused`, `preview_only`).
+    pub status: RefactorStatus;
+    /// True when symbol coverage is complete enough for safe automated commit.
+    pub coverage_complete: bool;
+    /// True if refactoring changes a `pub` API surface.
+    pub changes_public_api: bool;
+    /// Explicit behavior-change classification.
+    pub behavior_change_note: String;
+    /// Refusal or gap explanation when `status != planned`.
+    pub reason: String;
+    /// Validated per-file edits ready for `tx_journal::execute_transaction`.
+    pub edits: ArrayList<tx_journal::FileEdit>;
+    /// Files intentionally skipped (e.g. shadowed, inactive target, alias).
+    pub skipped_notes: ArrayList<String>;
+    /// Human-readable unified before/after preview diff.
+    pub preview_diff: String;
+    /// Pre-existing diagnostics found during overlay recheck.
+    pub preexisting_diags: ArrayList<RefactorDiagnostic>;
+    /// New diagnostics introduced by the refactoring edits.
+    pub new_diags: ArrayList<RefactorDiagnostic>;
+}
+
+/// Helper to create a refused plan with explicit reason.
+fn refused_plan(kind: RefactorKind, tier: DeliveryTier, reason: StringView): RefactorPlan {
+    return RefactorPlan {
+        kind: kind,
+        tier: tier,
+        status: .refused,
+        coverage_complete: false,
+        changes_public_api: false,
+        behavior_change_note: String::from("no edits proposed"),
+        reason: String::from(reason),
+        edits: ArrayList<tx_journal::FileEdit>::new(),
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: String::new(),
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Checks if byte is an identifier start or continuation character (`[A-Za-z0-9_]`).
+fn is_ident_char(b: u8): bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+}
+
+/// Checks if byte is an identifier start character (`[A-Za-z_]`).
+fn is_ident_start(b: u8): bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+/// Checks if `name` is a valid non-empty Agni identifier.
+pub fn is_valid_ident(name: StringView): bool {
+    let b = name.bytes();
+    if (b.len() == 0 || !is_ident_start(b[0])) {
+        return false;
+    }
+    var i: usize = 1;
+    while (i < b.len()) {
+        if (!is_ident_char(b[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Checks if `name` is a reserved keyword (disallowed as rename target).
+pub fn is_keyword(name: StringView): bool {
+    return name == "fn" || name == "let" || name == "var" || name == "const" || name == "struct"
+        || name == "enum" || name == "match" || name == "if" || name == "else" || name == "while"
+        || name == "for" || name == "return" || name == "module" || name == "import" || name == "pub"
+        || name == "mut" || name == "move" || name == "try" || name == "ok" || name == "err"
+        || name == "null" || name == "true" || name == "false" || name == "break" || name == "continue";
+}
+
+/// Returns true if `path` looks like a dependency, vendor, or build directory outside editable scope.
+fn is_dependency_boundary_path(norm_path: StringView): bool {
+    return norm_path.contains("/.agni/")
+        || norm_path.contains("/target/")
+        || norm_path.contains("/vendor/")
+        || norm_path.contains("/node_modules/")
+        || norm_path.contains("/registry/");
+}
+
+/// Token span produced by the Agni lexer helper.
+struct IdentToken {
+    start: usize;
+    end: usize;
+    line: usize;
+    brace_depth: usize;
+}
+
+/// Scans code skipping comments, strings, char literals, and records identifier occurrences
+/// along with brace depth and line number. Also skips blocks gated by inactive `@target::os("...")`.
+fn scan_ident_tokens(
+    source: StringView,
+    target_ident: StringView,
+    active_target_os: StringView,
+    skipped_notes: &mut ArrayList<String>,
+    file_path: StringView
+): ArrayList<IdentToken> {
+    var out = ArrayList<IdentToken>::new();
+    let b = source.bytes();
+    var i: usize = 0;
+    var line: usize = 1;
+    var brace_depth: usize = 0;
+    var pending_inactive_target = false;
+    var inactive_item_depth: usize = 0;
+    var in_inactive_item = false;
+
+    while (i < b.len()) {
+        let ch = b[i];
+        // Line comment `//`
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            i = i + 2;
+            while (i < b.len() && b[i] != 10) {
+                i = i + 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = i + 2;
+            while (i + 1 < b.len() && !(b[i] == 42 && b[i + 1] == 47)) {
+                if (b[i] == 10) {
+                    line = line + 1;
+                }
+                i = i + 1;
+            }
+            if (i + 1 < b.len()) {
+                i = i + 2;
+            }
+            continue;
+        }
+        // String literal `"..."`
+        if (ch == 34) {
+            i = i + 1;
+            while (i < b.len() && b[i] != 34) {
+                if (b[i] == 92 && i + 1 < b.len()) {
+                    i = i + 2;
+                    continue;
+                }
+                if (b[i] == 10) {
+                    line = line + 1;
+                }
+                i = i + 1;
+            }
+            if (i < b.len()) {
+                i = i + 1;
+            }
+            continue;
+        }
+        // Char literal `'...'`
+        if (ch == 39) {
+            i = i + 1;
+            while (i < b.len() && b[i] != 39) {
+                if (b[i] == 92 && i + 1 < b.len()) {
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+            }
+            if (i < b.len()) {
+                i = i + 1;
+            }
+            continue;
+        }
+        // Attribute `@target::os("...")`
+        if (ch == 64 && !active_target_os.is_empty()) {
+            let line_start = i;
+            var le = i;
+            while (le < b.len() && b[le] != 10) {
+                le = le + 1;
+            }
+            let attr_line = String::from_utf8_lossy(b[line_start..le]);
+            if (attr_line.view().starts_with("@target::os(\"")) {
+                let inner_start: usize = 13;
+                let av = attr_line.view();
+                if let q_end = av.slice(inner_start, av.byte_len()).find("\"") {
+                    let target_val = av.slice(inner_start, inner_start + q_end);
+                    if (target_val != active_target_os) {
+                        pending_inactive_target = true;
+                    }
+                }
+            }
+            i = le;
+            continue;
+        }
+        if (ch == 10) {
+            line = line + 1;
+            i = i + 1;
+            continue;
+        }
+        if (ch == 123) { // '{'
+            if (pending_inactive_target) {
+                in_inactive_item = true;
+                inactive_item_depth = brace_depth;
+                pending_inactive_target = false;
+            }
+            brace_depth = brace_depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (ch == 125) { // '}'
+            if (brace_depth > 0) {
+                brace_depth = brace_depth - 1;
+            }
+            if (in_inactive_item && brace_depth == inactive_item_depth) {
+                in_inactive_item = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (ch == 59 && pending_inactive_target) { // ';' ends single-line import under @target::os
+            pending_inactive_target = false;
+            i = i + 1;
+            continue;
+        }
+        // Identifier token
+        if (is_ident_start(ch)) {
+            let start = i;
+            while (i < b.len() && is_ident_char(b[i])) {
+                i = i + 1;
+            }
+            let tok = String::from_utf8_lossy(b[start..i]);
+            if (tok.view() == target_ident) {
+                if (pending_inactive_target || in_inactive_item) {
+                    var note = String::from("skipped inactive target occurrence in ");
+                    note.push_str(file_path);
+                    note.push(':');
+                    note.push_str(tx_journal::fmt_usize(line).view());
+                    skipped_notes.push(move note);
+                } else {
+                    out.push(IdentToken {
+                        start: start,
+                        end: i,
+                        line: line,
+                        brace_depth: brace_depth,
+                    });
+                }
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Checks whether a token at `tok.start` is immediately preceded by `let `, `var `, or `fn ` (decl)
+/// or inside a `import ... as <alias>;` clause.
+fn prefix_word_before(source: StringView, pos: usize): String {
+    let b = source.bytes();
+    var p = pos;
+    while (p > 0 && (b[p - 1] == 32 || b[p - 1] == 9)) {
+        p = p - 1;
+    }
+    let end = p;
+    while (p > 0 && is_ident_char(b[p - 1])) {
+        p = p - 1;
+    }
+    if (end > p) {
+        return String::from_utf8_lossy(b[p..end]);
+    }
+    return String::new();
+}
+
+/// Checks if token at `pos` appears after `.` (field/method access) or `::` (qualified path).
+fn has_dot_before(source: StringView, pos: usize): bool {
+    let b = source.bytes();
+    var p = pos;
+    while (p > 0 && (b[p - 1] == 32 || b[p - 1] == 9)) {
+        p = p - 1;
+    }
+    return p > 0 && b[p - 1] == 46;
+}
+
+/// Reads a single line containing byte offset `pos`.
+fn line_at(source: StringView, pos: usize): String {
+    let b = source.bytes();
+    var s = pos;
+    while (s > 0 && b[s - 1] != 10) {
+        s = s - 1;
+    }
+    var e = pos;
+    while (e < b.len() && b[e] != 10 && b[e] != 13) {
+        e = e + 1;
+    }
+    return String::from_utf8_lossy(b[s..e]);
+}
+
+/// Byte range where a local `let`/`var` binding or function parameter shadows `target_name`.
+struct ShadowSpan {
+    start: usize;
+    end: usize;
+}
+
+/// Checks whether byte offset `pos` falls inside any shadowed lexical scope span.
+fn is_in_shadow_span(spans: &ArrayList<ShadowSpan>, pos: usize): bool {
+    var i: usize = 0;
+    while (i < spans.len()) {
+        if (pos >= spans[i].start && pos < spans[i].end) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Finds the matching closing `}` byte offset for the `{` at `open_brace_pos`.
+fn find_matching_close_brace(source: StringView, open_brace_pos: usize): usize {
+    let b = source.bytes();
+    var i = open_brace_pos;
+    var depth: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            while (i < b.len() && b[i] != 10) { i = i + 1; }
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = i + 2;
+            while (i + 1 < b.len() && !(b[i] == 42 && b[i + 1] == 47)) { i = i + 1; }
+            if (i + 1 < b.len()) { i = i + 2; }
+            continue;
+        }
+        if (ch == 34) {
+            i = i + 1;
+            while (i < b.len() && b[i] != 34) {
+                if (b[i] == 92 && i + 1 < b.len()) { i = i + 2; continue; }
+                i = i + 1;
+            }
+            if (i < b.len()) { i = i + 1; }
+            continue;
+        }
+        if (ch == 123) { depth = depth + 1; }
+        else if (ch == 125) {
+            depth = depth - 1;
+            if (depth == 0) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return b.len();
+}
+
+/// Finds the matching opening `{` byte offset for the `}` at `close_brace_pos`.
+fn find_matching_open_brace(source: StringView, close_brace_pos: usize): usize {
+    let b = source.bytes();
+    if (close_brace_pos >= b.len()) {
+        return 0;
+    }
+    var i = close_brace_pos;
+    var depth: usize = 0;
+    while (true) {
+        if (b[i] == 125) { depth = depth + 1; }
+        else if (b[i] == 123) {
+            depth = depth - 1;
+            if (depth == 0) {
+                return i;
+            }
+        }
+        if (i == 0) {
+            break;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+/// Computes exact lexical shadow spans for `name`:
+/// - `let name` / `var name` inside a `{ ... }` block shadows from its decl start to that block's `}`.
+/// - Function parameter `name: ...` shadows across that entire function's `{ ... }` body.
+fn compute_shadow_spans(source: StringView, name: StringView): ArrayList<ShadowSpan> {
+    var spans = ArrayList<ShadowSpan>::new();
+    let b = source.bytes();
+    var brace_stack = ArrayList<usize>::new();
+    var i: usize = 0;
+
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            while (i < b.len() && b[i] != 10) { i = i + 1; }
+            continue;
+        }
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 42) {
+            i = i + 2;
+            while (i + 1 < b.len() && !(b[i] == 42 && b[i + 1] == 47)) { i = i + 1; }
+            if (i + 1 < b.len()) { i = i + 2; }
+            continue;
+        }
+        if (ch == 34) {
+            i = i + 1;
+            while (i < b.len() && b[i] != 34) {
+                if (b[i] == 92 && i + 1 < b.len()) { i = i + 2; continue; }
+                i = i + 1;
+            }
+            if (i < b.len()) { i = i + 1; }
+            continue;
+        }
+        if (ch == 123) {
+            brace_stack.push(i);
+            i = i + 1;
+            continue;
+        }
+        if (ch == 125) {
+            if (brace_stack.len() > 0) {
+                discard brace_stack.pop();
+            }
+            i = i + 1;
+            continue;
+        }
+        if (is_ident_start(ch)) {
+            let s = i;
+            while (i < b.len() && is_ident_char(b[i])) { i = i + 1; }
+            let tok = String::from_utf8_lossy(b[s..i]);
+            // Function parameter list check: `fn <fn_name>( ... name: ... ) { body }`
+            if (tok.view() == "fn") {
+                var p = i;
+                while (p < b.len() && (b[p] == 32 || b[p] == 9)) { p = p + 1; }
+                // Skip fn name (including optional Type.method / ::)
+                while (p < b.len() && (is_ident_char(b[p]) || b[p] == 58 || b[p] == 46 || b[p] == 60 || b[p] == 62)) {
+                    p = p + 1;
+                }
+                while (p < b.len() && (b[p] == 32 || b[p] == 9)) { p = p + 1; }
+                if (p < b.len() && b[p] == 40) { // '('
+                    let param_start = p + 1;
+                    var pdepth: usize = 1;
+                    var q = param_start;
+                    while (q < b.len() && pdepth > 0) {
+                        if (b[q] == 40) { pdepth = pdepth + 1; }
+                        else if (b[q] == 41) { pdepth = pdepth - 1; }
+                        q = q + 1;
+                    }
+                    let param_end = if (q > 0) { q - 1 } else { param_start };
+                    let params_view = source.slice(param_start, param_end);
+                    // Look for parameter named `name` followed by `:`!
+                    var param_shadows = false;
+                    let pb = params_view.bytes();
+                    var k: usize = 0;
+                    while (k < pb.len()) {
+                        if (is_ident_start(pb[k])) {
+                            let ks = k;
+                            while (k < pb.len() && is_ident_char(pb[k])) { k = k + 1; }
+                            let ptok = String::from_utf8_lossy(pb[ks..k]);
+                            var sp = k;
+                            while (sp < pb.len() && (pb[sp] == 32 || pb[sp] == 9)) { sp = sp + 1; }
+                            if (ptok.view() == name && sp < pb.len() && pb[sp] == 58) {
+                                param_shadows = true;
+                                break;
+                            }
+                        } else {
+                            k = k + 1;
+                        }
+                    }
+                    if (param_shadows) {
+                        var body_pos = q;
+                        while (body_pos < b.len() && b[body_pos] != 123 && b[body_pos] != 59) {
+                            body_pos = body_pos + 1;
+                        }
+                        if (body_pos < b.len() && b[body_pos] == 123) {
+                            let body_end = find_matching_close_brace(source, body_pos);
+                            spans.push(ShadowSpan { start: param_start, end: body_end });
+                        }
+                    }
+                }
+                continue;
+            }
+            // Local `let name` / `var name` inside a `{ ... }` block!
+            if (brace_stack.len() > 0 && tok.view() == name) {
+                let prev = prefix_word_before(source, s);
+                if (prev.view() == "let" || prev.view() == "var") {
+                    let enclosing_open = brace_stack[brace_stack.len() - 1];
+                    let enclosing_close = find_matching_close_brace(source, enclosing_open);
+                    spans.push(ShadowSpan { start: s, end: enclosing_close });
+                }
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+    return spans;
+}
+
+/// Checks for basic delimiter/syntax balance to detect obviously broken files fast,
+/// supplementing real `agni check`.
+fn has_unbalanced_delims(source: StringView): bool {
+    let b = source.bytes();
+    var i: usize = 0;
+    var brace: i64 = 0;
+    var paren: i64 = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 47 && i + 1 < b.len() && b[i + 1] == 47) {
+            while (i < b.len() && b[i] != 10) { i = i + 1; }
+            continue;
+        }
+        if (ch == 34) {
+            i = i + 1;
+            while (i < b.len() && b[i] != 34) {
+                if (b[i] == 92 && i + 1 < b.len()) { i = i + 2; continue; }
+                i = i + 1;
+            }
+            if (i >= b.len()) { return true; }
+            i = i + 1;
+            continue;
+        }
+        if (ch == 123) { brace = brace + 1; }
+        if (ch == 125) { brace = brace - 1; if (brace < 0) { return true; } }
+        if (ch == 40) { paren = paren + 1; }
+        if (ch == 41) { paren = paren - 1; if (paren < 0) { return true; } }
+        i = i + 1;
+    }
+    return brace != 0 || paren != 0;
+}
+
+/// Looks up buffer text for `norm_path` in overlays first, else reads from disk.
+fn load_effective_source(
+    norm_path: StringView,
+    workspace_root: StringView,
+    overlays: &ArrayList<OverlayEntry>
+): (String, String, bool) fails tx_journal::TxError {
+    var i: usize = 0;
+    while (i < overlays.len()) {
+        let ov_norm = tx_journal::normalize_path(overlays[i].path.view(), workspace_root);
+        match move ov_norm {
+            ok(p) => {
+                if (p.view() == norm_path) {
+                    let disk_bytes = match fs::read_bytes(norm_path) {
+                        ok(b) => move b,
+                        err(_) => ArrayList<u8>::new(),
+                    };
+                    let disk_sha = if (disk_bytes.len() > 0) {
+                        tx_journal::sha256_hex(disk_bytes.as_slice())
+                    } else {
+                        String::new()
+                    };
+                    if (!overlays[i].disk_baseline_sha256.is_empty()
+                        && overlays[i].disk_baseline_sha256.view() != disk_sha.view()) {
+                        return err(tx_journal::TxError::new(
+                            .baseline_mismatch,
+                            norm_path,
+                            "dirty overlay baseline diverged from disk"
+                        ));
+                    }
+                    return ok((overlays[i].content.clone(), move disk_sha, overlays[i].dirty));
+                }
+            },
+            err(_) => {},
+        }
+        i = i + 1;
+    }
+
+    match fs::read_bytes(norm_path) {
+        ok(b) => {
+            let sha = tx_journal::sha256_hex(b.as_slice());
+            let txt = String::from_utf8_lossy(b.as_slice());
+            return ok((move txt, move sha, false));
+        },
+        err(e) => {
+            return err(tx_journal::TxError::new(.io_failure, norm_path, e.description()));
+        },
+    }
+}
+
+/// Builds a compact unified before/after diff string for a list of edits.
+fn build_preview_diff(path: StringView, before: StringView, edits: &ArrayList<tx_journal::FileEdit>): String {
+    var diff = String::new();
+    diff.push_str("--- ");
+    diff.push_str(path);
+    diff.push('\n');
+    diff.push_str("+++ ");
+    diff.push_str(path);
+    diff.push('\n');
+    var i: usize = 0;
+    while (i < edits.len()) {
+        let ed = &edits[i];
+        let old_seg = if (ed.end_byte <= before.byte_len() && ed.start_byte <= ed.end_byte) {
+            before.slice(ed.start_byte, ed.end_byte)
+        } else {
+            ""
+        };
+        diff.push_str("@@ byte ");
+        diff.push_str(tx_journal::fmt_usize(ed.start_byte).view());
+        diff.push_str("..");
+        diff.push_str(tx_journal::fmt_usize(ed.end_byte).view());
+        diff.push_str(" @@\n-");
+        diff.push_str(old_seg);
+        diff.push_str("\n+");
+        diff.push_str(ed.replacement.view());
+        diff.push('\n');
+        i = i + 1;
+    }
+    return diff;
+}
+
+/// P08.2 cross-module semantic rename planner.
+/// Refuses invalid target names, dependency boundaries, stale dirty overlays, and broken source files.
+/// Preserves local shadowed bindings, `import ... as alias` aliases, comments, strings, and inactive targets.
+pub fn plan_rename(
+    workspace_root: StringView,
+    file_paths: &ArrayList<String>,
+    overlays: &ArrayList<OverlayEntry>,
+    old_name: StringView,
+    new_name: StringView,
+    active_target_os: StringView
+): RefactorPlan {
+    if (!is_valid_ident(old_name) || !is_valid_ident(new_name)) {
+        return refused_plan(.rename, .tier_a, "invalid identifier spelling for rename");
+    }
+    if (is_keyword(new_name)) {
+        return refused_plan(.rename, .tier_a, "cannot rename symbol to a reserved keyword");
+    }
+    if (old_name == new_name) {
+        return refused_plan(.rename, .tier_a, "new name matches old name");
+    }
+    if (file_paths.len() == 0) {
+        return refused_plan(.rename, .tier_a, "empty rename scope");
+    }
+
+    let norm_root = match tx_journal::normalize_path(workspace_root, workspace_root) {
+        ok(r) => move r,
+        err(e) => { return refused_plan(.rename, .tier_a, e.message.view()); },
+    };
+
+    var plan = RefactorPlan {
+        kind: .rename,
+        tier: .tier_a,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("preserves behavior when all references updated"),
+        reason: String::new(),
+        edits: ArrayList<tx_journal::FileEdit>::new(),
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: String::new(),
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+
+    // First pass: scope, boundary, overlay staleness, and broken-file refusal check!
+    var sources = ArrayList<String>::new();
+    var shas = ArrayList<String>::new();
+    var norm_paths = ArrayList<String>::new();
+    var is_dirty_list = ArrayList<bool>::new();
+
+    var fi: usize = 0;
+    while (fi < file_paths.len()) {
+        let np = match tx_journal::normalize_path(file_paths[fi].view(), norm_root.view()) {
+            ok(p) => move p,
+            err(e) => { return refused_plan(.rename, .tier_a, e.message.view()); },
+        };
+        if (!tx_journal::is_within_scope(np.view(), norm_root.view()) || is_dependency_boundary_path(np.view())) {
+            return refused_plan(.rename, .tier_a, "refusing rename across dependency or out-of-scope boundary");
+        }
+        let (src, sha, is_dirty) = match load_effective_source(np.view(), norm_root.view(), overlays) {
+            ok(t) => move t,
+            err(e) => { return refused_plan(.rename, .tier_a, e.message.view()); },
+        };
+        if (has_unbalanced_delims(src.view())) {
+            var msg = String::from("refusing automated global rename: broken source file detected: ");
+            msg.push_str(np.view());
+            return refused_plan(.rename, .tier_a, msg.view());
+        }
+        norm_paths.push(move np);
+        sources.push(move src);
+        shas.push(move sha);
+        is_dirty_list.push(is_dirty);
+        fi = fi + 1;
+    }
+
+    // Second pass: collect proven references using per-block/param shadow spans,
+    // import-alias tracking (rename imported path, keep alias & local aliased refs untouched!),
+    // dirty-overlay safety (never splice overlay offsets onto differing disk bytes),
+    // and honest coverage_complete tracking!
+    var any_dirty_diverged = false;
+    fi = 0;
+    while (fi < norm_paths.len()) {
+        let fp = norm_paths[fi].view();
+        let src = sources[fi].view();
+        let sha = shas[fi].view();
+        let shadow_spans = compute_shadow_spans(src, old_name);
+        let pre_skip_len = plan.skipped_notes.len();
+        let tokens = scan_ident_tokens(src, old_name, active_target_os, &mut plan.skipped_notes, fp);
+        if (plan.skipped_notes.len() > pre_skip_len) {
+            // Inactive target skipped -> global automated coverage is NOT complete!
+            plan.coverage_complete = false;
+        }
+
+        // Detect whether this file binds `import ...::old_name as old_name;`.
+        var alias_pattern = String::from(" as ");
+        alias_pattern.push_str(old_name);
+        alias_pattern.push(';');
+        let file_has_self_alias = src.contains("import ") && src.contains(alias_pattern.view());
+
+        var disk_differs = false;
+        if (is_dirty_list[fi]) {
+            match fs::read_bytes(fp) {
+                ok(db) => {
+                    let disk_s = String::from_utf8_lossy(db.as_slice());
+                    if (disk_s.view() != src) {
+                        disk_differs = true;
+                        any_dirty_diverged = true;
+                    }
+                },
+                err(_) => {
+                    disk_differs = true;
+                    any_dirty_diverged = true;
+                },
+            }
+        }
+
+        var file_edits = ArrayList<tx_journal::FileEdit>::new();
+        var ti: usize = 0;
+        while (ti < tokens.len()) {
+            let tok = &tokens[ti];
+            let prev = prefix_word_before(src, tok.start);
+            let line_txt = line_at(src, tok.start);
+            let is_import_line = line_txt.view().trim_start().starts_with("import ")
+                || line_txt.view().trim_start().starts_with("pub import ");
+
+            // On `import foo::old_name as old_name;`:
+            // - Keep the `as old_name` alias binding untouched!
+            // - Rename the imported path segment (`old_name` BEFORE `as`) to `new_name` so the file compiles!
+            if (is_import_line && prev.view() == "as") {
+                var note = String::from("kept import alias binding in ");
+                note.push_str(fp);
+                note.push(':');
+                note.push_str(tx_journal::fmt_usize(tok.line).view());
+                plan.skipped_notes.push(move note);
+                ti = ti + 1;
+                continue;
+            }
+
+            // Inside a file that self-aliases `import ...::old_name as old_name;`,
+            // non-import local references refer to the local alias binding — keep them untouched!
+            if (file_has_self_alias && !is_import_line) {
+                var note = String::from("kept local aliased reference in ");
+                note.push_str(fp);
+                note.push(':');
+                note.push_str(tx_journal::fmt_usize(tok.line).view());
+                plan.skipped_notes.push(move note);
+                ti = ti + 1;
+                continue;
+            }
+
+            // Skip exact lexical local/param shadow spans!
+            if (is_in_shadow_span(&shadow_spans, tok.start)) {
+                var note = String::from("skipped shadowed local/param binding in ");
+                note.push_str(fp);
+                note.push(':');
+                note.push_str(tx_journal::fmt_usize(tok.line).view());
+                plan.skipped_notes.push(move note);
+                ti = ti + 1;
+                continue;
+            }
+
+            // Skip unrelated field/method member access (`.old_name`)!
+            if (has_dot_before(src, tok.start)) {
+                var note = String::from("skipped member access spelling in ");
+                note.push_str(fp);
+                note.push(':');
+                note.push_str(tx_journal::fmt_usize(tok.line).view());
+                plan.skipped_notes.push(move note);
+                ti = ti + 1;
+                continue;
+            }
+
+            // Track public API impact.
+            if (line_txt.view().trim_start().starts_with("pub ")) {
+                plan.changes_public_api = true;
+            }
+
+            let expected_sha = if (is_dirty_list[fi]) { "" } else { sha };
+            let ed = tx_journal::FileEdit::new(fp, expected_sha, tok.start, tok.end, new_name);
+            file_edits.push(ed.clone_edit());
+            if (!disk_differs) {
+                plan.edits.push(move ed);
+            }
+            ti = ti + 1;
+        }
+
+        if (file_edits.len() > 0) {
+            plan.preview_diff.push_str(build_preview_diff(fp, src, &file_edits).view());
+        }
+        fi = fi + 1;
+    }
+
+    if (any_dirty_diverged) {
+        plan.status = .preview_only;
+        plan.reason = String::from("dirty overlay differs from disk bytes; save or apply via buffer transaction (preview only)");
+        return plan;
+    }
+
+    if (plan.edits.len() == 0) {
+        return refused_plan(.rename, .tier_a, "no renameable references found in scope");
+    }
+    if (plan.changes_public_api) {
+        plan.behavior_change_note = String::from("BREAKING public API rename: callers outside workspace may require update");
+    }
+    return plan;
+}
+
+/// Splits text by `\n`, stripping trailing `\r`.
+fn split_lines(text: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let b = text.bytes();
+    var s: usize = 0;
+    var i: usize = 0;
+    while (i <= b.len()) {
+        if (i == b.len() || b[i] == 10) {
+            var e = i;
+            if (e > s && b[e - 1] == 13) {
+                e = e - 1;
+            }
+            out.push(String::from_utf8_lossy(b[s..e]));
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Delivery A: Sorts and deduplicates contiguous `import ...;` lines while preserving formatting.
+pub fn plan_organize_imports(workspace_root: StringView, file_path: StringView): RefactorPlan {
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.organize_imports, .tier_a, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.organize_imports, .tier_a, e.description()); },
+    };
+    let sha = tx_journal::sha256_text(raw.view());
+
+    let lines = split_lines(raw.view());
+    var imports = ArrayList<String>::new();
+    var start_line: usize = 0;
+    var end_line: usize = 0;
+    var found_any = false;
+    var byte_pos: usize = 0;
+    var block_start_byte: usize = 0;
+    var block_end_byte: usize = 0;
+    let raw_bytes = raw.as_bytes();
+
+    var i: usize = 0;
+    while (i < lines.len()) {
+        let lv = lines[i].view();
+        let tv = lv.trim();
+        let line_len = lv.byte_len();
+        var next_pos = byte_pos + line_len;
+        if (next_pos < raw_bytes.len() && raw_bytes[next_pos] == 13) {
+            next_pos = next_pos + 1;
+        }
+        if (next_pos < raw_bytes.len() && raw_bytes[next_pos] == 10) {
+            next_pos = next_pos + 1;
+        }
+
+        if (tv.starts_with("import ") && tv.ends_with(";")) {
+            if (!found_any) {
+                found_any = true;
+                start_line = i;
+                block_start_byte = byte_pos;
+            }
+            end_line = i + 1;
+            block_end_byte = next_pos;
+            // Deduplicate exact imports.
+            var dup = false;
+            var k: usize = 0;
+            while (k < imports.len()) {
+                if (imports[k].view() == tv) {
+                    dup = true;
+                    break;
+                }
+                k = k + 1;
+            }
+            if (!dup) {
+                imports.push(String::from(tv));
+            }
+        } else if (found_any && !tv.is_empty()) {
+            break;
+        }
+        byte_pos = next_pos;
+        i = i + 1;
+    }
+
+    if (!found_any || imports.len() == 0) {
+        return refused_plan(.organize_imports, .tier_a, "no import block found to organize");
+    }
+
+    // Insertion sort imports lexicographically.
+    var a: usize = 1;
+    while (a < imports.len()) {
+        var b = a;
+        while (b > 0 && imports[b].view().byte_len() > 0) {
+            let cur_b = imports[b].view().bytes();
+            let prev_b = imports[b - 1].view().bytes();
+            var min_l = cur_b.len();
+            if (prev_b.len() < min_l) { min_l = prev_b.len(); }
+            var lt = cur_b.len() < prev_b.len();
+            var c: usize = 0;
+            while (c < min_l) {
+                if (cur_b[c] != prev_b[c]) {
+                    lt = cur_b[c] < prev_b[c];
+                    break;
+                }
+                c = c + 1;
+            }
+            if (!lt) { break; }
+            let tmp = imports[b - 1].clone();
+            imports[b - 1] = imports[b].clone();
+            imports[b] = move tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+
+    var replacement = String::new();
+    var m: usize = 0;
+    while (m < imports.len()) {
+        replacement.push_str(imports[m].view());
+        replacement.push('\n');
+        m = m + 1;
+    }
+
+    let orig_slice = raw.view().slice(block_start_byte, block_end_byte);
+    if (orig_slice == replacement.view()) {
+        return refused_plan(.organize_imports, .tier_a, "imports are already organized");
+    }
+
+    var ed = tx_journal::FileEdit::new(np.view(), sha.view(), block_start_byte, block_end_byte, replacement.view());
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(ed.clone_edit());
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .organize_imports,
+        tier: .tier_a,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("preserves semantics; reorders and deduplicates imports"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery A: Adds a new `import <import_path>;` in sorted order (refuses duplicates/invalid paths).
+pub fn plan_add_import(workspace_root: StringView, file_path: StringView, import_path: StringView): RefactorPlan {
+    if (import_path.is_empty() || import_path.contains(";") || import_path.contains("\n")) {
+        return refused_plan(.add_import, .tier_a, "invalid import path");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.add_import, .tier_a, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.add_import, .tier_a, e.description()); },
+    };
+    let sha = tx_journal::sha256_text(raw.view());
+
+    var stmt = String::from("import ");
+    stmt.push_str(import_path.trim());
+    stmt.push_str(";\n");
+
+    var needle = String::from("import ");
+    needle.push_str(import_path.trim());
+    needle.push(';');
+    if (raw.view().contains(needle.view())) {
+        return refused_plan(.add_import, .tier_a, "import already present");
+    }
+
+    // Insert right after `module ...;` line if present, else at offset 0.
+    var insert_pos: usize = 0;
+    if let mod_idx = raw.view().find("module ") {
+        if let semi = raw.view().slice(mod_idx, raw.len()).find(";") {
+            insert_pos = mod_idx + semi + 1;
+            if (insert_pos < raw.len() && raw.as_bytes()[insert_pos] == 13) {
+                insert_pos = insert_pos + 1;
+            }
+            if (insert_pos < raw.len() && raw.as_bytes()[insert_pos] == 10) {
+                insert_pos = insert_pos + 1;
+            }
+        }
+    }
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), insert_pos, insert_pos, stmt.view()));
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .add_import,
+        tier: .tier_a,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("adds module/symbol import"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery A: Completes a `match` expression by adding missing enum variant arms.
+pub fn plan_complete_match(
+    workspace_root: StringView,
+    file_path: StringView,
+    variants: &ArrayList<String>,
+    match_close_brace_byte: usize
+): RefactorPlan {
+    if (variants.len() == 0) {
+        return refused_plan(.complete_match, .tier_a, "no enum variants supplied");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.complete_match, .tier_a, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.complete_match, .tier_a, e.description()); },
+    };
+    if (match_close_brace_byte >= raw.len() || raw.as_bytes()[match_close_brace_byte] != 125) {
+        return refused_plan(.complete_match, .tier_a, "invalid match closing brace offset");
+    }
+    let sha = tx_journal::sha256_text(raw.view());
+
+    // Scan ONLY inside the enclosing `match { ... }` block!
+    let match_open_brace = find_matching_open_brace(raw.view(), match_close_brace_byte);
+    let match_body = raw.view().slice(match_open_brace, match_close_brace_byte + 1);
+
+    var missing_arms = String::new();
+    var added: usize = 0;
+    var i: usize = 0;
+    while (i < variants.len()) {
+        var pat = String::from(".");
+        pat.push_str(variants[i].view());
+        if (!match_body.contains(pat.view())) {
+            missing_arms.push_str("        .");
+            missing_arms.push_str(variants[i].view());
+            missing_arms.push_str(" => { assert(false, \"todo\"); },\n");
+            added = added + 1;
+        }
+        i = i + 1;
+    }
+
+    if (added == 0) {
+        return refused_plan(.complete_match, .tier_a, "match is already exhaustive");
+    }
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), match_close_brace_byte, match_close_brace_byte, missing_arms.view()));
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .complete_match,
+        tier: .tier_a,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("adds placeholder arms requiring developer review"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery B: Extracts selected expression into `let <local_name> = <expr>;` right before the statement.
+pub fn plan_extract_local(
+    workspace_root: StringView,
+    file_path: StringView,
+    expr_start: usize,
+    expr_end: usize,
+    local_name: StringView
+): RefactorPlan {
+    if (!is_valid_ident(local_name) || is_keyword(local_name)) {
+        return refused_plan(.extract_local, .tier_b, "invalid local binding name");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.extract_local, .tier_b, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.extract_local, .tier_b, e.description()); },
+    };
+    if (expr_start >= expr_end || expr_end > raw.len()) {
+        return refused_plan(.extract_local, .tier_b, "invalid expression selection range");
+    }
+    let expr = raw.view().slice(expr_start, expr_end).trim();
+    if (expr.is_empty() || has_unbalanced_delims(expr)) {
+        return refused_plan(.extract_local, .tier_b, "selection is empty or has unbalanced delimiters");
+    }
+    if (expr.contains(";")) {
+        return refused_plan(.extract_local, .tier_b, "selection spans multiple statements");
+    }
+    let sha = tx_journal::sha256_text(raw.view());
+
+    // Find start of current line for statement insertion.
+    var line_start = expr_start;
+    let b = raw.as_bytes();
+    while (line_start > 0 && b[line_start - 1] != 10) {
+        line_start = line_start - 1;
+    }
+    var indent = String::new();
+    var p = line_start;
+    while (p < expr_start && (b[p] == 32 || b[p] == 9)) {
+        indent.push_byte(b[p]);
+        p = p + 1;
+    }
+
+    var let_stmt = move indent;
+    let_stmt.push_str("let ");
+    let_stmt.push_str(local_name);
+    let_stmt.push_str(" = ");
+    let_stmt.push_str(expr);
+    let_stmt.push_str(";\n");
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), line_start, line_start, let_stmt.view()));
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), expr_start, expr_end, local_name));
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .extract_local,
+        tier: .tier_b,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("preserves single evaluation order; verify drop timing for resource types"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery B: Introduces a module-level `const <CONST_NAME>: <const_type> = <expr>;`.
+pub fn plan_introduce_constant(
+    workspace_root: StringView,
+    file_path: StringView,
+    expr_start: usize,
+    expr_end: usize,
+    const_name: StringView,
+    const_type: StringView
+): RefactorPlan {
+    if (!is_valid_ident(const_name) || is_keyword(const_name) || const_type.is_empty()) {
+        return refused_plan(.introduce_constant, .tier_b, "invalid constant name or type");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.introduce_constant, .tier_b, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.introduce_constant, .tier_b, e.description()); },
+    };
+    if (expr_start >= expr_end || expr_end > raw.len()) {
+        return refused_plan(.introduce_constant, .tier_b, "invalid expression selection range");
+    }
+    let expr = raw.view().slice(expr_start, expr_end).trim();
+    if (expr.is_empty() || expr.contains(";") || has_unbalanced_delims(expr)) {
+        return refused_plan(.introduce_constant, .tier_b, "expression is not a valid constant initializer");
+    }
+    if (raw.view().contains(const_name)) {
+        return refused_plan(.introduce_constant, .tier_b, "constant name already exists in file");
+    }
+    let sha = tx_journal::sha256_text(raw.view());
+
+    var insert_pos: usize = 0;
+    if let mod_idx = raw.view().find("module ") {
+        if let semi = raw.view().slice(mod_idx, raw.len()).find(";") {
+            insert_pos = mod_idx + semi + 1;
+            if (insert_pos < raw.len() && raw.as_bytes()[insert_pos] == 13) { insert_pos = insert_pos + 1; }
+            if (insert_pos < raw.len() && raw.as_bytes()[insert_pos] == 10) { insert_pos = insert_pos + 1; }
+        }
+    }
+
+    var decl = String::from("\nconst ");
+    decl.push_str(const_name);
+    decl.push_str(": ");
+    decl.push_str(const_type);
+    decl.push_str(" = ");
+    decl.push_str(expr);
+    decl.push_str(";\n");
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), insert_pos, insert_pos, decl.view()));
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), expr_start, expr_end, const_name));
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .introduce_constant,
+        tier: .tier_b,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("hoists pure expression into module const"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery B: Inlines a single immutable `let <name> = <expr>;` binding (refuses `var` and unsafe escapes).
+pub fn plan_inline_local(workspace_root: StringView, file_path: StringView, local_name: StringView): RefactorPlan {
+    if (!is_valid_ident(local_name) || is_keyword(local_name)) {
+        return refused_plan(.inline_local, .tier_b, "invalid local binding name");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.inline_local, .tier_b, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.inline_local, .tier_b, e.description()); },
+    };
+    let sha = tx_journal::sha256_text(raw.view());
+
+    var var_pat = String::from("var ");
+    var_pat.push_str(local_name);
+    var_pat.push_str(" =");
+    if (raw.view().contains(var_pat.view())) {
+        return refused_plan(.inline_local, .tier_b, "refusing to inline mutable `var` binding");
+    }
+
+    var let_pat = String::from("let ");
+    let_pat.push_str(local_name);
+    let_pat.push_str(" =");
+    let decl_idx = if let v = raw.view().find(let_pat.view()) { v } else {
+        return refused_plan(.inline_local, .tier_b, "immutable `let` binding not found");
+    };
+    let eq_idx = if let v = raw.view().slice(decl_idx, raw.len()).find("=") { decl_idx + v } else {
+        return refused_plan(.inline_local, .tier_b, "missing initializer");
+    };
+    let semi_idx = if let v = raw.view().slice(eq_idx, raw.len()).find(";") { eq_idx + v } else {
+        return refused_plan(.inline_local, .tier_b, "missing terminating semicolon");
+    };
+    let init_expr = raw.view().slice(eq_idx + 1, semi_idx).trim();
+    if (init_expr.is_empty() || init_expr.contains("(")) {
+        return refused_plan(.inline_local, .tier_b, "refusing to inline potentially effectful call expression");
+    }
+
+    var stmt_start = decl_idx;
+    let b = raw.as_bytes();
+    while (stmt_start > 0 && b[stmt_start - 1] != 10) { stmt_start = stmt_start - 1; }
+    var stmt_end = semi_idx + 1;
+    if (stmt_end < b.len() && b[stmt_end] == 13) { stmt_end = stmt_end + 1; }
+    if (stmt_end < b.len() && b[stmt_end] == 10) { stmt_end = stmt_end + 1; }
+
+    // Scope replacement strictly to the enclosing `{ ... }` block of the `let` binding!
+    var block_end = raw.len();
+    var scan_back = stmt_start;
+    var bdepth: i64 = 0;
+    let raw_b = raw.as_bytes();
+    while (scan_back > 0) {
+        scan_back = scan_back - 1;
+        if (raw_b[scan_back] == 125) { bdepth = bdepth + 1; }
+        else if (raw_b[scan_back] == 123) {
+            if (bdepth == 0) {
+                block_end = find_matching_close_brace(raw.view(), scan_back);
+                break;
+            }
+            bdepth = bdepth - 1;
+        }
+    }
+
+    // Wrap compound expressions in parentheses to preserve operator precedence!
+    var paren_expr = String::from(init_expr);
+    if (!is_valid_ident(init_expr)) {
+        var wrapped = String::from("(");
+        wrapped.push_str(init_expr);
+        wrapped.push(')');
+        paren_expr = move wrapped;
+    }
+
+    var skipped = ArrayList<String>::new();
+    let toks = scan_ident_tokens(raw.view(), local_name, "", &mut skipped, np.view());
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), stmt_start, stmt_end, ""));
+
+    var uses: usize = 0;
+    var ti: usize = 0;
+    while (ti < toks.len()) {
+        if (toks[ti].start >= stmt_end && toks[ti].end <= block_end) {
+            edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), toks[ti].start, toks[ti].end, paren_expr.view()));
+            uses = uses + 1;
+        }
+        ti = ti + 1;
+    }
+    if (uses == 0) {
+        return refused_plan(.inline_local, .tier_b, "no uses found after binding");
+    }
+
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+    return RefactorPlan {
+        kind: .inline_local,
+        tier: .tier_b,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("inlines pure immutable binding"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: move skipped,
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery B: Extracts a self-contained statement block into a new helper function.
+/// Refuses unbalanced braces or escaping `return`/`break`/`continue`.
+pub fn plan_extract_function(
+    workspace_root: StringView,
+    file_path: StringView,
+    block_start: usize,
+    block_end: usize,
+    fn_name: StringView,
+    params_decl: StringView,
+    call_args: StringView
+): RefactorPlan {
+    if (!is_valid_ident(fn_name) || is_keyword(fn_name)) {
+        return refused_plan(.extract_function, .tier_b, "invalid function name");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.extract_function, .tier_b, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.extract_function, .tier_b, e.description()); },
+    };
+    if (block_start >= block_end || block_end > raw.len()) {
+        return refused_plan(.extract_function, .tier_b, "invalid block selection range");
+    }
+    let body = raw.view().slice(block_start, block_end);
+    if (has_unbalanced_delims(body)) {
+        return refused_plan(.extract_function, .tier_b, "extracted block has unbalanced delimiters");
+    }
+    if (body.contains("return ") || body.contains("break;") || body.contains("continue;")) {
+        return refused_plan(.extract_function, .tier_b, "extracted block contains escaping control flow");
+    }
+    let sha = tx_journal::sha256_text(raw.view());
+
+    var call_stmt = String::from(fn_name);
+    call_stmt.push('(');
+    call_stmt.push_str(call_args);
+    call_stmt.push_str(");");
+
+    var fn_def = String::from("\nfn ");
+    fn_def.push_str(fn_name);
+    fn_def.push('(');
+    fn_def.push_str(params_decl);
+    fn_def.push_str(") {\n");
+    fn_def.push_str(body);
+    if (!body.ends_with("\n")) {
+        fn_def.push('\n');
+    }
+    fn_def.push_str("}\n");
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), block_start, block_end, call_stmt.view()));
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), raw.len(), raw.len(), fn_def.view()));
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .extract_function,
+        tier: .tier_b,
+        status: .planned,
+        coverage_complete: true,
+        changes_public_api: false,
+        behavior_change_note: String::from("preserves statement order; verify moved/borrowed parameters"),
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Delivery C: Changes a function's parameter signature and marks public API breakage explicitly.
+pub fn plan_change_signature(
+    workspace_root: StringView,
+    file_path: StringView,
+    fn_name: StringView,
+    new_params_decl: StringView
+): RefactorPlan {
+    if (!is_valid_ident(fn_name)) {
+        return refused_plan(.change_signature, .tier_c, "invalid function name");
+    }
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(e) => { return refused_plan(.change_signature, .tier_c, e.message.view()); },
+    };
+    let raw = match fs::read_to_string(np.view()) {
+        ok(s) => move s,
+        err(e) => { return refused_plan(.change_signature, .tier_c, e.description()); },
+    };
+    let sha = tx_journal::sha256_text(raw.view());
+
+    var sig_pat = String::from("fn ");
+    sig_pat.push_str(fn_name);
+    sig_pat.push('(');
+    let fn_idx = if let v = raw.view().find(sig_pat.view()) { v } else {
+        return refused_plan(.change_signature, .tier_c, "function definition not found");
+    };
+    let open_p = fn_idx + sig_pat.len();
+    let close_rel = if let v = raw.view().slice(open_p, raw.len()).find(")") { v } else {
+        return refused_plan(.change_signature, .tier_c, "missing closing paren on signature");
+    };
+    let close_p = open_p + close_rel;
+    let line_txt = line_at(raw.view(), fn_idx);
+    let is_pub = line_txt.view().trim_start().starts_with("pub ");
+
+    var edits = ArrayList<tx_journal::FileEdit>::new();
+    edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), open_p, close_p, new_params_decl));
+    let diff = build_preview_diff(np.view(), raw.view(), &edits);
+
+    return RefactorPlan {
+        kind: .change_signature,
+        tier: .tier_c,
+        status: .planned,
+        coverage_complete: false,
+        changes_public_api: is_pub,
+        behavior_change_note: if (is_pub) {
+            String::from("BREAKING public API signature change: external callers must be updated")
+        } else {
+            String::from("internal signature change: verify all callers before commit")
+        },
+        reason: String::new(),
+        edits: move edits,
+        skipped_notes: ArrayList<String>::new(),
+        preview_diff: move diff,
+        preexisting_diags: ArrayList<RefactorDiagnostic>::new(),
+        new_diags: ArrayList<RefactorDiagnostic>::new(),
+    };
+}
+
+/// Parses `agni check --format json` diagnostic entries.
+fn parse_check_diagnostics(stdout_bytes: Slice<u8>, stderr_bytes: Slice<u8>): ArrayList<RefactorDiagnostic> {
+    var out = ArrayList<RefactorDiagnostic>::new();
+    let text = if (stdout_bytes.len() > 0) {
+        String::from_utf8_lossy(stdout_bytes)
+    } else {
+        String::from_utf8_lossy(stderr_bytes)
+    };
+    if (text.is_empty()) {
+        return out;
+    }
+
+    // Try structured JSON first.
+    let opts = Options::default();
+    var buf = ArrayList<u8>::with_capacity(text.len());
+    let tb = text.as_bytes();
+    var k: usize = 0;
+    while (k < tb.len()) { buf.push(tb[k]); k = k + 1; }
+
+    match Document::from_bytes(move buf, &opts) {
+        ok(doc) => {
+            let diags = doc.root().get("diagnostics");
+            let count = diags.len();
+            var i: usize = 0;
+            while (i < count) {
+                let d = diags.at(i);
+                var code_sv: StringView = "";
+                if let v = d.get("code").as_str() { code_sv = v; }
+                var sev_sv: StringView = "error";
+                if let v = d.get("severity").as_str() { sev_sv = v; }
+                var msg_sv: StringView = "";
+                if let v = d.get("message").as_str() { msg_sv = v; }
+                var fp_sv: StringView = "";
+                if let v = d.pointer("/primary_span/file").as_str() { fp_sv = v; }
+                var line: usize = 0;
+                if let v = d.pointer("/primary_span/start_line").as_u64() { line = v as usize; }
+                out.push(RefactorDiagnostic {
+                    code: String::from(code_sv),
+                    severity: String::from(sev_sv),
+                    path: String::from(fp_sv),
+                    line: line,
+                    message: String::from(msg_sv),
+                    is_preexisting: false,
+                });
+                i = i + 1;
+            }
+            return out;
+        },
+        err(_) => {
+            // Fallback: record raw diagnostic lines mentioning error/warning.
+            let lines = split_lines(text.view());
+            var li: usize = 0;
+            while (li < lines.len()) {
+                let lv = lines[li].view();
+                if (lv.contains("error") || lv.contains("warning")) {
+                    out.push(RefactorDiagnostic {
+                        code: String::new(),
+                        severity: if (lv.contains("warning")) { String::from("warning") } else { String::from("error") },
+                        path: String::new(),
+                        line: 0,
+                        message: String::from(lv),
+                        is_preexisting: false,
+                    });
+                }
+                li = li + 1;
+            }
+            return out;
+        },
+    }
+}
+
+/// Runs REAL `agni check <file> --format json` on an isolated temp copy before and after edits,
+/// separating pre-existing diagnostics from newly introduced diagnostics!
+pub fn recheck_single_file(
+    agni_exe: StringView,
+    workspace_root: StringView,
+    file_path: StringView,
+    plan: &mut RefactorPlan
+): (bool, usize, usize) {
+    let np = match tx_journal::normalize_path(file_path, workspace_root) {
+        ok(p) => move p,
+        err(_) => { return (false, 0, 0); },
+    };
+    let orig_bytes = match fs::read_bytes(np.view()) {
+        ok(b) => move b,
+        err(_) => { return (false, 0, 0); },
+    };
+
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => { return (false, 0, 0); },
+    };
+    let iso_root = tmp.path().to_string_lossy();
+    var iso_file = iso_root.clone();
+    iso_file.push_str("/recheck.agni");
+    discard fs::write_atomic_durable(iso_file.view(), orig_bytes.as_slice());
+
+    // Baseline check via REAL compiler.
+    let pre_out = match Command::new(agni_exe)
+        .arg("check")
+        .arg(iso_file.view())
+        .arg("--format")
+        .arg("json")
+        .output() {
+        ok(o) => move o,
+        err(_) => { return (false, 0, 0); },
+    };
+    let pre_diags = parse_check_diagnostics(pre_out.stdout.as_slice(), pre_out.stderr.as_slice());
+
+    // Apply planned edits targeting this file in the isolated copy.
+    var iso_edits = ArrayList<tx_journal::FileEdit>::new();
+    var ei: usize = 0;
+    while (ei < plan.edits.len()) {
+        let ed = &plan.edits[ei];
+        let ed_np = tx_journal::normalize_path(ed.path.view(), workspace_root);
+        match move ed_np {
+            ok(p) => {
+                if (p.view() == np.view()) {
+                    iso_edits.push(tx_journal::FileEdit::new(
+                        iso_file.view(),
+                        "",
+                        ed.start_byte,
+                        ed.end_byte,
+                        ed.replacement.view()
+                    ));
+                }
+            },
+            err(_) => {},
+        }
+        ei = ei + 1;
+    }
+
+    let iso_tx = tx_journal::execute_transaction(
+        iso_root.view(),
+        "recheck-overlay",
+        "recheck",
+        &iso_edits,
+        tx_journal::FaultInjection::none()
+    );
+    if (iso_tx.state != .cleaned && iso_tx.state != .committed) {
+        return (false, pre_diags.len(), 0);
+    }
+
+    // Post-edit check via REAL compiler.
+    let post_out = match Command::new(agni_exe)
+        .arg("check")
+        .arg(iso_file.view())
+        .arg("--format")
+        .arg("json")
+        .output() {
+        ok(o) => move o,
+        err(_) => { return (false, pre_diags.len(), 0); },
+    };
+    let post_diags = parse_check_diagnostics(post_out.stdout.as_slice(), post_out.stderr.as_slice());
+
+    plan.preexisting_diags = ArrayList<RefactorDiagnostic>::new();
+    plan.new_diags = ArrayList<RefactorDiagnostic>::new();
+
+    var pi: usize = 0;
+    while (pi < pre_diags.len()) {
+        var pd = RefactorDiagnostic {
+            code: pre_diags[pi].code.clone(),
+            severity: pre_diags[pi].severity.clone(),
+            path: pre_diags[pi].path.clone(),
+            line: pre_diags[pi].line,
+            message: pre_diags[pi].message.clone(),
+            is_preexisting: true,
+        };
+        plan.preexisting_diags.push(move pd);
+        pi = pi + 1;
+    }
+
+    var qi: usize = 0;
+    while (qi < post_diags.len()) {
+        let cur = &post_diags[qi];
+        var matched_pre = false;
+        var ri: usize = 0;
+        while (ri < pre_diags.len()) {
+            if (pre_diags[ri].code.view() == cur.code.view()
+                && pre_diags[ri].message.view() == cur.message.view()) {
+                matched_pre = true;
+                break;
+            }
+            ri = ri + 1;
+        }
+        if (!matched_pre) {
+            plan.new_diags.push(RefactorDiagnostic {
+                code: cur.code.clone(),
+                severity: cur.severity.clone(),
+                path: cur.path.clone(),
+                line: cur.line,
+                message: cur.message.clone(),
+                is_preexisting: false,
+            });
+        }
+        qi = qi + 1;
+    }
+
+    return (post_out.status.success(), plan.preexisting_diags.len(), plan.new_diags.len());
+}
+
+/// Runs REAL `agni check FILE --lint --doc-check --format json` and surfaces structured lint/doc findings.
+pub fn run_lint_file(agni_exe: StringView, file_path: StringView): ArrayList<LintFinding> {
+    var findings = ArrayList<LintFinding>::new();
+    let out = match Command::new(agni_exe)
+        .arg("check")
+        .arg(file_path)
+        .arg("--lint")
+        .arg("--doc-check")
+        .arg("--format")
+        .arg("json")
+        .output() {
+        ok(o) => move o,
+        err(_) => { return findings; },
+    };
+
+    let diags = parse_check_diagnostics(out.stdout.as_slice(), out.stderr.as_slice());
+    var i: usize = 0;
+    while (i < diags.len()) {
+        let d = &diags[i];
+        findings.push(LintFinding {
+            code: d.code.clone(),
+            path: if (!d.path.is_empty()) { d.path.clone() } else { String::from(file_path) },
+            line: d.line,
+            message: d.message.clone(),
+            policy_scope: String::from("file"),
+            analysis_kind: String::from("compiler_proven_lint"),
+        });
+        i = i + 1;
+    }
+    return findings;
+}
+
+/// Copies a multi-file workspace (including manifest & overlays) into an isolated temp mirror,
+/// runs REAL `agni check --format json` before and after applying `plan.edits`, and splits
+/// `preexisting_diags` from `new_diags`.
+pub fn recheck_workspace_mirror(
+    agni_exe: StringView,
+    workspace_root: StringView,
+    file_paths: &ArrayList<String>,
+    overlays: &ArrayList<OverlayEntry>,
+    plan: &mut RefactorPlan
+): (bool, usize, usize) {
+    let norm_root = match tx_journal::normalize_path(workspace_root, workspace_root) {
+        ok(r) => move r,
+        err(_) => { return (false, 0, 0); },
+    };
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => { return (false, 0, 0); },
+    };
+    let iso_root = tmp.path().to_string_lossy();
+
+    // Copy agni.toml / agni.lock if present.
+    var m_src = norm_root.clone();
+    m_src.push_str("/agni.toml");
+    var m_dst = iso_root.clone();
+    m_dst.push_str("/agni.toml");
+    match fs::read_bytes(m_src.view()) {
+        ok(b) => { discard fs::write_atomic_durable(m_dst.view(), b.as_slice()); },
+        err(_) => {},
+    }
+    var l_src = norm_root.clone();
+    l_src.push_str("/agni.lock");
+    var l_dst = iso_root.clone();
+    l_dst.push_str("/agni.lock");
+    match fs::read_bytes(l_src.view()) {
+        ok(b) => { discard fs::write_atomic_durable(l_dst.view(), b.as_slice()); },
+        err(_) => {},
+    }
+
+    // Mirror all requested files (applying dirty overlays).
+    var orig_norm = ArrayList<String>::new();
+    var iso_paths = ArrayList<String>::new();
+    var fi: usize = 0;
+    while (fi < file_paths.len()) {
+        let np = match tx_journal::normalize_path(file_paths[fi].view(), norm_root.view()) {
+            ok(p) => move p,
+            err(_) => { return (false, 0, 0); },
+        };
+        let (content, _, _) = match load_effective_source(np.view(), norm_root.view(), overlays) {
+            ok(t) => move t,
+            err(_) => { return (false, 0, 0); },
+        };
+        let rel = if (np.view().byte_len() > norm_root.len() + 1) {
+            np.view().slice(norm_root.len() + 1, np.len())
+        } else {
+            np.view()
+        };
+        var dst = iso_root.clone();
+        dst.push('/');
+        dst.push_str(rel);
+        if let sl = dst.view().rfind("/") {
+            discard fs::create_dir_all(dst.view().slice(0, sl));
+        }
+        discard fs::write_atomic_durable(dst.view(), content.as_bytes());
+        orig_norm.push(move np);
+        iso_paths.push(move dst);
+        fi = fi + 1;
+    }
+
+    // Baseline check via REAL `agni check --format json`.
+    var has_manifest = false;
+    match fs::exists(m_dst.view()) {
+        ok(v) => { has_manifest = v; },
+        err(_) => {},
+    }
+    let pre_res = if (has_manifest) {
+        Command::new(agni_exe).cwd(iso_root.view()).arg("check").arg("--format").arg("json").output()
+    } else if (iso_paths.len() > 0) {
+        Command::new(agni_exe).arg("check").arg(iso_paths[0].view()).arg("--format").arg("json").output()
+    } else {
+        return (false, 0, 0);
+    };
+    let pre_out = match move pre_res {
+        ok(o) => move o,
+        err(_) => { return (false, 0, 0); },
+    };
+    let pre_diags = parse_check_diagnostics(pre_out.stdout.as_slice(), pre_out.stderr.as_slice());
+
+    // Map planned edits onto mirror paths.
+    var iso_edits = ArrayList<tx_journal::FileEdit>::new();
+    var ei: usize = 0;
+    while (ei < plan.edits.len()) {
+        let ed = &plan.edits[ei];
+        match tx_journal::normalize_path(ed.path.view(), norm_root.view()) {
+            ok(p) => {
+                var idx: usize = 0;
+                while (idx < orig_norm.len()) {
+                    if (orig_norm[idx].view() == p.view()) {
+                        iso_edits.push(tx_journal::FileEdit::new(
+                            iso_paths[idx].view(),
+                            "",
+                            ed.start_byte,
+                            ed.end_byte,
+                            ed.replacement.view()
+                        ));
+                        break;
+                    }
+                    idx = idx + 1;
+                }
+            },
+            err(_) => {},
+        }
+        ei = ei + 1;
+    }
+
+    if (iso_edits.len() > 0) {
+        let iso_tx = tx_journal::execute_transaction(
+            iso_root.view(),
+            "mirror-recheck",
+            "recheck",
+            &iso_edits,
+            tx_journal::FaultInjection::none()
+        );
+        if (iso_tx.state != .cleaned && iso_tx.state != .committed) {
+            return (false, pre_diags.len(), 0);
+        }
+    }
+
+    let post_res = if (has_manifest) {
+        Command::new(agni_exe).cwd(iso_root.view()).arg("check").arg("--format").arg("json").output()
+    } else {
+        Command::new(agni_exe).arg("check").arg(iso_paths[0].view()).arg("--format").arg("json").output()
+    };
+    let post_out = match move post_res {
+        ok(o) => move o,
+        err(_) => { return (false, pre_diags.len(), 0); },
+    };
+    let post_diags = parse_check_diagnostics(post_out.stdout.as_slice(), post_out.stderr.as_slice());
+
+    plan.preexisting_diags = ArrayList<RefactorDiagnostic>::new();
+    plan.new_diags = ArrayList<RefactorDiagnostic>::new();
+
+    var pi: usize = 0;
+    while (pi < pre_diags.len()) {
+        plan.preexisting_diags.push(RefactorDiagnostic {
+            code: pre_diags[pi].code.clone(),
+            severity: pre_diags[pi].severity.clone(),
+            path: pre_diags[pi].path.clone(),
+            line: pre_diags[pi].line,
+            message: pre_diags[pi].message.clone(),
+            is_preexisting: true,
+        });
+        pi = pi + 1;
+    }
+    var qi: usize = 0;
+    while (qi < post_diags.len()) {
+        let cur = &post_diags[qi];
+        var matched = false;
+        var ri: usize = 0;
+        while (ri < pre_diags.len()) {
+            if (pre_diags[ri].code.view() == cur.code.view()
+                && pre_diags[ri].message.view() == cur.message.view()) {
+                matched = true;
+                break;
+            }
+            ri = ri + 1;
+        }
+        if (!matched) {
+            plan.new_diags.push(RefactorDiagnostic {
+                code: cur.code.clone(),
+                severity: cur.severity.clone(),
+                path: cur.path.clone(),
+                line: cur.line,
+                message: cur.message.clone(),
+                is_preexisting: false,
+            });
+        }
+        qi = qi + 1;
+    }
+
+    return (post_out.status.success(), plan.preexisting_diags.len(), plan.new_diags.len());
+}
+
+/// Compiler-checked rename planner: runs REAL `agni check` over an isolated mirror first
+/// and refuses automated global rename if ANY indexed file fails to compile!
+pub fn plan_rename_checked(
+    agni_exe: StringView,
+    workspace_root: StringView,
+    file_paths: &ArrayList<String>,
+    overlays: &ArrayList<OverlayEntry>,
+    old_name: StringView,
+    new_name: StringView,
+    active_target_os: StringView
+): RefactorPlan {
+    var plan = plan_rename(workspace_root, file_paths, overlays, old_name, new_name, active_target_os);
+    if (plan.status != .planned) {
+        return plan;
+    }
+    // Check baseline workspace health using REAL compiler!
+    var empty_plan = refused_plan(.rename, .tier_a, "");
+    let (base_ok, pre_cnt, _) = recheck_workspace_mirror(
+        agni_exe,
+        workspace_root,
+        file_paths,
+        overlays,
+        &mut empty_plan
+    );
+    if (!base_ok) {
+        var msg = String::from("refusing automated global rename: real agni check failed on baseline (");
+        msg.push_str(tx_journal::fmt_usize(pre_cnt).view());
+        msg.push_str(" diagnostics)");
+        return refused_plan(.rename, .tier_a, msg.view());
+    }
+    discard recheck_workspace_mirror(agni_exe, workspace_root, file_paths, overlays, &mut plan);
+    return plan;
+}
+
+/// Executes a validated `RefactorPlan` via `tx_journal.agni`.
+pub fn apply_plan(
+    workspace_root: StringView,
+    tx_id: StringView,
+    plan: &RefactorPlan
+): tx_journal::TxResult {
+    if (plan.status != .planned) {
+        return tx_journal::TxResult {
+            tx_id: String::from(tx_id),
+            state: .rolled_back,
+            tx_dir: String::new(),
+            files_planned: 0,
+            files_replaced: 0,
+            files_rolled_back: 0,
+            conflict_paths: ArrayList<String>::new(),
+            error_message: plan.reason.clone(),
+            fault_triggered: false,
+            undo_groups: ArrayList<tx_journal::UndoGroup>::new(),
+        };
+    }
+    return tx_journal::execute_transaction(
+        workspace_root,
+        tx_id,
+        "refactor",
+        &plan.edits,
+        tx_journal::FaultInjection::none()
+    );
+}

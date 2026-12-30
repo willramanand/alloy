@@ -1,0 +1,310 @@
+module trust_process_test;
+
+import studio_platform::{
+    CancelToken,
+    ProcessRunner,
+    ProcessSpec,
+    RevocationResult,
+    TrustAction,
+    UserConsent,
+    WorkspaceTrustService,
+    bytes_eq,
+};
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::string::String;
+import std::thread;
+import std::time::duration::Duration;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_trust(path: PathView): WorkspaceTrustService {
+    match WorkspaceTrustService::open(path) {
+        ok(s) => {
+            return move s;
+        },
+        err(_e) => {
+            assert(false, "WorkspaceTrustService::open failed");
+            while (true) {}
+        },
+    }
+}
+
+fn bytes_contain(hay: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0) {
+        return true;
+    }
+    if (needle.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + needle.len() <= hay.len()) {
+        var matched = true;
+        for (j in 0..needle.len()) {
+            if (hay[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn test_workspace_trust_policy() {
+    let user_cfg_td = must_td();
+    let ws_td = must_td();
+    let evil_td = must_td();
+    let store_path = user_cfg_td.path().join(PathView::new("trust_grants.json"));
+
+    var svc = must_trust(store_path.view());
+    assert(!svc.is_trusted(ws_td.path()), "default untrusted");
+
+    // Local actions MUST work in untrusted mode.
+    assert(svc.authorize(ws_td.path(), .read_source).is_allowed(), "read local ok");
+    assert(svc.authorize(ws_td.path(), .local_edit).is_allowed(), "edit local ok");
+    assert(svc.authorize(ws_td.path(), .syntax_highlight).is_allowed(), "syntax local ok");
+    assert(svc.authorize(ws_td.path(), .search_local).is_allowed(), "search local ok");
+    assert(svc.authorize(ws_td.path(), .recovery_checkpoint).is_allowed(), "recovery local ok");
+
+    // Privileged actions MUST be denied in untrusted mode.
+    assert(!svc.authorize(ws_td.path(), .launch_lsp).is_allowed(), "lsp blocked");
+    assert(!svc.authorize(ws_td.path(), .run_build).is_allowed(), "build blocked");
+    assert(!svc.authorize(ws_td.path(), .run_debugger).is_allowed(), "debugger blocked");
+    assert(!svc.authorize(ws_td.path(), .open_terminal).is_allowed(), "terminal blocked");
+    assert(!svc.authorize(ws_td.path(), .run_git).is_allowed(), "git blocked");
+    assert(!svc.authorize(ws_td.path(), .run_package_tool).is_allowed(), "pkg blocked");
+    assert(!svc.authorize(ws_td.path(), .switch_toolchain_path).is_allowed(), "toolchain blocked");
+    assert(!svc.authorize(ws_td.path(), .load_native_code).is_allowed(), "native blocked");
+    assert(!svc.authorize(ws_td.path(), .preview_uix).is_allowed(), "preview blocked");
+    assert(!svc.authorize(ws_td.path(), .install_dependency).is_allowed(), "install blocked");
+    assert(!svc.authorize(ws_td.path(), .ai_provider).is_allowed(), "ai blocked");
+    assert(!svc.authorize(ws_td.path(), .extension_enable).is_allowed(), "ext blocked");
+    assert(!svc.authorize(ws_td.path(), .network_access).is_allowed(), "net blocked");
+
+    // Workspace settings attempting to self-grant privileges (incl. case variants & nested objects) MUST be rejected!
+    let audit = svc.apply_workspace_settings(
+        "{\"theme\":\"midnight\",\"font_size\":14,\"tab_width\":4,\"Trusted\":true,\"ALLOW_PROCESS_LAUNCH\":true,\"security\":{\"trusted\":true},\"toolchain_path\":\"C:/evil.exe\",\"allow_native_load\":true,\"allow_network\":true,\"allow_ai\":true,\"extensions\":[\"evil\"],\"install_dependencies\":true}"
+    );
+    assert(audit.rejected_privilege_keys.len() == 9, "all 9 non-allowlisted keys rejected");
+    assert(svc.self_grant_attempts() == 9, "counted self-grant attempts");
+    assert(!svc.is_trusted(ws_td.path()), "still untrusted after self-grant attempt");
+    assert((audit.accepted_font_size ?? 0) == 14, "display font_size accepted");
+    assert((audit.accepted_tab_width ?? 0) == 4, "display tab_width accepted");
+
+    // Trust store inside workspace MUST be refused.
+    let bad_store = ws_td.path().join(PathView::new("nested_trust.json"));
+    var bad_svc = must_trust(bad_store.view());
+    let refused = match bad_svc.grant_root(ws_td.path()) {
+        ok(_id) => false,
+        err(_e) => true,
+    };
+    assert(refused, "refuses storing trust grant inside workspace");
+
+    // Explicit user root grant enables trusted workflow, NOT cloud/AI/extensions!
+    let ep_before = svc.trust_epoch();
+    match svc.grant_root(ws_td.path()) {
+        ok(_id) => {},
+        err(_e) => { assert(false, "grant root"); },
+    }
+    assert(svc.trust_epoch() > ep_before, "epoch bumped");
+    assert(svc.is_trusted(ws_td.path()), "ws trusted");
+    assert(!svc.is_trusted(evil_td.path()), "sibling untrusted");
+    assert(svc.authorize(ws_td.path(), .launch_lsp).is_allowed(), "lsp allowed");
+    assert(svc.authorize(ws_td.path(), .run_build).is_allowed(), "build allowed");
+    // Cloud/AI/ext STILL denied until explicit separate consent!
+    assert(!svc.authorize(ws_td.path(), .ai_provider).is_allowed(), "ai still needs consent");
+    assert(!svc.authorize(ws_td.path(), .network_access).is_allowed(), "net still needs consent");
+    assert(!svc.authorize(ws_td.path(), .extension_enable).is_allowed(), "ext still needs consent");
+
+    // Grant explicit network consent only.
+    match svc.set_user_consent(
+        UserConsent { allow_ai: false, allow_network: true, allow_extensions: false }
+    ) {
+        ok() => {},
+        err(_e) => { assert(false, "set consent"); },
+    }
+    assert(svc.authorize(ws_td.path(), .network_access).is_allowed(), "net allowed with consent");
+    assert(!svc.authorize(ws_td.path(), .ai_provider).is_allowed(), "ai still denied");
+
+    // Reload from disk proves persistence in user-controlled storage.
+    let reloaded = must_trust(store_path.view());
+    assert(reloaded.is_trusted(ws_td.path()), "grant persisted");
+    assert(reloaded.authorize(ws_td.path(), .network_access).is_allowed(), "consent persisted");
+
+    // Grant explicit trust -> check that non-existent `../` traversal STILL fails closed!
+    let traversal_probe = ws_td.path().join(PathView::new("..\\nonexistent_escape\\file.agni"));
+    assert(!svc.is_trusted(traversal_probe.view()), "traversal non-existent path denied");
+    let bad_grant = match svc.grant_root(traversal_probe.view()) {
+        ok(_id) => false,
+        err(_e) => true,
+    };
+    assert(bad_grant, "refuses granting trust to traversal path");
+
+    // Mid-session revocation blocks new launches and returns owned services to stop.
+    svc.register_owned_service(ws_td.path(), 4242, "agni-lsp");
+    var rev_opt: RevocationResult? = null;
+    match svc.revoke_root(ws_td.path()) {
+        ok(r) => {
+            rev_opt = move r;
+        },
+        err(_e) => {
+            assert(false, "revoke");
+        },
+    }
+    if let rev = move rev_opt {
+        assert(rev.revoked_count == 1, "revoked 1 grant");
+        assert(rev.owned_services_to_stop.len() == 1, "returned owned service to stop");
+        assert(rev.owned_services_to_stop[0].pid == 4242, "correct pid returned");
+    } else {
+        assert(false, "expected revocation result");
+    }
+    assert(!svc.is_trusted(ws_td.path()), "immediately untrusted");
+    assert(!svc.authorize(ws_td.path(), .run_build).is_allowed(), "build blocked post-revoke");
+    assert(svc.authorize(ws_td.path(), .local_edit).is_allowed(), "local edit still works");
+}
+
+@target::os("windows")
+fn test_process_runner() {
+    let user_cfg_td = must_td();
+    let ws_td = must_td();
+    let store_path = user_cfg_td.path().join(PathView::new("trust.json"));
+    var trust_svc = must_trust(store_path.view());
+    let runner = ProcessRunner::new();
+
+    // 1. Trust gate blocks launch on untrusted workspace.
+    var ps_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    ps_spec.arg("-NoProfile");
+    ps_spec.arg("-Command");
+    ps_spec.arg("Write-Output 'ok'");
+    let blocked = runner.run_trusted(&ps_spec, &mut trust_svc, ws_td.path(), .run_build, null);
+    assert(!blocked.succeeded, "untrusted launch blocked");
+    assert(blocked.pid == 0, "no process spawned");
+
+    // Grant trust and retry.
+    match trust_svc.grant_root(ws_td.path()) {
+        ok(_id) => {},
+        err(_e) => { assert(false, "grant"); },
+    }
+    let ok_res = runner.run_trusted(&ps_spec, &mut trust_svc, ws_td.path(), .run_build, null);
+    assert(ok_res.succeeded, "trusted launch succeeded");
+    assert(ok_res.reaped, "child reaped");
+    assert(bytes_contain(ok_res.stdout.bytes.as_slice(), "ok".bytes()), "stdout captured");
+
+    // 2. Separate argv with spaces, shell metacharacters, and Unicode passed verbatim (no shell injection!).
+    let script_path = ws_td.path().join(PathView::new("echo_arg.ps1"));
+    let script_body = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\nWrite-Output $args[0]\n[Console]::Error.WriteLine('err-stream')\n";
+    match fs::write_file(script_path.view(), script_body.bytes()) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "write echo_arg.ps1");
+        },
+    }
+    let script_str = String::from_utf8_lossy(script_path.as_bytes());
+    let tricky = "hello world & echo INJECTED ; 日本語";
+    var arg_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    arg_spec.arg("-NoProfile");
+    arg_spec.arg("-ExecutionPolicy");
+    arg_spec.arg("Bypass");
+    arg_spec.arg("-File");
+    arg_spec.arg(&script_str);
+    arg_spec.arg(tricky);
+    let arg_res = runner.run_internal(&arg_spec, null);
+    assert(arg_res.succeeded, "tricky argv succeeded");
+    assert(
+        bytes_contain(arg_res.stdout.bytes.as_slice(), tricky.bytes()),
+        "spaces/metachars/unicode preserved verbatim"
+    );
+    assert(
+        bytes_contain(arg_res.stderr.bytes.as_slice(), "err-stream".bytes()),
+        "stderr captured independently"
+    );
+
+    // 3. Bounded stdout/stderr truncation with explicit label.
+    var flood_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    flood_spec.arg("-NoProfile");
+    flood_spec.arg("-Command");
+    flood_spec.arg("$s = 'A' * 4096; Write-Output $s; [Console]::Error.WriteLine('E' * 2048)");
+    flood_spec.max_stdout_bytes = 128;
+    flood_spec.max_stderr_bytes = 64;
+    let flood_res = runner.run_internal(&flood_spec, null);
+    assert(flood_res.succeeded, "flood process exited cleanly (no pipe deadlock)");
+    assert(flood_res.stdout.truncated, "stdout marked truncated");
+    assert(flood_res.stdout.bytes.len() == 128, "stdout capped at 128 bytes");
+    assert(flood_res.stdout.total_bytes >= 4096, "stdout total counted");
+    assert(
+        bytes_contain(flood_res.stdout.truncation_label.as_bytes(), "truncated".bytes()),
+        "stdout truncation label present"
+    );
+    assert(flood_res.stderr.truncated, "stderr marked truncated");
+    assert(flood_res.stderr.bytes.len() == 64, "stderr capped at 64 bytes");
+    assert(flood_res.stderr.total_bytes >= 2048, "stderr total counted");
+
+    // 4. Timeout enforcement kills & reaps child cleanly.
+    var sleep_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    sleep_spec.arg("-NoProfile");
+    sleep_spec.arg("-Command");
+    sleep_spec.arg("Start-Sleep -Seconds 30");
+    sleep_spec.timeout_ms = 250;
+    let to_res = runner.run_internal(&sleep_spec, null);
+    assert(to_res.timed_out, "timeout fired");
+    assert(!to_res.succeeded, "timed out run not marked succeeded");
+    assert(to_res.reaped, "timed out child reaped");
+
+    // 5. Cooperative cancellation kills & reaps child cleanly.
+    let token = CancelToken::new();
+    let tok_bg = token.clone();
+    let canceller = thread::start(fn [move tok_bg](): bool {
+        thread::sleep(Duration::from_millis(200));
+        tok_bg.cancel();
+        return true;
+    });
+    var cancel_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    cancel_spec.arg("-NoProfile");
+    cancel_spec.arg("-Command");
+    cancel_spec.arg("Start-Sleep -Seconds 30");
+    cancel_spec.timeout_ms = 10000;
+    let can_res = runner.run_internal(&cancel_spec, &token);
+    discard (move canceller).join();
+    assert(can_res.cancelled, "cancellation fired");
+    assert(!can_res.succeeded, "cancelled run not succeeded");
+    assert(can_res.reaped, "cancelled child reaped");
+
+    // 6. Reject NUL byte in argv.
+    var nul_spec = ProcessSpec::new("C:\\Windows\\System32\\cmd.exe");
+    nul_spec.arg("abc\0def");
+    let nul_res = runner.run_internal(&nul_spec, null);
+    assert(!nul_res.succeeded, "NUL arg rejected");
+    assert(nul_res.pid == 0, "no process started on NUL arg");
+
+    // 7. Grandchild holding inherited stdout pipe MUST NOT hang ProcessRunner after parent timeout/exit.
+    var gc_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    gc_spec.arg("-NoProfile");
+    gc_spec.arg("-Command");
+    gc_spec.arg("Start-Process -NoNewWindow -FilePath 'C:\\Windows\\System32\\cmd.exe' -ArgumentList '/c ping -n 20 127.0.0.1 >nul'; Start-Sleep -Milliseconds 100");
+    gc_spec.timeout_ms = 500;
+    let gc_res = runner.run_internal(&gc_spec, null);
+    assert(gc_res.reaped, "parent reaped and grandchild terminated via Job Object drop");
+    assert(gc_res.elapsed_ms < 8000, "did not hang waiting for 20s grandchild-held pipe");
+}
+
+fn main() {
+    test_workspace_trust_policy();
+    @target::os("windows") {
+        test_process_runner();
+    }
+}

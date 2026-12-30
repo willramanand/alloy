@@ -1,0 +1,587 @@
+/// Conservative affected-test selector tracking module dependency & export signatures.
+/// Broadens explicitly with a reason on ANY unknown edge, toolchain switch, build policy change,
+/// manifest/lockfile change, or incomplete graph — NEVER omits a potentially impacted test.
+module affected;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import discovery;
+import discovery::TestDiscovery;
+
+/// One module or standalone test program node in the dependency graph.
+pub struct ModuleNode {
+    pub rel_path: String;
+    pub module_name: String;
+    pub content_hash: String;
+    pub export_hash: String;
+    pub imports: ArrayList<String>;
+    pub is_test_program: bool;
+    pub has_unknown_import: bool;
+}
+
+/// Snapshot of a package's module graph and build inputs for affected-test analysis.
+pub struct ProjectGraph {
+    pub toolchain_version: String;
+    pub build_policy_hash: String;
+    pub manifest_hash: String;
+    pub lock_hash: String;
+    pub complete: bool;
+    pub incomplete_reason: String;
+    pub modules: ArrayList<ModuleNode>;
+}
+
+/// Result of conservative affected-test selection.
+pub struct AffectedSelection {
+    pub broadened: bool;
+    pub reason: String;
+    pub selected_test_ids: ArrayList<String>;
+    pub affected_modules: ArrayList<String>;
+    pub changed_files: ArrayList<String>;
+}
+
+fn is_ident_char(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'_';
+}
+
+fn starts_with(hay: Slice<u8>, prefix: Slice<u8>): bool {
+    if (hay.len() < prefix.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < prefix.len()) {
+        if (hay[i] != prefix[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn trim_slice_start(s: Slice<u8>): Slice<u8> {
+    var i: usize = 0;
+    while (i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\r')) {
+        i += 1;
+    }
+    return s[i..s.len()];
+}
+
+fn slice_str_lossy(s: Slice<u8>): String {
+    var out = String::new();
+    out.push_utf8_lossy(s);
+    return out;
+}
+
+fn contains_str(list: &ArrayList<String>, needle: StringView): bool {
+    let s = list.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        if (s[i].view() == needle) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn parse_imports_and_exports(source: Slice<u8>): (ArrayList<String>, String, bool) {
+    var imports = ArrayList<String>::new();
+    var exports_buf = String::new();
+    var has_unknown = false;
+    var i: usize = 0;
+    while (i < source.len()) {
+        let line_start = i;
+        while (i < source.len() && source[i] != b'\n') {
+            i += 1;
+        }
+        let line = trim_slice_start(source[line_start..i]);
+        if (i < source.len()) {
+            i += 1;
+        }
+        if (line.len() == 0 || (line.len() >= 2 && line[0] == b'/' && line[1] == b'/')) {
+            continue;
+        }
+        // Track `pub ` declarations as conservative export signature
+        if (starts_with(line, b"pub ") || starts_with(line, b"pub(")) {
+            exports_buf.push_utf8_lossy(line);
+            exports_buf.push_byte(b'\n');
+        }
+        // Track `import foo::bar;` or `pub import foo::bar;`
+        var imp_rest = line;
+        if (starts_with(imp_rest, b"pub ")) {
+            imp_rest = trim_slice_start(imp_rest[4..imp_rest.len()]);
+        }
+        if (starts_with(imp_rest, b"import ")) {
+            var p = trim_slice_start(imp_rest[7..imp_rest.len()]);
+            // Extract import path up to `;`, whitespace, or `{`
+            var end: usize = 0;
+            while (end < p.len() && (is_ident_char(p[end]) || p[end] == b':')) {
+                end += 1;
+            }
+            if (end == 0) {
+                has_unknown = true;
+            } else {
+                let imp_path = slice_str_lossy(p[0..end]);
+                let iv = imp_path.view();
+                // Ignore stdlib imports; record local / external module imports
+                if (!starts_with(iv.bytes(), b"std::") && iv != "std") {
+                    // Strip trailing `::Symbol` if PascalCase or keep module prefix
+                    let mod_target = strip_symbol_segment(iv);
+                    if (!contains_str(&imports, mod_target.view())) {
+                        imports.push(move mod_target);
+                    }
+                }
+            }
+        }
+        // Conservative check for dynamic/extern/include edges we can't statically trace
+        if (starts_with(line, b"include ") || starts_with(line, b"@build::")) {
+            has_unknown = true;
+        }
+    }
+    let exp_hash = discovery::blake3_hex(exports_buf.as_bytes());
+    return (move imports, move exp_hash, has_unknown);
+}
+
+fn strip_symbol_segment(imp_path: StringView): String {
+    // If last segment starts with uppercase ASCII (likely a type/const symbol), strip it
+    // to obtain the module name. Otherwise keep full path (Wait: could be lowercase fn!).
+    // Keeping exact path AND checking prefix matches handles both module & symbol imports!
+    return String::from(imp_path);
+}
+
+fn ends_with_agni(name: StringView): bool {
+    let b = name.bytes();
+    return b.len() > 5 && b[b.len() - 5] == b'.' && b[b.len() - 4] == b'a' &&
+        b[b.len() - 3] == b'g' && b[b.len() - 2] == b'n' && b[b.len() - 1] == b'i';
+}
+
+fn strip_agni_ext(name: StringView): StringView {
+    let b = name.bytes();
+    if (ends_with_agni(name)) {
+        var out = "";
+        /// SAFETY(pun): `name` is valid UTF-8 and ends with ASCII `.agni`.
+        unsafe {
+            out = StringView::from_utf8_unchecked(b[0..b.len() - 5]);
+        }
+        return out;
+    }
+    return name;
+}
+
+fn collect_src_files(
+    root_dir: StringView,
+    rel_prefix: StringView,
+    out_rels: &mut ArrayList<String>
+): bool {
+    let dir_path = PathView::new(root_dir).join(rel_prefix);
+    let entries = match fs::read_dir(&dir_path) {
+        ok(e) => move e,
+        err(_) => {
+            return false;
+        },
+    };
+    let es = entries.as_slice();
+    var i: usize = 0;
+    while (i < es.len()) {
+        let entry = &es[i];
+        let name_s = entry.name.to_string_lossy();
+        let name_v = name_s.view();
+        var next_rel = String::from(rel_prefix);
+        next_rel.push_byte(b'/');
+        next_rel.push_str(name_v);
+        match entry.kind {
+            .directory => {
+                if (!collect_src_files(root_dir, next_rel.view(), out_rels)) {
+                    return false;
+                }
+            },
+            .file => {
+                if (ends_with_agni(name_v)) {
+                    out_rels.push(discovery::normalize_rel_path(next_rel.view()));
+                }
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Builds a real module dependency & export graph for `package_root`.
+pub fn build_project_graph(
+    package_root: StringView,
+    toolchain_version: StringView,
+    build_policy_hash: StringView
+): ProjectGraph {
+    var modules = ArrayList<ModuleNode>::new();
+    var complete = true;
+    var reason = String::new();
+
+    let manifest_path = PathView::new(package_root).join("agni.toml");
+    var manifest_hash = String::new();
+    match fs::read_file(&manifest_path) {
+        ok(bytes) => {
+            manifest_hash = discovery::blake3_hex(bytes.as_slice());
+        },
+        err(_) => {
+            complete = false;
+            reason = String::from("missing or unreadable agni.toml");
+        },
+    }
+
+    let lock_path = PathView::new(package_root).join("agni.lock");
+    let lock_hash = match fs::read_file(&lock_path) {
+        ok(bytes) => discovery::blake3_hex(bytes.as_slice()),
+        err(_) => String::from("none"),
+    };
+
+    // Collect src/**/*.agni
+    let src_dir = PathView::new(package_root).join("src");
+    var src_files = ArrayList<String>::new();
+    let src_exists = match fs::exists(&src_dir) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (src_exists) {
+        if (!collect_src_files(package_root, "src", &mut src_files)) {
+            complete = false;
+            reason = String::from("failed reading src directory");
+        }
+    }
+    let sf = src_files.as_slice();
+    var i: usize = 0;
+    while (i < sf.len()) {
+        let rel = sf[i].view();
+        let full = PathView::new(package_root).join(rel);
+        match fs::read_file(&full) {
+            ok(bytes) => {
+                let rel_pv = PathView::new(rel);
+                let fn_v = rel_pv.file_name();
+                let stem_s = if let fv = fn_v {
+                    String::from(strip_agni_ext(fv.to_string_lossy().view()))
+                } else {
+                    String::from("lib")
+                };
+                let mod_name = discovery::parse_module_name(bytes.as_slice(), stem_s.view());
+                let (imports, exp_hash, has_unk) = parse_imports_and_exports(bytes.as_slice());
+                modules.push(ModuleNode {
+                    rel_path: String::from(rel),
+                    module_name: move mod_name,
+                    content_hash: discovery::blake3_hex(bytes.as_slice()),
+                    export_hash: move exp_hash,
+                    imports: move imports,
+                    is_test_program: false,
+                    has_unknown_import: has_unk,
+                });
+            },
+            err(_) => {
+                complete = false;
+                reason = String::from("unreadable source file");
+            },
+        }
+        i += 1;
+    }
+
+    // Collect tests/*.agni
+    let tests_dir = PathView::new(package_root).join("tests");
+    let tests_exists = match fs::exists(&tests_dir) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (tests_exists) {
+        match fs::read_dir(&tests_dir) {
+            ok(entries) => {
+                let es = entries.as_slice();
+                var ti: usize = 0;
+                while (ti < es.len()) {
+                    let entry = &es[ti];
+                    let name_s = entry.name.to_string_lossy();
+                    let name_v = name_s.view();
+                    if (ends_with_agni(name_v)) {
+                        match entry.kind {
+                            .file => {
+                                var rel = String::from("tests/");
+                                rel.push_str(name_v);
+                                let full = PathView::new(package_root).join(rel.view());
+                                match fs::read_file(&full) {
+                                    ok(bytes) => {
+                                        let stem = strip_agni_ext(name_v);
+                                        let mod_name = discovery::parse_module_name(bytes.as_slice(), stem);
+                                        let (imports, exp_hash, has_unk) = parse_imports_and_exports(bytes.as_slice());
+                                        modules.push(ModuleNode {
+                                            rel_path: move rel,
+                                            module_name: move mod_name,
+                                            content_hash: discovery::blake3_hex(bytes.as_slice()),
+                                            export_hash: move exp_hash,
+                                            imports: move imports,
+                                            is_test_program: true,
+                                            has_unknown_import: has_unk,
+                                        });
+                                    },
+                                    err(_) => {
+                                        complete = false;
+                                        reason = String::from("unreadable test program");
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    ti += 1;
+                }
+            },
+            err(_) => {
+                complete = false;
+                reason = String::from("failed reading tests directory");
+            },
+        }
+    }
+
+    return ProjectGraph {
+        toolchain_version: String::from(toolchain_version),
+        build_policy_hash: String::from(build_policy_hash),
+        manifest_hash: move manifest_hash,
+        lock_hash: move lock_hash,
+        complete: complete,
+        incomplete_reason: move reason,
+        modules: move modules,
+    };
+}
+
+fn select_all_tests(
+    discovery_snap: &TestDiscovery,
+    reason: StringView,
+    changed_files: ArrayList<String>
+): AffectedSelection {
+    var ids = ArrayList<String>::with_capacity(discovery_snap.tests.len());
+    let ts = discovery_snap.tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        ids.push(ts[i].id.clone());
+        i += 1;
+    }
+    return AffectedSelection {
+        broadened: true,
+        reason: String::from(reason),
+        selected_test_ids: move ids,
+        affected_modules: ArrayList<String>::new(),
+        changed_files: move changed_files,
+    };
+}
+
+fn import_matches_module(imp: StringView, mod_name: StringView): bool {
+    if (imp == mod_name) {
+        return true;
+    }
+    // Symbol import like `storage::open` matches module `storage`
+    let ib = imp.bytes();
+    let mb = mod_name.bytes();
+    if (ib.len() > mb.len() + 2 && starts_with(ib, mb) && ib[mb.len()] == b':' && ib[mb.len() + 1] == b':') {
+        return true;
+    }
+    return false;
+}
+
+/// Conservatively selects all tests potentially impacted between `prev` and `curr`.
+/// Broadens to all tests with an explicit `reason` on any unknown edge, toolchain change,
+/// build policy change, manifest/lockfile change, or incomplete graph.
+pub fn select_affected_tests(
+    prev: &ProjectGraph,
+    curr: &ProjectGraph,
+    discovery_snap: &TestDiscovery
+): AffectedSelection {
+    var changed_files = ArrayList<String>::new();
+
+    if (!prev.complete) {
+        return select_all_tests(discovery_snap, "previous graph incomplete", move changed_files);
+    }
+    if (!curr.complete) {
+        var r = String::from("current graph incomplete: ");
+        r.push_str(curr.incomplete_reason.view());
+        return select_all_tests(discovery_snap, r.view(), move changed_files);
+    }
+    if (!discovery_snap.complete) {
+        return select_all_tests(discovery_snap, "test discovery incomplete", move changed_files);
+    }
+    if (prev.toolchain_version.view() != curr.toolchain_version.view()) {
+        return select_all_tests(discovery_snap, "toolchain version changed", move changed_files);
+    }
+    if (prev.build_policy_hash.view() != curr.build_policy_hash.view()) {
+        return select_all_tests(discovery_snap, "build policy changed", move changed_files);
+    }
+    if (prev.manifest_hash.view() != curr.manifest_hash.view()) {
+        return select_all_tests(discovery_snap, "manifest changed", move changed_files);
+    }
+    if (prev.lock_hash.view() != curr.lock_hash.view()) {
+        return select_all_tests(discovery_snap, "lockfile changed", move changed_files);
+    }
+
+    // Build lookup of prev modules by rel_path
+    var prev_by_path = Map<String, usize>::new();
+    let pms = prev.modules.as_slice();
+    var i: usize = 0;
+    while (i < pms.len()) {
+        discard prev_by_path.insert(pms[i].rel_path.clone(), i);
+        i += 1;
+    }
+
+    // Build lookup of known current module names
+    var known_modules = Map<String, usize>::new();
+    let cms = curr.modules.as_slice();
+    i = 0;
+    while (i < cms.len()) {
+        discard known_modules.insert(cms[i].module_name.clone(), i);
+        i += 1;
+    }
+
+    var seed_modules = ArrayList<String>::new();
+    var seen_paths = Map<String, bool>::new();
+
+    i = 0;
+    while (i < cms.len()) {
+        let cm = &cms[i];
+        discard seen_paths.insert(cm.rel_path.clone(), true);
+        if (cm.has_unknown_import) {
+            var r = String::from("unknown import edge in ");
+            r.push_str(cm.rel_path.view());
+            return select_all_tests(discovery_snap, r.view(), move changed_files);
+        }
+        // Check if any import is unresolvable (external/missing local edge)
+        let imps = cm.imports.as_slice();
+        var ii: usize = 0;
+        while (ii < imps.len()) {
+            let imp = imps[ii].view();
+            var matched = false;
+            var mi: usize = 0;
+            while (mi < cms.len()) {
+                if (import_matches_module(imp, cms[mi].module_name.view())) {
+                    matched = true;
+                    break;
+                }
+                mi += 1;
+            }
+            if (!matched) {
+                var r = String::from("unresolvable import edge: ");
+                r.push_str(imp);
+                return select_all_tests(discovery_snap, r.view(), move changed_files);
+            }
+            ii += 1;
+        }
+        if let pidx = prev_by_path.get_str(cm.rel_path.view()) {
+            let pm = &pms[*pidx];
+            if (pm.content_hash.view() != cm.content_hash.view() ||
+                pm.export_hash.view() != cm.export_hash.view() ||
+                pm.module_name.view() != cm.module_name.view()) {
+                changed_files.push(cm.rel_path.clone());
+                if (!contains_str(&seed_modules, cm.module_name.view())) {
+                    seed_modules.push(cm.module_name.clone());
+                }
+                if (pm.module_name.view() != cm.module_name.view()) {
+                    return select_all_tests(discovery_snap, "module renamed", move changed_files);
+                }
+            }
+        } else {
+            // New file added
+            changed_files.push(cm.rel_path.clone());
+            if (!contains_str(&seed_modules, cm.module_name.view())) {
+                seed_modules.push(cm.module_name.clone());
+            }
+        }
+        i += 1;
+    }
+
+    // Deleted file => broaden conservatively
+    i = 0;
+    while (i < pms.len()) {
+        if (!seen_paths.contains_str(pms[i].rel_path.view())) {
+            changed_files.push(pms[i].rel_path.clone());
+            return select_all_tests(discovery_snap, "module deleted from graph", move changed_files);
+        }
+        i += 1;
+    }
+
+    // Fixed-point reverse dependency closure tracking both module names and rel_paths
+    // (crucial when a tests/*.agni filename stem differs from its `module` declaration!).
+    var affected_mods = ArrayList<String>::new();
+    var affected_rel_paths = ArrayList<String>::new();
+    let seeds = seed_modules.as_slice();
+    i = 0;
+    while (i < seeds.len()) {
+        affected_mods.push(seeds[i].clone());
+        i += 1;
+    }
+    let ch_s = changed_files.as_slice();
+    i = 0;
+    while (i < ch_s.len()) {
+        if (!contains_str(&affected_rel_paths, ch_s[i].view())) {
+            affected_rel_paths.push(ch_s[i].clone());
+        }
+        i += 1;
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var mi: usize = 0;
+        while (mi < cms.len()) {
+            let cm = &cms[mi];
+            if (contains_str(&affected_rel_paths, cm.rel_path.view())) {
+                mi += 1;
+                continue;
+            }
+            let imps = cm.imports.as_slice();
+            var ii: usize = 0;
+            while (ii < imps.len()) {
+                let imp = imps[ii].view();
+                let ams = affected_mods.as_slice();
+                var ai: usize = 0;
+                var hit = false;
+                while (ai < ams.len()) {
+                    if (import_matches_module(imp, ams[ai].view())) {
+                        hit = true;
+                        break;
+                    }
+                    ai += 1;
+                }
+                if (hit) {
+                    affected_rel_paths.push(cm.rel_path.clone());
+                    if (!contains_str(&affected_mods, cm.module_name.view())) {
+                        affected_mods.push(cm.module_name.clone());
+                    }
+                    changed = true;
+                    break;
+                }
+                ii += 1;
+            }
+            mi += 1;
+        }
+    }
+
+    // Select all tests whose module OR rel_path is affected
+    var selected_ids = ArrayList<String>::new();
+    let ts = discovery_snap.tests.as_slice();
+    i = 0;
+    while (i < ts.len()) {
+        let t = &ts[i];
+        if (contains_str(&affected_mods, t.module_name.view()) ||
+            contains_str(&affected_rel_paths, t.rel_path.view())) {
+            selected_ids.push(t.id.clone());
+        }
+        i += 1;
+    }
+
+    return AffectedSelection {
+        broadened: false,
+        reason: if (changed_files.len() == 0) {
+            String::from("no changes detected")
+        } else {
+            String::from("exact reverse dependency closure")
+        },
+        selected_test_ids: move selected_ids,
+        affected_modules: move affected_mods,
+        changed_files: move changed_files,
+    };
+}

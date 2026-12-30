@@ -1,0 +1,1181 @@
+/// Real Agni test discovery engine producing `studio.test-discovery/1` records.
+/// Scans `src/**/*.agni` inline `test "name"` declarations (with `@test::tag(...)`,
+/// `@test::serial`, `@test::should_panic(...)`) and `tests/*.agni` standalone programs
+/// WITHOUT executing user tests.
+module discovery;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::crypto::blake3;
+import std::encoding::hex;
+import std::fs;
+import std::json;
+import std::path::Path;
+import std::path::PathView;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::string::ascii;
+
+/// Kind of discovered test entry.
+pub enum TestKind: Copy {
+    inline_test,
+    program_test,
+}
+
+/// String representation of `TestKind` for JSON payloads.
+pub fn TestKind.as_str(): StringView {
+    return match *self {
+        .inline_test => "inline",
+        .program_test => "program",
+    };
+}
+
+/// Equality check for `TestKind`.
+pub fn TestKind.eq(other: TestKind): bool {
+    return match (*self, other) {
+        (.inline_test, .inline_test) => true,
+        (.program_test, .program_test) => true,
+        _ => false,
+    };
+}
+
+/// Zero-based line/byte-column span and file byte offsets for a discovered test.
+pub struct SourceRange: Copy {
+    pub line: usize;
+    pub start_byte_col: usize;
+    pub end_byte_col: usize;
+    pub start_byte: usize;
+    pub end_byte: usize;
+}
+
+/// One discovered Agni test case or standalone test program.
+pub struct DiscoveredTest {
+    pub id: String;
+    pub kind: TestKind;
+    pub package_name: String;
+    pub module_name: String;
+    pub name: String;
+    pub qualified_name: String;
+    pub rel_path: String;
+    pub uri: String;
+    pub range: SourceRange;
+    pub serial: bool;
+    pub expected_panic: String;
+    pub tags: ArrayList<String>;
+}
+
+/// Versioned `studio.test-discovery/1` discovery snapshot.
+pub struct TestDiscovery {
+    pub schema: String;
+    pub context_id: String;
+    pub revision: String;
+    pub complete: bool;
+    pub package_name: String;
+    pub package_root: String;
+    pub tests: ArrayList<DiscoveredTest>;
+    pub errors: ArrayList<String>;
+}
+
+/// Result of parsing CLI `agni test --list --format json` (`agni-test-list/1`).
+pub struct CliTestListEntry {
+    pub id: String;
+    pub kind: TestKind;
+    pub module_name: String;
+    pub name: String;
+    pub qualified_name: String;
+    pub rel_path: String;
+    pub serial: bool;
+    pub expected_panic: String;
+    pub tags: ArrayList<String>;
+}
+
+/// Parsed `agni-test-list/1` payload.
+pub struct CliTestList {
+    pub schema: String;
+    pub selection_reason: String;
+    pub entries: ArrayList<CliTestListEntry>;
+    pub parse_error: String;
+}
+
+fn is_ident_start(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+}
+
+fn is_ident_char(b: u8): bool {
+    return is_ident_start(b) || (b >= b'0' && b <= b'9');
+}
+
+fn is_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+fn is_hex_safe_uri(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' ||
+        b == b'.' || b == b'~' || b == b'/' || b == b':';
+}
+
+/// Converts a filesystem path into a percent-encoded `file:///...` URI.
+pub fn file_uri_from_path(abs_path: StringView): String {
+    var out = String::from("file://");
+    let bytes = abs_path.bytes();
+    // Ensure leading slash for Windows drive paths like C:\foo\bar
+    if (bytes.len() >= 2 && bytes[1] == b':') {
+        out.push_byte(b'/');
+    } else if (bytes.len() == 0 || (bytes[0] != b'/' && bytes[0] != b'\\')) {
+        out.push_byte(b'/');
+    }
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        var b = bytes[i];
+        if (b == b'\\') {
+            b = b'/';
+        }
+        if (is_hex_safe_uri(b)) {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'%');
+            out.push_byte(((b >> 4) & 0x0F).to_hex_upper());
+            out.push_byte((b & 0x0F).to_hex_upper());
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+/// Normalizes path separators to `/` and strips leading `./`.
+pub fn normalize_rel_path(path: StringView): String {
+    let bytes = path.bytes();
+    var out = String::with_capacity(bytes.len());
+    var i: usize = 0;
+    while (i + 1 < bytes.len() && bytes[i] == b'.' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'\\')) {
+        i += 2;
+    }
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'\\') {
+            out.push_byte(b'/');
+        } else {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+/// Computes BLAKE3 lowercase hex digest string of `bytes`.
+pub fn blake3_hex(bytes: Slice<u8>): String {
+    let digest = blake3::blake3(bytes);
+    var out = String::with_capacity(64);
+    hex::encode_to_string(&mut out, &digest[..]);
+    return move out;
+}
+
+/// Computes an opaque stable test ID independent of line numbers or byte offsets.
+/// Unrelated line insertions do not alter this identity.
+pub fn compute_test_id(
+    package_name: StringView,
+    kind: TestKind,
+    qualified_name: StringView,
+    norm_rel_path: StringView,
+    occurrence_index: usize
+): String {
+    var hasher = blake3::Blake3::new();
+    hasher.update(b"studio.test-id/1\0");
+    hasher.update(package_name.bytes());
+    hasher.update(b"\0");
+    hasher.update(kind.as_str().bytes());
+    hasher.update(b"\0");
+    hasher.update(qualified_name.bytes());
+    hasher.update(b"\0");
+    hasher.update(norm_rel_path.bytes());
+    hasher.update(b"\0");
+    let occ_str = format_usize(occurrence_index);
+    hasher.update(occ_str.as_bytes());
+    let digest = hasher.finish();
+    var out = String::from("tid_");
+    hex::encode_to_string(&mut out, (&digest)[0..12]);
+    return move out;
+}
+
+/// Formats a `usize` as base-10 ASCII string.
+pub fn format_usize(n: usize): String {
+    if (n == 0) {
+        return String::from("0");
+    }
+    var buf: u8[32] = [0; 32];
+    var v = n;
+    var i: usize = 32;
+    while (v > 0) {
+        i -= 1;
+        buf[i] = b'0' + ((v % 10) as u8);
+        v = v / 10;
+    }
+    var out = String::with_capacity(32 - i);
+    var j = i;
+    while (j < 32) {
+        out.push_byte(buf[j]);
+        j += 1;
+    }
+    return move out;
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+pub fn append_json_string(out: &mut String, s: StringView) {
+    out.push_byte(b'"');
+    let bytes = s.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'"') {
+            out.push_str("\\\"");
+        } else if (b == b'\\') {
+            out.push_str("\\\\");
+        } else if (b == 0x08) {
+            out.push_str("\\b");
+        } else if (b == 0x09) {
+            out.push_str("\\t");
+        } else if (b == 0x0A) {
+            out.push_str("\\n");
+        } else if (b == 0x0C) {
+            out.push_str("\\f");
+        } else if (b == 0x0D) {
+            out.push_str("\\r");
+        } else if (b < 0x20) {
+            out.push_str("\\u00");
+            out.push_byte(((b >> 4) & 0x0F).to_hex_lower());
+            out.push_byte((b & 0x0F).to_hex_lower());
+        } else {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+    out.push_byte(b'"');
+}
+
+fn clone_string_list(src: &ArrayList<String>): ArrayList<String> {
+    var out = ArrayList<String>::with_capacity(src.len());
+    let s = src.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        out.push(s[i].clone());
+        i += 1;
+    }
+    return move out;
+}
+
+/// Reads `[package] name = "..."` from `agni.toml` text (minimal zero-exec parser).
+pub fn parse_manifest_package_name(toml_text: StringView): String {
+    let bytes = toml_text.bytes();
+    var in_package = false;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        // skip line leading whitespace
+        while (i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t')) {
+            i += 1;
+        }
+        if (i >= bytes.len()) {
+            break;
+        }
+        if (bytes[i] == b'#') {
+            while (i < bytes.len() && bytes[i] != b'\n') {
+                i += 1;
+            }
+            if (i < bytes.len()) {
+                i += 1;
+            }
+            continue;
+        }
+        if (bytes[i] == b'[') {
+            let start = i + 1;
+            while (i < bytes.len() && bytes[i] != b']' && bytes[i] != b'\n') {
+                i += 1;
+            }
+            let section = slice_to_string_lossy(bytes[start..i]);
+            let trimmed = section.view().trim();
+            in_package = trimmed == "package";
+            while (i < bytes.len() && bytes[i] != b'\n') {
+                i += 1;
+            }
+            if (i < bytes.len()) {
+                i += 1;
+            }
+            continue;
+        }
+        let line_start = i;
+        while (i < bytes.len() && bytes[i] != b'\n') {
+            i += 1;
+        }
+        let line_end = i;
+        if (i < bytes.len()) {
+            i += 1;
+        }
+        if (in_package) {
+            let line = bytes[line_start..line_end];
+            if (starts_with_bytes(line, b"name")) {
+                var p: usize = 4;
+                while (p < line.len() && (line[p] == b' ' || line[p] == b'\t')) {
+                    p += 1;
+                }
+                if (p < line.len() && line[p] == b'=') {
+                    p += 1;
+                    while (p < line.len() && (line[p] == b' ' || line[p] == b'\t')) {
+                        p += 1;
+                    }
+                    if (p < line.len() && (line[p] == b'"' || line[p] == b'\'')) {
+                        let q = line[p];
+                        p += 1;
+                        let val_start = p;
+                        while (p < line.len() && line[p] != q) {
+                            p += 1;
+                        }
+                        return slice_to_string_lossy(line[val_start..p]);
+                    }
+                }
+            }
+        }
+    }
+    return String::from("package");
+}
+
+fn starts_with_bytes(haystack: Slice<u8>, prefix: Slice<u8>): bool {
+    if (haystack.len() < prefix.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < prefix.len()) {
+        if (haystack[i] != prefix[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn slice_to_string_lossy(bytes: Slice<u8>): String {
+    var out = String::new();
+    out.push_utf8_lossy(bytes);
+    return move out;
+}
+
+fn compute_line_and_col(bytes: Slice<u8>, offset: usize): (usize, usize) {
+    var line: usize = 0;
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < offset && i < bytes.len()) {
+        if (bytes[i] == b'\n') {
+            line += 1;
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+    return (line, offset - line_start);
+}
+
+fn skip_string_literal(bytes: Slice<u8>, start: usize): (usize, String, bool) {
+    if (start >= bytes.len() || bytes[start] != b'"') {
+        return (start, String::new(), false);
+    }
+    var out = String::new();
+    var i = start + 1;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'\\') {
+            if (i + 1 < bytes.len()) {
+                let next = bytes[i + 1];
+                if (next == b'n') {
+                    out.push_byte(b'\n');
+                } else if (next == b'r') {
+                    out.push_byte(b'\r');
+                } else if (next == b't') {
+                    out.push_byte(b'\t');
+                } else {
+                    out.push_byte(next);
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == b'"') {
+            return (i + 1, move out, true);
+        }
+        out.push_byte(b);
+        i += 1;
+    }
+    return (bytes.len(), move out, false);
+}
+
+fn skip_comments_and_ws(bytes: Slice<u8>, start: usize): usize {
+    var i = start;
+    while (i < bytes.len()) {
+        if (is_ws(bytes[i])) {
+            i += 1;
+            continue;
+        }
+        if (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            i += 2;
+            while (i < bytes.len() && bytes[i] != b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*') {
+            i += 2;
+            var depth: usize = 1;
+            while (i + 1 < bytes.len() && depth > 0) {
+                if (bytes[i] == b'/' && bytes[i + 1] == b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if (bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+/// Extracts module name from an Agni source file (defaults to stem if omitted).
+pub fn parse_module_name(source: Slice<u8>, fallback_stem: StringView): String {
+    var i = skip_comments_and_ws(source, 0);
+    // Allow leading attributes before `module`
+    while (i < source.len() && source[i] == b'@') {
+        i += 1;
+        while (i < source.len() && (is_ident_char(source[i]) || source[i] == b':')) {
+            i += 1;
+        }
+        i = skip_comments_and_ws(source, i);
+        if (i < source.len() && source[i] == b'(') {
+            var depth: usize = 1;
+            i += 1;
+            while (i < source.len() && depth > 0) {
+                if (source[i] == b'"') {
+                    let (end_q, _, _) = skip_string_literal(source, i);
+                    i = end_q;
+                } else if (source[i] == b'(') {
+                    depth += 1;
+                    i += 1;
+                } else if (source[i] == b')') {
+                    depth -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        i = skip_comments_and_ws(source, i);
+    }
+    if (i + 6 <= source.len() && starts_with_bytes(source[i..source.len()], b"module")) {
+        if (i + 6 < source.len() && !is_ident_char(source[i + 6])) {
+            var p = skip_comments_and_ws(source, i + 6);
+            let name_start = p;
+            while (p < source.len() && (is_ident_char(source[p]) || source[p] == b':')) {
+                p += 1;
+            }
+            if (p > name_start) {
+                return slice_to_string_lossy(source[name_start..p]);
+            }
+        }
+    }
+    return String::from(fallback_stem);
+}
+
+fn parse_attr_string_args(bytes: Slice<u8>, open_paren: usize): (usize, ArrayList<String>) {
+    var args = ArrayList<String>::new();
+    var i = open_paren + 1;
+    while (i < bytes.len()) {
+        i = skip_comments_and_ws(bytes, i);
+        if (i >= bytes.len()) {
+            break;
+        }
+        if (bytes[i] == b')') {
+            return (i + 1, move args);
+        }
+        if (bytes[i] == b'"') {
+            let (next_i, text, ok_q) = skip_string_literal(bytes, i);
+            if (ok_q) {
+                args.push(move text);
+            }
+            i = next_i;
+        } else {
+            i += 1;
+        }
+    }
+    return (i, move args);
+}
+
+/// Scans an Agni source buffer for inline `test "name"` declarations and attributes.
+pub fn scan_inline_tests(
+    source: Slice<u8>,
+    package_name: StringView,
+    norm_rel_path: StringView,
+    abs_uri: StringView,
+    fallback_stem: StringView,
+    out: &mut ArrayList<DiscoveredTest>
+) {
+    let mod_name = parse_module_name(source, fallback_stem);
+    var pending_serial = false;
+    var pending_expected_panic = String::new();
+    var pending_tags = ArrayList<String>::new();
+    var occ_counts = Map<String, usize>::new();
+
+    var i: usize = 0;
+    var brace_depth: usize = 0;
+    while (i < source.len()) {
+        let next_i = skip_comments_and_ws(source, i);
+        if (next_i != i) {
+            i = next_i;
+            continue;
+        }
+        let b = source[i];
+        if (b == b'"') {
+            let (end_s, _, _) = skip_string_literal(source, i);
+            i = end_s;
+            continue;
+        }
+        if (b == b'\'') {
+            i += 1;
+            while (i < source.len()) {
+                if (source[i] == b'\\' && i + 1 < source.len()) {
+                    i += 2;
+                    continue;
+                }
+                if (source[i] == b'\'') {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'{') {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (b == b'}') {
+            if (brace_depth > 0) {
+                brace_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Only recognize attributes & test declarations at top-level (brace_depth == 0)
+        if (brace_depth == 0 && b == b'@') {
+            let attr_start = i + 1;
+            var p = attr_start;
+            while (p < source.len() && (is_ident_char(source[p]) || source[p] == b':')) {
+                p += 1;
+            }
+            let attr_name = slice_to_string_lossy(source[attr_start..p]);
+            let p_ws = skip_comments_and_ws(source, p);
+            var attr_args = ArrayList<String>::new();
+            var after_attr = p;
+            if (p_ws < source.len() && source[p_ws] == b'(') {
+                let (end_p, parsed_args) = parse_attr_string_args(source, p_ws);
+                attr_args = move parsed_args;
+                after_attr = end_p;
+            }
+            let av = attr_name.view();
+            if (av == "test::serial") {
+                pending_serial = true;
+            } else if (av == "test::tag") {
+                let sargs = attr_args.as_slice();
+                var ti: usize = 0;
+                while (ti < sargs.len()) {
+                    pending_tags.push(sargs[ti].clone());
+                    ti += 1;
+                }
+            } else if (av == "test::should_panic" || av == "test::expected_panic") {
+                if (attr_args.len() > 0) {
+                    pending_expected_panic = attr_args.as_slice()[0].clone();
+                } else {
+                    pending_expected_panic = String::from("*");
+                }
+            }
+            i = after_attr;
+            continue;
+        }
+        if (brace_depth == 0 && is_ident_start(b)) {
+            let kw_start = i;
+            var p = i;
+            while (p < source.len() && is_ident_char(source[p])) {
+                p += 1;
+            }
+            let kw = source[kw_start..p];
+            if (kw.len() == 4 && kw[0] == b't' && kw[1] == b'e' && kw[2] == b's' && kw[3] == b't') {
+                let q_pos = skip_comments_and_ws(source, p);
+                if (q_pos < source.len() && source[q_pos] == b'"') {
+                    let (end_q, test_name, ok_q) = skip_string_literal(source, q_pos);
+                    if (ok_q) {
+                        var qual = mod_name.clone();
+                        qual.push_str("::");
+                        qual.push_str(test_name.view());
+                        let occ = occ_counts.get_or(&qual, 0);
+                        discard occ_counts.insert(qual.clone(), occ + 1);
+                        let id = compute_test_id(
+                            package_name,
+                            TestKind::inline_test,
+                            qual.view(),
+                            norm_rel_path,
+                            occ
+                        );
+                        let (line, start_col) = compute_line_and_col(source, kw_start);
+                        let (_, end_col) = compute_line_and_col(source, end_q);
+                        out.push(DiscoveredTest {
+                            id: move id,
+                            kind: TestKind::inline_test,
+                            package_name: String::from(package_name),
+                            module_name: mod_name.clone(),
+                            name: move test_name,
+                            qualified_name: move qual,
+                            rel_path: String::from(norm_rel_path),
+                            uri: String::from(abs_uri),
+                            range: SourceRange {
+                                line: line,
+                                start_byte_col: start_col,
+                                end_byte_col: end_col,
+                                start_byte: kw_start,
+                                end_byte: end_q,
+                            },
+                            serial: pending_serial,
+                            expected_panic: pending_expected_panic.clone(),
+                            tags: clone_string_list(&pending_tags),
+                        });
+                        pending_serial = false;
+                        pending_expected_panic = String::new();
+                        pending_tags.clear();
+                        i = end_q;
+                        continue;
+                    }
+                }
+            }
+            // Reset pending test attributes when a non-test declaration keyword appears
+            if ((kw.len() == 2 && kw[0] == b'f' && kw[1] == b'n') ||
+                (kw.len() == 6 && starts_with_bytes(kw, b"struct")) ||
+                (kw.len() == 4 && starts_with_bytes(kw, b"enum")) ||
+                (kw.len() == 3 && starts_with_bytes(kw, b"pub"))) {
+                pending_serial = false;
+                pending_expected_panic = String::new();
+                pending_tags.clear();
+            }
+            i = p;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn ends_with_agni(name: StringView): bool {
+    let b = name.bytes();
+    return b.len() > 5 && b[b.len() - 5] == b'.' && b[b.len() - 4] == b'a' &&
+        b[b.len() - 3] == b'g' && b[b.len() - 2] == b'n' && b[b.len() - 1] == b'i';
+}
+
+fn strip_agni_ext(name: StringView): StringView {
+    let b = name.bytes();
+    if (ends_with_agni(name)) {
+        var out = "";
+        /// SAFETY(pun): `name` is valid UTF-8 and ends with ASCII `.agni`.
+        unsafe {
+            out = StringView::from_utf8_unchecked(b[0..b.len() - 5]);
+        }
+        return move out;
+    }
+    return name;
+}
+
+fn sort_strings(list: &mut ArrayList<String>) {
+    // Insertion sort (deterministic lexicographic byte order; small file counts).
+    var i: usize = 1;
+    let n = list.len();
+    while (i < n) {
+        var j = i;
+        while (j > 0) {
+            let s = list.as_slice();
+            if (compare_bytes(s[j - 1].as_bytes(), s[j].as_bytes()) <= 0) {
+                break;
+            }
+            let tmp = s[j - 1].clone();
+            let cur = s[j].clone();
+            let mut_s = list.as_mut_slice();
+            mut_s[j - 1] = move cur;
+            mut_s[j] = move tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn compare_bytes(a: Slice<u8>, b: Slice<u8>): i32 {
+    let min_l = if (a.len() < b.len()) { a.len() } else { b.len() };
+    var i: usize = 0;
+    while (i < min_l) {
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+        i += 1;
+    }
+    if (a.len() < b.len()) {
+        return -1;
+    }
+    if (a.len() > b.len()) {
+        return 1;
+    }
+    return 0;
+}
+
+fn collect_agni_files_recursive(
+    root_dir: StringView,
+    rel_prefix: StringView,
+    out_rels: &mut ArrayList<String>,
+    errors: &mut ArrayList<String>
+) {
+    let dir_path = if (rel_prefix.bytes().len() == 0) {
+        PathView::new(root_dir).join(".")
+    } else {
+        PathView::new(root_dir).join(rel_prefix)
+    };
+    let entries = match fs::read_dir(&dir_path) {
+        ok(e) => move e,
+        err(_) => {
+            var msg = String::from("failed to read dir: ");
+            msg.push_str(rel_prefix);
+            errors.push(move msg);
+            return;
+        },
+    };
+    let es = entries.as_slice();
+    var i: usize = 0;
+    while (i < es.len()) {
+        let entry = &es[i];
+        let name_str = entry.name.to_string_lossy();
+        let name_v = name_str.view();
+        var next_rel = String::new();
+        if (rel_prefix.bytes().len() > 0) {
+            next_rel.push_str(rel_prefix);
+            next_rel.push_byte(b'/');
+        }
+        next_rel.push_str(name_v);
+        match entry.kind {
+            .directory => {
+                collect_agni_files_recursive(root_dir, next_rel.view(), out_rels, errors);
+            },
+            .file => {
+                if (ends_with_agni(name_v)) {
+                    out_rels.push(normalize_rel_path(next_rel.view()));
+                }
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+}
+
+/// Discovers all inline `test "name"` declarations under `src/**/*.agni` and standalone
+/// `tests/*.agni` test programs in `package_root` WITHOUT executing user tests.
+pub fn discover_package(package_root: StringView, context_id: StringView): TestDiscovery {
+    var tests = ArrayList<DiscoveredTest>::new();
+    var errors = ArrayList<String>::new();
+    var complete = true;
+    var rev_hasher = blake3::Blake3::new();
+    rev_hasher.update(b"studio.test-graph/1\0");
+
+    let abs_root = match fs::canonical(package_root) {
+        ok(p) => p.as_path_view().to_string_lossy(),
+        err(_) => String::from(package_root),
+    };
+
+    // Read agni.toml
+    let manifest_path = PathView::new(package_root).join("agni.toml");
+    var pkg_name = String::from("package");
+    match fs::read_file(&manifest_path) {
+        ok(bytes) => {
+            let text = slice_to_string_lossy(bytes.as_slice());
+            pkg_name = parse_manifest_package_name(text.view());
+            rev_hasher.update(b"agni.toml\0");
+            rev_hasher.update(blake3_hex(bytes.as_slice()).as_bytes());
+            rev_hasher.update(b"\0");
+        },
+        err(_) => {
+            complete = false;
+            errors.push(String::from("missing or unreadable agni.toml"));
+        },
+    }
+
+    // Scan src/**/*.agni
+    let src_dir = PathView::new(package_root).join("src");
+    var src_files = ArrayList<String>::new();
+    let src_exists = match fs::exists(&src_dir) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (src_exists) {
+        collect_agni_files_recursive(package_root, "src", &mut src_files, &mut errors);
+        if (errors.len() > 0) {
+            complete = false;
+        }
+        sort_strings(&mut src_files);
+        let sf = src_files.as_slice();
+        var i: usize = 0;
+        while (i < sf.len()) {
+            let rel = sf[i].view();
+            let full_path = PathView::new(abs_root.view()).join(rel);
+            let full_str = full_path.as_path_view().to_string_lossy();
+            let uri = file_uri_from_path(full_str.view());
+            let rel_pv = PathView::new(rel);
+            let file_name = rel_pv.file_name();
+            let stem_str = if let fn_v = file_name {
+                String::from(strip_agni_ext(fn_v.to_string_lossy().view()))
+            } else {
+                String::from("lib")
+            };
+            match fs::read_file(&full_path) {
+                ok(bytes) => {
+                    rev_hasher.update(rel.bytes());
+                    rev_hasher.update(b"\0");
+                    rev_hasher.update(blake3_hex(bytes.as_slice()).as_bytes());
+                    rev_hasher.update(b"\0");
+                    scan_inline_tests(
+                        bytes.as_slice(),
+                        pkg_name.view(),
+                        rel,
+                        uri.view(),
+                        stem_str.view(),
+                        &mut tests
+                    );
+                },
+                err(_) => {
+                    complete = false;
+                    var msg = String::from("failed to read source: ");
+                    msg.push_str(rel);
+                    errors.push(move msg);
+                },
+            }
+            i += 1;
+        }
+    }
+
+    // Scan tests/*.agni (direct children only, matching Agni 0.18.0 test program rule)
+    let tests_dir = PathView::new(package_root).join("tests");
+    let tests_exists = match fs::exists(&tests_dir) {
+        ok(v) => v,
+        err(_) => false,
+    };
+    if (tests_exists) {
+        var prog_files = ArrayList<String>::new();
+        match fs::read_dir(&tests_dir) {
+            ok(entries) => {
+                let es = entries.as_slice();
+                var i: usize = 0;
+                while (i < es.len()) {
+                    let entry = &es[i];
+                    let name_s = entry.name.to_string_lossy();
+                    let name_v = name_s.view();
+                    if (ends_with_agni(name_v)) {
+                        match entry.kind {
+                            .file => {
+                                var rel = String::from("tests/");
+                                rel.push_str(name_v);
+                                prog_files.push(move rel);
+                            },
+                            _ => {},
+                        }
+                    }
+                    i += 1;
+                }
+            },
+            err(_) => {
+                complete = false;
+                errors.push(String::from("failed to read tests directory"));
+            },
+        }
+        sort_strings(&mut prog_files);
+        let pf = prog_files.as_slice();
+        var i: usize = 0;
+        while (i < pf.len()) {
+            let rel = pf[i].view();
+            let full_path = PathView::new(abs_root.view()).join(rel);
+            let full_str = full_path.as_path_view().to_string_lossy();
+            let uri = file_uri_from_path(full_str.view());
+            let rel_pv = PathView::new(rel);
+            let file_name = rel_pv.file_name();
+            let stem_str = if let fn_v = file_name {
+                String::from(strip_agni_ext(fn_v.to_string_lossy().view()))
+            } else {
+                String::from("test")
+            };
+            match fs::read_file(&full_path) {
+                ok(bytes) => {
+                    rev_hasher.update(rel.bytes());
+                    rev_hasher.update(b"\0");
+                    rev_hasher.update(blake3_hex(bytes.as_slice()).as_bytes());
+                    rev_hasher.update(b"\0");
+                    let id = compute_test_id(
+                        pkg_name.view(),
+                        TestKind::program_test,
+                        stem_str.view(),
+                        rel,
+                        0
+                    );
+                    tests.push(DiscoveredTest {
+                        id: move id,
+                        kind: TestKind::program_test,
+                        package_name: pkg_name.clone(),
+                        module_name: stem_str.clone(),
+                        name: stem_str.clone(),
+                        qualified_name: move stem_str,
+                        rel_path: String::from(rel),
+                        uri: move uri,
+                        range: SourceRange {
+                            line: 0,
+                            start_byte_col: 0,
+                            end_byte_col: 0,
+                            start_byte: 0,
+                            end_byte: bytes.len(),
+                        },
+                        serial: false,
+                        expected_panic: String::new(),
+                        tags: ArrayList<String>::new(),
+                    });
+                },
+                err(_) => {
+                    complete = false;
+                    var msg = String::from("failed to read test program: ");
+                    msg.push_str(rel);
+                    errors.push(move msg);
+                },
+            }
+            i += 1;
+        }
+    }
+
+    let rev_digest = rev_hasher.finish();
+    var rev_str = String::from("graph-");
+    hex::encode_to_string(&mut rev_str, (&rev_digest)[0..12]);
+
+    return TestDiscovery {
+        schema: String::from("studio.test-discovery/1"),
+        context_id: String::from(context_id),
+        revision: move rev_str,
+        complete: complete,
+        package_name: move pkg_name,
+        package_root: move abs_root,
+        tests: move tests,
+        errors: move errors,
+    };
+}
+
+/// Finds all indices in `self.tests` matching exact `id` (returns >1 if ambiguous!).
+pub fn TestDiscovery.find_indices_by_id(id: StringView): ArrayList<usize> {
+    var hits = ArrayList<usize>::new();
+    let ts = self.tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        if (ts[i].id.view() == id) {
+            hits.push(i);
+        }
+        i += 1;
+    }
+    return move hits;
+}
+
+/// Serializes this discovery snapshot as `studio.test-discovery/1` JSON.
+pub fn TestDiscovery.to_json(): String {
+    var out = String::new();
+    out.push_str("{\"schema\":");
+    append_json_string(&mut out, self.schema.view());
+    out.push_str(",\"context\":");
+    append_json_string(&mut out, self.context_id.view());
+    out.push_str(",\"revision\":");
+    append_json_string(&mut out, self.revision.view());
+    out.push_str(",\"complete\":");
+    out.push_str(if (self.complete) { "true" } else { "false" });
+    out.push_str(",\"package\":");
+    append_json_string(&mut out, self.package_name.view());
+    out.push_str(",\"tests\":[");
+    let ts = self.tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        if (i > 0) {
+            out.push_byte(b',');
+        }
+        let t = &ts[i];
+        out.push_str("{\"id\":");
+        append_json_string(&mut out, t.id.view());
+        out.push_str(",\"kind\":");
+        append_json_string(&mut out, t.kind.as_str());
+        out.push_str(",\"package\":");
+        append_json_string(&mut out, t.package_name.view());
+        out.push_str(",\"module\":");
+        append_json_string(&mut out, t.module_name.view());
+        out.push_str(",\"qualifiedName\":");
+        append_json_string(&mut out, t.qualified_name.view());
+        out.push_str(",\"uri\":");
+        append_json_string(&mut out, t.uri.view());
+        out.push_str(",\"serial\":");
+        out.push_str(if (t.serial) { "true" } else { "false" });
+        if (t.expected_panic.len() > 0) {
+            out.push_str(",\"expectedPanic\":");
+            append_json_string(&mut out, t.expected_panic.view());
+        }
+        out.push_str(",\"range\":{\"line\":");
+        out.push_str(format_usize(t.range.line).view());
+        out.push_str(",\"startByteColumn\":");
+        out.push_str(format_usize(t.range.start_byte_col).view());
+        out.push_str(",\"endByteColumn\":");
+        out.push_str(format_usize(t.range.end_byte_col).view());
+        out.push_str(",\"startByte\":");
+        out.push_str(format_usize(t.range.start_byte).view());
+        out.push_str(",\"endByte\":");
+        out.push_str(format_usize(t.range.end_byte).view());
+        out.push_str("},\"tags\":[");
+        let tags = t.tags.as_slice();
+        var ti: usize = 0;
+        while (ti < tags.len()) {
+            if (ti > 0) {
+                out.push_byte(b',');
+            }
+            append_json_string(&mut out, tags[ti].view());
+            ti += 1;
+        }
+        out.push_str("]}");
+        i += 1;
+    }
+    out.push_str("]}");
+    return move out;
+}
+
+/// Parses real `agni test --list --format json` output (`agni-test-list/1`).
+pub fn parse_cli_test_list(json_text: StringView): CliTestList {
+    var entries = ArrayList<CliTestListEntry>::new();
+    let doc = match json::parse(json_text) {
+        ok(d) => move d,
+        err(_) => {
+            return CliTestList {
+                schema: String::new(),
+                selection_reason: String::new(),
+                entries: move entries,
+                parse_error: String::from("malformed agni-test-list JSON"),
+            };
+        },
+    };
+    let root = doc.root();
+    let schema = String::from(root.get("schema").as_str() ?? "");
+    let reason = String::from(root.get("selection_reason").as_str() ?? "");
+    let tests_val = root.get("tests");
+    if (tests_val.kind() == .array) {
+        for (item in tests_val.items()) {
+            let id = String::from(item.get("id").as_str() ?? "");
+            let mod_n = String::from(item.get("module").as_str() ?? "");
+            let name = String::from(item.get("name").as_str() ?? "");
+            let serial = item.get("serial").as_bool() ?? false;
+            let ep = String::from(item.get("expected_panic").as_str() ?? "");
+            var tags = ArrayList<String>::new();
+            let tags_v = item.get("tags");
+            if (tags_v.kind() == .array) {
+                for (tv in tags_v.items()) {
+                    if let ts = tv.as_str() {
+                        tags.push(String::from(ts));
+                    }
+                }
+            }
+            var qual = mod_n.clone();
+            qual.push_str("::");
+            qual.push_str(name.view());
+            entries.push(CliTestListEntry {
+                id: move id,
+                kind: TestKind::inline_test,
+                module_name: move mod_n,
+                name: move name,
+                qualified_name: move qual,
+                rel_path: String::new(),
+                serial: serial,
+                expected_panic: move ep,
+                tags: move tags,
+            });
+        }
+    }
+    let progs_val = root.get("programs");
+    if (progs_val.kind() == .array) {
+        for (item in progs_val.items()) {
+            let id = String::from(item.get("id").as_str() ?? "");
+            let path = String::from(item.get("path").as_str() ?? "");
+            let stem = String::from(item.get("stem").as_str() ?? "");
+            entries.push(CliTestListEntry {
+                id: move id,
+                kind: TestKind::program_test,
+                module_name: stem.clone(),
+                name: stem.clone(),
+                qualified_name: move stem,
+                rel_path: normalize_rel_path(path.view()),
+                serial: false,
+                expected_panic: String::new(),
+                tags: ArrayList<String>::new(),
+            });
+        }
+    }
+    return CliTestList {
+        schema: move schema,
+        selection_reason: move reason,
+        entries: move entries,
+        parse_error: String::new(),
+    };
+}
+
+/// Runs real `agni test --list --format json` (does NOT execute user tests) and parses the result.
+pub fn run_cli_test_list(
+    agni_bin: StringView,
+    manifest_path: StringView,
+    filter: StringView,
+    excludes: &ArrayList<String>,
+    build_dir: StringView
+): CliTestList {
+    var cmd = Command::new(agni_bin);
+    var cmd1 = (move cmd).arg("test").arg("--list").arg("--format").arg("json");
+    if (manifest_path.bytes().len() > 0) {
+        let cmd_m = (move cmd1).arg("--manifest-path").arg(manifest_path);
+        cmd1 = move cmd_m;
+    }
+    if (build_dir.bytes().len() > 0) {
+        let cmd_b = (move cmd1).arg("--build-dir").arg(build_dir);
+        cmd1 = move cmd_b;
+    }
+    if (filter.bytes().len() > 0) {
+        let cmd_f = (move cmd1).arg(filter);
+        cmd1 = move cmd_f;
+    }
+    let exs = excludes.as_slice();
+    var i: usize = 0;
+    while (i < exs.len()) {
+        let cmd_e = (move cmd1).arg("--exclude").arg(exs[i].view());
+        cmd1 = move cmd_e;
+        i += 1;
+    }
+    let cmd_final = (move cmd1).stdout(.piped).stderr(.piped);
+    let out = match cmd_final.output() {
+        ok(o) => move o,
+        err(_) => {
+            return CliTestList {
+                schema: String::new(),
+                selection_reason: String::new(),
+                entries: ArrayList<CliTestListEntry>::new(),
+                parse_error: String::from("failed to spawn agni test --list"),
+            };
+        },
+    };
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    return parse_cli_test_list(stdout_s.view());
+}

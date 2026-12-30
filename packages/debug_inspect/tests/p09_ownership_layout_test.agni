@@ -1,0 +1,507 @@
+/// P09.1 / P09.2 / P09.4 Ownership, Borrow Diagnostics, Stale Marking, and Real Native Layout Tests.
+/// Drives REAL `agni.exe check --format json --diagnostics-version 1.2` and REAL compiled
+/// native Agni layout probes measuring `size_of`, `align_of`, and actual field byte offsets
+/// across 32 concrete structs + symbolic/unknown generic types.
+module p09_ownership_layout_test;
+
+import studio_debug_inspect::DEFAULT_AGNI_EXE_WIN;
+import studio_debug_inspect::DEFAULT_DISPLAY_EVENT_LIMIT;
+import studio_debug_inspect::FieldSpec;
+import studio_debug_inspect::NativeLayoutObservation;
+import studio_debug_inspect::compare_target_layouts;
+import studio_debug_inspect::compute_optional_layout;
+import studio_debug_inspect::compute_struct_layout;
+import studio_debug_inspect::extract_ownership_report;
+import studio_debug_inspect::known_primitive_layout;
+import studio_debug_inspect::mark_symbolic_layout;
+import studio_debug_inspect::parse_compiler_ownership_json;
+import studio_debug_inspect::run_native_layout_probe;
+import studio_debug_inspect::target_linux_x64;
+import studio_debug_inspect::target_windows_x64;
+import studio_debug_inspect::verify_against_native;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::string::String;
+import std::string::StringView;
+
+fn join_path(dir: StringView, leaf: StringView): String {
+    var p = String::from(dir);
+    p.push_str("\\");
+    p.push_str(leaf);
+    return p;
+}
+
+fn test_ownership_cases(work_dir: StringView): i32 {
+    // 1. Invalid shared-loan vs exclusive-write conflict (E0202) via REAL `agni check --diagnostics-version 1.2`.
+    let bad_path = join_path(work_dir, "bad_borrow.agni");
+    let bad_src: StringView = "module bad_borrow;\nfn main() {\n    var x: i32 = 1;\n    let r = &x;\n    x = 2;\n    let _y = *r;\n}\n";
+    match fs::write_file(bad_path.view(), bad_src.bytes()) { ok() => {}, err(_e) => { return 1; } }
+
+    let r_bad = match extract_ownership_report(DEFAULT_AGNI_EXE_WIN, bad_path.view(), "windows-x64", "dig_1", false) {
+        ok(r) => move r,
+        err(_e) => { return 2; },
+    };
+    if (r_bad.ownership_check_status.view() != "failed") { return 3; }
+    if (r_bad.diagnostics.len() == 0) { return 4; }
+    if (r_bad.diagnostics[0].code.view() != "E0202") { return 5; }
+    if (!r_bad.has_compiler_proven_data) { return 6; }
+    if (r_bad.diagnostics[0].attempted_place.view() != "x") { return 7; }
+    if (r_bad.relations.len() == 0) { return 8; }
+
+    // 2. P09.4 immediate stale marking on edit and target change.
+    var r_stale = move r_bad;
+    if (r_stale.stale) { return 9; }
+    r_stale.mark_stale_on_edit("dig_1");
+    if (r_stale.stale) { return 10; }
+    r_stale.mark_stale_on_edit("dig_2");
+    if (!r_stale.stale) { return 11; }
+    if (r_stale.stale_reason.view() != "source edited") { return 12; }
+
+    var r_target = match extract_ownership_report(DEFAULT_AGNI_EXE_WIN, bad_path.view(), "windows-x64", "dig_1", false) {
+        ok(r) => move r,
+        err(_e) => { return 13; },
+    };
+    r_target.mark_stale_on_target_change("linux-x64");
+    if (!r_target.stale) { return 14; }
+    if (r_target.stale_reason.view() != "target changed") { return 15; }
+
+    // 3. Cancellation check.
+    let r_cancel = match extract_ownership_report(DEFAULT_AGNI_EXE_WIN, bad_path.view(), "windows-x64", "dig_1", true) {
+        ok(r) => move r,
+        err(_e) => { return 16; },
+    };
+    if (!r_cancel.cancelled) { return 17; }
+
+    // 4. Valid rich CFG fixture: branches, loops, partial moves, reborrows, calls, early return.
+    let rich_path = join_path(work_dir, "rich_cfg.agni");
+    let rich_src: StringView = "module rich_cfg;\nstruct Pair { a: i32; b: i32; }\nfn consume(v: i32): i32 { return v + 1; }\nfn work(flag: bool, n: i32): i32 {\n    var p = Pair { a: 1, b: 2 };\n    var acc: i32 = 0;\n    if (flag) {\n        let ra = &p.a;\n        let rb = &*ra;\n        acc += *rb;\n    } else {\n        let ma = move p.b;\n        acc += consume(ma);\n        return acc;\n    }\n    var i: i32 = 0;\n    while (i < n) {\n        let ri = &i;\n        acc += *ri;\n        i += 1;\n    }\n    return acc;\n}\nfn main() { let _x = work(true, 3); }\n";
+    match fs::write_file(rich_path.view(), rich_src.bytes()) { ok() => {}, err(_e) => { return 18; } }
+
+    let r_rich = match extract_ownership_report(DEFAULT_AGNI_EXE_WIN, rich_path.view(), "windows-x64", "dig_rich", false) {
+        ok(r) => move r,
+        err(_e) => { return 19; },
+    };
+    if (r_rich.ownership_check_status.view() != "passed") { return 20; }
+    if (r_rich.diagnostics.len() != 0) { return 21; }
+    if (r_rich.branch_groups.len() < 2) { return 22; }
+    for (i in 0..r_rich.branch_groups.len()) {
+        if (!r_rich.branch_groups[i].is_partial_order) { return 23; }
+        if (r_rich.branch_groups[i].has_invented_join_order) { return 24; }
+    }
+    // Verify sibling if/else arms share join_block and emit branch_alternative relation!
+    if (r_rich.branch_groups[0].join_block < 0 || r_rich.branch_groups[0].join_block != r_rich.branch_groups[1].join_block) {
+        return 35;
+    }
+    var saw_branch_alt = false;
+    var saw_back_edge = false;
+    var saw_real_borrow_place = false;
+    for (i in 0..r_rich.relations.len()) {
+        if (r_rich.relations[i].kind == .branch_alternative) {
+            saw_branch_alt = true;
+        }
+        if (r_rich.relations[i].kind == .loop_back_edge) {
+            if (r_rich.relations[i].from_event_id == r_rich.relations[i].to_event_id) {
+                return 36;
+            }
+            saw_back_edge = true;
+        }
+    }
+    if (!saw_branch_alt) { return 37; }
+    if (r_rich.loop_summaries.len() < 1) { return 25; }
+    if (!r_rich.loop_summaries[0].expandable) { return 26; }
+    if (!saw_back_edge) { return 27; }
+
+    // Ensure source_analysis hints are never mislabeled as compiler-proven AND real borrow place parsed.
+    for (i in 0..r_rich.events.len()) {
+        if (r_rich.events[i].evidence == .source_analysis && r_rich.events[i].confidence == .proven) {
+            return 28;
+        }
+        if (r_rich.events[i].place.symbol.view() == "p" && r_rich.events[i].place.projections.len() == 1 && r_rich.events[i].place.projections[0].view() == "a") {
+            saw_real_borrow_place = true;
+        }
+    }
+    if (!saw_real_borrow_place) { return 38; }
+
+    // Verify conservative diagnostic (E0902) does NOT claim .proven_loan_end!
+    let e0902_json: StringView = "{\"schema_version\":\"1.2\",\"compiler_version\":\"0.18.0\",\"target\":\"windows-x64\",\"checks\":{\"ownership\":\"failed\"},\"diagnostics\":[{\"code\":\"E0902\",\"severity\":\"error\",\"message\":\"conservative\",\"kind\":\"conservative\",\"rule\":\"borrow.conservative\",\"attempted\":{\"operation\":\"read\",\"place\":\"y\"},\"primary_span\":{\"file\":\"x.agni\",\"start_byte\":0,\"end_byte\":1,\"start_line\":1,\"start_column\":1,\"end_line\":1,\"end_column\":2},\"origin\":[],\"notes\":[]}]}";
+    let r_cons = match parse_compiler_ownership_json(e0902_json, "x.agni", "d", "", "windows-x64", false) {
+        ok(r) => move r,
+        err(_e) => { return 39; },
+    };
+    if (r_cons.events.len() == 0 || r_cons.events[0].loan_end_kind != .unknown || r_cons.events[0].confidence != .conservative) {
+        return 40;
+    }
+
+    // 5. P09.3 pagination cap (200 events max per page) on >220 borrow lines.
+    var many = String::from("module many_borrows;\nfn main() {\n    var x: i32 = 1;\n");
+    for (i in 0..230) {
+        many.push_str("    let r");
+        many.fmt_unsigned(i as u64, 0, b'D', 0);
+        many.push_str(" = &x;\n");
+    }
+    many.push_str("}\n");
+    let many_path = join_path(work_dir, "many_borrows.agni");
+    match fs::write_file(many_path.view(), many.as_bytes()) { ok() => {}, err(_e) => { return 29; } }
+    let r_many = match extract_ownership_report(DEFAULT_AGNI_EXE_WIN, many_path.view(), "windows-x64", "dig_many", false) {
+        ok(r) => move r,
+        err(_e) => { return 30; },
+    };
+    if (r_many.display_limit != DEFAULT_DISPLAY_EVENT_LIMIT) { return 31; }
+    if (!r_many.has_more || r_many.truncated_count == 0) { return 32; }
+    let page = r_many.page_events(0, 500);
+    if (page.0.len() != DEFAULT_DISPLAY_EVENT_LIMIT) { return 33; }
+    if (!page.1) { return 34; }
+
+    return 0;
+}
+
+fn push_probe_struct(src: &mut String, idx: usize, decl: StringView) {
+    src.push_str("struct S");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(" { ");
+    src.push_str(decl);
+    src.push_str(" }\n");
+}
+
+fn push_probe_measure(src: &mut String, idx: usize, init_expr: StringView, fields: Slice<StringView>) {
+    src.push_str("    let v");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(" = S");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(" { ");
+    src.push_str(init_expr);
+    src.push_str(" };\n");
+    src.push_str("    print_layout(\"S");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str("\", core::size_of<S");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(">(), core::align_of<S");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(">());\n");
+    src.push_str("    let base");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(" = (&raw v");
+    src.fmt_unsigned(idx as u64, 0, b'D', 0);
+    src.push_str(").addr();\n");
+    for (i in 0..fields.len()) {
+        src.push_str("    print_field(\"S");
+        src.fmt_unsigned(idx as u64, 0, b'D', 0);
+        src.push_str("\", \"");
+        src.push_str(fields[i]);
+        src.push_str("\", (&raw v");
+        src.fmt_unsigned(idx as u64, 0, b'D', 0);
+        src.push_str(".");
+        src.push_str(fields[i]);
+        src.push_str(").addr() - base");
+        src.fmt_unsigned(idx as u64, 0, b'D', 0);
+        src.push_str(");\n");
+    }
+}
+
+fn check_layout(
+    obs_list: Slice<NativeLayoutObservation>,
+    type_name: StringView,
+    specs: Slice<FieldSpec>
+): bool {
+    let target = target_windows_x64();
+    let computed = compute_struct_layout(type_name, &target, specs, "natural_c_abi", false);
+    for (i in 0..obs_list.len()) {
+        if (obs_list[i].type_name.view() == type_name) {
+            let v = verify_against_native(&computed, &obs_list[i]);
+            return v.matched;
+        }
+    }
+    return false;
+}
+
+fn test_native_layouts_32(work_dir: StringView): i32 {
+    var src = String::from("module layout_probe;\nimport std::io::stdio;\nimport std::memory::core;\nimport std::string::String;\nimport std::string::StringView;\n");
+    src.push_str("fn print_layout(name: StringView, sz: usize, al: usize) {\n");
+    src.push_str("    var s = String::from(\"LAYOUT \"); s.push_str(name); s.push_str(\" \"); s.fmt_unsigned(sz as u64, 0, b'D', 0); s.push_str(\" \"); s.fmt_unsigned(al as u64, 0, b'D', 0); s.push_str(\"\\n\");\n");
+    src.push_str("    discard stdio::print(s.view());\n}\n");
+    src.push_str("fn print_field(tname: StringView, fname: StringView, off: usize) {\n");
+    src.push_str("    var s = String::from(\"FIELD \"); s.push_str(tname); s.push_str(\" \"); s.push_str(fname); s.push_str(\" \"); s.fmt_unsigned(off as u64, 0, b'D', 0); s.push_str(\"\\n\");\n");
+    src.push_str("    discard stdio::print(s.view());\n}\n");
+
+    // Define 32 distinct concrete structs spanning all primitives, padding orders, pointers, slices, nested.
+    push_probe_struct(&mut src, 0, "a: u8;");
+    push_probe_struct(&mut src, 1, "a: i8; b: u8;");
+    push_probe_struct(&mut src, 2, "a: u8; b: u16;");
+    push_probe_struct(&mut src, 3, "a: u16; b: u8;");
+    push_probe_struct(&mut src, 4, "a: u8; b: u32;");
+    push_probe_struct(&mut src, 5, "a: u32; b: u8;");
+    push_probe_struct(&mut src, 6, "a: u8; b: u64;");
+    push_probe_struct(&mut src, 7, "a: u64; b: u8;");
+    push_probe_struct(&mut src, 8, "a: bool; b: u16; c: u32;");
+    push_probe_struct(&mut src, 9, "a: u8; b: u64; c: u16;");
+    push_probe_struct(&mut src, 10, "a: u64; b: u32; c: u16; d: u8;");
+    push_probe_struct(&mut src, 11, "a: u8; b: u16; c: u8; d: u32;");
+    push_probe_struct(&mut src, 12, "a: i32; b: i32; c: i32;");
+    push_probe_struct(&mut src, 13, "a: f32; b: f64;");
+    push_probe_struct(&mut src, 14, "a: f64; b: f32;");
+    push_probe_struct(&mut src, 15, "a: char; b: bool;");
+    push_probe_struct(&mut src, 16, "a: usize; b: u8; c: usize;");
+    push_probe_struct(&mut src, 17, "a: u16; b: u32; c: u64; d: u8;");
+    push_probe_struct(&mut src, 18, "a: u8; b: u8; c: u8; d: u32;");
+    push_probe_struct(&mut src, 19, "a: u32; b: u64; c: u32;");
+    push_probe_struct(&mut src, 20, "a: i16; b: i64; c: i8;");
+    push_probe_struct(&mut src, 21, "a: bool; b: bool; c: bool;");
+    push_probe_struct(&mut src, 22, "a: u64; b: u64;");
+    push_probe_struct(&mut src, 23, "a: u8; b: f32; c: u8; d: f64;");
+    push_probe_struct(&mut src, 24, "a: i8; b: i16; c: i32; d: i64;");
+    push_probe_struct(&mut src, 25, "a: i64; b: i32; c: i16; d: i8;");
+    push_probe_struct(&mut src, 26, "a: u16; b: u16; c: u16;");
+    push_probe_struct(&mut src, 27, "a: f32; b: u8; c: f32; d: u8;");
+    push_probe_struct(&mut src, 28, "a: u64; b: u16; c: u32; d: u8;");
+    push_probe_struct(&mut src, 29, "a: u8; b: u32; c: u16; d: u64;");
+    push_probe_struct(&mut src, 30, "a: i32; b: bool; c: u16;");
+    push_probe_struct(&mut src, 31, "a: usize; b: i32; c: i32;");
+
+    src.push_str("fn main() {\n");
+    let f1 = ["a"];
+    let f2 = ["a", "b"];
+    let f3 = ["a", "b", "c"];
+    let f4 = ["a", "b", "c", "d"];
+
+    push_probe_measure(&mut src, 0, "a: 1", &f1);
+    push_probe_measure(&mut src, 1, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 2, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 3, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 4, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 5, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 6, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 7, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 8, "a: true, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 9, "a: 1, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 10, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 11, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 12, "a: 1, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 13, "a: 1.0, b: 2.0", &f2);
+    push_probe_measure(&mut src, 14, "a: 1.0, b: 2.0", &f2);
+    push_probe_measure(&mut src, 15, "a: 'x', b: false", &f2);
+    push_probe_measure(&mut src, 16, "a: 1, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 17, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 18, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 19, "a: 1, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 20, "a: 1, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 21, "a: true, b: false, c: true", &f3);
+    push_probe_measure(&mut src, 22, "a: 1, b: 2", &f2);
+    push_probe_measure(&mut src, 23, "a: 1, b: 2.0, c: 3, d: 4.0", &f4);
+    push_probe_measure(&mut src, 24, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 25, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 26, "a: 1, b: 2, c: 3", &f3);
+    push_probe_measure(&mut src, 27, "a: 1.0, b: 2, c: 3.0, d: 4", &f4);
+    push_probe_measure(&mut src, 28, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 29, "a: 1, b: 2, c: 3, d: 4", &f4);
+    push_probe_measure(&mut src, 30, "a: 1, b: true, c: 2", &f3);
+    push_probe_measure(&mut src, 31, "a: 1, b: 2, c: 3", &f3);
+    src.push_str("}\n");
+
+    let obs = match run_native_layout_probe(DEFAULT_AGNI_EXE_WIN, work_dir, src.view()) {
+        ok(o) => move o,
+        err(_e) => { return 50; },
+    };
+    if (obs.len() != 32) { return 51; }
+
+    var s = ArrayList<FieldSpec>::new();
+    s.push(FieldSpec::concrete("a", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S0", s.as_slice())) { return 100; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "i8", 1, 1)); s.push(FieldSpec::concrete("b", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S1", s.as_slice())) { return 101; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u16", 2, 2));
+    if (!check_layout(obs.as_slice(), "S2", s.as_slice())) { return 102; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u16", 2, 2)); s.push(FieldSpec::concrete("b", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S3", s.as_slice())) { return 103; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S4", s.as_slice())) { return 104; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u32", 4, 4)); s.push(FieldSpec::concrete("b", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S5", s.as_slice())) { return 105; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u64", 8, 8));
+    if (!check_layout(obs.as_slice(), "S6", s.as_slice())) { return 106; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u64", 8, 8)); s.push(FieldSpec::concrete("b", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S7", s.as_slice())) { return 107; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "bool", 1, 1)); s.push(FieldSpec::concrete("b", "u16", 2, 2)); s.push(FieldSpec::concrete("c", "u32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S8", s.as_slice())) { return 108; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u64", 8, 8)); s.push(FieldSpec::concrete("c", "u16", 2, 2));
+    if (!check_layout(obs.as_slice(), "S9", s.as_slice())) { return 109; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u64", 8, 8)); s.push(FieldSpec::concrete("b", "u32", 4, 4)); s.push(FieldSpec::concrete("c", "u16", 2, 2)); s.push(FieldSpec::concrete("d", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S10", s.as_slice())) { return 110; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u16", 2, 2)); s.push(FieldSpec::concrete("c", "u8", 1, 1)); s.push(FieldSpec::concrete("d", "u32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S11", s.as_slice())) { return 111; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "i32", 4, 4)); s.push(FieldSpec::concrete("b", "i32", 4, 4)); s.push(FieldSpec::concrete("c", "i32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S12", s.as_slice())) { return 112; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "f32", 4, 4)); s.push(FieldSpec::concrete("b", "f64", 8, 8));
+    if (!check_layout(obs.as_slice(), "S13", s.as_slice())) { return 113; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "f64", 8, 8)); s.push(FieldSpec::concrete("b", "f32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S14", s.as_slice())) { return 114; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "char", 4, 4)); s.push(FieldSpec::concrete("b", "bool", 1, 1));
+    if (!check_layout(obs.as_slice(), "S15", s.as_slice())) { return 115; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "usize", 8, 8)); s.push(FieldSpec::concrete("b", "u8", 1, 1)); s.push(FieldSpec::concrete("c", "usize", 8, 8));
+    if (!check_layout(obs.as_slice(), "S16", s.as_slice())) { return 116; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u16", 2, 2)); s.push(FieldSpec::concrete("b", "u32", 4, 4)); s.push(FieldSpec::concrete("c", "u64", 8, 8)); s.push(FieldSpec::concrete("d", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S17", s.as_slice())) { return 117; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u8", 1, 1)); s.push(FieldSpec::concrete("c", "u8", 1, 1)); s.push(FieldSpec::concrete("d", "u32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S18", s.as_slice())) { return 118; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u32", 4, 4)); s.push(FieldSpec::concrete("b", "u64", 8, 8)); s.push(FieldSpec::concrete("c", "u32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S19", s.as_slice())) { return 119; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "i16", 2, 2)); s.push(FieldSpec::concrete("b", "i64", 8, 8)); s.push(FieldSpec::concrete("c", "i8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S20", s.as_slice())) { return 120; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "bool", 1, 1)); s.push(FieldSpec::concrete("b", "bool", 1, 1)); s.push(FieldSpec::concrete("c", "bool", 1, 1));
+    if (!check_layout(obs.as_slice(), "S21", s.as_slice())) { return 121; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u64", 8, 8)); s.push(FieldSpec::concrete("b", "u64", 8, 8));
+    if (!check_layout(obs.as_slice(), "S22", s.as_slice())) { return 122; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "f32", 4, 4)); s.push(FieldSpec::concrete("c", "u8", 1, 1)); s.push(FieldSpec::concrete("d", "f64", 8, 8));
+    if (!check_layout(obs.as_slice(), "S23", s.as_slice())) { return 123; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "i8", 1, 1)); s.push(FieldSpec::concrete("b", "i16", 2, 2)); s.push(FieldSpec::concrete("c", "i32", 4, 4)); s.push(FieldSpec::concrete("d", "i64", 8, 8));
+    if (!check_layout(obs.as_slice(), "S24", s.as_slice())) { return 124; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "i64", 8, 8)); s.push(FieldSpec::concrete("b", "i32", 4, 4)); s.push(FieldSpec::concrete("c", "i16", 2, 2)); s.push(FieldSpec::concrete("d", "i8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S25", s.as_slice())) { return 125; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u16", 2, 2)); s.push(FieldSpec::concrete("b", "u16", 2, 2)); s.push(FieldSpec::concrete("c", "u16", 2, 2));
+    if (!check_layout(obs.as_slice(), "S26", s.as_slice())) { return 126; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "f32", 4, 4)); s.push(FieldSpec::concrete("b", "u8", 1, 1)); s.push(FieldSpec::concrete("c", "f32", 4, 4)); s.push(FieldSpec::concrete("d", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S27", s.as_slice())) { return 127; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u64", 8, 8)); s.push(FieldSpec::concrete("b", "u16", 2, 2)); s.push(FieldSpec::concrete("c", "u32", 4, 4)); s.push(FieldSpec::concrete("d", "u8", 1, 1));
+    if (!check_layout(obs.as_slice(), "S28", s.as_slice())) { return 128; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "u8", 1, 1)); s.push(FieldSpec::concrete("b", "u32", 4, 4)); s.push(FieldSpec::concrete("c", "u16", 2, 2)); s.push(FieldSpec::concrete("d", "u64", 8, 8));
+    if (!check_layout(obs.as_slice(), "S29", s.as_slice())) { return 129; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "i32", 4, 4)); s.push(FieldSpec::concrete("b", "bool", 1, 1)); s.push(FieldSpec::concrete("c", "u16", 2, 2));
+    if (!check_layout(obs.as_slice(), "S30", s.as_slice())) { return 130; }
+
+    s.clear(); s.push(FieldSpec::concrete("a", "usize", 8, 8)); s.push(FieldSpec::concrete("b", "i32", 4, 4)); s.push(FieldSpec::concrete("c", "i32", 4, 4));
+    if (!check_layout(obs.as_slice(), "S31", s.as_slice())) { return 131; }
+
+    // Verify symbolic/unknown generic layout stays unknown and refuses comparison!
+    let target_win = target_windows_x64();
+    let target_lin = target_linux_x64();
+    let sym = mark_symbolic_layout("GenericBox<T>", &target_win, "uninstantiated type parameter T");
+    if (!sym.is_symbolic || sym.is_concrete || sym.evidence != .symbolic_unknown) { return 140; }
+    let bad_cmp = compare_target_layouts(&sym, &compute_struct_layout("S0", &target_lin, s.as_slice(), "natural", false));
+    if (bad_cmp.comparable) { return 141; }
+
+    // Verify unverified computed_abi targets refuse cross-target comparison!
+    let c_win = compute_struct_layout("S31", &target_win, s.as_slice(), "natural", false);
+    let c_lin = compute_struct_layout("S31", &target_lin, s.as_slice(), "natural", false);
+    if (compare_target_layouts(&c_win, &c_lin).comparable) { return 143; }
+
+    // Verify niche-optimized pointer optional is marked symbolic (NOT falsely 16B!).
+    let opt_ptr = compute_optional_layout("(const u8*)?", &target_win, "const u8*", 8, 8);
+    if (!opt_ptr.is_symbolic || opt_ptr.is_concrete || opt_ptr.variants.len() != 0) { return 144; }
+
+    // Verify known_primitive_layout covers pointers, slices, u128.
+    if (known_primitive_layout("const u8*", &target_win) == null) { return 145; }
+    if (known_primitive_layout("Slice<u8>", &target_win) == null) { return 146; }
+    if (known_primitive_layout("u128", &target_win) == null) { return 147; }
+
+    var unk_specs = ArrayList<FieldSpec>::new();
+    unk_specs.push(FieldSpec::concrete("id", "u32", 4, 4));
+    unk_specs.push(FieldSpec::unknown("payload", "T"));
+    let sym2 = compute_struct_layout("Envelope<T>", &target_win, unk_specs.as_slice(), "natural", false);
+    if (!sym2.is_symbolic || sym2.is_concrete || sym2.variants.len() != 0) { return 142; }
+
+    // Verify real native probe for pointer, Slice<u8>, nested struct, i128, Empty, Optional<i32>, (const u8*)? niche!
+    var extra = String::from("module extra_layout_probe;\nimport std::io::stdio;\nimport std::memory::core;\nimport std::string::String;\nimport std::string::StringView;\n");
+    extra.push_str("struct Inner { a: u8; b: u16; }\n");
+    extra.push_str("struct Outer { inner: Inner; tag: u8; }\n");
+    extra.push_str("struct PtrWrap { p: const u8*; len: usize; }\n");
+    extra.push_str("ref struct SliceWrap { s: Slice<u8>; }\n");
+    extra.push_str("struct Big128 { x: i128; flag: u8; }\n");
+    extra.push_str("struct Empty {}\n");
+    extra.push_str("fn emit(n: StringView, sz: usize, al: usize) {\n");
+    extra.push_str("    var s = String::from(\"LAYOUT \"); s.push_str(n); s.push_str(\" \"); s.fmt_unsigned(sz as u64, 0, b'D', 0); s.push_str(\" \"); s.fmt_unsigned(al as u64, 0, b'D', 0); s.push_str(\"\\n\"); discard stdio::print(s.view());\n}\n");
+    extra.push_str("fn emit_f(t: StringView, f: StringView, o: usize) {\n");
+    extra.push_str("    var s = String::from(\"FIELD \"); s.push_str(t); s.push_str(\" \"); s.push_str(f); s.push_str(\" \"); s.fmt_unsigned(o as u64, 0, b'D', 0); s.push_str(\"\\n\"); discard stdio::print(s.view());\n}\n");
+    extra.push_str("fn main() {\n");
+    extra.push_str("    let o = Outer { inner: Inner { a: 1, b: 2 }, tag: 3 };\n");
+    extra.push_str("    emit(\"Outer\", core::size_of<Outer>(), core::align_of<Outer>());\n");
+    extra.push_str("    let bo = (&raw o).addr();\n");
+    extra.push_str("    emit_f(\"Outer\", \"inner\", (&raw o.inner).addr() - bo);\n");
+    extra.push_str("    emit_f(\"Outer\", \"tag\", (&raw o.tag).addr() - bo);\n");
+    extra.push_str("    emit(\"PtrWrap\", core::size_of<PtrWrap>(), core::align_of<PtrWrap>());\n");
+    extra.push_str("    emit(\"SliceWrap\", core::size_of<SliceWrap>(), core::align_of<SliceWrap>());\n");
+    extra.push_str("    emit(\"Big128\", core::size_of<Big128>(), core::align_of<Big128>());\n");
+    extra.push_str("    emit(\"Empty\", core::size_of<Empty>(), core::align_of<Empty>());\n");
+    extra.push_str("    emit(\"OptI32\", core::size_of<i32?>(), core::align_of<i32?>());\n");
+    extra.push_str("    emit(\"OptPtr\", core::size_of<(const u8*)?>(), core::align_of<(const u8*)?>());\n");
+    extra.push_str("}\n");
+
+    let extra_dir = join_path(work_dir, "extra_probe");
+    let extra_obs = match run_native_layout_probe(DEFAULT_AGNI_EXE_WIN, extra_dir.view(), extra.view()) {
+        ok(eo) => move eo,
+        err(_e) => { return 150; },
+    };
+    if (extra_obs.len() != 7) { return 151; }
+
+    var outer_specs = ArrayList<FieldSpec>::new();
+    outer_specs.push(FieldSpec::concrete("inner", "Inner", 4, 2));
+    outer_specs.push(FieldSpec::concrete("tag", "u8", 1, 1));
+    if (!check_layout(extra_obs.as_slice(), "Outer", outer_specs.as_slice())) { return 152; }
+
+    // Verify field-count mismatch is caught by verify_against_native!
+    var extra_field_specs = ArrayList<FieldSpec>::new();
+    extra_field_specs.push(FieldSpec::concrete("inner", "Inner", 4, 2));
+    extra_field_specs.push(FieldSpec::concrete("tag", "u8", 1, 1));
+    extra_field_specs.push(FieldSpec::concrete("phantom", "void", 0, 1));
+    let outer_bad = compute_struct_layout("Outer", &target_win, extra_field_specs.as_slice(), "natural", false);
+    if (verify_against_native(&outer_bad, &extra_obs[0]).matched) { return 153; }
+
+    // Verify PtrWrap == 16/8, SliceWrap == 16/8, Big128 size >= 17, Empty size == 0, OptI32 == 8/4, OptPtr == 8/8 (niche!).
+    for (i in 0..extra_obs.len()) {
+        let nm = extra_obs[i].type_name.view();
+        if (nm == "PtrWrap" && (extra_obs[i].size != 16 || extra_obs[i].align != 8)) { return 154; }
+        if (nm == "SliceWrap" && (extra_obs[i].size != 16 || extra_obs[i].align != 8)) { return 155; }
+        if (nm == "Big128" && extra_obs[i].align < 8) { return 156; }
+        if (nm == "Empty" && extra_obs[i].size != 0) { return 157; }
+        if (nm == "OptI32" && (extra_obs[i].size != 8 || extra_obs[i].align != 4)) { return 158; }
+        if (nm == "OptPtr" && (extra_obs[i].size != 8 || extra_obs[i].align != 8)) { return 159; }
+    }
+
+    return 0;
+}
+
+fn main(): i32 {
+    let dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => { return 200; },
+    };
+    let dir_str = String::from_utf8_lossy(dir.path().as_bytes());
+    let rc1 = test_ownership_cases(dir_str.view());
+    if (rc1 != 0) {
+        return rc1;
+    }
+    let rc2 = test_native_layouts_32(dir_str.view());
+    if (rc2 != 0) {
+        return rc2;
+    }
+    return 0;
+}

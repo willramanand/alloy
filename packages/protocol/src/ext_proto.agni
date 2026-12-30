@@ -1,0 +1,457 @@
+module ext_proto;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_set::Set;
+import std::json;
+import std::ops;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+
+/// Bounded extension protocol limits (spec P14).
+pub const EXT_MAX_MSG_BYTES: usize = 1048576;   // 1 MiB per extension message
+pub const EXT_MAX_RATE_PER_SEC: u32 = 120;      // max messages/sec per extension session
+pub const EXT_MAX_VIEW_DEPTH: u32 = 16;         // bounded declarative widget nesting
+pub const EXT_QUARANTINE_THRESHOLD: u32 = 3;    // repeated violations trigger quarantine
+
+pub struct ExtProtocolVersion: Eq, Copy {
+    pub major: u32;
+    pub minor: u32;
+}
+
+pub fn ExtProtocolVersion::new(major: u32, minor: u32): Self {
+    return ExtProtocolVersion { major: major, minor: minor };
+}
+
+pub fn ExtProtocolVersion.eq(other: &Self): bool {
+    return self.major == other.major && self.minor == other.minor;
+}
+
+pub enum ExtCompatStatus: Eq, Copy {
+    compatible,
+    compatible_older_minor,
+    incompatible_major,
+    requires_newer_host_minor,
+}
+
+fn compat_code(c: ExtCompatStatus): u32 {
+    return match c {
+        .compatible => 0,
+        .compatible_older_minor => 1,
+        .incompatible_major => 2,
+        .requires_newer_host_minor => 3,
+    };
+}
+
+pub fn ExtCompatStatus.eq(other: &Self): bool {
+    return compat_code(*self) == compat_code(*other);
+}
+
+pub fn ExtCompatStatus.is_ok(): bool {
+    return *self == .compatible || *self == .compatible_older_minor;
+}
+
+/// Enforces P14 major/minor compatibility:
+/// - Major mismatch is ALWAYS rejected.
+/// - Same major with `ext.minor == host.minor` is exact `compatible`.
+/// - Same major with `ext.minor < host.minor` is `compatible_older_minor` (supported).
+/// - Same major with `ext.minor > host.minor` requires a newer host minor.
+pub fn check_ext_compat(host: ExtProtocolVersion, ext: ExtProtocolVersion): ExtCompatStatus {
+    if (host.major != ext.major) {
+        return .incompatible_major;
+    }
+    if (ext.minor == host.minor) {
+        return .compatible;
+    }
+    if (ext.minor < host.minor) {
+        return .compatible_older_minor;
+    }
+    return .requires_newer_host_minor;
+}
+
+pub enum ExtPermission: Eq, Copy {
+    read_workspace,
+    publish_diagnostics,
+    register_commands,
+    propose_edits,
+    limited_views,
+    network,
+    process_exec,
+    native_code,
+}
+
+fn perm_code(p: ExtPermission): u32 {
+    return match p {
+        .read_workspace => 0,
+        .publish_diagnostics => 1,
+        .register_commands => 2,
+        .propose_edits => 3,
+        .limited_views => 4,
+        .network => 5,
+        .process_exec => 6,
+        .native_code => 7,
+    };
+}
+
+pub fn ExtPermission.eq(other: &Self): bool {
+    return perm_code(*self) == perm_code(*other);
+}
+
+pub fn ExtPermission.is_privileged(): bool {
+    return *self == .network || *self == .process_exec || *self == .native_code;
+}
+
+pub fn ext_permission_from_str(s: StringView): ExtPermission? {
+    if (s == "read_workspace") { return .read_workspace; }
+    if (s == "publish_diagnostics") { return .publish_diagnostics; }
+    if (s == "register_commands") { return .register_commands; }
+    if (s == "propose_edits") { return .propose_edits; }
+    if (s == "limited_views") { return .limited_views; }
+    if (s == "network") { return .network; }
+    if (s == "process_exec") { return .process_exec; }
+    if (s == "native_code") { return .native_code; }
+    return null;
+}
+
+pub enum ExtContributionKind: Eq, Copy {
+    theme,
+    snippet,
+    keymap,
+    task_template,
+    declarative_view,
+}
+
+fn contrib_code(c: ExtContributionKind): u32 {
+    return match c {
+        .theme => 0,
+        .snippet => 1,
+        .keymap => 2,
+        .task_template => 3,
+        .declarative_view => 4,
+    };
+}
+
+pub fn ExtContributionKind.eq(other: &Self): bool {
+    return contrib_code(*self) == contrib_code(*other);
+}
+
+pub struct ExtManifest {
+    pub id: String;
+    pub name: String;
+    pub version: String;
+    pub protocol_version: ExtProtocolVersion;
+    pub min_host_api: ExtProtocolVersion;
+    pub permissions: ArrayList<ExtPermission>;
+    pub contributions: ArrayList<ExtContributionKind>;
+    pub max_msg_bytes: usize;
+    pub max_msgs_per_sec: u32;
+    pub max_view_depth: u32;
+}
+
+pub enum ExtError: Eq, Copy {
+    none,
+    invalid_json,
+    missing_field,
+    invalid_id,
+    duplicate_id,
+    incompatible_protocol,
+    unknown_permission,
+    ungranted_permission,
+    limit_exceeded,
+    invalid_session,
+    rate_limited,
+    quarantined,
+}
+
+fn ext_err_code(e: ExtError): u32 {
+    return match e {
+        .none => 0,
+        .invalid_json => 1,
+        .missing_field => 2,
+        .invalid_id => 3,
+        .duplicate_id => 4,
+        .incompatible_protocol => 5,
+        .unknown_permission => 6,
+        .ungranted_permission => 7,
+        .limit_exceeded => 8,
+        .invalid_session => 9,
+        .rate_limited => 10,
+        .quarantined => 11,
+    };
+}
+
+pub fn ExtError.eq(other: &Self): bool {
+    return ext_err_code(*self) == ext_err_code(*other);
+}
+
+/// Validates namespaced extension IDs (`publisher.extension`, ASCII `[a-z0-9_-]`).
+pub fn is_valid_extension_id(id: StringView): bool {
+    let bytes = id.bytes();
+    if (bytes.len() < 3 || bytes.len() > 128) {
+        return false;
+    }
+    var dot_count: usize = 0;
+    var dot_pos: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == b'.') {
+            dot_count += 1;
+            dot_pos = i;
+        } else {
+            let ok_char = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+                b == b'_' || b == b'-';
+            if (!ok_char) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return dot_count == 1 && dot_pos > 0 && dot_pos + 1 < bytes.len();
+}
+
+pub struct ExtValidationResult {
+    pub ok: bool;
+    pub compat: ExtCompatStatus;
+    pub error: ExtError;
+    pub reason: String;
+}
+
+/// Validates an extension manifest against host API version, existing IDs,
+/// resource caps, and granted permissions (declarative-only disallows privileged perms).
+pub fn validate_ext_manifest(
+    manifest: &ExtManifest,
+    host_api: ExtProtocolVersion,
+    existing_ids: &Set<String>,
+    allow_privileged: bool
+): ExtValidationResult {
+    if (!is_valid_extension_id(manifest.id.view())) {
+        return ExtValidationResult {
+            ok: false,
+            compat: .compatible,
+            error: .invalid_id,
+            reason: String::from("extension id must match 'publisher.name' using lowercase ASCII"),
+        };
+    }
+    if (existing_ids.contains(&manifest.id)) {
+        return ExtValidationResult {
+            ok: false,
+            compat: .compatible,
+            error: .duplicate_id,
+            reason: String::from("extension id is already registered"),
+        };
+    }
+
+    let compat = check_ext_compat(host_api, manifest.protocol_version);
+    if (!compat.is_ok()) {
+        return ExtValidationResult {
+            ok: false,
+            compat: compat,
+            error: .incompatible_protocol,
+            reason: String::from("extension protocol version is incompatible with host"),
+        };
+    }
+
+    let min_compat = check_ext_compat(host_api, manifest.min_host_api);
+    if (!min_compat.is_ok()) {
+        return ExtValidationResult {
+            ok: false,
+            compat: min_compat,
+            error: .incompatible_protocol,
+            reason: String::from("host API does not satisfy extension min_host_api"),
+        };
+    }
+
+    if (manifest.max_msg_bytes == 0 || manifest.max_msg_bytes > EXT_MAX_MSG_BYTES ||
+        manifest.max_msgs_per_sec == 0 || manifest.max_msgs_per_sec > EXT_MAX_RATE_PER_SEC ||
+        manifest.max_view_depth > EXT_MAX_VIEW_DEPTH) {
+        return ExtValidationResult {
+            ok: false,
+            compat: compat,
+            error: .limit_exceeded,
+            reason: String::from("manifest declares resource limits exceeding host maximums"),
+        };
+    }
+
+    var i: usize = 0;
+    while (i < manifest.permissions.len()) {
+        if (!allow_privileged && manifest.permissions[i].is_privileged()) {
+            return ExtValidationResult {
+                ok: false,
+                compat: compat,
+                error: .ungranted_permission,
+                reason: String::from("privileged permission denied under current host policy"),
+            };
+        }
+        i += 1;
+    }
+
+    return ExtValidationResult {
+        ok: true,
+        compat: compat,
+        error: .none,
+        reason: String::new(),
+    };
+}
+
+/// Decodes a JSON extension manifest into `ExtManifest`.
+pub fn decode_ext_manifest(json_text: StringView): ExtManifest fails ExtError {
+    let opts = json::Options::default();
+    let doc = match json::parse_with(json_text, &opts) {
+        ok(d) => move d,
+        err(_) => { return err(.invalid_json); },
+    };
+    let root = doc.root();
+    if (root.kind() != .object) {
+        return err(.invalid_json);
+    }
+    let id = root.get("id").as_str();
+    let name = root.get("name").as_str();
+    let version = root.get("version").as_str();
+    if (id == null || name == null || version == null) {
+        return err(.missing_field);
+    }
+
+    let proto_obj = root.get("protocolVersion");
+    let proto_major = proto_obj.get("major").as_u64();
+    let proto_minor = proto_obj.get("minor").as_u64();
+    if (proto_major == null || proto_minor == null) {
+        return err(.missing_field);
+    }
+
+    let min_obj = root.get("minHostApi");
+    let min_major = min_obj.get("major").as_u64() ?? (proto_major ?? 0);
+    let min_minor = min_obj.get("minor").as_u64() ?? 0;
+
+    var perms = ArrayList<ExtPermission>::new();
+    let perms_val = root.get("permissions");
+    if (perms_val.kind() == .array) {
+        for (item in perms_val.items()) {
+            if let ps = item.as_str() {
+                if let p = ext_permission_from_str(ps) {
+                    perms.push(p);
+                } else {
+                    return err(.unknown_permission);
+                }
+            } else {
+                return err(.invalid_json);
+            }
+        }
+    }
+
+    var contribs = ArrayList<ExtContributionKind>::new();
+    let contribs_val = root.get("contributions");
+    if (contribs_val.kind() == .array) {
+        for (item in contribs_val.items()) {
+            if let cs = item.as_str() {
+                if (cs == "theme") { contribs.push(.theme); }
+                else if (cs == "snippet") { contribs.push(.snippet); }
+                else if (cs == "keymap") { contribs.push(.keymap); }
+                else if (cs == "task_template") { contribs.push(.task_template); }
+                else if (cs == "declarative_view") { contribs.push(.declarative_view); }
+                else { return err(.invalid_json); }
+            } else {
+                return err(.invalid_json);
+            }
+        }
+    }
+    let max_msg = (root.get("maxMsgBytes").as_u64() ?? (EXT_MAX_MSG_BYTES as u64)) as usize;
+    let max_rate = (root.get("maxMsgsPerSec").as_u64() ?? (EXT_MAX_RATE_PER_SEC as u64)) as u32;
+    let max_depth = (root.get("maxViewDepth").as_u64() ?? (EXT_MAX_VIEW_DEPTH as u64)) as u32;
+
+    return ok(ExtManifest {
+        id: String::from(id ?? ""),
+        name: String::from(name ?? ""),
+        version: String::from(version ?? ""),
+        protocol_version: ExtProtocolVersion::new(
+            (proto_major ?? 0) as u32,
+            (proto_minor ?? 0) as u32
+        ),
+        min_host_api: ExtProtocolVersion::new(min_major as u32, min_minor as u32),
+        permissions: move perms,
+        contributions: move contribs,
+        max_msg_bytes: max_msg,
+        max_msgs_per_sec: max_rate,
+        max_view_depth: max_depth,
+    });
+}
+
+/// Bounded message-size and rate validator for one extension session (spec P14.4).
+/// Rotates `session_id` on restart and quarantines repeated violators.
+pub struct ExtMessageGuard {
+    session_id: u64;
+    max_msg_bytes: usize;
+    max_msgs_per_sec: u32;
+    window_start_ms: u64;
+    window_count: u32;
+    violation_count: u32;
+    quarantined: bool;
+}
+
+pub fn ExtMessageGuard::new(
+    session_id: u64,
+    max_msg_bytes: usize,
+    max_msgs_per_sec: u32
+): Self {
+    return ExtMessageGuard {
+        session_id: session_id,
+        max_msg_bytes: max_msg_bytes,
+        max_msgs_per_sec: max_msgs_per_sec,
+        window_start_ms: 0,
+        window_count: 0,
+        violation_count: 0,
+        quarantined: false,
+    };
+}
+
+pub fn ExtMessageGuard.is_quarantined(): bool {
+    return self.quarantined;
+}
+
+pub fn ExtMessageGuard.violations(): u32 {
+    return self.violation_count;
+}
+
+pub mut fn ExtMessageGuard.rotate_session(new_session_id: u64) {
+    self.session_id = new_session_id;
+    self.window_start_ms = 0;
+    self.window_count = 0;
+}
+
+pub mut fn ExtMessageGuard.validate_incoming(
+    session_id: u64,
+    msg_bytes: usize,
+    now_ms: u64
+): ExtError {
+    if (self.quarantined) {
+        return .quarantined;
+    }
+    if (session_id != self.session_id) {
+        self.violation_count += 1;
+        if (self.violation_count >= EXT_QUARANTINE_THRESHOLD) {
+            self.quarantined = true;
+        }
+        return .invalid_session;
+    }
+    if (msg_bytes > self.max_msg_bytes) {
+        self.violation_count += 1;
+        if (self.violation_count >= EXT_QUARANTINE_THRESHOLD) {
+            self.quarantined = true;
+        }
+        return .limit_exceeded;
+    }
+    if (self.window_count == 0 || now_ms >= self.window_start_ms + 1000) {
+        self.window_start_ms = now_ms;
+        self.window_count = 1;
+        return .none;
+    }
+    if (self.window_count >= self.max_msgs_per_sec) {
+        self.violation_count += 1;
+        if (self.violation_count >= EXT_QUARANTINE_THRESHOLD) {
+            self.quarantined = true;
+        }
+        return .rate_limited;
+    }
+    self.window_count += 1;
+    return .none;
+}

@@ -1,0 +1,343 @@
+module test_profiler;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::io::stdio;
+import std::path::Path;
+import std::string::String;
+import std::string::StringView;
+import std::time::instant::Instant;
+import studio_workflows::CacheDisposition;
+import studio_workflows::CompareConfig;
+import studio_workflows::DiagnosticEntry;
+import studio_workflows::RunSample;
+import studio_workflows::TestResultEntry;
+import studio_workflows::TraceAggregator;
+import studio_workflows::TraceError;
+import studio_workflows::compute_paired_stats;
+import studio_workflows::parse_trace_line;
+import studio_workflows::run_toolchain_comparison;
+
+fn abs_diff_u64(a: u64, b: u64): u64 {
+    return if (a >= b) { a - b } else { b - a };
+}
+
+fn u64_to_str(val: u64): String {
+    if (val == 0) { return String::from("0"); }
+    var buf: u8[24] = [0; 24];
+    var pos: usize = 0;
+    var v = val;
+    while (v > 0) {
+        buf[pos] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        pos += 1;
+    }
+    var out = String::with_capacity(pos);
+    while (pos > 0) {
+        pos -= 1;
+        out.push_byte(buf[pos]);
+    }
+    return out;
+}
+
+fn test_parse_versioned_line() {
+    let line = "v1|inv-1|mono|10|1|2,3|w0|check|100|250|hit|body_edit|core::mod|fn_foo";
+    let ev = match parse_trace_line(line) {
+        ok(e) => move e,
+        err(_e) => { assert(false, "expected valid trace line"); return; },
+    };
+    assert(ev.version == 1, "version");
+    assert(ev.span_id == 10, "span_id");
+    assert(ev.start_tick == 100 && ev.end_tick == 250, "ticks");
+    assert(ev.dep_ids.len() == 2 && ev.dep_ids[0] == 2 && ev.dep_ids[1] == 3, "deps");
+    assert(ev.cache_disposition == .hit, "cache hit");
+
+    // Reject unsupported version.
+    match parse_trace_line("v99|inv|mono|1|-| -|w0|parse|0|10|miss|-|m|s") {
+        ok(_e) => { assert(false, "should reject v99"); },
+        err(e) => { assert(e == TraceError::unsupported_version, "unsupported_version"); },
+    }
+    // Reject inverted interval.
+    match parse_trace_line("v1|inv|mono|1|-|-|w0|parse|50|10|miss|-|m|s") {
+        ok(_e) => { assert(false, "should reject end < start"); },
+        err(e) => { assert(e == TraceError::invalid_interval, "invalid_interval"); },
+    }
+}
+
+fn test_analytic_nested_and_overlapping() {
+    // Analytic reference trace on single clock domain "mono":
+    //   Span 1 (w0, parent=none, deps=[]):    [0, 100]   dur=100  (hit)
+    //     Span 2 (w0, parent=1, deps=[1? no]): [10, 40]  dur=30   (miss)
+    //     Span 3 (w0, parent=1):               [30, 60]  dur=30   (miss)  -- overlaps Span 2 by 10!
+    //   Span 4 (w1, parent=none, deps=[2]):    [50, 130]  dur=80   (hit)   -- overlaps Span 1 [50,100]
+    //   [gap from 130 to 150 = 20 ticks]
+    //   Span 5 (w0, parent=none, deps=[3,4]):  [150, 200] dur=50   (bypass)
+    //
+    // Analytic ground truth:
+    //   True wall time: union([0,100],[10,40],[30,60],[50,130],[150,200]) = [0,130] U [150,200] = 130 + 50 = 180 ticks
+    //   Raw inclusive sum: 100 + 30 + 30 + 80 + 50 = 290 ticks (MUST NOT be reported as wall_ticks!)
+    //   Worker w0 busy: union([0,100],[10,40],[30,60],[150,200]) = 100 + 50 = 150 ticks
+    //   Worker w1 busy: union([50,130]) = 80 ticks
+    //   Total worker time: 150 + 80 = 230 ticks
+    //   Exclusive time of Span 1: 100 - len(union([10,40],[30,60])) = 100 - 50 = 50 ticks
+    //   Total exclusive: 50 + 30 + 30 + 80 + 50 = 240 ticks
+    //   Gaps: 1 gap of 20 ticks
+    //   Cache: 2 hits, 2 misses, 1 bypass -> denominator = 4, hit_rate = 0.5
+    //   Critical path DAG (edges: 2->4, 3->5, 4->5):
+    //     2 (30) -> 4 (80) -> 5 (50) = 160 ticks!
+    var agg = TraceAggregator::default();
+    let lines: StringView[5] = [
+        "v1|i|mono|1|-|-|w0|build|0|100|hit|-|root|main",
+        "v1|i|mono|2|1|-|w0|parse|10|40|miss|edit|a|f1",
+        "v1|i|mono|3|1|-|w0|check|30|60|miss|dep|b|f2",
+        "v1|i|mono|4|-|2|w1|opt|50|130|hit|-|a|f1",
+        "v1|i|mono|5|-|3,4|w0|link|150|200|bypass|-|bin|out",
+    ];
+    var i: usize = 0;
+    while (i < 5) {
+        let ev = match parse_trace_line(lines[i]) {
+            ok(e) => move e,
+            err(_e) => { assert(false, "parse failed"); return; },
+        };
+        agg.push_event(&ev);
+        i += 1;
+    }
+    let s = agg.finalize();
+    assert(abs_diff_u64(s.wall_ticks, 180) <= 1, "wall_ticks must be 180");
+    assert(s.sum_inclusive_ticks == 290, "sum_inclusive_ticks must be 290");
+    assert(abs_diff_u64(s.total_worker_ticks, 230) <= 1, "total_worker_ticks must be 230");
+    assert(abs_diff_u64(s.total_exclusive_ticks, 240) <= 1, "total_exclusive_ticks must be 240");
+    assert(s.gap_count == 1 && s.total_gap_ticks == 20, "gap count/ticks");
+    assert(s.cache_hits == 2 && s.cache_misses == 2 && s.cache_bypasses == 1, "cache counts");
+    assert(s.cache_denominator == 4, "cache denominator");
+    assert(s.cache_hit_rate > 0.49 && s.cache_hit_rate < 0.51, "cache hit rate 0.5");
+    assert(s.slowest_20.len() == 5, "slowest_20 len");
+    assert(s.slowest_20[0].span_id == 1 && s.slowest_20[0].exclusive_ticks == 50, "slowest row 0 excl=50");
+    assert(s.dag_valid && s.critical_path_valid, "dag valid");
+    assert(s.critical_path_ticks == 160, "critical path ticks == 160");
+    assert(s.critical_path_span_ids.len() == 3, "cp len 3");
+    assert(s.critical_path_span_ids[0] == 2 && s.critical_path_span_ids[1] == 4 && s.critical_path_span_ids[2] == 5, "cp ids");
+}
+
+fn test_corrupt_edges_and_dropped_spans() {
+    // 1. Cycle in dependency DAG -> critical_path_valid MUST be false.
+    var cyc = TraceAggregator::default();
+    let c1 = match parse_trace_line("v1|i|mono|1|-|2|w0|a|0|10|miss|-|m|s") { ok(e) => move e, err(_e) => { assert(false, "c1"); return; }, };
+    let c2 = match parse_trace_line("v1|i|mono|2|-|1|w0|b|10|20|miss|-|m|s") { ok(e) => move e, err(_e) => { assert(false, "c2"); return; }, };
+    cyc.push_event(&c1);
+    cyc.push_event(&c2);
+    let cs = cyc.finalize();
+    assert(!cs.critical_path_valid && !cs.dag_valid, "cycle invalidates critical path");
+    assert(cs.corrupt_edge_count > 0, "cycle records corrupt_edge_count");
+    assert(cs.wall_ticks == 20, "wall time still computed despite cycle");
+
+    // 2. Dropped span -> critical_path_valid MUST be false.
+    var drp = TraceAggregator::default();
+    let d1 = match parse_trace_line("v1|i|mono|1|-|-|w0|a|0|10|hit|-|m|s") { ok(e) => move e, err(_e) => { assert(false, "d1"); return; }, };
+    drp.push_event(&d1);
+    drp.record_dropped_span(3);
+    let ds = drp.finalize();
+    assert(!ds.critical_path_valid && ds.dropped_span_count == 3, "dropped span invalidates cp");
+
+    // 3. Missing dependency edge -> critical_path_valid MUST be false.
+    var mdep = TraceAggregator::default();
+    let m1 = match parse_trace_line("v1|i|mono|1|-|999|w0|a|0|10|hit|-|m|s") { ok(e) => move e, err(_e) => { assert(false, "m1"); return; }, };
+    mdep.push_event(&m1);
+    let ms = mdep.finalize();
+    assert(!ms.critical_path_valid && ms.missing_dep_count == 1, "missing dep invalidates cp");
+
+    // 4. Clock domain mismatch -> critical_path_valid MUST be false.
+    var clk = TraceAggregator::default();
+    let k1 = match parse_trace_line("v1|i|tsc|1|-|-|w0|a|0|10|hit|-|m|s") { ok(e) => move e, err(_e) => { assert(false, "k1"); return; }, };
+    let k2 = match parse_trace_line("v1|i|qpc|2|-|-|w0|b|10|20|hit|-|m|s") { ok(e) => move e, err(_e) => { assert(false, "k2"); return; }, };
+    clk.push_event(&k1);
+    clk.push_event(&k2);
+    let ks = clk.finalize();
+    assert(!ks.critical_path_valid && ks.clock_mismatch_count == 1, "clock mismatch invalidates cp");
+}
+
+fn test_million_event_benchmark() {
+    let n: usize = 1000000;
+    var agg = TraceAggregator::with_capacity(n, false);
+    let wrk0 = agg.intern_worker_name("w0");
+    let wrk1 = agg.intern_worker_name("w1");
+    let wrk2 = agg.intern_worker_name("w2");
+    let wrk3 = agg.intern_worker_name("w3");
+    let ph_parse = agg.intern_phase_name("parse");
+    let ph_check = agg.intern_phase_name("check");
+    let mod_id = agg.intern_module_name("app::core");
+    let sym_id = agg.intern_symbol_name("step");
+    let empty_deps: u64[0] = [];
+
+    let t0 = Instant::now();
+    var i: usize = 0;
+    while (i < n) {
+        let w = (i % 4) as u32;
+        let wrk = if (w == 0) { wrk0 } else if (w == 1) { wrk1 } else if (w == 2) { wrk2 } else { wrk3 };
+        let ph = if ((i % 2) == 0) { ph_parse } else { ph_check };
+        let start = ((i / 4) as u64) * 10;
+        let dur = 8 + ((i % 7) as u64);
+        let cd = if ((i % 3) == 0) { CacheDisposition::hit } else { CacheDisposition::miss };
+        agg.push_compact(
+            (i + 1) as u64,
+            0,
+            false,
+            wrk,
+            ph,
+            1,
+            1,
+            mod_id,
+            sym_id,
+            0,
+            start,
+            start + dur,
+            cd,
+            empty_deps[0..0]
+        );
+        i += 1;
+    }
+    let ingest_ms = t0.elapsed().as_millis();
+
+    let t_sum = Instant::now();
+    let summary = agg.finalize();
+    let sum_ms = t_sum.elapsed().as_millis();
+    assert(summary.valid_span_count == 1000000, "1M spans");
+    assert(summary.slowest_20.len() == 20, "slowest_20 full");
+    assert(summary.cache_denominator == 1000000, "cache denominator 1M");
+    assert(summary.wall_ticks < summary.sum_inclusive_ticks, "merged wall < inclusive sum");
+
+    let cache = agg.build_timeline_cache();
+    let t_full = Instant::now();
+    let ov = cache.query_viewport(summary.min_start_tick, summary.max_end_tick, 256);
+    let full_ms = t_full.elapsed().as_millis();
+    assert(ov.len() > 0, "overview non-empty");
+
+    let t_zoom = Instant::now();
+    let z = cache.query_viewport(500000, 505000, 128);
+    let zoom_ms = t_zoom.elapsed().as_millis();
+    assert(z.len() > 0, "zoomed viewport non-empty");
+
+    var msg = String::from("P11.2 1M_INGEST_MS=");
+    msg.push_str(u64_to_str(ingest_ms).view());
+    msg.push_str(" SUMMARY_MS=");
+    msg.push_str(u64_to_str(sum_ms).view());
+    msg.push_str(" OV_QUERY_MS=");
+    msg.push_str(u64_to_str(full_ms).view());
+    msg.push_str(" ZOOM_QUERY_MS=");
+    msg.push_str(u64_to_str(zoom_ms).view());
+    discard stdio::println(msg.view());
+
+    assert(sum_ms < 2000, "P11.2 summary must be <2000ms");
+    assert(full_ms < 50 && zoom_ms < 50, "P11.2 cached pan/zoom must be <50ms");
+}
+
+fn test_toolchain_comparator_aa_and_ab() {
+    // 1. Real isolated-copy execution with cmd /c in TempDir.
+    let tmp = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => { assert(false, "tempdir failed"); return; },
+    };
+    let root_s = tmp.path().to_string_lossy();
+    var src_s = root_s.clone();
+    src_s.push_str("/src_fixture");
+    var work_s = root_s.clone();
+    work_s.push_str("/work");
+    let src_p = Path::from(src_s.view());
+    match fs::create_dir_all(src_p.as_path_view()) {
+        ok() => {},
+        err(_e) => { assert(false, "mkdir src"); return; },
+    }
+    var main_file = src_s.clone();
+    main_file.push_str("/main.agni");
+    var lock_file = src_s.clone();
+    lock_file.push_str("/agni.lock");
+    match fs::write_file(Path::from(main_file.view()).as_path_view(), "fn main() {}\n".bytes()) {
+        ok() => {},
+        err(_e) => { assert(false, "write main"); return; },
+    }
+    match fs::write_file(Path::from(lock_file.view()).as_path_view(), "format_version = 3\n".bytes()) {
+        ok() => {},
+        err(_e) => { assert(false, "write lock"); return; },
+    }
+
+    // Real A/A invocation using cmd /c.
+    var aa_args_a = ArrayList<String>::new();
+    aa_args_a.push(String::from("/c"));
+    aa_args_a.push(String::from("echo METRIC_NS^|100000000& echo DIAG^|W001^|main.agni^|unused var& echo TEST^|t_alpha^|pass& echo TEST^|t_beta^|pass"));
+    var aa_args_b = ArrayList<String>::new();
+    aa_args_b.push(String::from("/c"));
+    aa_args_b.push(String::from("echo METRIC_NS^|100000000& echo DIAG^|W001^|main.agni^|unused var& echo TEST^|t_alpha^|pass& echo TEST^|t_beta^|pass"));
+
+    let cfg_aa = CompareConfig {
+        program_a: String::from("cmd"),
+        args_a: move aa_args_a,
+        program_b: String::from("cmd"),
+        args_b: move aa_args_b,
+        source_dir: src_s.clone(),
+        work_root: work_s.clone(),
+        lockfile_name: String::from("agni.lock"),
+        paired_runs: 10,
+        seed: 1729,
+        regression_threshold_pct: 5.0,
+        bootstrap_iterations: 2000,
+    };
+    let rep_aa = match run_toolchain_comparison(&cfg_aa) {
+        ok(r) => move r,
+        err(_e) => { assert(false, "A/A comparison failed"); return; },
+    };
+    assert(rep_aa.paired_runs == 10, "A/A runs");
+    assert(!rep_aa.confirmed_regression, "A/A must NOT confirm regression");
+    assert(rep_aa.source_unchanged && rep_aa.lock_unchanged, "A/A preserves source & lock");
+    assert(rep_aa.diag_diff.changed.len() == 0 && rep_aa.diag_diff.added.len() == 0, "A/A zero diag diff");
+    assert(rep_aa.test_diff.removed.len() == 0 && rep_aa.test_diff.added.len() == 0, "A/A zero test diff");
+    // Verify alternating order A/B, B/A, ...
+    assert(rep_aa.execution_order[0] == 0 && rep_aa.execution_order[1] == 1 && rep_aa.execution_order[2] == 0, "alternating order");
+
+    // Real A/B invocation: seeded 15% slowdown + 1 changed diagnostic + 1 removed test.
+    var ab_args_a = ArrayList<String>::new();
+    ab_args_a.push(String::from("/c"));
+    ab_args_a.push(String::from("echo METRIC_NS^|100000000& echo DIAG^|W001^|main.agni^|unused var& echo TEST^|t_alpha^|pass& echo TEST^|t_beta^|pass"));
+    var ab_args_b = ArrayList<String>::new();
+    ab_args_b.push(String::from("/c"));
+    ab_args_b.push(String::from("echo METRIC_NS^|115000000& echo DIAG^|W001^|main.agni^|unused binding x& echo TEST^|t_alpha^|pass"));
+
+    let cfg_ab = CompareConfig {
+        program_a: String::from("cmd"),
+        args_a: move ab_args_a,
+        program_b: String::from("cmd"),
+        args_b: move ab_args_b,
+        source_dir: src_s.clone(),
+        work_root: work_s.clone(),
+        lockfile_name: String::from("agni.lock"),
+        paired_runs: 10,
+        seed: 1729,
+        regression_threshold_pct: 5.0,
+        bootstrap_iterations: 2000,
+    };
+    let rep_ab = match run_toolchain_comparison(&cfg_ab) {
+        ok(r) => move r,
+        err(_e) => { assert(false, "A/B comparison failed"); return; },
+    };
+    assert(rep_ab.confirmed_regression, "A/B must detect seeded 15% regression");
+    assert(rep_ab.ci95_low_pct > 14.0 && rep_ab.ci95_high_pct < 16.0, "CI tightly around +15%");
+    assert(rep_ab.diag_diff.changed.len() == 1, "1 changed diagnostic");
+    assert(rep_ab.test_diff.removed.len() == 1, "1 removed test");
+    assert(rep_ab.source_unchanged && rep_ab.lock_unchanged, "A/B preserves source & lock");
+
+    // Verify zero-baseline handling doesn't NaN/div0.
+    var za = ArrayList<RunSample>::new();
+    var zb = ArrayList<RunSample>::new();
+    za.push(RunSample { exit_code: 0, elapsed_ns: 0, output_bytes: 0, diagnostics: ArrayList<DiagnosticEntry>::new(), tests: ArrayList<TestResultEntry>::new() });
+    zb.push(RunSample { exit_code: 0, elapsed_ns: 50, output_bytes: 0, diagnostics: ArrayList<DiagnosticEntry>::new(), tests: ArrayList<TestResultEntry>::new() });
+    let zr = compute_paired_stats(za.as_slice(), zb.as_slice(), ArrayList<u8>::new(), 42, 100, 5.0, 1, 1, 2, 2);
+    assert(zr.zero_baseline_detected && zr.paired_abs_deltas_ns[0] == 50, "zero baseline abs delta");
+}
+
+fn main() {
+    test_parse_versioned_line();
+    test_analytic_nested_and_overlapping();
+    test_corrupt_edges_and_dropped_spans();
+    test_million_event_benchmark();
+    test_toolchain_comparator_aa_and_ab();
+    discard stdio::println("TEST_PROFILER: OK");
+}

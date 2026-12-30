@@ -1,0 +1,797 @@
+/// P10.3 local documentation and diagnostic index driving real Agni CLI commands.
+module docs_index;
+
+import std::collection::array_list::ArrayList;
+import std::json::document::Document;
+import std::json::error::Options;
+import std::ops;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+
+/// Cache key scoping documentation entries to exact toolchain, revision, graph, target, and mode.
+pub struct DocsCacheKey {
+    /// Compiler version string (e.g., `"0.18.0"`).
+    pub toolchain_version: String;
+    /// Compiler build id hash.
+    pub toolchain_build_id: String;
+    /// Package revision or version (e.g., `"0.1.0"` or git SHA).
+    pub package_rev: String;
+    /// Dependency graph digest.
+    pub graph_hash: String;
+    /// Target triple/profile (e.g., `"windows-x64"`).
+    pub target: String;
+    /// Build mode (e.g., `"dev"` or `"release"`).
+    pub mode: String;
+}
+
+/// Serializes `DocsCacheKey` into a canonical string key.
+pub fn DocsCacheKey.to_key_string(): String {
+    var out = String::new();
+    out.push_str(self.toolchain_version.view());
+    out.push('|');
+    out.push_str(self.toolchain_build_id.view());
+    out.push('|');
+    out.push_str(self.package_rev.view());
+    out.push('|');
+    out.push_str(self.graph_hash.view());
+    out.push('|');
+    out.push_str(self.target.view());
+    out.push('|');
+    out.push_str(self.mode.view());
+    return out;
+}
+
+/// Clones a `DocsCacheKey`.
+pub fn DocsCacheKey.clone_key(): DocsCacheKey {
+    return DocsCacheKey {
+        toolchain_version: self.toolchain_version.clone(),
+        toolchain_build_id: self.toolchain_build_id.clone(),
+        package_rev: self.package_rev.clone(),
+        graph_hash: self.graph_hash.clone(),
+        target: self.target.clone(),
+        mode: self.mode.clone(),
+    };
+}
+
+/// Outcome status of a docs or diagnostic CLI query.
+pub enum DocsQueryStatus: Copy, ops::Eq {
+    ok,
+    not_found,
+    bundle_missing,
+    cli_error,
+}
+
+/// Equality for `DocsQueryStatus`.
+pub fn DocsQueryStatus.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.ok, .ok) => true,
+        (.not_found, .not_found) => true,
+        (.bundle_missing, .bundle_missing) => true,
+        (.cli_error, .cli_error) => true,
+        _ => false,
+    };
+}
+
+/// Verification status of an associated example program.
+pub enum ExampleStatus: Copy, ops::Eq {
+    verified,
+    unverified,
+    unavailable,
+    none,
+}
+
+/// Equality for `ExampleStatus`.
+pub fn ExampleStatus.eq(other: &Self): bool {
+    return match (*self, *other) {
+        (.verified, .verified) => true,
+        (.unverified, .unverified) => true,
+        (.unavailable, .unavailable) => true,
+        (.none, .none) => true,
+        _ => false,
+    };
+}
+
+/// Indexed documentation entry for one API symbol.
+pub struct DocEntry {
+    /// Cache key bucket owning this entry.
+    pub cache_key: String;
+    /// Stable symbol identifier from `agni api` or `agni doc`.
+    pub id: String;
+    /// Short symbol name.
+    pub name: String;
+    /// Canonical qualified path (e.g. `lib::PACKAGE_NAME`).
+    pub qualified_path: String;
+    /// Declaration kind (`fn`, `struct`, `enum`, `const`, `method`, etc.).
+    pub kind: String;
+    /// Module path.
+    pub module_path: String;
+    /// Declaration signature text.
+    pub signature: String;
+    /// Summary line (empty when undocumented).
+    pub summary: String;
+    /// Full doc comment text (empty when undocumented).
+    pub doc: String;
+    /// Source file path.
+    pub source_path: String;
+    /// 1-based source line number.
+    pub line: usize;
+    /// Explicitly true when symbol has missing documentation!
+    pub has_missing_docs: bool;
+    /// Verification status of example(s).
+    pub example_status: ExampleStatus;
+    /// Origin label (`agni_api`, `agni_doc`, `local_doc_index`).
+    pub origin: String;
+}
+
+/// Clones a `DocEntry`.
+pub fn DocEntry.clone_entry(): DocEntry {
+    return DocEntry {
+        cache_key: self.cache_key.clone(),
+        id: self.id.clone(),
+        name: self.name.clone(),
+        qualified_path: self.qualified_path.clone(),
+        kind: self.kind.clone(),
+        module_path: self.module_path.clone(),
+        signature: self.signature.clone(),
+        summary: self.summary.clone(),
+        doc: self.doc.clone(),
+        source_path: self.source_path.clone(),
+        line: self.line,
+        has_missing_docs: self.has_missing_docs,
+        example_status: self.example_status,
+        origin: self.origin.clone(),
+    };
+}
+
+/// Cached explanation returned by `agni explain <code> --format json`.
+pub struct DiagnosticExplain {
+    /// Cache key bucket owning this record.
+    pub cache_key: String;
+    /// Diagnostic code (e.g., `"E0902"`).
+    pub code: String;
+    /// Human-readable meaning from compiler manual.
+    pub meaning: String;
+    /// Primary manual link (e.g. `06-borrowing.md#borrowed-returns-and-from`).
+    pub manual_link: String;
+    /// Compiler version that supplied this explanation.
+    pub toolchain_version: String;
+    /// Number of manual references included.
+    pub reference_count: usize;
+    /// Number of linked guide topics.
+    pub guide_topic_count: usize;
+    /// Number of linked verified example IDs.
+    pub example_id_count: usize;
+}
+
+/// Clones a `DiagnosticExplain`.
+pub fn DiagnosticExplain.clone_explain(): DiagnosticExplain {
+    return DiagnosticExplain {
+        cache_key: self.cache_key.clone(),
+        code: self.code.clone(),
+        meaning: self.meaning.clone(),
+        manual_link: self.manual_link.clone(),
+        toolchain_version: self.toolchain_version.clone(),
+        reference_count: self.reference_count,
+        guide_topic_count: self.guide_topic_count,
+        example_id_count: self.example_id_count,
+    };
+}
+
+/// Result wrapper for text-returning CLI queries (`guide`, `examples`, `search`).
+pub struct CliDocResponse {
+    /// Query status.
+    pub status: DocsQueryStatus;
+    /// Source label (`cli_search`, `local_doc_index`, `agni_guide`, `agni_examples`).
+    pub source: String;
+    /// Output body or error message.
+    pub body: String;
+    /// Matching entries for search queries.
+    pub entries: ArrayList<DocEntry>;
+    /// Elapsed wall time in microseconds.
+    pub elapsed_micros: u64;
+    /// True if served from local cache.
+    pub cache_hit: bool;
+}
+
+/// Local documentation and diagnostic index scoped by `DocsCacheKey`.
+pub struct DocsIndex {
+    /// Compiler executable path.
+    pub agni_exe: String;
+    /// Active cache key.
+    pub active_key: DocsCacheKey;
+    /// Cached API entries across key buckets.
+    pub api_entries: ArrayList<DocEntry>;
+    /// Cached diagnostic explanations across key buckets.
+    pub explains: ArrayList<DiagnosticExplain>;
+    /// Total cache hits.
+    pub cache_hits: usize;
+    /// Total cache misses.
+    pub cache_misses: usize;
+    /// Elapsed microseconds of the last symbol/explain lookup.
+    pub last_lookup_micros: u64;
+    /// Elapsed microseconds of the last search query.
+    pub last_search_micros: u64;
+}
+
+/// Creates a new empty `DocsIndex`.
+pub fn DocsIndex::new(agni_exe: StringView, key: DocsCacheKey): DocsIndex {
+    return DocsIndex {
+        agni_exe: String::from(agni_exe),
+        active_key: move key,
+        api_entries: ArrayList<DocEntry>::new(),
+        explains: ArrayList<DiagnosticExplain>::new(),
+        cache_hits: 0,
+        cache_misses: 0,
+        last_lookup_micros: 0,
+        last_search_micros: 0,
+    };
+}
+
+/// Switches the active cache key (e.g., on toolchain switch A -> B -> A).
+/// Retains previously cached buckets keyed by their exact `DocsCacheKey` so switching back
+/// restores matching docs instantaneously without mixing versions!
+pub mut fn DocsIndex.set_active_key(agni_exe: StringView, key: DocsCacheKey) {
+    self.agni_exe = String::from(agni_exe);
+    self.active_key = move key;
+}
+
+/// Returns ASCII lowercase string for case-insensitive local search.
+fn to_lower_ascii(s: StringView): String {
+    let b = s.bytes();
+    var out = String::with_capacity(b.len());
+    var i: usize = 0;
+    while (i < b.len()) {
+        var ch = b[i];
+        if (ch >= 65 && ch <= 90) {
+            ch = ch + 32;
+        }
+        out.push_byte(ch);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Checks if raw CLI output reports `bundle_missing`.
+fn is_bundle_missing(stdout_text: StringView, stderr_text: StringView): bool {
+    return stdout_text.contains("bundle_missing")
+        || stderr_text.contains("bundle_missing")
+        || stderr_text.contains("agent bundle not found");
+}
+
+/// Queries `agni api SYMBOL --scope SCOPE --format json`, caches under active key.
+pub mut fn DocsIndex.query_api(
+    symbol: StringView,
+    scope: StringView,
+    project_dir: StringView
+): (DocsQueryStatus, DocEntry?, String) {
+    let start = Instant::now();
+    let key_str = self.active_key.to_key_string();
+
+    // Check cache first (<1ms).
+    var i: usize = 0;
+    while (i < self.api_entries.len()) {
+        let e = &self.api_entries[i];
+        if (e.cache_key.view() == key_str.view()
+            && (e.name.view() == symbol || e.qualified_path.view() == symbol)) {
+            self.cache_hits = self.cache_hits + 1;
+            self.last_lookup_micros = start.elapsed().as_micros();
+            return (.ok, e.clone_entry(), String::new());
+        }
+        i = i + 1;
+    }
+
+    self.cache_misses = self.cache_misses + 1;
+    let base_cmd = Command::new(self.agni_exe.view())
+        .arg("api")
+        .arg(symbol)
+        .arg("--scope")
+        .arg(scope)
+        .arg("--format")
+        .arg("json");
+    let out_res = if (!project_dir.is_empty()) {
+        (move base_cmd).cwd(project_dir).output()
+    } else {
+        base_cmd.output()
+    };
+
+    let out = match move out_res {
+        ok(o) => move o,
+        err(e) => {
+            self.last_lookup_micros = start.elapsed().as_micros();
+            return (.cli_error, null, String::from(e.description()));
+        },
+    };
+    let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+    let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+
+    if (is_bundle_missing(stdout_s.view(), stderr_s.view())) {
+        self.last_lookup_micros = start.elapsed().as_micros();
+        return (.bundle_missing, null, String::from("agent bundle not installed; set AGNI_AGENT_BUNDLE_DIR for stdlib bundle"));
+    }
+    if (!out.status.success()) {
+        self.last_lookup_micros = start.elapsed().as_micros();
+        let msg = if (!stderr_s.is_empty()) { move stderr_s } else { move stdout_s };
+        return (.not_found, null, move msg);
+    }
+
+    let opts = Options::default();
+    let doc = match Document::from_bytes(move out.stdout, &opts) {
+        ok(d) => move d,
+        err(e) => {
+            self.last_lookup_micros = start.elapsed().as_micros();
+            return (.cli_error, null, String::from(e.description()));
+        },
+    };
+
+    let data = doc.root().get("data");
+    var status_s: StringView = "";
+    if let sv = doc.root().get("status").as_str() {
+        status_s = sv;
+    }
+    if (status_s != "ok") {
+        self.last_lookup_micros = start.elapsed().as_micros();
+        return (.not_found, null, move stdout_s);
+    }
+
+    var doc_text: StringView = "";
+    if let dt = data.get("doc").as_str() { doc_text = dt; }
+    var summary_text: StringView = "";
+    if let st = data.get("summary").as_str() { summary_text = st; }
+    var line_num: usize = 0;
+    if let ln = data.pointer("/source/line").as_u64() { line_num = ln as usize; }
+
+    var id_s = symbol;
+    if let v = data.get("id").as_str() { id_s = v; }
+    var name_s = symbol;
+    if let v = data.get("name").as_str() { name_s = v; }
+    var path_s = symbol;
+    if let v = data.get("path").as_str() { path_s = v; }
+    var kind_s: StringView = "";
+    if let v = data.get("kind").as_str() { kind_s = v; }
+    var mod_s: StringView = "";
+    if let v = data.get("module").as_str() { mod_s = v; }
+    var sig_s: StringView = "";
+    if let v = data.get("signature").as_str() { sig_s = v; }
+    var src_path_s: StringView = "";
+    if let v = data.pointer("/source/path").as_str() { src_path_s = v; }
+
+    let entry = DocEntry {
+        cache_key: move key_str,
+        id: String::from(id_s),
+        name: String::from(name_s),
+        qualified_path: String::from(path_s),
+        kind: String::from(kind_s),
+        module_path: String::from(mod_s),
+        signature: String::from(sig_s),
+        summary: String::from(summary_text),
+        doc: String::from(doc_text),
+        source_path: String::from(src_path_s),
+        line: line_num,
+        has_missing_docs: doc_text.is_empty() && summary_text.is_empty(),
+        example_status: .none,
+        origin: String::from("agni_api"),
+    };
+    let cloned = entry.clone_entry();
+    self.api_entries.push(move entry);
+    self.last_lookup_micros = start.elapsed().as_micros();
+    return (.ok, move cloned, String::new());
+}
+
+/// Runs real `agni doc FILE.agni --format json` and indexes every exported item.
+/// Explicitly flags `has_missing_docs` and `example_status`.
+pub mut fn DocsIndex.index_doc_file(file_path: StringView): (DocsQueryStatus, usize, String) {
+    let key_str = self.active_key.to_key_string();
+    let out = match Command::new(self.agni_exe.view())
+        .arg("doc")
+        .arg(file_path)
+        .arg("--format")
+        .arg("json")
+        .output() {
+        ok(o) => move o,
+        err(e) => { return (.cli_error, 0, String::from(e.description())); },
+    };
+
+    if (out.stdout.len() == 0) {
+        return (.cli_error, 0, String::from_utf8_lossy(out.stderr.as_slice()));
+    }
+
+    let opts = Options::default();
+    let doc = match Document::from_bytes(move out.stdout, &opts) {
+        ok(d) => move d,
+        err(e) => { return (.cli_error, 0, String::from(e.description())); },
+    };
+
+    var added: usize = 0;
+    let mods = doc.root().get("modules");
+    let mod_count = mods.len();
+    var mi: usize = 0;
+    while (mi < mod_count) {
+        let m = mods.at(mi);
+        var mod_path: StringView = "";
+        if let mp = m.get("path").as_str() { mod_path = mp; }
+        let items = m.get("items");
+        let icount = items.len();
+        var ii: usize = 0;
+        while (ii < icount) {
+            let item = items.at(ii);
+            var doc_text: StringView = "";
+            if let v = item.get("doc").as_str() { doc_text = v; }
+            var summary_text: StringView = "";
+            if let v = item.get("summary").as_str() { summary_text = v; }
+            let examples_len = item.get("examples").len();
+            let ex_status = if (examples_len > 0) { ExampleStatus::unverified } else { ExampleStatus::none };
+            var line_num: usize = 0;
+            if let v = item.get("line").as_u64() { line_num = v as usize; }
+            var id_sv: StringView = "";
+            if let v = item.get("id").as_str() { id_sv = v; }
+            let id_s = String::from(id_sv);
+            var name_sv: StringView = "";
+            if let v = item.get("name").as_str() { name_sv = v; }
+            let name_s = String::from(name_sv);
+            var kind_sv: StringView = "";
+            if let v = item.get("kind").as_str() { kind_sv = v; }
+            var sig_sv: StringView = "";
+            if let v = item.get("signature").as_str() { sig_sv = v; }
+            var file_sv = file_path;
+            if let v = item.get("file").as_str() { file_sv = v; }
+
+            // Skip duplicate entries already indexed under same key + id.
+            var exists = false;
+            var k: usize = 0;
+            while (k < self.api_entries.len()) {
+                if (self.api_entries[k].cache_key.view() == key_str.view()
+                    && self.api_entries[k].id.view() == id_s.view()) {
+                    exists = true;
+                    break;
+                }
+                k = k + 1;
+            }
+            if (!exists && !name_s.is_empty()) {
+                self.api_entries.push(DocEntry {
+                    cache_key: key_str.clone(),
+                    id: id_s.clone(),
+                    name: move name_s,
+                    qualified_path: move id_s,
+                    kind: String::from(kind_sv),
+                    module_path: String::from(mod_path),
+                    signature: String::from(sig_sv),
+                    summary: String::from(summary_text),
+                    doc: String::from(doc_text),
+                    source_path: String::from(file_sv),
+                    line: line_num,
+                    has_missing_docs: doc_text.is_empty() && summary_text.is_empty(),
+                    example_status: ex_status,
+                    origin: String::from("agni_doc"),
+                });
+                added = added + 1;
+            }
+            ii = ii + 1;
+        }
+        mi = mi + 1;
+    }
+    return (.ok, added, String::new());
+}
+
+/// Queries `agni explain CODE --format json` and caches result under active key.
+pub mut fn DocsIndex.query_explain(code: StringView): (DocsQueryStatus, DiagnosticExplain?, String) {
+    let start = Instant::now();
+    let key_str = self.active_key.to_key_string();
+
+    var i: usize = 0;
+    while (i < self.explains.len()) {
+        if (self.explains[i].cache_key.view() == key_str.view()
+            && self.explains[i].code.view() == code) {
+            self.cache_hits = self.cache_hits + 1;
+            self.last_lookup_micros = start.elapsed().as_micros();
+            return (.ok, self.explains[i].clone_explain(), String::new());
+        }
+        i = i + 1;
+    }
+
+    self.cache_misses = self.cache_misses + 1;
+    let out = match Command::new(self.agni_exe.view())
+        .arg("explain")
+        .arg(code)
+        .arg("--format")
+        .arg("json")
+        .output() {
+        ok(o) => move o,
+        err(e) => {
+            self.last_lookup_micros = start.elapsed().as_micros();
+            return (.cli_error, null, String::from(e.description()));
+        },
+    };
+    if (!out.status.success() || out.stdout.len() == 0) {
+        self.last_lookup_micros = start.elapsed().as_micros();
+        return (.not_found, null, String::from_utf8_lossy(out.stderr.as_slice()));
+    }
+
+    let opts = Options::default();
+    let doc = match Document::from_bytes(move out.stdout, &opts) {
+        ok(d) => move d,
+        err(e) => {
+            self.last_lookup_micros = start.elapsed().as_micros();
+            return (.cli_error, null, String::from(e.description()));
+        },
+    };
+    let root = doc.root();
+    var status_s: StringView = "";
+    if let sv = root.get("status").as_str() { status_s = sv; }
+    if (status_s != "ok") {
+        self.last_lookup_micros = start.elapsed().as_micros();
+        return (.not_found, null, String::from("diagnostic code not found"));
+    }
+
+    let data = root.get("data");
+    var rec_code = code;
+    if let v = data.get("code").as_str() { rec_code = v; }
+    var rec_meaning: StringView = "";
+    if let v = data.get("meaning").as_str() { rec_meaning = v; }
+    var rec_link: StringView = "";
+    if let v = data.get("manual_link").as_str() { rec_link = v; }
+    var rec_ver: StringView = "";
+    if let v = root.pointer("/toolchain/version").as_str() { rec_ver = v; }
+    let rec = DiagnosticExplain {
+        cache_key: move key_str,
+        code: String::from(rec_code),
+        meaning: String::from(rec_meaning),
+        manual_link: String::from(rec_link),
+        toolchain_version: String::from(rec_ver),
+        reference_count: data.get("references").len(),
+        guide_topic_count: data.get("guide_topics").len(),
+        example_id_count: data.get("example_ids").len(),
+    };
+    let cloned = rec.clone_explain();
+    self.explains.push(move rec);
+    self.last_lookup_micros = start.elapsed().as_micros();
+    return (.ok, move cloned, String::new());
+}
+
+/// Runs real `agni guide [TOPIC]` surfacing `bundle_missing` honestly when bundle is absent.
+pub mut fn DocsIndex.query_guide(topic: StringView): CliDocResponse {
+    let start = Instant::now();
+    let base_cmd = Command::new(self.agni_exe.view()).arg("guide");
+    let out_res = if (!topic.is_empty()) {
+        (move base_cmd).arg(topic).output()
+    } else {
+        base_cmd.output()
+    };
+    match move out_res {
+        ok(out) => {
+            let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+            let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+            let elapsed = start.elapsed().as_micros();
+            if (is_bundle_missing(stdout_s.view(), stderr_s.view())) {
+                return CliDocResponse {
+                    status: .bundle_missing,
+                    source: String::from("agni_guide"),
+                    body: move stderr_s,
+                    entries: ArrayList<DocEntry>::new(),
+                    elapsed_micros: elapsed,
+                    cache_hit: false,
+                };
+            }
+            let st = if (out.status.success()) { DocsQueryStatus::ok } else { DocsQueryStatus::cli_error };
+            let body = if (!stdout_s.is_empty()) { move stdout_s } else { move stderr_s };
+            return CliDocResponse {
+                status: st,
+                source: String::from("agni_guide"),
+                body: move body,
+                entries: ArrayList<DocEntry>::new(),
+                elapsed_micros: elapsed,
+                cache_hit: false,
+            };
+        },
+        err(e) => {
+            return CliDocResponse {
+                status: .cli_error,
+                source: String::from("agni_guide"),
+                body: String::from(e.description()),
+                entries: ArrayList<DocEntry>::new(),
+                elapsed_micros: start.elapsed().as_micros(),
+                cache_hit: false,
+            };
+        },
+    }
+}
+
+/// Runs real `agni examples [--id ID]` surfacing `bundle_missing` honestly when bundle is absent.
+pub mut fn DocsIndex.query_examples(id: StringView): CliDocResponse {
+    let start = Instant::now();
+    let base_cmd = Command::new(self.agni_exe.view()).arg("examples");
+    let out_res = if (!id.is_empty()) {
+        (move base_cmd).arg("--id").arg(id).output()
+    } else {
+        base_cmd.output()
+    };
+    match move out_res {
+        ok(out) => {
+            let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+            let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+            let elapsed = start.elapsed().as_micros();
+            if (is_bundle_missing(stdout_s.view(), stderr_s.view())) {
+                return CliDocResponse {
+                    status: .bundle_missing,
+                    source: String::from("agni_examples"),
+                    body: move stderr_s,
+                    entries: ArrayList<DocEntry>::new(),
+                    elapsed_micros: elapsed,
+                    cache_hit: false,
+                };
+            }
+            let st = if (out.status.success()) { DocsQueryStatus::ok } else { DocsQueryStatus::cli_error };
+            let body = if (!stdout_s.is_empty()) { move stdout_s } else { move stderr_s };
+            return CliDocResponse {
+                status: st,
+                source: String::from("agni_examples"),
+                body: move body,
+                entries: ArrayList<DocEntry>::new(),
+                elapsed_micros: elapsed,
+                cache_hit: false,
+            };
+        },
+        err(e) => {
+            return CliDocResponse {
+                status: .cli_error,
+                source: String::from("agni_examples"),
+                body: String::from(e.description()),
+                entries: ArrayList<DocEntry>::new(),
+                elapsed_micros: start.elapsed().as_micros(),
+                cache_hit: false,
+            };
+        },
+    }
+}
+
+/// Searches cached `agni doc` / `agni api` entries locally (<150ms) and optionally probes `agni search`.
+pub mut fn DocsIndex.search_local(query: StringView, max_results: usize): CliDocResponse {
+    let start = Instant::now();
+    let key_str = self.active_key.to_key_string();
+    let q_low = to_lower_ascii(query);
+
+    var matches = ArrayList<DocEntry>::new();
+    var i: usize = 0;
+    while (i < self.api_entries.len() && matches.len() < max_results) {
+        let e = &self.api_entries[i];
+        if (e.cache_key.view() == key_str.view()) {
+            let n_low = to_lower_ascii(e.name.view());
+            let p_low = to_lower_ascii(e.qualified_path.view());
+            let s_low = to_lower_ascii(e.signature.view());
+            let d_low = to_lower_ascii(e.summary.view());
+            if (q_low.is_empty()
+                || n_low.view().contains(q_low.view())
+                || p_low.view().contains(q_low.view())
+                || s_low.view().contains(q_low.view())
+                || d_low.view().contains(q_low.view())) {
+                matches.push(e.clone_entry());
+            }
+        }
+        i = i + 1;
+    }
+
+    let elapsed = start.elapsed().as_micros();
+    self.last_search_micros = elapsed;
+    return CliDocResponse {
+        status: .ok,
+        source: String::from("local_doc_index"),
+        body: String::new(),
+        entries: move matches,
+        elapsed_micros: elapsed,
+        cache_hit: true,
+    };
+}
+
+/// Calls real `agni search QUERY --scope <scope> --limit N --format json` with `cwd`;
+/// parses `data.items[]` into `DocEntry` records (`origin = "cli_search"`).
+/// Falls back to `local_doc_index` ONLY when CLI reports `bundle_missing` (e.g., `std` without bundle).
+pub mut fn DocsIndex.query_search(
+    query: StringView,
+    scope: StringView,
+    project_dir: StringView,
+    max_results: usize
+): CliDocResponse {
+    let start = Instant::now();
+    let key_str = self.active_key.to_key_string();
+    var lim = max_results;
+    if (lim == 0) { lim = 20; }
+    var lim_digits = ArrayList<u8>::new();
+    while (lim > 0) {
+        lim_digits.push(48 + ((lim % 10) as u8));
+        lim = lim / 10;
+    }
+    var limit_s = String::with_capacity(lim_digits.len());
+    var di = lim_digits.len();
+    while (di > 0) {
+        di = di - 1;
+        limit_s.push_byte(lim_digits[di]);
+    }
+    let eff_scope = if (scope.is_empty()) { "project" } else { scope };
+    let base_cmd = Command::new(self.agni_exe.view())
+        .arg("search")
+        .arg(query)
+        .arg("--scope")
+        .arg(eff_scope)
+        .arg("--limit")
+        .arg(limit_s.view())
+        .arg("--format")
+        .arg("json");
+    let out_res = if (!project_dir.is_empty()) {
+        (move base_cmd).cwd(project_dir).output()
+    } else {
+        base_cmd.output()
+    };
+
+    match move out_res {
+        ok(out) => {
+            let stdout_s = String::from_utf8_lossy(out.stdout.as_slice());
+            let stderr_s = String::from_utf8_lossy(out.stderr.as_slice());
+            if (is_bundle_missing(stdout_s.view(), stderr_s.view())) {
+                var local = self.search_local(query, max_results);
+                local.body = String::from("agent bundle missing; served from local agni doc index");
+                return local;
+            }
+            var entries = ArrayList<DocEntry>::new();
+            let opts = Options::default();
+            match Document::from_bytes(move out.stdout, &opts) {
+                ok(doc) => {
+                    let items = doc.root().pointer("/data/items");
+                    let count = items.len();
+                    var i: usize = 0;
+                    while (i < count) {
+                        let it = items.at(i);
+                        var path_sv: StringView = "";
+                        if let v = it.get("path").as_str() { path_sv = v; }
+                        var def_sv: StringView = path_sv;
+                        if let v = it.get("definition").as_str() { def_sv = v; }
+                        var kind_sv: StringView = "";
+                        if let v = it.get("kind").as_str() { kind_sv = v; }
+                        var mod_sv: StringView = "";
+                        if let v = it.get("module").as_str() { mod_sv = v; }
+                        var sig_sv: StringView = "";
+                        if let v = it.get("signature").as_str() { sig_sv = v; }
+                        var sum_sv: StringView = "";
+                        if let v = it.get("summary").as_str() { sum_sv = v; }
+                        var short_name = path_sv;
+                        if let col = path_sv.rfind("::") {
+                            short_name = path_sv.slice(col + 2, path_sv.byte_len());
+                        }
+                        entries.push(DocEntry {
+                            cache_key: key_str.clone(),
+                            id: String::from(def_sv),
+                            name: String::from(short_name),
+                            qualified_path: String::from(path_sv),
+                            kind: String::from(kind_sv),
+                            module_path: String::from(mod_sv),
+                            signature: String::from(sig_sv),
+                            summary: String::from(sum_sv),
+                            doc: String::from(sum_sv),
+                            source_path: String::new(),
+                            line: 0,
+                            has_missing_docs: sum_sv.is_empty(),
+                            example_status: .none,
+                            origin: String::from("cli_search"),
+                        });
+                        i = i + 1;
+                    }
+                },
+                err(_) => {},
+            }
+            let elapsed = start.elapsed().as_micros();
+            self.last_search_micros = elapsed;
+            let st = if (out.status.success()) { DocsQueryStatus::ok } else { DocsQueryStatus::cli_error };
+            return CliDocResponse {
+                status: st,
+                source: String::from("cli_search"),
+                body: if (!stdout_s.is_empty()) { move stdout_s } else { move stderr_s },
+                entries: move entries,
+                elapsed_micros: elapsed,
+                cache_hit: false,
+            };
+        },
+        err(_) => {
+            return self.search_local(query, max_results);
+        },
+    }
+}

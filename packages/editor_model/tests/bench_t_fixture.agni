@@ -1,0 +1,369 @@
+/// P03.2 / B08 fixture T fragmentation benchmark & head-to-head comparison against `veyl::TextDocument`.
+module main;
+
+import std::collection::ArrayList;
+import std::io;
+import std::option;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+import studio_editor_model as em;
+import veyl;
+
+struct Rng {
+    state: u64;
+}
+
+mut fn Rng.next_u64(): u64 {
+    self.state = self.state +% 0x9E3779B97F4A7C15;
+    var z = self.state;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+mut fn Rng.range(max_excl: usize): usize {
+    if (max_excl == 0) {
+        return 0;
+    }
+    return (self.next_u64() as usize) % max_excl;
+}
+
+fn push_u64(out: &mut String, val: u64) {
+    if (val == 0) {
+        out.push_str("0");
+        return;
+    }
+    var digits: u8[24] = [0; 24];
+    var len: usize = 0;
+    var v = val;
+    while (v > 0) {
+        digits[len] = (48 + (v % 10)) as u8;
+        v /= 10;
+        len += 1;
+    }
+    var rev: u8[24] = [0; 24];
+    var i: usize = 0;
+    while (i < len) {
+        rev[i] = digits[len - 1 - i];
+        i += 1;
+    }
+    out.push_str(String::from_utf8_lossy(rev[0..len]).view());
+}
+
+fn generate_fixture_t(lines: usize): String {
+    var s = String::new();
+    s.reserve(lines * 22);
+    var i: usize = 0;
+    while (i < lines) {
+        if ((i % 4) == 0) {
+            s.push_str("let val = step(i);\n");
+        } else if ((i % 4) == 1) {
+            s.push_str("fn calc(): i64 => 1;\n");
+        } else if ((i % 4) == 2) {
+            s.push_str("// comment line!\n");
+        } else {
+            s.push_str("var acc = val + 2;\n");
+        }
+        i += 1;
+    }
+    return s;
+}
+
+fn sort_u64(vals: &mut ArrayList<u64>) {
+    let n = vals.len();
+    var gap = n / 2;
+    while (gap > 0) {
+        var i = gap;
+        while (i < n) {
+            let tmp = vals[i];
+            var j = i;
+            while (j >= gap && vals[j - gap] > tmp) {
+                vals[j] = vals[j - gap];
+                j -= gap;
+            }
+            vals[j] = tmp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn percentile_u64(sorted: Slice<u64>, pct: usize): u64 {
+    if (sorted.is_empty()) {
+        return 0;
+    }
+    let idx = (sorted.len() * pct) / 100;
+    if (idx >= sorted.len()) {
+        return sorted[sorted.len() - 1];
+    }
+    return sorted[idx];
+}
+
+fn test_fixture_t_and_veyl_compare() {
+    let fixture = generate_fixture_t(100000);
+    let key = em::DocumentKey { workspace_id: 1, file_id: 100, open_generation: 1 };
+    var buf = em::DocumentBuffer::from_str(key, fixture.view());
+    assert(buf.doc.piece_count() == 1, "fixture T starts as 1 initial piece");
+    assert(buf.doc.line_count() == 100001, "100,000 newlines -> 100,001 lines");
+
+    // Register persistent anchors covering left & right affinity across fixture T.
+    let a_start = buf.add_anchor(0, .left).expect("anchor start");
+    let a_mid_l = buf.add_anchor(buf.doc.line_start_byte(50000), .left).expect("anchor mid left");
+    let a_mid_r = buf.add_anchor(buf.doc.line_start_byte(50000), .right).expect("anchor mid right");
+    let a_end = buf.add_anchor(buf.doc.byte_len(), .right).expect("anchor end");
+
+    var rng = Rng { state: 1729 };
+    var commit_us = ArrayList<u64>::new();
+    var lookup_us = ArrayList<u64>::new();
+    commit_us.reserve(20000);
+    lookup_us.reserve(20000);
+
+    var decile_commit_all = ArrayList<ArrayList<u64>>::new();
+    var decile_lookup_all = ArrayList<ArrayList<u64>>::new();
+    var di: usize = 0;
+    while (di < 10) {
+        var dc = ArrayList<u64>::new();
+        dc.reserve(2000);
+        decile_commit_all.push(move dc);
+        var dl = ArrayList<u64>::new();
+        dl.reserve(2000);
+        decile_lookup_all.push(move dl);
+        di += 1;
+    }
+
+    var decile_pieces: usize[10] = [0; 10];
+    var ts: u64 = 100;
+    let total_edits: usize = 20000;
+    var local_anchor: usize = buf.doc.line_start_byte(50000);
+
+    var step: usize = 0;
+    while (step < total_edits) {
+        ts += 600;
+        let is_dispersed = step < 10000;
+        let mode = step % 10;
+
+        let t0 = Instant::now();
+        if (mode == 8 && buf.undo_depth() > 0) {
+            discard buf.undo();
+        } else if (mode == 9 && buf.redo_depth() > 0) {
+            discard buf.redo();
+        } else {
+            let max_line = buf.doc.line_count() - 1;
+            var pos: usize = 0;
+            if (is_dispersed) {
+                let target_line = rng.range(max_line);
+                pos = buf.doc.line_start_byte(target_line);
+            } else {
+                if (local_anchor > buf.doc.byte_len()) {
+                    local_anchor = buf.doc.byte_len() / 2;
+                }
+                let jitter = rng.range(32);
+                pos = local_anchor + jitter;
+                if (pos > buf.doc.byte_len()) {
+                    pos = buf.doc.byte_len();
+                }
+                while (pos > 0 && !buf.doc.is_cursor_boundary(pos)) {
+                    pos -= 1;
+                }
+            }
+
+            var chs = ArrayList<em::TextChange>::new();
+            if (mode <= 3) {
+                chs.push(em::TextChange {
+                    start_byte: pos,
+                    end_byte_exclusive: pos,
+                    inserted: String::from("abc\n"),
+                });
+            } else if (mode <= 5) {
+                var e = pos + 3;
+                if (e > buf.doc.byte_len()) {
+                    e = buf.doc.byte_len();
+                }
+                while (e > pos && !buf.doc.is_cursor_boundary(e)) {
+                    e -= 1;
+                }
+                chs.push(em::TextChange {
+                    start_byte: pos,
+                    end_byte_exclusive: e,
+                    inserted: String::from("XY"),
+                });
+            } else {
+                var e = pos + 2;
+                if (e > buf.doc.byte_len()) {
+                    e = buf.doc.byte_len();
+                }
+                while (e > pos && !buf.doc.is_cursor_boundary(e)) {
+                    e -= 1;
+                }
+                if (e > pos) {
+                    chs.push(em::TextChange {
+                        start_byte: pos,
+                        end_byte_exclusive: e,
+                        inserted: String::new(),
+                    });
+                } else {
+                    chs.push(em::TextChange {
+                        start_byte: pos,
+                        end_byte_exclusive: pos,
+                        inserted: String::from("z"),
+                    });
+                }
+            }
+
+            let origin: em::EditOrigin = if (is_dispersed) { .command } else { .user_typing };
+            let tx = buf.make_tx(origin, move chs, ArrayList<em::Caret>::new(), ArrayList<em::Caret>::new(), ts);
+            discard buf.apply(move tx).expect("bench T apply");
+        }
+        let dt_c = t0.elapsed().as_micros();
+        commit_us.push(dt_c);
+
+        let probe_line = rng.range(buf.doc.line_count());
+        let l0 = Instant::now();
+        let ls = buf.doc.line_start_byte(probe_line);
+        let lc = buf.doc.byte_to_line_col(ls);
+        let dt_l = l0.elapsed().as_micros();
+        lookup_us.push(dt_l);
+        assert(lc.line == probe_line && lc.col == 0, "bench lookup line exact");
+
+        let dec = (step * 10) / total_edits;
+        decile_commit_all[dec].push(dt_c);
+        decile_lookup_all[dec].push(dt_l);
+        decile_pieces[dec] = buf.doc.piece_count();
+        step += 1;
+    }
+
+    assert(buf.doc.check_invariants(), "AVL invariants hold after 20k T edits");
+    assert(buf.anchor_offset(a_start).expect("a_start") <= buf.doc.byte_len(), "a_start in bounds");
+    assert(buf.anchor_offset(a_mid_l).expect("a_mid_l") <= buf.anchor_offset(a_mid_r).expect("a_mid_r"), "left <= right anchor");
+    assert(buf.anchor_offset(a_end).expect("a_end") == buf.doc.byte_len(), "a_end tracks EOF");
+
+    // Verify per-decile B08 budgets (including post-fragmentation d9).
+    var d9_c_p95: u64 = 0;
+    var d9_c_p99: u64 = 0;
+    var d9_l_p95: u64 = 0;
+    var dk: usize = 0;
+    while (dk < 10) {
+        sort_u64(&mut decile_commit_all[dk]);
+        sort_u64(&mut decile_lookup_all[dk]);
+        let dc_p95 = percentile_u64(decile_commit_all[dk].as_slice(), 95);
+        let dc_p99 = percentile_u64(decile_commit_all[dk].as_slice(), 99);
+        let dl_p95 = percentile_u64(decile_lookup_all[dk].as_slice(), 95);
+        if (dk == 9) {
+            d9_c_p95 = dc_p95;
+            d9_c_p99 = dc_p99;
+            d9_l_p95 = dl_p95;
+        }
+        assert(dc_p95 < 1000, "B08 per-decile commit p95 < 1000 us");
+        assert(dc_p99 < 4000, "B08 per-decile commit p99 < 4000 us");
+        assert(dl_p95 < 100, "B08 per-decile lookup p95 < 100 us");
+        dk += 1;
+    }
+
+    sort_u64(&mut commit_us);
+    sort_u64(&mut lookup_us);
+    let c_p50 = percentile_u64(commit_us.as_slice(), 50);
+    let c_p95 = percentile_u64(commit_us.as_slice(), 95);
+    let c_p99 = percentile_u64(commit_us.as_slice(), 99);
+    let l_p50 = percentile_u64(lookup_us.as_slice(), 50);
+    let l_p95 = percentile_u64(lookup_us.as_slice(), 95);
+    let l_p99 = percentile_u64(lookup_us.as_slice(), 99);
+
+    // Head-to-head: stock `veyl::TextDocument` vs `StudioDocument` on 500 dispersed edits.
+    var vdoc = veyl::TextDocument::from_str(fixture.view());
+    var vrng = Rng { state: 1729 };
+    let v_start = Instant::now();
+    var vi: usize = 0;
+    while (vi < 500) {
+        let off = vrng.range(vdoc.byte_len());
+        discard vdoc.insert(off, "x\n");
+        discard vdoc.line_start_byte(vrng.range(vdoc.line_count()));
+        vi += 1;
+    }
+    let veyl_500_ms = v_start.elapsed().as_millis();
+
+    var sdoc = em::StudioDocument::from_str(fixture.view());
+    var srng = Rng { state: 1729 };
+    let s_start = Instant::now();
+    var si: usize = 0;
+    while (si < 500) {
+        let off = srng.range(sdoc.byte_len());
+        discard sdoc.insert_raw(off, "x\n").expect("sdoc ins");
+        discard sdoc.line_start_byte(srng.range(sdoc.line_count()));
+        si += 1;
+    }
+    let studio_500_ms = s_start.elapsed().as_millis();
+
+    var msg = String::from("FIXTURE_T pieces=");
+    push_u64(&mut msg, buf.doc.piece_count() as u64);
+    msg.push_str(" h=");
+    push_u64(&mut msg, buf.doc.tree_height() as u64);
+    msg.push_str(" d0=");
+    push_u64(&mut msg, decile_pieces[0] as u64);
+    msg.push_str(" d4=");
+    push_u64(&mut msg, decile_pieces[4] as u64);
+    msg.push_str(" d9=");
+    push_u64(&mut msg, decile_pieces[9] as u64);
+    msg.push_str(" d9_us(c95=");
+    push_u64(&mut msg, d9_c_p95);
+    msg.push_str(",c99=");
+    push_u64(&mut msg, d9_c_p99);
+    msg.push_str(",l95=");
+    push_u64(&mut msg, d9_l_p95);
+    msg.push_str(") commit_us(p50=");
+    push_u64(&mut msg, c_p50);
+    msg.push_str(",p95=");
+    push_u64(&mut msg, c_p95);
+    msg.push_str(",p99=");
+    push_u64(&mut msg, c_p99);
+    msg.push_str(") lookup_us(p50=");
+    push_u64(&mut msg, l_p50);
+    msg.push_str(",p95=");
+    push_u64(&mut msg, l_p95);
+    msg.push_str(",p99=");
+    push_u64(&mut msg, l_p99);
+    msg.push_str(") h2h_500ms(veyl=");
+    push_u64(&mut msg, veyl_500_ms);
+    msg.push_str(",studio=");
+    push_u64(&mut msg, studio_500_ms);
+    msg.push_str(")\n");
+    discard io::stdout().write_str(msg.view());
+
+    // B08 budgets (strictly enforced).
+    assert(c_p95 < 1000, "B08: commit p95 must be < 1000 us");
+    assert(c_p99 < 4000, "B08: commit p99 must be < 4000 us");
+    assert(l_p95 < 100, "B08: indexed lookup p95 must be < 100 us");
+}
+
+fn test_xl_1mib_unbroken_line() {
+    var big = String::new();
+    big.reserve(1048576 + 16);
+    var i: usize = 0;
+    while (i < 16384) {
+        big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        i += 1;
+    }
+    var doc = em::StudioDocument::from_str(big.view());
+    assert(doc.byte_len() == 1048576, "1 MiB single line");
+    assert(doc.line_count() == 1, "1 unbroken line");
+    let t0 = Instant::now();
+    discard doc.insert_raw(524288, "MIDDLE").expect("insert middle 1MiB line");
+    let dt_us = t0.elapsed().as_micros();
+    assert(doc.byte_len() == 1048582, "len updated");
+    assert(doc.slice_range(524288, 524294).expect("slice middle") == "MIDDLE", "middle text exact");
+    assert(dt_us < 1000, "1 MiB line insert < 1 ms");
+
+    // Indexed UTF-16 lookup on 1 MiB unbroken line must be < 100 us (no full-line copy!).
+    let u0 = Instant::now();
+    let p_mid = doc.byte_to_line_utf16(1000000).expect("1MiB byte_to_line_utf16");
+    let b_back = doc.line_utf16_to_byte(0, p_mid.col).expect("1MiB line_utf16_to_byte");
+    let u16_us = u0.elapsed().as_micros();
+    assert(p_mid.line == 0 && p_mid.col == 1000000 && b_back == 1000000, "1MiB UTF-16 roundtrip exact");
+    assert(u16_us < 100, "1 MiB unbroken line UTF-16 lookup < 100 us");
+}
+
+fn main() {
+    test_fixture_t_and_veyl_compare();
+    test_xl_1mib_unbroken_line();
+}

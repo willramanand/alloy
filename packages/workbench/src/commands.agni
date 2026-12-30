@@ -1,0 +1,591 @@
+/// Typed command dispatcher, editable keymap with conflict detection, context
+/// predicates, palette prefix routing, and deterministic Escape unwind ordering.
+module commands;
+
+import seam::CommandAction;
+import seam::CommandRegistry;
+import seam::CommandSpec;
+import seam::KeyChord;
+import seam::Modifier;
+import seam::Modifiers;
+import seam::NamedKey;
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+// Canonical command IDs (Section 3.2).
+pub const CMD_FILE_SAVE: StringView = "studio.file.save";
+pub const CMD_TEST_RUN_AT_CURSOR: StringView = "studio.test.runAtCursor";
+pub const CMD_INSPECT_OWNERSHIP: StringView = "studio.inspect.ownership";
+pub const CMD_PALETTE_FILES: StringView = "studio.palette.files";
+pub const CMD_PALETTE_COMMANDS: StringView = "studio.palette.commands";
+pub const CMD_SEARCH_EVERYWHERE: StringView = "studio.search.everywhere";
+pub const CMD_CONTEXT_ACTIONS: StringView = "studio.edit.contextActions";
+pub const CMD_RENAME: StringView = "studio.refactor.rename";
+pub const CMD_GOTO_DEFINITION: StringView = "studio.nav.definition";
+pub const CMD_TAB_RESTORE: StringView = "studio.tab.restore";
+pub const CMD_BUILD_RUN: StringView = "studio.build.run";
+pub const CMD_DEBUG_START: StringView = "studio.debug.start";
+pub const CMD_DEBUG_STOP: StringView = "studio.debug.stop";
+pub const CMD_ESCAPE_UNWIND: StringView = "studio.ui.escape";
+pub const CMD_VIEW_SPLIT: StringView = "studio.view.split";
+pub const CMD_DOCK_LEFT_TOGGLE: StringView = "studio.dock.left.toggle";
+pub const CMD_DOCK_RIGHT_TOGGLE: StringView = "studio.dock.right.toggle";
+pub const CMD_PANEL_BOTTOM_TOGGLE: StringView = "studio.panel.bottom.toggle";
+pub const CMD_KEYMAP_RESET: StringView = "studio.keymap.reset";
+
+// Context predicate bitflags.
+pub const CTX_NONE: u32 = 0;
+pub const CTX_EDITOR_FOCUSED: u32 = 1 << 0;
+pub const CTX_TEST_VIEW_FOCUSED: u32 = 1 << 1;
+pub const CTX_PALETTE_OPEN: u32 = 1 << 2;
+pub const CTX_DIALOG_OPEN: u32 = 1 << 3;
+pub const CTX_POPUP_OPEN: u32 = 1 << 4;
+pub const CTX_COMPOSING_IME: u32 = 1 << 5;
+pub const CTX_TRUSTED: u32 = 1 << 6;
+pub const CTX_HAS_SELECTION: u32 = 1 << 7;
+
+/// Palette search category inferred from leading prefix (`>`, `@`, `:`).
+pub enum PaletteCategory: u8 impl Copy {
+    files = 0,
+    commands = 1,
+    symbols = 2,
+    line_jump = 3,
+}
+
+/// Execution policy required before dispatching a command.
+pub enum ExecutionPolicy: u8 impl Copy {
+    local_only = 0,
+    requires_trust = 1,
+}
+
+/// Escape dismissal target ordered from innermost transient interaction outward.
+pub enum EscapeUnwindTarget: u8 impl Copy {
+    none = 0,
+    composition = 1,
+    popup = 2,
+    palette = 3,
+    dialog = 4,
+    panel = 5,
+}
+
+/// Typed command descriptor registered in `CommandDispatcher`.
+pub struct CommandDescriptor {
+    pub id: String;
+    pub name: String;
+    pub group: String;
+    pub required_context: u32;
+    pub arg_type: String;
+    pub default_chord: KeyChord?;
+    pub active_chord: KeyChord?;
+    pub policy: ExecutionPolicy;
+    pub unavailable_reason: String;
+}
+
+/// Detected shortcut binding conflict between two commands.
+pub struct KeymapConflict {
+    pub chord: KeyChord;
+    pub cmd_a: String;
+    pub cmd_b: String;
+}
+
+/// Outcome of attempting to dispatch a command or key chord.
+pub struct CommandDispatchResult {
+    pub executed: bool;
+    pub suppressed_for_ime: bool;
+    pub command_id: String;
+    pub blocked_reason: String;
+}
+
+fn contains_ascii_ci(hay: StringView, needle: StringView): bool {
+    let hb = hay.bytes();
+    let nb = needle.bytes();
+    if (nb.is_empty()) {
+        return true;
+    }
+    if (nb.len() > hb.len()) {
+        return false;
+    }
+    for (var i: usize = 0; i + nb.len() <= hb.len(); i += 1) {
+        var matched = true;
+        for (j in 0..nb.len()) {
+            var hc = hb[i + j];
+            var nc = nb[j];
+            if (hc >= b'A' && hc <= b'Z') {
+                hc += 32;
+            }
+            if (nc >= b'A' && nc <= b'Z') {
+                nc += 32;
+            }
+            if (hc != nc) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Resolves palette category and normalized search text from explicit prefix.
+pub fn parse_palette_query(raw: StringView): (PaletteCategory, StringView) {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with(">")) {
+        return (PaletteCategory::commands, trimmed.slice(1, trimmed.byte_len()).trim());
+    }
+    if (trimmed.starts_with("@")) {
+        return (PaletteCategory::symbols, trimmed.slice(1, trimmed.byte_len()).trim());
+    }
+    if (trimmed.starts_with(":")) {
+        return (PaletteCategory::line_jump, trimmed.slice(1, trimmed.byte_len()).trim());
+    }
+    return (PaletteCategory::files, trimmed);
+}
+
+/// Computes the topmost transient interaction to dismiss on `Escape`.
+/// Order per spec Section 3.2: composition -> popup -> palette -> dialog -> panel.
+pub fn unwind_escape(
+    has_composition: bool,
+    has_popup: bool,
+    has_palette: bool,
+    has_dialog: bool,
+    has_bottom_panel: bool,
+): EscapeUnwindTarget {
+    if (has_composition) {
+        return EscapeUnwindTarget::composition;
+    }
+    if (has_popup) {
+        return EscapeUnwindTarget::popup;
+    }
+    if (has_palette) {
+        return EscapeUnwindTarget::palette;
+    }
+    if (has_dialog) {
+        return EscapeUnwindTarget::dialog;
+    }
+    if (has_bottom_panel) {
+        return EscapeUnwindTarget::panel;
+    }
+    return EscapeUnwindTarget::none;
+}
+
+/// Unified command dispatcher owning descriptors, editable keymap, conflict detector,
+/// and content-free command history (opaque IDs only).
+pub struct CommandDispatcher {
+    pub descriptors: ArrayList<CommandDescriptor>;
+    pub history_ids: ArrayList<String>;
+    max_history: usize;
+}
+
+/// Creates a `CommandDispatcher` populated with Agni Studio core commands.
+pub fn CommandDispatcher::with_defaults(): CommandDispatcher {
+    var d = CommandDispatcher {
+        descriptors: ArrayList<CommandDescriptor>::new(),
+        history_ids: ArrayList<String>::new(),
+        max_history: 128,
+    };
+    d.register_defaults();
+    return d;
+}
+
+mut fn CommandDispatcher.add_cmd(
+    id: StringView,
+    name: StringView,
+    group: StringView,
+    required_context: u32,
+    arg_type: StringView,
+    chord: KeyChord?,
+    policy: ExecutionPolicy,
+    unavailable_reason: StringView,
+) {
+    self.descriptors.push(
+        CommandDescriptor {
+            id: String::from(id),
+            name: String::from(name),
+            group: String::from(group),
+            required_context: required_context,
+            arg_type: String::from(arg_type),
+            default_chord: chord,
+            active_chord: chord,
+            policy: policy,
+            unavailable_reason: String::from(unavailable_reason),
+        },
+    );
+}
+
+mut fn CommandDispatcher.register_defaults() {
+    self.add_cmd(
+        CMD_FILE_SAVE,
+        "Save File",
+        "File",
+        CTX_NONE,
+        "void",
+        KeyChord::primary('S'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_PALETTE_FILES,
+        "Quick Open Files",
+        "Navigation",
+        CTX_NONE,
+        "string",
+        KeyChord::primary('P'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_PALETTE_COMMANDS,
+        "Command Palette",
+        "Navigation",
+        CTX_NONE,
+        "string",
+        KeyChord::primary_shift('P'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_SEARCH_EVERYWHERE,
+        "Search Everywhere",
+        "Navigation",
+        CTX_NONE,
+        "string",
+        null,
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_TEST_RUN_AT_CURSOR,
+        "Run Test at Cursor",
+        "Test",
+        CTX_EDITOR_FOCUSED | CTX_TRUSTED,
+        "void",
+        KeyChord::new(Modifiers::primary(), 13),
+        ExecutionPolicy::requires_trust,
+        "Requires trusted workspace and editor focus",
+    );
+    self.add_cmd(
+        CMD_INSPECT_OWNERSHIP,
+        "Inspect Ownership",
+        "Inspect",
+        CTX_EDITOR_FOCUSED,
+        "void",
+        KeyChord::primary_shift('O'),
+        ExecutionPolicy::local_only,
+        "Requires editor focus",
+    );
+    self.add_cmd(
+        CMD_CONTEXT_ACTIONS,
+        "Context Actions",
+        "Edit",
+        CTX_EDITOR_FOCUSED,
+        "void",
+        KeyChord::new(Modifiers::none().with(.alt), 13),
+        ExecutionPolicy::local_only,
+        "Requires editor focus",
+    );
+    self.add_cmd(
+        CMD_RENAME,
+        "Rename Symbol",
+        "Refactor",
+        CTX_EDITOR_FOCUSED,
+        "string",
+        KeyChord::named(Modifiers::none(), .f2),
+        ExecutionPolicy::local_only,
+        "Requires editor focus",
+    );
+    self.add_cmd(
+        CMD_GOTO_DEFINITION,
+        "Go to Definition",
+        "Navigation",
+        CTX_EDITOR_FOCUSED,
+        "void",
+        KeyChord::named(Modifiers::none(), .f12),
+        ExecutionPolicy::local_only,
+        "Requires editor focus",
+    );
+    self.add_cmd(
+        CMD_TAB_RESTORE,
+        "Restore Closed Tab",
+        "View",
+        CTX_NONE,
+        "void",
+        KeyChord::primary_shift('T'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_BUILD_RUN,
+        "Build and Run",
+        "Build",
+        CTX_TRUSTED,
+        "void",
+        KeyChord::primary_shift('B'),
+        ExecutionPolicy::requires_trust,
+        "Workspace must be trusted to run build commands",
+    );
+    self.add_cmd(
+        CMD_DEBUG_START,
+        "Start Debugging",
+        "Debug",
+        CTX_TRUSTED,
+        "void",
+        KeyChord::named(Modifiers::none(), .f5),
+        ExecutionPolicy::requires_trust,
+        "Workspace must be trusted to launch debugger",
+    );
+    self.add_cmd(
+        CMD_DEBUG_STOP,
+        "Stop Debugging",
+        "Debug",
+        CTX_TRUSTED,
+        "void",
+        KeyChord::named(Modifiers::none().with(.shift), .f5),
+        ExecutionPolicy::requires_trust,
+        "Workspace must be trusted to stop debugger",
+    );
+    self.add_cmd(
+        CMD_ESCAPE_UNWIND,
+        "Dismiss Transient UI",
+        "View",
+        CTX_NONE,
+        "void",
+        KeyChord::new(Modifiers::none(), 27),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_VIEW_SPLIT,
+        "Toggle Split Editor",
+        "View",
+        CTX_NONE,
+        "void",
+        KeyChord::new(Modifiers::primary(), b'\\'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_DOCK_LEFT_TOGGLE,
+        "Toggle Left Dock",
+        "View",
+        CTX_NONE,
+        "void",
+        KeyChord::primary('B'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_DOCK_RIGHT_TOGGLE,
+        "Toggle Right Dock",
+        "View",
+        CTX_NONE,
+        "void",
+        KeyChord::primary_shift('I'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_PANEL_BOTTOM_TOGGLE,
+        "Toggle Bottom Panel",
+        "View",
+        CTX_NONE,
+        "void",
+        KeyChord::primary('J'),
+        ExecutionPolicy::local_only,
+        "",
+    );
+    self.add_cmd(
+        CMD_KEYMAP_RESET,
+        "Reset Keymap Defaults",
+        "Settings",
+        CTX_NONE,
+        "void",
+        null,
+        ExecutionPolicy::local_only,
+        "",
+    );
+}
+
+/// Finds descriptor index by command ID.
+pub fn CommandDispatcher.find_index(id: StringView): usize? {
+    for (i in 0..self.descriptors.len()) {
+        if (self.descriptors[i].id.view() == id) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Rebinds an existing command's active key chord.
+pub mut fn CommandDispatcher.rebind(id: StringView, chord: KeyChord?): bool {
+    if let idx = self.find_index(id) {
+        self.descriptors[idx].active_chord = chord;
+        return true;
+    }
+    return false;
+}
+
+/// Restores all active key bindings to their registered defaults.
+pub mut fn CommandDispatcher.reset_keymap() {
+    for (i in 0..self.descriptors.len()) {
+        self.descriptors[i].active_chord = self.descriptors[i].default_chord;
+    }
+}
+
+/// Detects duplicate active bindings whose context masks can co-occur.
+/// Only disjoint exclusive focus contexts (`CTX_EDITOR_FOCUSED` vs `CTX_TEST_VIEW_FOCUSED`)
+/// are treated as non-conflicting; compatible flags like `CTX_TRUSTED` vs `CTX_EDITOR_FOCUSED`
+/// DO conflict.
+pub fn CommandDispatcher.detect_conflicts(): ArrayList<KeymapConflict> {
+    let exclusive_focus: u32 = CTX_EDITOR_FOCUSED | CTX_TEST_VIEW_FOCUSED;
+    var out = ArrayList<KeymapConflict>::new();
+    for (var i: usize = 0; i < self.descriptors.len(); i += 1) {
+        if let ca = self.descriptors[i].active_chord {
+            for (var j: usize = i + 1; j < self.descriptors.len(); j += 1) {
+                if let cb = self.descriptors[j].active_chord {
+                    if (ca == cb) {
+                        let ma = self.descriptors[i].required_context;
+                        let mb = self.descriptors[j].required_context;
+                        let fa = ma & exclusive_focus;
+                        let fb = mb & exclusive_focus;
+                        let disjoint_focus = fa != 0 && fb != 0 && (fa & fb) == 0;
+                        if (!disjoint_focus) {
+                            out.push(
+                                KeymapConflict {
+                                    chord: ca,
+                                    cmd_a: String::from(self.descriptors[i].id.view()),
+                                    cmd_b: String::from(self.descriptors[j].id.view()),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+mut fn CommandDispatcher.record_history(id: StringView) {
+    if (self.history_ids.len() >= self.max_history) {
+        self.history_ids.remove(0);
+    }
+    self.history_ids.push(String::from(id));
+}
+
+/// Dispatches a command by ID after checking context predicates and trust policy.
+pub mut fn CommandDispatcher.dispatch(id: StringView, ctx_flags: u32): CommandDispatchResult {
+    if let idx = self.find_index(id) {
+        let desc = &self.descriptors[idx];
+        let trust_ok = match desc.policy {
+            .local_only => true,
+            .requires_trust => (ctx_flags & CTX_TRUSTED) != 0,
+        };
+        if (!trust_ok) {
+            return CommandDispatchResult {
+                executed: false,
+                suppressed_for_ime: false,
+                command_id: String::from(id),
+                blocked_reason: String::from("workspace trust required"),
+            };
+        }
+        let req = desc.required_context;
+        if ((req & ctx_flags) != req) {
+            var reason = String::from("context predicate not satisfied");
+            if (!desc.unavailable_reason.is_empty()) {
+                reason = String::from(desc.unavailable_reason.view());
+            }
+            return CommandDispatchResult {
+                executed: false,
+                suppressed_for_ime: false,
+                command_id: String::from(id),
+                blocked_reason: move reason,
+            };
+        }
+        self.record_history(id);
+        return CommandDispatchResult {
+            executed: true,
+            suppressed_for_ime: false,
+            command_id: String::from(id),
+            blocked_reason: String::new(),
+        };
+    }
+    return CommandDispatchResult {
+        executed: false,
+        suppressed_for_ime: false,
+        command_id: String::from(id),
+        blocked_reason: String::from("unknown command"),
+    };
+}
+
+/// Routes a `KeyChord` through the active keymap.
+/// Suppresses global shortcuts while `CTX_COMPOSING_IME` is set (except Escape unwind).
+/// Evaluates all matching bindings so context-gated siblings fall through before returning blocked.
+pub mut fn CommandDispatcher.dispatch_chord(
+    chord: KeyChord,
+    ctx_flags: u32,
+): CommandDispatchResult {
+    let is_escape = chord.key == 27 && chord.mods == Modifiers::none();
+    if ((ctx_flags & CTX_COMPOSING_IME) != 0 && !is_escape) {
+        return CommandDispatchResult {
+            executed: false,
+            suppressed_for_ime: true,
+            command_id: String::new(),
+            blocked_reason: String::from("suppressed during IME composition"),
+        };
+    }
+    var last_blocked: CommandDispatchResult? = null;
+    for (i in 0..self.descriptors.len()) {
+        if let active = self.descriptors[i].active_chord {
+            if (active == chord) {
+                let id_copy = String::from(self.descriptors[i].id.view());
+                let res = self.dispatch(id_copy.view(), ctx_flags);
+                if (res.executed) {
+                    return res;
+                }
+                last_blocked = move res;
+            }
+        }
+    }
+    if let blocked = move last_blocked {
+        return blocked;
+    }
+    return CommandDispatchResult {
+        executed: false,
+        suppressed_for_ime: false,
+        command_id: String::new(),
+        blocked_reason: String::from("unbound chord"),
+    };
+}
+
+/// Searches registered commands matching `query` (case-insensitive substring).
+pub fn CommandDispatcher.search_commands(query: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let q = query.trim();
+    for (i in 0..self.descriptors.len()) {
+        let d = &self.descriptors[i];
+        if (contains_ascii_ci(d.id.view(), q) ||
+            contains_ascii_ci(d.name.view(), q) ||
+            contains_ascii_ci(d.group.view(), q)) {
+            out.push(String::from(d.id.view()));
+        }
+    }
+    return out;
+}
+
+/// Registers Studio command descriptors as custom intents in `seam::CommandRegistry`.
+pub fn CommandDispatcher.register_into_seam(reg: &mut CommandRegistry) {
+    for (i in 0..self.descriptors.len()) {
+        let d = &self.descriptors[i];
+        let id_str = String::from(d.id.view());
+        var spec = CommandSpec::new(d.id.view(), d.name.view(), d.group.view(), d.active_chord);
+        discard reg.register_intent(
+            move spec,
+            fn [move id_str](): CommandAction {
+                return CommandAction::custom { name: id_str.clone(), arg: String::new() };
+            },
+        );
+    }
+}

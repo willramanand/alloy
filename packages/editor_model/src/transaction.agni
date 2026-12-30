@@ -1,0 +1,900 @@
+/// Validated multi-cursor transactions, atomic rollback, left/right-affinity anchor remapping,
+/// grouped undo/redo with branch invalidation, immutable `DocumentSnapshot`, and single-owner
+/// `DocumentBuffer` coordinating `StudioDocument`.
+module transaction;
+
+import coords;
+import document;
+import oracle;
+import std::collection::ArrayList;
+import std::ops;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+
+/// Window for coalescing contiguous typing or delete edits into one undo group (ms).
+pub const UNDO_GROUP_WINDOW_MS: u64 = 500;
+
+/// Monotonic opaque identity for an open document within a session.
+pub struct DocumentKey: Copy, ops::Eq {
+    pub workspace_id: u64;
+    pub file_id: u64;
+    pub open_generation: u64;
+}
+
+/// Exact immutable snapshot identifier pairing a `DocumentKey` with its revision.
+pub struct SnapshotKey: Copy, ops::Eq {
+    pub doc: DocumentKey;
+    pub revision: u64;
+}
+
+/// Origin category for an editing transaction.
+pub enum EditOrigin: Copy, ops::Eq {
+    user_typing,
+    user_delete,
+    paste,
+    command,
+    ime_commit,
+    undo,
+    redo,
+    format,
+    external_reload,
+}
+
+/// Anchor affinity determining behavior on pure insert at or replacement covering the anchor.
+pub enum AnchorAffinity: Copy, ops::Eq {
+    left,
+    right,
+}
+
+/// Persistent offset anchor remapped across every committed transaction.
+pub struct Anchor: Copy, ops::Eq {
+    pub id: u64;
+    pub offset: usize;
+    pub affinity: AnchorAffinity;
+}
+
+/// Cursor selection spanning `[anchor, head]` (collapsed when `anchor == head`).
+pub struct Caret: Copy, ops::Eq {
+    pub anchor: usize;
+    pub head: usize;
+}
+
+/// Half-open byte replacement in the before-image coordinate space.
+pub struct TextChange {
+    pub start_byte: usize;
+    pub end_byte_exclusive: usize;
+    pub inserted: String;
+}
+
+/// Clones a `TextChange` deeply.
+pub fn clone_change(c: &TextChange): TextChange {
+    return TextChange {
+        start_byte: c.start_byte,
+        end_byte_exclusive: c.end_byte_exclusive,
+        inserted: c.inserted.clone(),
+    };
+}
+
+/// Clones a list of `TextChange`s.
+fn clone_changes(src: Slice<TextChange>): ArrayList<TextChange> {
+    var out = ArrayList<TextChange>::new();
+    out.reserve(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(clone_change(&src[i]));
+        i += 1;
+    }
+    return out;
+}
+
+/// Clones a list of `Caret`s.
+fn clone_carets(src: Slice<Caret>): ArrayList<Caret> {
+    var out = ArrayList<Caret>::new();
+    out.reserve(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+/// A validated multi-cursor editing transaction.
+pub struct Transaction {
+    pub id: u64;
+    pub origin: EditOrigin;
+    pub expected_revision: u64;
+    pub changes: ArrayList<TextChange>;
+    pub before_carets: ArrayList<Caret>;
+    pub after_carets: ArrayList<Caret>;
+    pub timestamp_ms: u64;
+}
+
+/// Explicit failure reason when validating or applying a `Transaction`.
+pub enum TransactionError: Copy, ops::Eq {
+    revision_mismatch,
+    empty_transaction,
+    invalid_range,
+    overlapping_changes,
+    ambiguous_insert,
+    invalid_scalar_boundary,
+    mid_crlf_boundary,
+    invalid_utf8,
+    invalid_caret,
+}
+
+/// Single emitted event per committed transaction (including undo and redo).
+pub struct ChangeEvent: Copy, ops::Eq {
+    pub doc_key: DocumentKey;
+    pub tx_id: u64;
+    pub origin: EditOrigin;
+    pub before_revision: u64;
+    pub after_revision: u64;
+    pub change_count: usize;
+    pub before_bytes: usize;
+    pub after_bytes: usize;
+    pub line_count: usize;
+}
+
+/// Owned, immutable snapshot safe to transfer across threads or async boundaries.
+pub struct DocumentSnapshot {
+    pub key: SnapshotKey;
+    pub byte_len: usize;
+    pub line_count: usize;
+    pub bom: coords::BomKind;
+    pub newline_kind: coords::NewlineKind;
+    raw_bytes: ArrayList<u8>;
+}
+
+/// Raw immutable byte slice of the snapshot.
+pub fn DocumentSnapshot.bytes(): Slice<u8> => self.raw_bytes.as_slice();
+
+/// Owned text copy of the snapshot.
+pub fn DocumentSnapshot.text(): String {
+    let sl = self.raw_bytes.as_slice();
+    match utf8::view(sl) {
+        ok(v) => {
+            return String::from(v);
+        },
+        err(_) => {
+            return String::from_utf8_lossy(sl);
+        },
+    };
+}
+
+/// Clones a list of `Anchor`s.
+fn clone_anchors(src: Slice<Anchor>): ArrayList<Anchor> {
+    var out = ArrayList<Anchor>::new();
+    out.reserve(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+/// Internal undo/redo history record storing exact forward and inverse change batches.
+struct UndoEntry {
+    origin: EditOrigin;
+    timestamp_ms: u64;
+    before_state_id: u64;
+    after_state_id: u64;
+    changes: ArrayList<TextChange>;
+    inverse_changes: ArrayList<TextChange>;
+    before_carets: ArrayList<Caret>;
+    after_carets: ArrayList<Caret>;
+    before_anchors: ArrayList<Anchor>;
+    after_anchors: ArrayList<Anchor>;
+}
+
+/// Single mutable document owner coordinating `StudioDocument`, anchors, grouped undo/redo,
+/// dirty/saved state identity, and revision monotonicity.
+pub struct DocumentBuffer {
+    pub key: DocumentKey;
+    pub doc: document::StudioDocument;
+    anchors: ArrayList<Anchor>;
+    next_anchor_id: u64;
+    next_tx_id: u64;
+    current_state_id: u64;
+    saved_state_id: u64;
+    next_state_id: u64;
+    undo_stack: ArrayList<UndoEntry>;
+    redo_stack: ArrayList<UndoEntry>;
+    can_coalesce: bool;
+    last_event: ChangeEvent?;
+}
+
+fn map_coord_err(e: coords::CoordError): TransactionError {
+    return match e {
+        .out_of_bounds => .invalid_range,
+        .inverted_range => .invalid_range,
+        .invalid_scalar_boundary => .invalid_scalar_boundary,
+        .mid_crlf_boundary => .mid_crlf_boundary,
+        .invalid_utf8 => .invalid_utf8,
+        .mid_surrogate_pair => .invalid_scalar_boundary,
+        .invalid_utf16 => .invalid_utf8,
+    };
+}
+
+/// Sorts `changes` ascending by `(start_byte, end_byte_exclusive)` using insertion sort
+/// (optimal for small/medium multi-cursor batches and guaranteed stable).
+fn sort_changes(changes: &mut ArrayList<TextChange>) {
+    let n = changes.len();
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0) {
+            let a_s = changes[j - 1].start_byte;
+            let a_e = changes[j - 1].end_byte_exclusive;
+            let b_s = changes[j].start_byte;
+            let b_e = changes[j].end_byte_exclusive;
+            if (a_s > b_s || (a_s == b_s && a_e > b_e)) {
+                let tmp = clone_change(&changes[j]);
+                changes[j] = clone_change(&changes[j - 1]);
+                changes[j - 1] = move tmp;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Sorts and deduplicates carets by `(min(anchor, head), max(anchor, head), anchor, head)`.
+pub fn merge_duplicate_carets(carets: Slice<Caret>): ArrayList<Caret> {
+    var out = clone_carets(carets);
+    let n = out.len();
+    // Insertion sort.
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0) {
+            let a = out[j - 1];
+            let b = out[j];
+            let swap = a.anchor > b.anchor || (a.anchor == b.anchor && a.head > b.head);
+            if (swap) {
+                out[j - 1] = b;
+                out[j] = a;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if (out.len() <= 1) {
+        return out;
+    }
+    var dedup = ArrayList<Caret>::new();
+    dedup.reserve(out.len());
+    dedup.push(out[0]);
+    var k: usize = 1;
+    while (k < out.len()) {
+        let prev = dedup[dedup.len() - 1];
+        let cur = out[k];
+        if (!(prev.anchor == cur.anchor && prev.head == cur.head)) {
+            dedup.push(cur);
+        }
+        k += 1;
+    }
+    return dedup;
+}
+
+/// Remaps an anchor offset across a single validated splice `[start, end) -> ins_len`.
+pub fn remap_anchor_offset(
+    offset: usize,
+    affinity: AnchorAffinity,
+    start: usize,
+    end: usize,
+    ins_len: usize
+): usize {
+    let oa = match affinity {
+        .left => oracle::OracleAffinity::left,
+        .right => oracle::OracleAffinity::right,
+    };
+    return oracle::remap_anchor_single(offset, oa, start, end, ins_len);
+}
+
+/// Creates a new `DocumentBuffer` owning `text` at revision 0.
+pub fn DocumentBuffer::from_str(key: DocumentKey, text: StringView): DocumentBuffer {
+    return DocumentBuffer {
+        key: key,
+        doc: document::StudioDocument::from_str(text),
+        anchors: ArrayList<Anchor>::new(),
+        next_anchor_id: 1,
+        next_tx_id: 1,
+        current_state_id: 0,
+        saved_state_id: 0,
+        next_state_id: 1,
+        undo_stack: ArrayList<UndoEntry>::new(),
+        redo_stack: ArrayList<UndoEntry>::new(),
+        can_coalesce: false,
+        last_event: null,
+    };
+}
+
+/// Creates an empty `DocumentBuffer` at revision 0.
+pub fn DocumentBuffer::new(key: DocumentKey): DocumentBuffer {
+    return DocumentBuffer::from_str(key, "");
+}
+
+/// Returns the current immutable `SnapshotKey`.
+pub fn DocumentBuffer.snapshot_key(): SnapshotKey {
+    return SnapshotKey { doc: self.key, revision: self.doc.revision() };
+}
+
+/// Returns the current monotonically increasing revision.
+pub fn DocumentBuffer.revision(): u64 => self.doc.revision();
+
+/// True iff the current content state differs from the last saved history state.
+pub fn DocumentBuffer.is_dirty(): bool => self.current_state_id != self.saved_state_id;
+
+/// Marks the current content state as saved.
+pub mut fn DocumentBuffer.mark_saved() {
+    self.saved_state_id = self.current_state_id;
+    self.can_coalesce = false;
+}
+
+/// Explicitly ends the active undo coalescing group (call on navigation, focus loss, etc.).
+pub mut fn DocumentBuffer.break_undo_group() {
+    self.can_coalesce = false;
+}
+
+/// Current undo stack depth.
+pub fn DocumentBuffer.undo_depth(): usize => self.undo_stack.len();
+
+/// Current redo stack depth.
+pub fn DocumentBuffer.redo_depth(): usize => self.redo_stack.len();
+
+/// Most recently emitted `ChangeEvent`, if any.
+pub fn DocumentBuffer.last_change_event(): ChangeEvent? => self.last_event;
+
+/// Captures an owned, immutable `DocumentSnapshot` at the current revision.
+pub fn DocumentBuffer.snapshot(): DocumentSnapshot {
+    return DocumentSnapshot {
+        key: self.snapshot_key(),
+        byte_len: self.doc.byte_len(),
+        line_count: self.doc.line_count(),
+        bom: self.doc.bom_kind(),
+        newline_kind: self.doc.newline_kind(),
+        raw_bytes: self.doc.to_bytes(),
+    };
+}
+
+/// Registers a persistent anchor at a validated cursor boundary and returns its ID.
+pub mut fn DocumentBuffer.add_anchor(
+    offset: usize,
+    affinity: AnchorAffinity
+): u64 fails coords::CoordError {
+    try self.doc.validate_offset(offset);
+    let id = self.next_anchor_id;
+    self.next_anchor_id += 1;
+    self.anchors.push(Anchor { id: id, offset: offset, affinity: affinity });
+    return ok(id);
+}
+
+/// Looks up the current remapped byte offset of an anchor by ID.
+pub fn DocumentBuffer.anchor_offset(id: u64): usize? {
+    var i: usize = 0;
+    while (i < self.anchors.len()) {
+        if (self.anchors[i].id == id) {
+            return self.anchors[i].offset;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Removes an anchor by ID. Returns true if found and removed.
+pub mut fn DocumentBuffer.remove_anchor(id: u64): bool {
+    var i: usize = 0;
+    while (i < self.anchors.len()) {
+        if (self.anchors[i].id == id) {
+            let last = self.anchors.len() - 1;
+            if (i != last) {
+                self.anchors[i] = self.anchors[last];
+            }
+            discard self.anchors.pop();
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Helper: constructs a simple `Transaction` at the current revision.
+pub mut fn DocumentBuffer.make_tx(
+    origin: EditOrigin,
+    changes: ArrayList<TextChange>,
+    before_carets: ArrayList<Caret>,
+    after_carets: ArrayList<Caret>,
+    timestamp_ms: u64
+): Transaction {
+    let id = self.next_tx_id;
+    self.next_tx_id += 1;
+    return Transaction {
+        id: id,
+        origin: origin,
+        expected_revision: self.doc.revision(),
+        changes: move changes,
+        before_carets: move before_carets,
+        after_carets: move after_carets,
+        timestamp_ms: timestamp_ms,
+    };
+}
+
+/// Validates every change and caret against the before-image without mutating `self.doc`.
+fn DocumentBuffer.validate_and_prepare(
+    tx: &Transaction
+): ArrayList<TextChange> fails TransactionError {
+    if (tx.expected_revision != self.doc.revision()) {
+        return err(TransactionError::revision_mismatch);
+    }
+    if (tx.changes.is_empty()) {
+        return err(TransactionError::empty_transaction);
+    }
+
+    var sorted = clone_changes(tx.changes.as_slice());
+    sort_changes(&mut sorted);
+
+    var i: usize = 0;
+    while (i < sorted.len()) {
+        let c = &sorted[i];
+        match self.doc.validate_range(c.start_byte, c.end_byte_exclusive) {
+            ok(_) => {},
+            err(e) => {
+                return err(map_coord_err(e));
+            },
+        };
+        if (!utf8::validate(c.inserted.view().bytes())) {
+            return err(TransactionError::invalid_utf8);
+        }
+        if (i > 0) {
+            let prev = &sorted[i - 1];
+            if (prev.end_byte_exclusive > c.start_byte) {
+                return err(TransactionError::overlapping_changes);
+            }
+            if (prev.start_byte == c.start_byte && prev.end_byte_exclusive == c.end_byte_exclusive && prev.start_byte == prev.end_byte_exclusive) {
+                return err(TransactionError::ambiguous_insert);
+            }
+        }
+        i += 1;
+    }
+
+    var b: usize = 0;
+    while (b < tx.before_carets.len()) {
+        let cr = tx.before_carets[b];
+        match self.doc.validate_offset(cr.anchor) {
+            ok(_) => {},
+            err(_) => {
+                return err(TransactionError::invalid_caret);
+            },
+        };
+        match self.doc.validate_offset(cr.head) {
+            ok(_) => {},
+            err(_) => {
+                return err(TransactionError::invalid_caret);
+            },
+        };
+        b += 1;
+    }
+
+    return ok(sorted);
+}
+
+/// Applies sorted non-overlapping `changes` high-to-low with full rollback on unexpected failure.
+/// When `allow_crlf_split` is true (undo/redo/rollback only), permits splitting a CRLF seam that
+/// was created by joining a lone `\r` and `\n`; UTF-8 scalar boundaries are always enforced.
+mut fn DocumentBuffer.apply_sorted_high_to_low(
+    changes: Slice<TextChange>,
+    allow_crlf_split: bool
+): bool fails TransactionError {
+    var applied = ArrayList<TextChange>::new();
+    var idx = changes.len();
+    while (idx > 0) {
+        idx -= 1;
+        let c = &changes[idx];
+        var old_text = String::new();
+        if (c.end_byte_exclusive > c.start_byte) {
+            let del_res = if (allow_crlf_split) {
+                self.doc.delete_raw_scalar(c.start_byte, c.end_byte_exclusive)
+            } else {
+                self.doc.delete_raw(c.start_byte, c.end_byte_exclusive)
+            };
+            match move del_res {
+                ok(removed) => {
+                    old_text = move removed;
+                },
+                err(e) => {
+                    self.rollback_applied(applied.as_slice());
+                    return err(map_coord_err(e));
+                },
+            };
+        }
+        let ins_len = c.inserted.view().bytes().len();
+        if (ins_len > 0) {
+            let ins_res = if (allow_crlf_split) {
+                self.doc.insert_raw_scalar(c.start_byte, c.inserted.view())
+            } else {
+                self.doc.insert_raw(c.start_byte, c.inserted.view())
+            };
+            match ins_res {
+                ok(_) => {},
+                err(e) => {
+                    // Restore deleted text for this step, then rollback prior steps.
+                    if (!old_text.is_empty()) {
+                        discard self.doc.insert_raw_scalar(c.start_byte, old_text.view());
+                    }
+                    self.rollback_applied(applied.as_slice());
+                    return err(map_coord_err(e));
+                },
+            };
+        }
+        applied.push(TextChange {
+            start_byte: c.start_byte,
+            end_byte_exclusive: c.start_byte + ins_len,
+            inserted: move old_text,
+        });
+    }
+    return ok(true);
+}
+
+/// Rolls back already-applied edits in reverse order (low-to-high inverse of high-to-low apply).
+mut fn DocumentBuffer.rollback_applied(applied: Slice<TextChange>) {
+    var i = applied.len();
+    while (i > 0) {
+        i -= 1;
+        let inv = &applied[i];
+        if (inv.end_byte_exclusive > inv.start_byte) {
+            discard self.doc.delete_raw_scalar(inv.start_byte, inv.end_byte_exclusive);
+        }
+        if (!inv.inserted.is_empty()) {
+            discard self.doc.insert_raw_scalar(inv.start_byte, inv.inserted.view());
+        }
+    }
+}
+
+/// Remaps all registered anchors across sorted non-overlapping `changes` from high to low.
+mut fn DocumentBuffer.remap_anchors(changes: Slice<TextChange>) {
+    if (self.anchors.is_empty()) {
+        return;
+    }
+    var ci = changes.len();
+    while (ci > 0) {
+        ci -= 1;
+        let c = &changes[ci];
+        let ins_len = c.inserted.view().bytes().len();
+        var ai: usize = 0;
+        while (ai < self.anchors.len()) {
+            var a = self.anchors[ai];
+            a.offset = remap_anchor_offset(
+                a.offset,
+                a.affinity,
+                c.start_byte,
+                c.end_byte_exclusive,
+                ins_len
+            );
+            self.anchors[ai] = a;
+            ai += 1;
+        }
+    }
+}
+
+/// Restores exact saved offsets for anchors present in `saved` (avoiding lossy clamp drift on
+/// undo/redo), while falling back to `changes` remapping for any anchor added afterwards.
+mut fn DocumentBuffer.restore_or_remap_anchors(saved: Slice<Anchor>, changes: Slice<TextChange>) {
+    if (self.anchors.is_empty()) {
+        return;
+    }
+    self.remap_anchors(changes);
+    var ai: usize = 0;
+    while (ai < self.anchors.len()) {
+        var cur = self.anchors[ai];
+        var si: usize = 0;
+        while (si < saved.len()) {
+            if (saved[si].id == cur.id) {
+                cur.offset = saved[si].offset;
+                self.anchors[ai] = cur;
+                break;
+            }
+            si += 1;
+        }
+        ai += 1;
+    }
+}
+
+/// Computes exact inverse changes in post-edit coordinates from the current before-image.
+fn DocumentBuffer.build_inverse_changes(sorted: Slice<TextChange>): ArrayList<TextChange> fails TransactionError {
+    var inv = ArrayList<TextChange>::new();
+    inv.reserve(sorted.len());
+    var shift: i64 = 0;
+    var i: usize = 0;
+    while (i < sorted.len()) {
+        let c = &sorted[i];
+        var old_text = String::new();
+        if (c.end_byte_exclusive > c.start_byte) {
+            match self.doc.slice_scalar_range(c.start_byte, c.end_byte_exclusive) {
+                ok(s) => {
+                    old_text = move s;
+                },
+                err(e) => {
+                    return err(map_coord_err(e));
+                },
+            };
+        }
+        let ins_len = c.inserted.view().bytes().len();
+        let del_len = c.end_byte_exclusive - c.start_byte;
+        let post_start = ((c.start_byte as i64) + shift) as usize;
+        inv.push(TextChange {
+            start_byte: post_start,
+            end_byte_exclusive: post_start + ins_len,
+            inserted: move old_text,
+        });
+        shift += (ins_len as i64) - (del_len as i64);
+        i += 1;
+    }
+    return ok(inv);
+}
+
+/// Attempts to coalesce a single-change typing or delete edit into the top undo entry.
+mut fn DocumentBuffer.try_coalesce_undo(
+    origin: EditOrigin,
+    timestamp_ms: u64,
+    sorted: Slice<TextChange>,
+    inv: Slice<TextChange>,
+    after_carets: Slice<Caret>,
+    after_state_id: u64
+): bool {
+    if (!self.can_coalesce || self.undo_stack.is_empty() || sorted.len() != 1) {
+        return false;
+    }
+    if (origin != .user_typing && origin != .user_delete) {
+        return false;
+    }
+    let last_idx = self.undo_stack.len() - 1;
+    if (self.undo_stack[last_idx].origin != origin || self.undo_stack[last_idx].changes.len() != 1) {
+        return false;
+    }
+    if (timestamp_ms < self.undo_stack[last_idx].timestamp_ms) {
+        return false;
+    }
+    if (timestamp_ms - self.undo_stack[last_idx].timestamp_ms > UNDO_GROUP_WINDOW_MS) {
+        return false;
+    }
+    // Never merge past the saved checkpoint if we want exact dirty-state undo restoration.
+    if (self.undo_stack[last_idx].after_state_id == self.saved_state_id) {
+        return false;
+    }
+
+    let c = &sorted[0];
+    let ic = &inv[0];
+    if (origin == .user_typing) {
+        // Pure insert immediately at the end of previous pure insert.
+        let prev_is_pure_ins = self.undo_stack[last_idx].changes[0].start_byte == self.undo_stack[last_idx].changes[0].end_byte_exclusive;
+        let cur_is_pure_ins = c.start_byte == c.end_byte_exclusive;
+        let prev_end = self.undo_stack[last_idx].inverse_changes[0].end_byte_exclusive;
+        if (prev_is_pure_ins && cur_is_pure_ins && c.start_byte == prev_end) {
+            var top = self.undo_stack.pop().expect("non-empty undo stack");
+            top.changes[0].inserted.push_str(c.inserted.view());
+            top.inverse_changes[0].end_byte_exclusive += c.inserted.view().bytes().len();
+            top.after_carets = clone_carets(after_carets);
+            top.after_anchors = clone_anchors(self.anchors.as_slice());
+            top.after_state_id = after_state_id;
+            top.timestamp_ms = timestamp_ms;
+            self.undo_stack.push(move top);
+            return true;
+        }
+        return false;
+    }
+
+    // origin == .user_delete: contiguous pure delete (backspace or forward delete).
+    let prev_is_pure_del = self.undo_stack[last_idx].changes[0].inserted.is_empty();
+    let cur_is_pure_del = c.inserted.is_empty();
+    if (!prev_is_pure_del || !cur_is_pure_del) {
+        return false;
+    }
+    let prev_start = self.undo_stack[last_idx].changes[0].start_byte;
+    let del_len = c.end_byte_exclusive - c.start_byte;
+    if (c.end_byte_exclusive == prev_start) {
+        // Backspace: prepend removed text before previous inverse text.
+        var top = self.undo_stack.pop().expect("non-empty undo stack");
+        var combined = ic.inserted.clone();
+        combined.push_str(top.inverse_changes[0].inserted.view());
+        top.inverse_changes[0].inserted = move combined;
+        top.inverse_changes[0].start_byte = c.start_byte;
+        top.inverse_changes[0].end_byte_exclusive = c.start_byte;
+        top.changes[0].start_byte = c.start_byte;
+        top.after_carets = clone_carets(after_carets);
+        top.after_anchors = clone_anchors(self.anchors.as_slice());
+        top.after_state_id = after_state_id;
+        top.timestamp_ms = timestamp_ms;
+        self.undo_stack.push(move top);
+        return true;
+    }
+    if (c.start_byte == prev_start) {
+        // Forward delete: append removed text after previous inverse text.
+        var top = self.undo_stack.pop().expect("non-empty undo stack");
+        top.inverse_changes[0].inserted.push_str(ic.inserted.view());
+        top.changes[0].end_byte_exclusive += del_len;
+        top.after_carets = clone_carets(after_carets);
+        top.after_anchors = clone_anchors(self.anchors.as_slice());
+        top.after_state_id = after_state_id;
+        top.timestamp_ms = timestamp_ms;
+        self.undo_stack.push(move top);
+        return true;
+    }
+    return false;
+}
+
+/// Validates and atomically applies a `Transaction`.
+/// On ANY error, leaves document bytes, revision, anchors, carets, and history completely unchanged.
+/// On success, increments revision exactly once, invalidates redo branch, and emits one `ChangeEvent`.
+pub mut fn DocumentBuffer.apply(tx: Transaction): ChangeEvent fails TransactionError {
+    let sorted = try self.validate_and_prepare(&tx);
+    let before_bytes = self.doc.byte_len();
+    let before_rev = self.doc.revision();
+    let inv = try self.build_inverse_changes(sorted.as_slice());
+
+    let before_carets = merge_duplicate_carets(tx.before_carets.as_slice());
+    let after_carets = merge_duplicate_carets(tx.after_carets.as_slice());
+
+    // Apply pre-validated edits atomically high-to-low.
+    // All user ranges were strictly checked for scalar and CRLF boundaries against the
+    // before-image in `validate_and_prepare`; transient delete+insert states (e.g. replacing
+    // `X` in `\rX\n` with `Y`) must not trigger spurious mid-CRLF rejection.
+    try self.apply_sorted_high_to_low(sorted.as_slice(), true);
+
+    // Validate after_carets against post-edit document bounds.
+    var ac: usize = 0;
+    while (ac < after_carets.len()) {
+        let cr = after_carets[ac];
+        let a_ok = self.doc.is_cursor_boundary(cr.anchor);
+        let h_ok = self.doc.is_cursor_boundary(cr.head);
+        if (!a_ok || !h_ok) {
+            self.rollback_applied(inv.as_slice());
+            // Note: inv is in post-edit space; apply_sorted_high_to_low expects before-image?
+            // Wait: inv maps post-edit -> before-image cleanly high-to-low.
+            return err(TransactionError::invalid_caret);
+        }
+        ac += 1;
+    }
+
+    // Commit: capture pre-edit anchors, remap anchors, increment revision once, record grouped undo.
+    let before_anchors = clone_anchors(self.anchors.as_slice());
+    self.remap_anchors(sorted.as_slice());
+    let after_anchors = clone_anchors(self.anchors.as_slice());
+    let after_rev = before_rev + 1;
+    self.doc.set_revision(after_rev);
+
+    let after_state_id = self.next_state_id;
+    self.next_state_id += 1;
+    let before_state_id = self.current_state_id;
+    self.current_state_id = after_state_id;
+
+    // Clear redo branch on any new committed mutation.
+    self.redo_stack.clear();
+
+    if (!self.try_coalesce_undo(
+        tx.origin,
+        tx.timestamp_ms,
+        sorted.as_slice(),
+        inv.as_slice(),
+        after_carets.as_slice(),
+        after_state_id
+    )) {
+        self.undo_stack.push(UndoEntry {
+            origin: tx.origin,
+            timestamp_ms: tx.timestamp_ms,
+            before_state_id: before_state_id,
+            after_state_id: after_state_id,
+            changes: move sorted,
+            inverse_changes: move inv,
+            before_carets: move before_carets,
+            after_carets: move after_carets,
+            before_anchors: move before_anchors,
+            after_anchors: move after_anchors,
+        });
+    }
+    self.can_coalesce = tx.origin == .user_typing || tx.origin == .user_delete;
+
+    let ev = ChangeEvent {
+        doc_key: self.key,
+        tx_id: tx.id,
+        origin: tx.origin,
+        before_revision: before_rev,
+        after_revision: after_rev,
+        change_count: tx.changes.len(),
+        before_bytes: before_bytes,
+        after_bytes: self.doc.byte_len(),
+        line_count: self.doc.line_count(),
+    };
+    self.last_event = ev;
+    return ok(ev);
+}
+
+/// Undoes the latest undo group, producing a fresh increasing revision and returning restored carets.
+pub mut fn DocumentBuffer.undo(): ArrayList<Caret>? {
+    if let entry = self.undo_stack.pop() {
+        let before_bytes = self.doc.byte_len();
+        let before_rev = self.doc.revision();
+        match self.apply_sorted_high_to_low(entry.inverse_changes.as_slice(), true) {
+            ok(_) => {
+                self.restore_or_remap_anchors(
+                    entry.before_anchors.as_slice(),
+                    entry.inverse_changes.as_slice()
+                );
+                let after_rev = before_rev + 1;
+                self.doc.set_revision(after_rev);
+                self.current_state_id = entry.before_state_id;
+                self.can_coalesce = false;
+                let restored = clone_carets(entry.before_carets.as_slice());
+                let tx_id = self.next_tx_id;
+                self.next_tx_id += 1;
+                self.last_event = ChangeEvent {
+                    doc_key: self.key,
+                    tx_id: tx_id,
+                    origin: .undo,
+                    before_revision: before_rev,
+                    after_revision: after_rev,
+                    change_count: entry.inverse_changes.len(),
+                    before_bytes: before_bytes,
+                    after_bytes: self.doc.byte_len(),
+                    line_count: self.doc.line_count(),
+                };
+                self.redo_stack.push(move entry);
+                return restored;
+            },
+            err(_) => {
+                // Re-push unmodified entry on unexpected error.
+                self.undo_stack.push(move entry);
+                return null;
+            },
+        };
+    }
+    return null;
+}
+
+/// Redoes the latest undone group, producing a fresh increasing revision and returning restored carets.
+pub mut fn DocumentBuffer.redo(): ArrayList<Caret>? {
+    if let entry = self.redo_stack.pop() {
+        let before_bytes = self.doc.byte_len();
+        let before_rev = self.doc.revision();
+        match self.apply_sorted_high_to_low(entry.changes.as_slice(), true) {
+            ok(_) => {
+                self.restore_or_remap_anchors(
+                    entry.after_anchors.as_slice(),
+                    entry.changes.as_slice()
+                );
+                let after_rev = before_rev + 1;
+                self.doc.set_revision(after_rev);
+                self.current_state_id = entry.after_state_id;
+                self.can_coalesce = false;
+                let restored = clone_carets(entry.after_carets.as_slice());
+                let tx_id = self.next_tx_id;
+                self.next_tx_id += 1;
+                self.last_event = ChangeEvent {
+                    doc_key: self.key,
+                    tx_id: tx_id,
+                    origin: .redo,
+                    before_revision: before_rev,
+                    after_revision: after_rev,
+                    change_count: entry.changes.len(),
+                    before_bytes: before_bytes,
+                    after_bytes: self.doc.byte_len(),
+                    line_count: self.doc.line_count(),
+                };
+                self.undo_stack.push(move entry);
+                return restored;
+            },
+            err(_) => {
+                self.redo_stack.push(move entry);
+                return null;
+            },
+        };
+    }
+    return null;
+}

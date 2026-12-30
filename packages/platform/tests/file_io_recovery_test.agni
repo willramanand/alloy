@@ -1,0 +1,720 @@
+module file_io_recovery_test;
+
+import studio_platform::{
+    ContentDigest,
+    DurabilityStatus,
+    EncodingKind,
+    FileBaseline,
+    FileIdentity,
+    JournalFaultPoint,
+    JournalRecord,
+    JournalRecordKind,
+    LinkKind,
+    NewlineKind,
+    ProcessRunner,
+    ProcessSpec,
+    ReconcileVerdict,
+    RecoveryJournal,
+    SaveFaultPoint,
+    SaveOutcome,
+    SaveStage,
+    bytes_eq,
+    capture_baseline,
+    detect_encoding,
+    detect_newlines,
+    path_is_within_root,
+    probe_file_identity,
+    reconcile_disk_state,
+    replay_file,
+    save_document_atomic,
+    sha256_bytes,
+    verify_destination_scope,
+};
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::TempDir;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+
+fn contains_bytes(hay: Slice<u8>, needle: Slice<u8>): bool {
+    if (needle.len() == 0) {
+        return true;
+    }
+    if (needle.len() > hay.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + needle.len() <= hay.len()) {
+        var matched = true;
+        for (j in 0..needle.len()) {
+            if (hay[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_exists(path: PathView): bool {
+    match fs::exists(path) {
+        ok(b) => {
+            return b;
+        },
+        err(_e) => {
+            return false;
+        },
+    }
+}
+
+fn must_read(path: PathView): ArrayList<u8> {
+    match fs::read_file(path) {
+        ok(v) => {
+            return move v;
+        },
+        err(_e) => {
+            assert(false, "fs::read_file failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_write(path: PathView, bytes: Slice<u8>) {
+    match fs::write_file(path, bytes) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "fs::write_file failed");
+        },
+    }
+}
+
+fn must_probe(path: PathView): FileIdentity {
+    match probe_file_identity(path) {
+        ok(v) => {
+            return v;
+        },
+        err(_e) => {
+            assert(false, "probe_file_identity failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_baseline(path: PathView): FileBaseline {
+    match capture_baseline(path) {
+        ok(v) => {
+            return move v;
+        },
+        err(_e) => {
+            assert(false, "capture_baseline failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_journal(path: PathView, max_bytes: u64): RecoveryJournal {
+    match RecoveryJournal::open(path, max_bytes) {
+        ok(v) => {
+            return move v;
+        },
+        err(_e) => {
+            assert(false, "RecoveryJournal::open failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_append(j: &mut RecoveryJournal, k: JournalRecordKind, key: StringView, rev: u64, bef: StringView, aft: StringView, data: Slice<u8>): u64 {
+    match j.append(k, key, rev, bef, aft, data) {
+        ok(s) => {
+            return s;
+        },
+        err(_e) => {
+            assert(false, "journal append failed");
+            while (true) {}
+        },
+    }
+}
+
+fn unwrap_saved_baseline(outcome: SaveOutcome): FileBaseline {
+    match move outcome {
+        .saved { baseline, saved_revision: _, still_dirty: _, durability: _, stage: _ } => {
+            return move baseline;
+        },
+        _ => {
+            assert(false, "expected SaveOutcome::saved");
+            while (true) {}
+        },
+    }
+}
+
+fn test_encoding_and_newline() {
+    let e_utf8 = detect_encoding("hello world\n".bytes());
+    let bom: u8[8] = [0xEF, 0xBB, 0xBF, 104, 101, 108, 108, 111];
+    let e_bom = detect_encoding(&bom[..]);
+    let bad: u8[3] = [0xFF, 0xFE, 0x00];
+    let e_u16le = detect_encoding(&bad[..]);
+    let be: u8[2] = [0xFE, 0xFF];
+    let e_u16be = detect_encoding(&be[..]);
+    let inv: u8[2] = [0x80, 0xC0];
+    let e_inv = detect_encoding(&inv[..]);
+    assert(bytes_eq(e_utf8.label().bytes(), "utf-8".bytes()), "utf-8");
+    assert(bytes_eq(e_bom.label().bytes(), "utf-8-bom".bytes()), "utf-8-bom");
+    assert(bytes_eq(e_u16le.label().bytes(), "utf-16-le".bytes()), "utf-16-le");
+    assert(bytes_eq(e_u16be.label().bytes(), "utf-16-be".bytes()), "utf-16-be");
+    assert(
+        bytes_eq(e_inv.label().bytes(), "unknown-readonly".bytes()),
+        "unknown-readonly"
+    );
+
+    let nl_lf = detect_newlines("a\nb\n".bytes());
+    assert(bytes_eq(nl_lf.0.label().bytes(), "lf".bytes()), "lf");
+    assert(nl_lf.1, "final lf");
+    assert(nl_lf.2 == 2, "2 lines");
+
+    let nl_crlf = detect_newlines("a\r\nb".bytes());
+    assert(bytes_eq(nl_crlf.0.label().bytes(), "crlf".bytes()), "crlf");
+    assert(!nl_crlf.1, "no final newline");
+    assert(nl_crlf.2 == 2, "2 lines");
+
+    let nl_mixed = detect_newlines("a\nb\r\nc".bytes());
+    assert(bytes_eq(nl_mixed.0.label().bytes(), "mixed".bytes()), "mixed");
+    assert(nl_mixed.2 == 3, "3 lines");
+}
+
+fn test_path_containment() {
+    @target::os("windows") {
+        assert(
+            path_is_within_root("C:\\work\\proj", "C:\\work\\proj\\src\\main.agni"),
+            "child allowed"
+        );
+        assert(
+            path_is_within_root("C:\\work\\proj", "c:/WORK/proj/a.agni"),
+            "case-insensitive slash norm"
+        );
+        assert(
+            !path_is_within_root("C:\\work\\proj", "C:\\work\\proj_evil\\a.agni"),
+            "prefix confusion rejected"
+        );
+        assert(
+            !path_is_within_root("C:\\work\\proj", "C:\\work\\proj\\..\\proj_evil\\a.agni"),
+            "traversal segment rejected in path_is_within_root"
+        );
+        assert(
+            !path_is_within_root("C:\\work\\proj", "C:\\work\\proj\\a\0b.agni"),
+            "NUL segment rejected in path_is_within_root"
+        );
+        assert(path_is_within_root("/", "/foo/bar"), "POSIX root child allowed");
+    }
+    let td = must_td();
+    let root = td.path();
+    let esc = root.join(PathView::new("..\\outside.agni"));
+    let sc = verify_destination_scope(root, esc.view(), false);
+    assert(!sc.allowed, "traversal rejected");
+}
+
+fn test_file_identity_and_dirty_save() {
+    let td = must_td();
+    let root = td.path();
+    let doc = root.join(PathView::new("hello.agni"));
+    must_write(doc.view(), "fn main() {}\n".bytes());
+
+    let id1 = must_probe(doc.view());
+    assert(id1.is_regular, "regular file");
+    assert(!id1.is_dir, "not dir");
+    assert(!id1.is_symlink, "not symlink");
+    assert(!id1.is_junction, "not junction");
+    assert(!id1.is_hardlink, "single link");
+    @target::os("windows") {
+        assert(id1.volume_id != 0, "windows volume serial present");
+        assert(id1.file_id != 0, "windows file index present");
+    }
+
+    let id2 = must_probe(doc.view());
+    @target::os("windows") {
+        assert(id1.same_object(&id2), "same underlying object");
+    }
+
+    let base = must_baseline(doc.view());
+    let exp_hex = sha256_bytes("fn main() {}\n".bytes()).to_hex();
+    assert(bytes_eq(base.digest.to_hex().as_bytes(), exp_hex.as_bytes()), "sha256 matches");
+
+    // Save revision 5 while user already advanced document to revision 6 -> MUST stay dirty!
+    let base_ref: (&FileBaseline)? = &base;
+    let out = save_document_atomic(
+        root,
+        doc.view(),
+        "fn main() { /* rev 5 */ }\n".bytes(),
+        base_ref,
+        5,
+        6,
+        .none
+    );
+    var saved_ok = false;
+    var kept_dirty = false;
+    var dur_ok = false;
+    match &out {
+        .saved { baseline: _, saved_revision, still_dirty, durability, stage } => {
+            saved_ok = (*saved_revision == 5);
+            kept_dirty = *still_dirty;
+            dur_ok = bytes_eq(durability.label().bytes(), "durable_synced".bytes());
+            assert(bytes_eq(stage.label().bytes(), "cleaned".bytes()), "cleaned stage");
+        },
+        _ => {},
+    }
+    assert(saved_ok, "saved revision 5");
+    assert(kept_dirty, "still dirty when current revision 6 > saved revision 5");
+    assert(dur_ok, "durable synced");
+
+    let on_disk = must_read(doc.view());
+    assert(
+        bytes_eq(on_disk.as_slice(), "fn main() { /* rev 5 */ }\n".bytes()),
+        "disk contains revision 5"
+    );
+
+    // Save revision 6 when current revision == 6 -> clean!
+    let b2 = unwrap_saved_baseline(move out);
+    let b2_ref: (&FileBaseline)? = &b2;
+    let out2 = save_document_atomic(
+        root,
+        doc.view(),
+        "fn main() { /* rev 6 */ }\n".bytes(),
+        b2_ref,
+        6,
+        6,
+        .none
+    );
+    match &out2 {
+        .saved { baseline: _, saved_revision: _, still_dirty, durability: _, stage: _ } => {
+            assert(!*still_dirty, "clean when current == saved");
+        },
+        _ => {
+            assert(false, "expected clean save");
+        },
+    }
+}
+
+fn test_p04_3_save_faults() {
+    let td = must_td();
+    let root = td.path();
+    let doc = root.join(PathView::new("work.agni"));
+    let orig_bytes = "original content\n".bytes();
+    must_write(doc.view(), orig_bytes);
+    let base = must_baseline(doc.view());
+    let base_hex = base.digest.to_hex();
+    let base_ref: (&FileBaseline)? = &base;
+
+    let jpath = root.join(PathView::new("recovery.journal"));
+    var journal = must_journal(jpath.view(), 1048576);
+
+    // 1. Fault: after_temp_write -> temp exists, disk untouched.
+    let f1 = save_document_atomic(
+        root,
+        doc.view(),
+        "new v1\n".bytes(),
+        base_ref,
+        2,
+        2,
+        .after_temp_write
+    );
+    var temp1_exists = false;
+    match &f1 {
+        .failed { stage, message: _, temp_path, replaced, durability: _ } => {
+            assert(!*replaced, "not replaced");
+            assert(bytes_eq(stage.label().bytes(), "staged".bytes()), "staged");
+            if let tp = temp_path {
+                temp1_exists = must_exists(PathView::new(tp));
+                discard fs::remove_file(PathView::new(tp));
+            }
+        },
+        _ => {
+            assert(false, "expected failed staged");
+        },
+    }
+    assert(temp1_exists, "temp file written before fault");
+    let disk1 = must_read(doc.view());
+    assert(bytes_eq(disk1.as_slice(), orig_bytes), "original preserved after temp fault");
+
+    // 2. Fault: before_replace -> temp exists, disk untouched.
+    let f2 = save_document_atomic(
+        root,
+        doc.view(),
+        "new v2\n".bytes(),
+        base_ref,
+        2,
+        2,
+        .before_replace
+    );
+    var temp2_exists = false;
+    match &f2 {
+        .failed { stage, message: _, temp_path, replaced, durability: _ } => {
+            assert(!*replaced, "not replaced");
+            assert(
+                bytes_eq(stage.label().bytes(), "journal_durable".bytes()),
+                "journal_durable"
+            );
+            if let tp = temp_path {
+                temp2_exists = must_exists(PathView::new(tp));
+                discard fs::remove_file(PathView::new(tp));
+            }
+        },
+        _ => {
+            assert(false, "expected failed before_replace");
+        },
+    }
+    assert(temp2_exists, "temp exists before replace");
+    let disk2 = must_read(doc.view());
+    assert(bytes_eq(disk2.as_slice(), orig_bytes), "original preserved before replace");
+
+    // 3. Fault: simulate_atomic_unsupported -> disclosed, original untouched.
+    let f3 = save_document_atomic(
+        root,
+        doc.view(),
+        "new v3\n".bytes(),
+        base_ref,
+        2,
+        2,
+        .simulate_atomic_unsupported
+    );
+    match &f3 {
+        .failed { stage: _, message: _, temp_path: _, replaced, durability } => {
+            assert(!*replaced, "not replaced");
+            assert(
+                bytes_eq(durability.label().bytes(), "atomic_unsupported".bytes()),
+                "atomic_unsupported disclosed"
+            );
+        },
+        _ => {
+            assert(false, "expected atomic unsupported failure");
+        },
+    }
+    let disk3 = must_read(doc.view());
+    assert(bytes_eq(disk3.as_slice(), orig_bytes), "original preserved when unsupported");
+
+    // 4. Fault: after_replace_before_journal -> disk has new bytes, journal missing commit_save.
+    let new_v4 = "new v4 committed on disk\n".bytes();
+    let v4_hex = sha256_bytes(new_v4).to_hex();
+    discard must_append(&mut journal, .stage_save, "work.agni", 4, &base_hex, &v4_hex, new_v4);
+    let f4 = save_document_atomic(
+        root,
+        doc.view(),
+        new_v4,
+        base_ref,
+        4,
+        4,
+        .after_replace_before_journal
+    );
+    match &f4 {
+        .failed { stage: _, message: _, temp_path: _, replaced, durability: _ } => {
+            assert(*replaced, "replaced is true");
+        },
+        _ => {
+            assert(false, "expected post-replace fault");
+        },
+    }
+    let disk4 = must_read(doc.view());
+    assert(bytes_eq(disk4.as_slice(), new_v4), "disk holds v4");
+    let rep4 = journal.replay();
+    assert(!rep4.corrupt_tail_detected, "journal valid");
+    assert(rep4.records.len() == 1, "1 staged record");
+    let rec4 = reconcile_disk_state(&rep4.records[0], disk4.as_slice());
+    assert(
+        bytes_eq(rec4.verdict.label().bytes(), "already_committed".bytes()),
+        "reconciles deterministically to already_committed"
+    );
+
+    // 5. External concurrent edit -> save MUST return conflict and preserve external data!
+    let ext_bytes = "EXTERNAL USER EDIT\n".bytes();
+    must_write(doc.view(), ext_bytes);
+    let f5 = save_document_atomic(
+        root,
+        doc.view(),
+        "stale studio save\n".bytes(),
+        base_ref,
+        5,
+        5,
+        .none
+    );
+    var got_conflict = false;
+    match &f5 {
+        .conflict { reason: _, expected_digest: _, disk_digest: _, stage: _ } => {
+            got_conflict = true;
+        },
+        _ => {},
+    }
+    assert(got_conflict, "conflict detected on external edit");
+    let disk5 = must_read(doc.view());
+    assert(bytes_eq(disk5.as_slice(), ext_bytes), "external user edit preserved untouched");
+
+    // 6. Crash reconciliation against external divergence -> external_conflict (never overwrite!).
+    let rec_ext = reconcile_disk_state(&rep4.records[0], disk5.as_slice());
+    assert(
+        bytes_eq(rec_ext.verdict.label().bytes(), "external_conflict".bytes()),
+        "reconciles to external_conflict"
+    );
+    // Against original bytes -> recoverable_dirty.
+    let rec_dir = reconcile_disk_state(&rep4.records[0], orig_bytes);
+    assert(
+        bytes_eq(rec_dir.verdict.label().bytes(), "recoverable_dirty".bytes()),
+        "reconciles to recoverable_dirty"
+    );
+    // Against missing file -> disk_missing.
+    let rec_miss = reconcile_disk_state(&rep4.records[0], null);
+    assert(
+        bytes_eq(rec_miss.verdict.label().bytes(), "disk_missing".bytes()),
+        "reconciles to disk_missing"
+    );
+}
+
+fn test_journal_corrupt_tails_and_compaction() {
+    let td = must_td();
+    let root = td.path();
+    let jpath = root.join(PathView::new("dirty.journal"));
+    var j = must_journal(jpath.view(), 8192);
+
+    let s1 = must_append(&mut j, .checkpoint_dirty, "a.agni", 1, "aa", "bb", "dirty text 1".bytes());
+    let s2 = must_append(&mut j, .commit_save, "a.agni", 1, "aa", "bb", "dirty text 1".bytes());
+    assert(s1 == 1 && s2 == 2, "monotonic sequence");
+
+    // Corrupt a truncated tail.
+    match j.append_with_fault(
+        .checkpoint_dirty,
+        "b.agni",
+        2,
+        "cc",
+        "dd",
+        "lost tail payload bytes 1234567890".bytes(),
+        .truncate_mid_frame
+    ) {
+        ok(_s) => {},
+        err(_e) => { assert(false, "append trunc"); },
+    }
+    let rep_trunc = j.replay();
+    assert(rep_trunc.records.len() == 2, "replayed only 2 valid records");
+    assert(rep_trunc.corrupt_tail_detected, "corrupt tail detected");
+    assert(rep_trunc.corrupt_tail_bytes > 0, "tail bytes counted");
+    var bak_exists = false;
+    var bak1_path = String::new();
+    if let bp = &rep_trunc.corrupt_tail_backup_path {
+        bak_exists = must_exists(PathView::new(bp));
+        bak1_path = bp.clone();
+    }
+    assert(bak_exists, "corrupt tail preserved to .bak for inspection");
+
+    // Verify second replay creates a DISTINCT .bak file without clobbering the first!
+    let rep_trunc2 = j.replay();
+    assert(rep_trunc2.corrupt_tail_detected, "second replay still sees tail before compact");
+    var bak2_distinct = false;
+    if let bp2 = &rep_trunc2.corrupt_tail_backup_path {
+        bak2_distinct = must_exists(PathView::new(bp2)) &&
+            !bytes_eq(bp2.as_bytes(), bak1_path.as_bytes());
+    }
+    assert(bak2_distinct, "second corrupt tail backup did not clobber first");
+
+    // Reopening a journal with a corrupt tail compacts valid prefix so subsequent appends work!
+    var reopened = must_journal(jpath.view(), 8192);
+    assert(reopened.generation() >= 2, "reopen compacted corrupt tail into new generation");
+    discard must_append(&mut reopened, .checkpoint_dirty, "c.agni", 3, "ee", "ff", "after recover".bytes());
+    let rep_after_reopen = reopened.replay();
+    assert(!rep_after_reopen.corrupt_tail_detected, "clean after reopen+append");
+    assert(rep_after_reopen.records.len() == 3, "all 2 prior + 1 new record reachable");
+
+    // Payload byte corruption check in a fresh journal.
+    let j2p = root.join(PathView::new("bad_payload.journal"));
+    var j2 = must_journal(j2p.view(), 8192);
+    discard must_append(&mut j2, .checkpoint_dirty, "x.agni", 1, "", "", "good".bytes());
+    match j2.append_with_fault(
+        .checkpoint_dirty,
+        "x.agni",
+        2,
+        "",
+        "",
+        "tampered payload".bytes(),
+        .corrupt_payload_byte
+    ) {
+        ok(_s) => {},
+        err(_e) => { assert(false, "a2"); },
+    }
+    let r2 = j2.replay();
+    assert(r2.records.len() == 1, "payload corruption stopped replay at valid commit");
+    assert(r2.corrupt_tail_detected, "detected payload corruption");
+
+    // Checksum corruption check in a fresh journal.
+    let j3p = root.join(PathView::new("bad_crc.journal"));
+    var j3 = must_journal(j3p.view(), 8192);
+    discard must_append(&mut j3, .checkpoint_dirty, "y.agni", 1, "", "", "good".bytes());
+    match j3.append_with_fault(
+        .checkpoint_dirty,
+        "y.agni",
+        2,
+        "",
+        "",
+        "bad crc".bytes(),
+        .corrupt_checksum
+    ) {
+        ok(_s) => {},
+        err(_e) => { assert(false, "a2"); },
+    }
+    let r3 = j3.replay();
+    assert(r3.records.len() == 1, "checksum corruption rejected");
+    assert(r3.corrupt_tail_detected, "detected checksum corruption");
+
+    // Compact check on valid records keeps generation monotonic.
+    j = move reopened;
+    match j.compact(rep_after_reopen.records.as_slice()) {
+        ok() => {},
+        err(_e) => { assert(false, "compact"); },
+    }
+    assert(j.generation() >= 3, "compaction bumped generation");
+    let after_compact = j.replay();
+    assert(!after_compact.corrupt_tail_detected, "clean after compact");
+    assert(after_compact.records.len() == 3, "kept valid records");
+
+    // Bounded capacity rejects oversized append.
+    let tiny_p = root.join(PathView::new("tiny.journal"));
+    var tiny = must_journal(tiny_p.view(), 120);
+    var rejected = false;
+    match tiny.append(.checkpoint_dirty, "z.agni", 1, "", "", "0123456789012345678901234567890123456789012345678901234567890123456789".bytes()) {
+        ok(_s) => {},
+        err(_e) => {
+            rejected = true;
+        },
+    }
+    assert(rejected, "bounded journal refused append past max_bytes");
+}
+
+@target::os("windows")
+fn test_windows_hardlink_and_junction() {
+    let td = must_td();
+    let root = td.path();
+    let orig = root.join(PathView::new("orig.agni"));
+    let hlink = root.join(PathView::new("hard.agni"));
+    must_write(orig.view(), "shared hardlink data\n".bytes());
+
+    let runner = ProcessRunner::new();
+    var spec = ProcessSpec::new("C:\\Windows\\System32\\fsutil.exe");
+    spec.arg("hardlink");
+    spec.arg("create");
+    let hl_str = String::from_utf8_lossy(hlink.as_bytes());
+    let or_str = String::from_utf8_lossy(orig.as_bytes());
+    spec.arg(&hl_str);
+    spec.arg(&or_str);
+    let hl_res = runner.run_internal(&spec, null);
+    assert(hl_res.succeeded, "fsutil hardlink create succeeded");
+
+    let hid = must_probe(hlink.view());
+    assert(hid.link_count >= 2, "hardlink nlink >= 2");
+    assert(hid.is_hardlink, "is_hardlink true");
+
+    let no_base: (&FileBaseline)? = null;
+    let save_hl = save_document_atomic(
+        root,
+        hlink.view(),
+        "overwrite attempt\n".bytes(),
+        no_base,
+        1,
+        1,
+        .none
+    );
+    var disclosed_hl = false;
+    match &save_hl {
+        .link_disclosure { kind, target: _, message: _ } => {
+            disclosed_hl = bytes_eq(kind.label().bytes(), "hardlink".bytes());
+        },
+        _ => {},
+    }
+    assert(disclosed_hl, "save disclosed hardlink instead of severing");
+    let still_orig = must_read(orig.view());
+    assert(bytes_eq(still_orig.as_slice(), "shared hardlink data\n".bytes()), "hardlink untouched");
+
+    // Create a real NTFS junction escaping outside workspace root.
+    let outside_td = must_td();
+    let outside_file = outside_td.path().join(PathView::new("secret.agni"));
+    must_write(outside_file.view(), "secret".bytes());
+    let junc = root.join(PathView::new("escape_junc"));
+    var jspec = ProcessSpec::new("C:\\Windows\\System32\\cmd.exe");
+    jspec.arg("/c");
+    jspec.arg("mklink");
+    jspec.arg("/J");
+    let j_str = String::from_utf8_lossy(junc.as_bytes());
+    let odir_str = String::from_utf8_lossy(outside_td.path().as_bytes());
+    jspec.arg(&j_str);
+    jspec.arg(&odir_str);
+    let jres = runner.run_internal(&jspec, null);
+    assert(jres.succeeded, "mklink /J succeeded");
+
+    let jid = must_probe(junc.view());
+    assert(jid.is_junction, "detected real NTFS junction");
+    let through_junc = junc.view().join(PathView::new("secret.agni"));
+    let sc = verify_destination_scope(root, through_junc.view(), false);
+    assert(!sc.allowed, "junction escape blocked");
+    // Clean up escape junction safely.
+    discard fs::remove_dir(junc.view());
+
+    // Create a real INSIDE-ROOT NTFS junction and verify save_document_atomic returns link_disclosure!
+    let inside_dir = root.join(PathView::new("real_sub"));
+    match fs::create_dir(inside_dir.view()) {
+        ok() => {},
+        err(_e) => { assert(false, "create real_sub"); },
+    }
+    let inside_file = inside_dir.view().join(PathView::new("inside.agni"));
+    must_write(inside_file.view(), "inside data\n".bytes());
+    let in_junc = root.join(PathView::new("in_junc"));
+    var ijspec = ProcessSpec::new("C:\\Windows\\System32\\cmd.exe");
+    ijspec.arg("/c");
+    ijspec.arg("mklink");
+    ijspec.arg("/J");
+    let ij_str = String::from_utf8_lossy(in_junc.as_bytes());
+    let id_str = String::from_utf8_lossy(inside_dir.as_bytes());
+    ijspec.arg(&ij_str);
+    ijspec.arg(&id_str);
+    let ijres = runner.run_internal(&ijspec, null);
+    assert(ijres.succeeded, "inside mklink /J succeeded");
+    let through_in_junc = in_junc.view().join(PathView::new("inside.agni"));
+    let save_ij = save_document_atomic(
+        root,
+        through_in_junc.view(),
+        "via junction\n".bytes(),
+        no_base,
+        1,
+        1,
+        .none
+    );
+    var disclosed_junc = false;
+    match &save_ij {
+        .link_disclosure { kind, target: _, message: _ } => {
+            disclosed_junc = bytes_eq(kind.label().bytes(), "junction".bytes());
+        },
+        _ => {},
+    }
+    assert(disclosed_junc, "inside-root junction disclosed and refused");
+    discard fs::remove_dir(in_junc.view());
+}
+
+fn main() {
+    test_encoding_and_newline();
+    test_path_containment();
+    test_file_identity_and_dirty_save();
+    test_p04_3_save_faults();
+    test_journal_corrupt_tails_and_compaction();
+    @target::os("windows") {
+        test_windows_hardlink_and_junction();
+    }
+}

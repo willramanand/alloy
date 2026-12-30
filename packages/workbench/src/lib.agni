@@ -1,6 +1,643 @@
+/// Agni Studio Workbench — native Seam + Veyl composition root, persistent `.uix` shell,
+/// `EditorViewport` surface, command dispatcher, IME composition, and accessibility provider.
 module lib;
 
+pub import commands::CMD_BUILD_RUN;
+pub import commands::CMD_CONTEXT_ACTIONS;
+pub import commands::CMD_DEBUG_START;
+pub import commands::CMD_DEBUG_STOP;
+pub import commands::CMD_DOCK_LEFT_TOGGLE;
+pub import commands::CMD_DOCK_RIGHT_TOGGLE;
+pub import commands::CMD_ESCAPE_UNWIND;
+pub import commands::CMD_FILE_SAVE;
+pub import commands::CMD_GOTO_DEFINITION;
+pub import commands::CMD_INSPECT_OWNERSHIP;
+pub import commands::CMD_KEYMAP_RESET;
+pub import commands::CMD_PALETTE_COMMANDS;
+pub import commands::CMD_PALETTE_FILES;
+pub import commands::CMD_PANEL_BOTTOM_TOGGLE;
+pub import commands::CMD_RENAME;
+pub import commands::CMD_SEARCH_EVERYWHERE;
+pub import commands::CMD_TAB_RESTORE;
+pub import commands::CMD_TEST_RUN_AT_CURSOR;
+pub import commands::CMD_VIEW_SPLIT;
+pub import commands::CTX_COMPOSING_IME;
+pub import commands::CTX_DIALOG_OPEN;
+pub import commands::CTX_EDITOR_FOCUSED;
+pub import commands::CTX_HAS_SELECTION;
+pub import commands::CTX_NONE;
+pub import commands::CTX_PALETTE_OPEN;
+pub import commands::CTX_POPUP_OPEN;
+pub import commands::CTX_TEST_VIEW_FOCUSED;
+pub import commands::CTX_TRUSTED;
+pub import commands::CommandDescriptor;
+pub import commands::CommandDispatchResult;
+pub import commands::CommandDispatcher;
+pub import commands::EscapeUnwindTarget;
+pub import commands::ExecutionPolicy;
+pub import commands::KeymapConflict;
+pub import commands::PaletteCategory;
+pub import commands::parse_palette_query;
+pub import commands::unwind_escape;
+
+pub import ime_a11y::A11yLineSpan;
+pub import ime_a11y::EditorA11ySnapshot;
+pub import ime_a11y::ImeCommitTransaction;
+pub import ime_a11y::ImeCompositionState;
+pub import ime_a11y::a11y_hit_test;
+pub import ime_a11y::build_a11y_snapshot;
+pub import ime_a11y::sync_a11y_to_scene;
+
+pub import shell::BottomPanelTab;
+pub import shell::LeftDockTab;
+pub import shell::RightDockTab;
+pub import shell::StatusStripState;
+pub import shell::TabItem;
+pub import shell::TrustBadge;
+pub import shell::WorkbenchShell;
+pub import shell::studio_shell_uix;
+pub import shell::studio_theme;
+
+pub import surface::CachedShapedLine;
+pub import surface::DEFAULT_LINE_CACHE_CAPACITY;
+pub import surface::DEFAULT_OVERSCAN_LINES;
+pub import surface::EditDelta;
+pub import surface::EditorDocument;
+pub import surface::EditorViewport;
+pub import surface::LineEndingMode;
+pub import surface::LineWindow;
+pub import surface::MAX_UNBROKEN_LINE_WINDOW_BYTES;
+pub import surface::ShapedLineCache;
+pub import surface::ShapedLineKey;
+pub import surface::SurfaceCounters;
+pub import surface::byte_col_to_visual_col;
+pub import surface::make_shaped_line_key;
+pub import surface::slice_bounded_line_window;
+pub import surface::visual_col_to_byte_col;
+
+import seam::AppBuilder;
+import seam::BackendPreference;
+import seam::KeyChord;
+import seam::SeamApp;
+import seam::SeamError;
+import seam::SeamInputEvent;
+import std::collection::ArrayList;
+import std::string::String;
 import std::string::StringView;
+import veyl::HotReloadReport;
+import veyl::MockTextBackend;
+import veyl::NodeId;
+import veyl::ParagraphReq;
+import veyl::ShapedParagraph;
+import veyl::TextBackend;
+import veyl::a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
+
+@target::os("windows")
+import veyl::DirectWriteBackend;
 
 pub const PACKAGE_NAME: StringView = "studio_workbench";
+pub const STUDIO_APP_ID: StringView = "dev.agni.studio";
 
+/// Platform text shaping backend used by `StudioWorkbench`.
+/// Native Windows uses real `veyl::DirectWriteBackend`; headless tests use `MockTextBackend`.
+@target::os("windows")
+pub enum StudioTextBackend: TextBackend {
+    mock { pub inner: MockTextBackend },
+    dwrite { pub inner: DirectWriteBackend },
+}
+
+/// Platform text shaping backend used by `StudioWorkbench` (non-Windows).
+@target::os("linux")
+pub enum StudioTextBackend: TextBackend {
+    mock { pub inner: MockTextBackend },
+}
+
+/// Shapes a paragraph through the active platform text backend.
+@target::os("windows")
+pub mut fn StudioTextBackend.shape_paragraph(req: &ParagraphReq, out: &mut ShapedParagraph) {
+    match self {
+        .mock { inner } => {
+            inner.shape_paragraph(req, out);
+        },
+        .dwrite { inner } => {
+            inner.shape_paragraph(req, out);
+        },
+    };
+}
+
+/// Shapes a paragraph through the active platform text backend (Linux).
+@target::os("linux")
+pub mut fn StudioTextBackend.shape_paragraph(req: &ParagraphReq, out: &mut ShapedParagraph) {
+    match self {
+        .mock { inner } => {
+            inner.shape_paragraph(req, out);
+        },
+    };
+}
+
+/// Returns `true` when backed by a real native shaper (DirectWrite on Windows).
+@target::os("windows")
+pub fn StudioTextBackend.is_native(): bool {
+    return match self {
+        .mock { inner: _ } => false,
+        .dwrite { inner: _ } => true,
+    };
+}
+
+/// Returns `true` when backed by a real native shaper (Linux).
+@target::os("linux")
+pub fn StudioTextBackend.is_native(): bool => false;
+
+fn create_text_backend(headless: bool): StudioTextBackend fails SeamError {
+    if (headless) {
+        return ok(StudioTextBackend::mock { inner: MockTextBackend::new() });
+    }
+    @target::os("windows") {
+        match DirectWriteBackend::new("Consolas") {
+            ok(dw) => {
+                return ok(StudioTextBackend::dwrite { inner: move dw });
+            },
+            err(_) => {
+                return err(SeamError::host_init("DirectWriteBackend initialization failed"));
+            },
+        };
+    }
+    @target::os("linux") {
+        return ok(StudioTextBackend::mock { inner: MockTextBackend::new() });
+    }
+}
+
+/// Unified Agni Studio workbench owning a `SeamApp` (native Win32 D3D12 or headless),
+/// persistent `.uix` root, shared `EditorDocument`s, two independent `EditorViewport` panes,
+/// per-pane IME composition state, platform text backend, and the typed `CommandDispatcher`.
+pub struct StudioWorkbench {
+    pub app: SeamApp;
+    pub shell: WorkbenchShell;
+    pub commands: CommandDispatcher;
+    pub docs: ArrayList<EditorDocument>;
+    pub primary_view: EditorViewport;
+    pub secondary_view: EditorViewport;
+    pub primary_ime: ImeCompositionState;
+    pub secondary_ime: ImeCompositionState;
+    pub primary_canvas: NodeId;
+    pub secondary_canvas: NodeId;
+    pub text_backend: StudioTextBackend;
+    pub next_doc_id: u64;
+    pub next_open_gen: u64;
+    /// Root `NodeId` captured right after initial UIX mount to detect real reloads/remounts.
+    pub mounted_root: NodeId;
+    /// Real `.uix` recompile count detected after initial mount (must stay 0 during edits/scrolls).
+    pub uix_recompiles: u64;
+    /// Counts total committed typing inputs routed into the active pane.
+    pub committed_inputs: u64;
+    /// Counts missed committed inputs (must remain 0).
+    pub missed_inputs: u64;
+    /// Last action ID dispatched through UI events or keyboard chords (for observability/tests).
+    pub last_action_id: String;
+}
+
+fn open_studio_seam_app(builder: AppBuilder, headless: bool): SeamApp fails SeamError {
+    if (headless) {
+        return (move builder).in_memory_settings().open_headless();
+    }
+    return (move builder).build();
+}
+
+/// Constructs a real `StudioWorkbench` backed by `seam::SeamApp` for EITHER
+/// native Win32 D3D12 (`headless = false, backend = .d3d12`) with real `DirectWriteBackend`
+/// OR headless mode (`headless = true`) with `MockTextBackend`.
+/// Uses `.initial_uix(studio_shell_uix())` so Seam NEVER triggers `hot_reload_uix` on edits.
+/// @fails Propagates `SeamError` if host, window, GPU backend, DirectWrite, or `.uix` root fails.
+pub fn build_studio_app(
+    title: StringView,
+    width: u32,
+    height: u32,
+    headless: bool,
+    backend: BackendPreference,
+): StudioWorkbench fails SeamError {
+    var shell = WorkbenchShell::new(title);
+    shell.apply_viewport_breakpoints(width, height);
+    let commands = CommandDispatcher::with_defaults();
+    let text_backend = try create_text_backend(headless);
+
+    let builder = AppBuilder::new(STUDIO_APP_ID, title)
+        .window(width, height)
+        .theme(studio_theme())
+        .backend(if (headless) { BackendPreference::headless } else { backend })
+        .initial_uix(studio_shell_uix());
+
+    var owned_app = try open_studio_seam_app(move builder, headless);
+    commands.register_into_seam(&mut owned_app.commands);
+
+    let sc = owned_app.host.scene_mut();
+    let mounted_root = sc.root;
+    let primary_cid = sc.canvas_by_id("editor-primary");
+    let secondary_cid = sc.canvas_by_id("editor-secondary");
+    if (primary_cid.is_valid()) {
+        sc.set_canvas_a11y(primary_cid, "Primary code editor", ROLE_MULTILINE_TEXT_INPUT);
+    }
+    if (secondary_cid.is_valid()) {
+        sc.set_canvas_a11y(secondary_cid, "Secondary code editor", ROLE_MULTILINE_TEXT_INPUT);
+    }
+
+    let editor_w = if (width > 480) { (width - 440) as f32 } else { 400.0 };
+    let editor_h = if (height > 120) { (height - 84) as f32 } else { 300.0 };
+
+    var wb = StudioWorkbench {
+        app: move owned_app,
+        shell: move shell,
+        commands: move commands,
+        docs: ArrayList<EditorDocument>::new(),
+        primary_view: EditorViewport::new(1, 0, editor_w, editor_h),
+        secondary_view: EditorViewport::new(2, 0, editor_w * 0.5, editor_h),
+        primary_ime: ImeCompositionState::new(1),
+        secondary_ime: ImeCompositionState::new(2),
+        primary_canvas: primary_cid,
+        secondary_canvas: secondary_cid,
+        text_backend: move text_backend,
+        next_doc_id: 1,
+        next_open_gen: 1,
+        mounted_root: mounted_root,
+        uix_recompiles: 0,
+        committed_inputs: 0,
+        missed_inputs: 0,
+        last_action_id: String::new(),
+    };
+    wb.shell.sync_to_host(&mut wb.app.host);
+    return ok(wb);
+}
+
+/// Checks whether the live Veyl scene root changed unexpectedly (indicating a UIX remount/recompile).
+pub mut fn StudioWorkbench.observe_scene_root() {
+    let cur_root = self.app.host.scene().root;
+    if (self.mounted_root.is_valid() && cur_root.is_valid() && !cur_root.eq(self.mounted_root)) {
+        self.uix_recompiles += 1;
+        self.mounted_root = cur_root;
+        self.shell.invalidate_sync_shadow();
+        let sc = self.app.host.scene_mut();
+        self.primary_canvas = sc.canvas_by_id("editor-primary");
+        self.secondary_canvas = sc.canvas_by_id("editor-secondary");
+    }
+}
+
+/// Hot-reloads the `.uix` shell explicitly and increments the real `uix_recompiles` counter.
+pub mut fn StudioWorkbench.hot_reload_shell(src: StringView): HotReloadReport {
+    let rep = self.app.hot_reload_uix(src);
+    self.uix_recompiles += 1;
+    let sc = self.app.host.scene_mut();
+    self.mounted_root = sc.root;
+    self.primary_canvas = sc.canvas_by_id("editor-primary");
+    self.secondary_canvas = sc.canvas_by_id("editor-secondary");
+    self.shell.invalidate_sync_shadow();
+    self.shell.sync_to_host(&mut self.app.host);
+    return rep;
+}
+
+/// Opens a document into the workbench and binds the primary pane to it.
+pub mut fn StudioWorkbench.open_document(
+    path: StringView,
+    title: StringView,
+    initial_text: StringView,
+): u64 {
+    let doc_id = self.next_doc_id;
+    self.next_doc_id += 1;
+    let gen = self.next_open_gen;
+    self.next_open_gen += 1;
+    let doc = EditorDocument::new(doc_id, gen, path, initial_text);
+    self.docs.push(move doc);
+    self.primary_view.doc_id = doc_id;
+    self.primary_view.set_caret(&self.docs[self.docs.len() - 1], 0);
+    self.primary_view.scroll_line = 0;
+    self.primary_view.scroll_sub_y = 0.0;
+    self.shell.open_preview_tab(doc_id, gen, title, path);
+    self.shell.status.line_ending = self.docs[self.docs.len() - 1].line_ending;
+    self.shell.sync_to_host(&mut self.app.host);
+    return doc_id;
+}
+
+/// Finds index in `self.docs` for `doc_id`.
+pub fn StudioWorkbench.find_doc_index(doc_id: u64): usize? {
+    for (i in 0..self.docs.len()) {
+        if (self.docs[i].doc_id == doc_id) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Splits the secondary pane to share the same `doc_id` with independent caret/scroll.
+pub mut fn StudioWorkbench.split_secondary_to_doc(doc_id: u64): bool {
+    if let idx = self.find_doc_index(doc_id) {
+        self.secondary_view.doc_id = doc_id;
+        self.secondary_view.set_caret(&self.docs[idx], 0);
+        self.secondary_view.scroll_line = 0;
+        self.secondary_view.scroll_sub_y = 0.0;
+        let tab_id = self.shell.active_tab_id;
+        self.shell.open_split(tab_id);
+        self.shell.sync_to_host(&mut self.app.host);
+        return true;
+    }
+    return false;
+}
+
+/// Propagates a shared-document edit delta to sibling panes so scroll & carets stay anchored.
+pub mut fn StudioWorkbench.propagate_edit_to_siblings(delta: EditDelta, source_pane_id: u64) {
+    if (self.primary_view.pane_id != source_pane_id && self.primary_view.doc_id == delta.doc_id) {
+        self.primary_view.adjust_for_edit(
+            delta.edit_byte,
+            delta.old_len,
+            delta.new_len,
+            delta.edit_line,
+            delta.line_delta,
+        );
+        self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+    }
+    if (self.secondary_view.pane_id != source_pane_id && self.secondary_view.doc_id == delta.doc_id) {
+        self.secondary_view.adjust_for_edit(
+            delta.edit_byte,
+            delta.old_len,
+            delta.new_len,
+            delta.edit_line,
+            delta.line_delta,
+        );
+        self.app.host.scene_mut().mark_canvas_dirty(self.secondary_canvas);
+    }
+}
+
+/// Commits text into the primary pane, propagating edit delta to sibling panes,
+/// promoting preview tab, and syncing only changed `@state` patches.
+pub mut fn StudioWorkbench.type_into_primary(text: StringView): bool {
+    if let idx = self.find_doc_index(self.primary_view.doc_id) {
+        if let delta = self.primary_view.commit_insert_with_delta(&mut self.docs[idx], text) {
+            self.committed_inputs += 1;
+            self.propagate_edit_to_siblings(delta, self.primary_view.pane_id);
+            self.shell.promote_preview_on_edit(self.primary_view.doc_id, self.docs[idx].dirty);
+            let lc = self.docs[idx].doc.byte_to_line_col(self.primary_view.caret_byte);
+            self.shell.status.caret_line = lc[0] + 1;
+            self.shell.status.caret_col = lc[1] + 1;
+            self.shell.sync_to_host(&mut self.app.host);
+            self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+            return true;
+        } else if (!text.bytes().is_empty()) {
+            self.missed_inputs += 1;
+        }
+    }
+    return false;
+}
+
+/// Scrolls the primary pane by `delta_lines` without recompiling `.uix`.
+pub mut fn StudioWorkbench.scroll_primary(delta_lines: i64) {
+    if let idx = self.find_doc_index(self.primary_view.doc_id) {
+        self.primary_view.scroll_by_lines(&self.docs[idx], delta_lines);
+        self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+    }
+}
+
+/// Executes a typed Studio command/UI action against live shell and editor state.
+pub mut fn StudioWorkbench.execute_action(action_id: StringView) {
+    self.last_action_id = String::from(action_id);
+    if (action_id == CMD_DOCK_LEFT_TOGGLE) {
+        self.shell.left_dock_open = !self.shell.left_dock_open;
+    } else if (action_id == CMD_DOCK_RIGHT_TOGGLE) {
+        self.shell.right_dock_open = !self.shell.right_dock_open;
+    } else if (action_id == CMD_PANEL_BOTTOM_TOGGLE) {
+        self.shell.bottom_panel_open = !self.shell.bottom_panel_open;
+    } else if (action_id == CMD_VIEW_SPLIT) {
+        if (self.shell.split_open) {
+            self.shell.close_split();
+        } else {
+            discard self.split_secondary_to_doc(self.primary_view.doc_id);
+        }
+    } else if (action_id == CMD_PALETTE_COMMANDS || action_id == CMD_PALETTE_FILES) {
+        self.shell.palette_open = true;
+        self.shell.palette_query = if (action_id == CMD_PALETTE_COMMANDS) {
+            String::from(">")
+        } else {
+            String::new()
+        };
+    } else if (action_id == CMD_ESCAPE_UNWIND) {
+        let target = unwind_escape(
+            self.primary_ime.active,
+            self.shell.popup_open,
+            self.shell.palette_open,
+            self.shell.dialog_open,
+            self.shell.bottom_panel_open,
+        );
+        match target {
+            .composition => {
+                discard self.primary_ime.cancel();
+            },
+            .popup => {
+                self.shell.popup_open = false;
+            },
+            .palette => {
+                self.shell.palette_open = false;
+            },
+            .dialog => {
+                self.shell.dialog_open = false;
+            },
+            .panel => {
+                self.shell.bottom_panel_open = false;
+            },
+            .none => {},
+        };
+    } else if (action_id == CMD_TAB_RESTORE) {
+        discard self.shell.restore_closed_tab();
+    }
+    self.shell.sync_to_host(&mut self.app.host);
+}
+
+fn parse_left_tab(s: StringView): LeftDockTab {
+    if (s == "symbols") {
+        return LeftDockTab::symbols;
+    }
+    if (s == "search") {
+        return LeftDockTab::search;
+    }
+    if (s == "git") {
+        return LeftDockTab::git;
+    }
+    return LeftDockTab::files;
+}
+
+fn parse_right_tab(s: StringView): RightDockTab {
+    if (s == "ownership") {
+        return RightDockTab::ownership;
+    }
+    if (s == "layout") {
+        return RightDockTab::layout;
+    }
+    return RightDockTab::docs;
+}
+
+fn parse_bottom_tab(s: StringView): BottomPanelTab {
+    if (s == "build") {
+        return BottomPanelTab::build;
+    }
+    if (s == "tests") {
+        return BottomPanelTab::tests;
+    }
+    if (s == "terminal") {
+        return BottomPanelTab::terminal;
+    }
+    if (s == "debug") {
+        return BottomPanelTab::debug;
+    }
+    if (s == "perf") {
+        return BottomPanelTab::perf;
+    }
+    return BottomPanelTab::problems;
+}
+
+/// Drains custom UIX events and Seam command actions into live workbench state.
+pub mut fn StudioWorkbench.drain_shell_events() {
+    var evs = self.app.take_custom_events();
+    for (i in 0..evs.len()) {
+        let name = evs[i].name.view();
+        if (name == "studio_action" && !evs[i].args.is_empty()) {
+            self.execute_action(evs[i].args[0].as_str_view());
+        } else if (name == "studio_dock_left" && !evs[i].args.is_empty()) {
+            self.shell.left_dock_tab = parse_left_tab(evs[i].args[0].as_str_view());
+            self.shell.left_dock_open = true;
+            self.shell.sync_to_host(&mut self.app.host);
+        } else if (name == "studio_dock_right" && !evs[i].args.is_empty()) {
+            self.shell.right_dock_tab = parse_right_tab(evs[i].args[0].as_str_view());
+            self.shell.right_dock_open = true;
+            self.shell.sync_to_host(&mut self.app.host);
+        } else if (name == "studio_panel_bottom" && !evs[i].args.is_empty()) {
+            self.shell.bottom_panel_tab = parse_bottom_tab(evs[i].args[0].as_str_view());
+            self.shell.bottom_panel_open = true;
+            self.shell.sync_to_host(&mut self.app.host);
+        } else if (name == "studio_palette_close") {
+            self.shell.palette_open = false;
+            self.shell.sync_to_host(&mut self.app.host);
+        }
+    }
+    var acts = self.app.take_custom_actions();
+    for (i in 0..acts.len()) {
+        self.execute_action(acts[i].name.view());
+    }
+}
+
+/// Paints dirty editor canvases into Veyl `CanvasDrawList`s, steps one `SeamApp` frame,
+/// drains custom UIX/command events, and verifies scene root identity.
+/// @fails Propagates `SeamError` from `SeamApp.step_frame`.
+pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
+    if let pidx = self.find_doc_index(self.primary_view.doc_id) {
+        let sc = self.app.host.scene_mut();
+        if (self.primary_canvas.is_valid()) {
+            if let dl = sc.canvas_draw_list_mut(self.primary_canvas) {
+                self.primary_view.paint_into_canvas<StudioTextBackend>(
+                    &self.docs[pidx],
+                    dl,
+                    self.primary_ime.preedit.view(),
+                    self.primary_ime.active,
+                    true,
+                    &mut self.text_backend,
+                );
+            }
+            sc.mark_canvas_dirty(self.primary_canvas);
+        }
+    }
+    if (self.shell.split_open) {
+        if let sidx = self.find_doc_index(self.secondary_view.doc_id) {
+            let sc = self.app.host.scene_mut();
+            if (self.secondary_canvas.is_valid()) {
+                if let dl = sc.canvas_draw_list_mut(self.secondary_canvas) {
+                    self.secondary_view.paint_into_canvas<StudioTextBackend>(
+                        &self.docs[sidx],
+                        dl,
+                        self.secondary_ime.preedit.view(),
+                        self.secondary_ime.active,
+                        false,
+                        &mut self.text_backend,
+                    );
+                }
+                sc.mark_canvas_dirty(self.secondary_canvas);
+            }
+        }
+    }
+    let drew = try self.app.step_frame(now_ms);
+    self.drain_shell_events();
+    self.observe_scene_root();
+    return ok(drew);
+}
+
+/// Builds and syncs an accessibility snapshot for the primary pane.
+pub mut fn StudioWorkbench.a11y_snapshot_primary(): EditorA11ySnapshot? {
+    if let idx = self.find_doc_index(self.primary_view.doc_id) {
+        let snap = build_a11y_snapshot(
+            self.docs[idx].path.view(),
+            &self.docs[idx],
+            &self.primary_view,
+            &self.primary_ime,
+            true,
+            false,
+        );
+        sync_a11y_to_scene(self.app.host.scene_mut(), self.primary_canvas, &snap);
+        return snap;
+    }
+    return null;
+}
+
+/// Routes a `SeamInputEvent` through IME -> command dispatcher -> active viewport,
+/// then forwards to `SeamApp.dispatch_event`.
+pub mut fn StudioWorkbench.dispatch_input(ev: &SeamInputEvent) {
+    match ev {
+        .text_input { text } => {
+            if (self.primary_ime.active) {
+                self.primary_ime.update(text.view(), text.view().bytes().len());
+                self.app.host.scene_mut().mark_canvas_dirty(self.primary_canvas);
+            } else {
+                discard self.type_into_primary(text.view());
+            }
+        },
+        .key_down { key, mods } => {
+            var ctx: u32 = CTX_EDITOR_FOCUSED;
+            if (self.primary_ime.active) {
+                ctx = ctx | CTX_COMPOSING_IME;
+            }
+            if (self.shell.palette_open) {
+                ctx = ctx | CTX_PALETTE_OPEN;
+            }
+            if (self.shell.popup_open) {
+                ctx = ctx | CTX_POPUP_OPEN;
+            }
+            if (self.shell.dialog_open) {
+                ctx = ctx | CTX_DIALOG_OPEN;
+            }
+            let chord = KeyChord::from_veyl(*key, *mods);
+            let res = self.commands.dispatch_chord(chord, ctx);
+            if (res.executed) {
+                self.execute_action(res.command_id.view());
+                return;
+            }
+        },
+        .scroll { x: _, y: _, dx: _, dy } => {
+            let lines: i64 = if (*dy > 0) { -3 } else if (*dy < 0) { 3 } else { 0 };
+            if (lines != 0) {
+                self.scroll_primary(lines);
+            }
+        },
+        _ => {},
+    };
+    self.app.dispatch_event(ev);
+}
+
+/// Returns total full-document serializations across all open documents (0 during paint).
+pub fn StudioWorkbench.total_full_doc_serializations(): u64 {
+    var total: u64 = 0;
+    for (i in 0..self.docs.len()) {
+        total += self.docs[i].full_doc_serializations;
+    }
+    return total;
+}
+
+/// Returns real detected `.uix` recompiles after initial mount.
+pub fn StudioWorkbench.total_uix_recompiles(): u64 => self.uix_recompiles;
+
+/// Cleanly shuts down the underlying `SeamApp`.
+/// @fails Propagates `SeamError` from `SeamApp.shutdown`.
+pub move fn StudioWorkbench.shutdown() fails SeamError {
+    return (move self.app).shutdown();
+}

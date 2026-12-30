@@ -1,0 +1,428 @@
+/// P06.2 / P06.3 / P06.4 real verification:
+/// - Mixed test statuses (pass, fail, skip, panic, program pass/skip/fail/compile-err)
+/// - Job state machine legality, single terminal publication, build-dir single-writer locks,
+///   isolated parallel locks, stale-launch cancellation, live process cancellation & timings
+/// - UTF-8 split across 1-byte chunks + malformed byte handling
+/// - 50 MiB streaming LogSpool with bounded display & searchable disk spool
+/// - Conservative affected-test selector (reverse closure + broadening reasons, zero omission)
+module p06_2_3_4_jobs_spool_affected;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::Duration;
+import studio_build_test::affected;
+import studio_build_test::discovery;
+import studio_build_test::exact_runner;
+import studio_build_test::jobs;
+import studio_build_test::reports;
+
+const AGNI_BIN: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn write_str(path: &PathView, content: StringView) {
+    let ok_w = match fs::write_file(path, content.bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+    assert(ok_w, "failed writing fixture");
+}
+
+fn find_id(disc: &discovery::TestDiscovery, qual: StringView, kind: discovery::TestKind): String {
+    let ts = disc.tests.as_slice();
+    var i: usize = 0;
+    while (i < ts.len()) {
+        if (ts[i].qualified_name.view() == qual && ts[i].kind.eq(kind)) {
+            return ts[i].id.clone();
+        }
+        i += 1;
+    }
+    assert(false, "test id not found");
+    return String::new();
+}
+
+fn has_id(list: &ArrayList<String>, target: StringView): bool {
+    let s = list.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        if (s[i].view() == target) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn test_mixed_statuses(tmp_pv: &PathView) {
+    let pkg = tmp_pv.join("mixed_pkg");
+    let src = pkg.as_path_view().join("src");
+    let tdir = pkg.as_path_view().join("tests");
+    discard fs::create_dir_all(&src);
+    discard fs::create_dir_all(&tdir);
+
+    write_str(
+        &pkg.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"mixed_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_str(
+        &src.as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\nimport std::test;\ntest \"case_pass\" { assert(1 == 1); }\ntest \"case_fail\" { assert(1 == 2, \"bad math\"); }\ntest \"case_skip\" { test::skip(\"no gpu\"); }\n"
+    );
+    write_str(
+        &tdir.as_path_view().join("prog_pass.agni").as_path_view(),
+        "module prog_pass;\nfn main() { assert(true); }\n"
+    );
+    write_str(
+        &tdir.as_path_view().join("prog_skip.agni").as_path_view(),
+        "module prog_skip;\nimport std::test;\nfn main() { test::skip(\"env missing\"); }\n"
+    );
+    write_str(
+        &tdir.as_path_view().join("prog_fail.agni").as_path_view(),
+        "module prog_fail;\nfn main() { assert(false, \"boom prog\"); }\n"
+    );
+    write_str(
+        &tdir.as_path_view().join("prog_broken.agni").as_path_view(),
+        "module prog_broken;\nfn main( {}\n"
+    );
+
+    let root_s = pkg.as_path_view().to_string_lossy();
+    let disc = discovery::discover_package(root_s.view(), "ctx-mixed");
+    assert(disc.tests.len() == 7, "expected 7 mixed tests");
+
+    var opts = reports::AgniInvocationOptions::default();
+    opts.manifest_path = root_s.clone();
+
+    var ids = ArrayList<String>::new();
+    ids.push(find_id(&disc, "lib::case_pass", discovery::TestKind::inline_test));
+    ids.push(find_id(&disc, "lib::case_fail", discovery::TestKind::inline_test));
+    ids.push(find_id(&disc, "lib::case_skip", discovery::TestKind::inline_test));
+    ids.push(find_id(&disc, "prog_pass", discovery::TestKind::program_test));
+    ids.push(find_id(&disc, "prog_skip", discovery::TestKind::program_test));
+    ids.push(find_id(&disc, "prog_fail", discovery::TestKind::program_test));
+    ids.push(find_id(&disc, "prog_broken", discovery::TestKind::program_test));
+
+    let rep = exact_runner::run_exact_tests(
+        AGNI_BIN, &disc, "ctx-mixed", disc.revision.view(), &ids, "inv-mix", &opts
+    );
+    assert(rep.selected_count == 7 && rep.started_count == 7 && rep.finished_count == 7, "all 7 ran & finished");
+    let rs = rep.results.as_slice();
+    assert(rs[0].outcome.as_str() == "pass", "case_pass == pass");
+    assert(rs[1].outcome.as_str() == "panic" || rs[1].outcome.as_str() == "fail", "case_fail == panic/fail");
+    assert(rs[2].outcome.as_str() == "skipped", "case_skip == skipped");
+    assert(rs[3].outcome.as_str() == "pass", "prog_pass == pass");
+    assert(rs[4].outcome.as_str() == "skipped", "prog_skip == skipped");
+    assert(rs[5].outcome.as_str() == "panic" || rs[5].outcome.as_str() == "fail", "prog_fail == panic/fail");
+    assert(rs[6].outcome.as_str() == "infra_error", "prog_broken == infra_error");
+}
+
+fn test_jobs_and_locks(tmp_pv: &PathView) {
+    // State machine invariants
+    var rec = jobs::JobRecord::new("j-1");
+    assert(!rec.transition(jobs::JobState::succeeded), "cannot jump queued -> succeeded");
+    assert(rec.transition(jobs::JobState::starting), "queued -> starting");
+    assert(rec.transition(jobs::JobState::running), "starting -> running");
+    assert(rec.transition(jobs::JobState::cancelling), "running -> cancelling");
+    assert(rec.transition(jobs::JobState::cancelled), "cancelling -> cancelled");
+    assert(!rec.transition(jobs::JobState::succeeded), "no transition after terminal");
+    assert(rec.terminal_publications == 1, "exactly 1 terminal publication");
+
+    // Single-writer lock per build dir; isolated dirs allowed concurrently
+    let mgr = jobs::BuildDirLockManager::new();
+    let bd1 = tmp_pv.join("bd_one");
+    let bd2 = tmp_pv.join("bd_two");
+    let g1 = mgr.try_acquire(bd1.as_path_view().to_string_lossy().view());
+    assert(g1 != null, "first lock on bd_one must succeed");
+    let g1_dup = mgr.try_acquire(bd1.as_path_view().to_string_lossy().view());
+    assert(g1_dup == null, "concurrent lock on same bd_one must fail");
+    let g2 = mgr.try_acquire(bd2.as_path_view().to_string_lossy().view());
+    assert(g2 != null, "lock on isolated bd_two must succeed concurrently");
+    if let x0 = move g1 {
+        var x = move x0;
+        x.release();
+    }
+    if let y0 = move g2 {
+        var y = move y0;
+        y.release();
+    }
+    let g1_again = mgr.try_acquire(bd1.as_path_view().to_string_lossy().view());
+    assert(g1_again != null, "lock re-acquired after release");
+    if let z0 = move g1_again {
+        var z = move z0;
+        z.release();
+    }
+
+    // Stale-launch cancellation BEFORE spawn
+    let cancel_tok = jobs::CancelToken::new();
+    let stale_spec = jobs::JobSpec {
+        job_id: String::from("j-stale"),
+        build_dir: bd1.as_path_view().to_string_lossy(),
+        expected_revision: String::from("rev-old"),
+        program: String::from(AGNI_BIN),
+        args: ArrayList<String>::new(),
+        cwd: String::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        stdout_spool_path: String::new(),
+        stderr_spool_path: String::new(),
+        display_limit_bytes: 4096,
+        retention_limit_bytes: 0,
+        cancel_grace_ms: 500,
+    };
+    let stale_res = jobs::run_job(&stale_spec, "rev-new", &cancel_tok, &mgr);
+    assert(stale_res.state.as_str() == "cancelled", "stale launch must be cancelled");
+    assert(stale_res.reason.view() == "stale_inputs", "reason == stale_inputs");
+    assert(stale_res.child_pid == 0, "stale launch must not spawn");
+
+    // Live process execution + timings
+    var ver_args = ArrayList<String>::new();
+    ver_args.push(String::from("--version"));
+    let out_sp = tmp_pv.join("job_out.log");
+    let err_sp = tmp_pv.join("job_err.log");
+    let ok_spec = jobs::JobSpec {
+        job_id: String::from("j-ver"),
+        build_dir: bd1.as_path_view().to_string_lossy(),
+        expected_revision: String::from("rev-1"),
+        program: String::from(AGNI_BIN),
+        args: move ver_args,
+        cwd: String::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        stdout_spool_path: out_sp.as_path_view().to_string_lossy(),
+        stderr_spool_path: err_sp.as_path_view().to_string_lossy(),
+        display_limit_bytes: 4096,
+        retention_limit_bytes: 0,
+        cancel_grace_ms: 500,
+    };
+    let ok_res = jobs::run_job(&ok_spec, "rev-1", &cancel_tok, &mgr);
+    assert(ok_res.state.as_str() == "succeeded" && ok_res.exit_code == 0, "real agni --version succeeded");
+    assert(ok_res.child_pid > 0, "child PID recorded");
+    assert(ok_res.stdout_bytes > 0, "stdout captured");
+    assert(ok_res.timings.queue_to_launch_ms < 250.0, "queue-to-launch reasonably fast");
+
+    // Live process cancellation & reap (process group / Job Object kill!)
+    let c_tok = jobs::CancelToken::new();
+    let c_tok_bg = c_tok.clone();
+    let killer = thread::start_void(fn [move c_tok_bg]() {
+        thread::sleep(Duration::from_millis(120));
+        c_tok_bg.cancel();
+    });
+    var sleep_args = ArrayList<String>::new();
+    sleep_args.push(String::from("-NoProfile"));
+    sleep_args.push(String::from("-Command"));
+    sleep_args.push(String::from("Start-Sleep -Seconds 30"));
+    let kill_spec = jobs::JobSpec {
+        job_id: String::from("j-kill"),
+        build_dir: bd2.as_path_view().to_string_lossy(),
+        expected_revision: String::from("rev-1"),
+        program: String::from("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+        args: move sleep_args,
+        cwd: String::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        stdout_spool_path: String::new(),
+        stderr_spool_path: String::new(),
+        display_limit_bytes: 4096,
+        retention_limit_bytes: 0,
+        cancel_grace_ms: 500,
+    };
+    let kill_res = jobs::run_job(&kill_spec, "rev-1", &c_tok, &mgr);
+    discard (move killer).join();
+    assert(kill_res.state.as_str() == "cancelled", "live job cancelled");
+    assert(kill_res.timings.has_cancel_ack, "cancel ack recorded");
+    assert(kill_res.timings.cancel_ack_ms < 100.0, "cancel ack < 100ms");
+    assert(kill_res.timings.cleanup_ms < 3000.0, "cleanup <= 3s");
+    assert(kill_res.terminal_publications == 1, "exactly 1 terminal publication");
+}
+
+fn test_utf8_and_50mib_spool(tmp_pv: &PathView) {
+    // 1-byte chunk boundary UTF-8 decoding test
+    let sample = "a😀b日本語e\u{0301}!";
+    let sbytes = sample.bytes();
+    var dec = reports::Utf8ChunkDecoder::new();
+    var out = ArrayList<u8>::new();
+    var i: usize = 0;
+    while (i < sbytes.len()) {
+        dec.push_chunk(sbytes[i..i + 1], &mut out);
+        i += 1;
+    }
+    dec.finish(&mut out);
+    let roundtrip = String::from_utf8_lossy(out.as_slice());
+    assert(roundtrip.view() == sample, "1-byte split UTF-8 must round-trip losslessly");
+
+    // Malformed UTF-8 followed by valid UTF-8 across chunks
+    var dec2 = reports::Utf8ChunkDecoder::new();
+    var out2 = ArrayList<u8>::new();
+    let bad: u8[3] = [0x41, 0xFF, 0x42]; // 'A', invalid 0xFF, 'B'
+    dec2.push_chunk((&bad)[0..3], &mut out2);
+    dec2.finish(&mut out2);
+    let bad_s = String::from_utf8_lossy(out2.as_slice());
+    assert(bad_s.view() == "A\u{FFFD}B", "malformed byte replaced with U+FFFD while keeping neighbors");
+
+    // Cross-chunk malformed UTF-8: incomplete 3-byte lead [0xE2, 0x82] followed by ASCII [0x41] -> "\u{FFFD}A"
+    var dec3 = reports::Utf8ChunkDecoder::new();
+    var out3 = ArrayList<u8>::new();
+    let part1: u8[2] = [0xE2, 0x82];
+    let part2: u8[1] = [0x41];
+    dec3.push_chunk((&part1)[0..2], &mut out3);
+    dec3.push_chunk((&part2)[0..1], &mut out3);
+    dec3.finish(&mut out3);
+    let cross_bad = String::from_utf8_lossy(out3.as_slice());
+    assert(cross_bad.view() == "\u{FFFD}A", "cross-chunk malformed lead must emit U+FFFD and preserve following 'A'");
+
+    // Cross-chunk malformed 1-byte + continuation + ASCII: [0xE2] + [0x82, 0x41] -> "\u{FFFD}A"
+    var dec4 = reports::Utf8ChunkDecoder::new();
+    var out4 = ArrayList<u8>::new();
+    let p4a: u8[1] = [0xE2];
+    let p4b: u8[2] = [0x82, 0x41];
+    dec4.push_chunk((&p4a)[0..1], &mut out4);
+    dec4.push_chunk((&p4b)[0..2], &mut out4);
+    dec4.finish(&mut out4);
+    let cross_bad2 = String::from_utf8_lossy(out4.as_slice());
+    assert(cross_bad2.view() == "\u{FFFD}A", "split maximal subpart [0xE2]+[0x82,0x41] must emit U+FFFD and preserve 'A'");
+
+    // 50 MiB streaming spool test (bounded 64 KiB display + searchable disk spool)
+    let spool_p = tmp_pv.join("big_50mib.log");
+    let display_cap: usize = 65536;
+    var spool = reports::LogSpool::create(spool_p.as_path_view().to_string_lossy().view(), display_cap, 0);
+    // Write 800 chunks of 65,536 bytes = 52,428,800 bytes (50 MiB!)
+    var block: u8[65536] = [b'x'; 65536];
+    // Put newlines every 1024 bytes
+    var k: usize = 1023;
+    while (k < 65536) {
+        block[k] = b'\n';
+        k += 1024;
+    }
+    let needle = "NEEDLE_AT_45MIB_XYZ987";
+    let nb = needle.bytes();
+    var c: usize = 0;
+    let needle_chunk: usize = 720; // 720 * 65536 = 47,185,920 bytes (~45 MiB)
+    while (c < 800) {
+        if (c == needle_chunk) {
+            var ni: usize = 0;
+            while (ni < nb.len()) {
+                block[100 + ni] = nb[ni];
+                ni += 1;
+            }
+            spool.append_bytes((&block)[0..65536]);
+            ni = 0;
+            while (ni < nb.len()) {
+                block[100 + ni] = b'x';
+                ni += 1;
+            }
+        } else {
+            spool.append_bytes((&block)[0..65536]);
+        }
+        c += 1;
+    }
+    spool.finish();
+    assert(spool.total_bytes_written == 52428800, "exact 50 MiB spooled");
+    assert(spool.display_buf.len() == display_cap, "display buffer strictly capped at 64 KiB");
+    assert(spool.display_truncated, "display_truncated flag set");
+    let hits = spool.search(needle, 5);
+    assert(hits.len() == 1, "needle at ~45 MiB must be found in spool");
+    assert(hits.as_slice()[0].byte_offset == 720 * 65536 + 100, "needle byte offset exact");
+    spool.cleanup();
+    let spool_exists_after = match fs::exists(&spool_p) {
+        ok(v) => v,
+        err(_) => true,
+    };
+    assert(!spool_exists_after, "spool cleaned up");
+}
+
+fn test_affected_conservative(tmp_pv: &PathView) {
+    let pkg = tmp_pv.join("aff_pkg");
+    let src = pkg.as_path_view().join("src");
+    let tdir = pkg.as_path_view().join("tests");
+    discard fs::create_dir_all(&src);
+    discard fs::create_dir_all(&tdir);
+
+    write_str(
+        &pkg.as_path_view().join("agni.toml").as_path_view(),
+        "[package]\nname = \"aff_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n"
+    );
+    write_str(
+        &src.as_path_view().join("lib.agni").as_path_view(),
+        "module lib;\nimport core;\nimport storage;\nimport api;\nimport independent;\ntest \"lib_t\" { assert(true); }\n"
+    );
+    write_str(
+        &src.as_path_view().join("core.agni").as_path_view(),
+        "module core;\npub fn base(): i32 { return 1; }\ntest \"core_t\" { assert(true); }\n"
+    );
+    write_str(
+        &src.as_path_view().join("storage.agni").as_path_view(),
+        "module storage;\nimport core;\npub fn load(): i32 { return core::base(); }\ntest \"storage_t\" { assert(true); }\n"
+    );
+    write_str(
+        &src.as_path_view().join("api.agni").as_path_view(),
+        "module api;\nimport storage;\npub fn handle(): i32 { return storage::load(); }\ntest \"api_t\" { assert(true); }\n"
+    );
+    write_str(
+        &src.as_path_view().join("independent.agni").as_path_view(),
+        "module independent;\npub fn other(): i32 { return 9; }\ntest \"ind_t\" { assert(true); }\n"
+    );
+    write_str(
+        &tdir.as_path_view().join("api_prog.agni").as_path_view(),
+        "module custom_api_mod_name;\nimport api;\nfn main() { assert(api::handle() == 1); }\n"
+    );
+
+    let root_s = pkg.as_path_view().to_string_lossy();
+    let g0 = affected::build_project_graph(root_s.view(), "0.18.0", "policy-debug");
+    assert(g0.complete, "g0 complete");
+
+    // Edit storage.agni -> must select storage_t, api_t, lib_t, api_prog; omit unrelated independent & core!
+    write_str(
+        &src.as_path_view().join("storage.agni").as_path_view(),
+        "module storage;\nimport core;\npub fn load(): i32 { return core::base() + 1; }\ntest \"storage_t\" { assert(true); }\n"
+    );
+    let g1 = affected::build_project_graph(root_s.view(), "0.18.0", "policy-debug");
+    let d1 = discovery::discover_package(root_s.view(), "ctx-aff");
+    let sel = affected::select_affected_tests(&g0, &g1, &d1);
+    assert(!sel.broadened, "exact closure should not broaden");
+    let id_storage = find_id(&d1, "storage::storage_t", discovery::TestKind::inline_test);
+    let id_api = find_id(&d1, "api::api_t", discovery::TestKind::inline_test);
+    let id_prog = find_id(&d1, "api_prog", discovery::TestKind::program_test);
+    let id_ind = find_id(&d1, "independent::ind_t", discovery::TestKind::inline_test);
+    assert(has_id(&sel.selected_test_ids, id_storage.view()), "storage_t must be selected");
+    assert(has_id(&sel.selected_test_ids, id_api.view()), "api_t reverse dep must be selected");
+    assert(has_id(&sel.selected_test_ids, id_prog.view()), "api_prog transitive dep must be selected");
+    assert(!has_id(&sel.selected_test_ids, id_ind.view()), "unrelated independent omitted");
+
+    // Toolchain change -> broadens with explicit reason
+    let g_tc = affected::build_project_graph(root_s.view(), "0.19.0", "policy-debug");
+    let sel_tc = affected::select_affected_tests(&g0, &g_tc, &d1);
+    assert(sel_tc.broadened && sel_tc.selected_test_ids.len() == d1.tests.len(), "toolchain switch broadens all");
+    assert(sel_tc.reason.view() == "toolchain version changed", "explicit toolchain reason");
+
+    // Build policy change -> broadens with explicit reason
+    let g_bp = affected::build_project_graph(root_s.view(), "0.18.0", "policy-release");
+    let sel_bp = affected::select_affected_tests(&g0, &g_bp, &d1);
+    assert(sel_bp.broadened && sel_bp.reason.view() == "build policy changed", "policy change broadens");
+
+    // Unknown/unresolvable import edge -> broadens with explicit reason
+    write_str(
+        &src.as_path_view().join("independent.agni").as_path_view(),
+        "module independent;\nimport mystery_ext;\npub fn other(): i32 { return 9; }\ntest \"ind_t\" { assert(true); }\n"
+    );
+    let g_unk = affected::build_project_graph(root_s.view(), "0.18.0", "policy-debug");
+    let sel_unk = affected::select_affected_tests(&g0, &g_unk, &d1);
+    assert(sel_unk.broadened && sel_unk.selected_test_ids.len() == d1.tests.len(), "unknown edge broadens all");
+}
+
+fn main() {
+    let tmp = match fs::TempDir::new() {
+        ok(t) => move t,
+        err(_) => {
+            assert(false, "failed creating tempdir");
+            return;
+        },
+    };
+    let root = tmp.path().to_string_lossy();
+    let rpv = PathView::new(root.view());
+
+    test_mixed_statuses(&rpv);
+    test_jobs_and_locks(&rpv);
+    test_utf8_and_50mib_spool(&rpv);
+    test_affected_conservative(&rpv);
+}

@@ -1,0 +1,915 @@
+module recorder;
+
+import std::collection::array_list::ArrayList;
+import std::process;
+import std::random::splitmix::SplitMix64;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::instant::Instant;
+
+/// Outcome recorded for a single benchmarked event.
+pub enum EventOutcome: Copy {
+    ok,
+    failed,
+    timeout,
+    cancelled,
+    stale_rejected,
+    invalid_digest,
+    delayed_frame,
+}
+
+pub fn outcome_code(o: EventOutcome): u8 {
+    return match o {
+        .ok => 0,
+        .failed => 1,
+        .timeout => 2,
+        .cancelled => 3,
+        .stale_rejected => 4,
+        .invalid_digest => 5,
+        .delayed_frame => 6,
+    };
+}
+
+pub fn outcome_name(o: EventOutcome): StringView {
+    return match o {
+        .ok => "ok",
+        .failed => "failed",
+        .timeout => "timeout",
+        .cancelled => "cancelled",
+        .stale_rejected => "stale_rejected",
+        .invalid_digest => "invalid_digest",
+        .delayed_frame => "delayed_frame",
+    };
+}
+
+pub fn outcome_is_ok(o: EventOutcome): bool {
+    return outcome_code(o) == 0;
+}
+
+/// Monotonic phase timestamps (nanoseconds relative to recorder origin).
+pub struct PhaseTimestamps: Copy, Plain {
+    pub queued_ns: u64;
+    pub started_ns: u64;
+    pub completed_ns: u64;
+    pub presented_ns: u64;
+}
+
+pub fn PhaseTimestamps.total_ns(): u64 {
+    var end_ts = self.completed_ns;
+    if (self.presented_ns >= self.completed_ns && self.presented_ns > 0) {
+        end_ts = self.presented_ns;
+    }
+    var start_ts = self.started_ns;
+    if (self.queued_ns <= self.started_ns) {
+        start_ts = self.queued_ns;
+    }
+    if (end_ts <= start_ts) {
+        return 0;
+    }
+    return end_ts - start_ts;
+}
+
+pub fn PhaseTimestamps.execution_ns(): u64 {
+    if (self.completed_ns <= self.started_ns) {
+        return 0;
+    }
+    return self.completed_ns - self.started_ns;
+}
+
+pub fn PhaseTimestamps.present_lag_ns(): u64 {
+    if (self.presented_ns == 0 || self.presented_ns <= self.completed_ns) {
+        return 0;
+    }
+    return self.presented_ns - self.completed_ns;
+}
+
+/// Optional per-event counter deltas (allocation, copies, piece count, shaping, missed frames).
+pub struct CounterDeltas: Copy, Plain {
+    pub allocs: u64;
+    pub bytes_allocated: u64;
+    pub bytes_copied: u64;
+    pub pieces: u64;
+    pub shaped_runs: u64;
+    pub frames_missed: u64;
+}
+
+pub fn zero_counters(): CounterDeltas {
+    return CounterDeltas {
+        allocs: 0,
+        bytes_allocated: 0,
+        bytes_copied: 0,
+        pieces: 0,
+        shaped_runs: 0,
+        frames_missed: 0,
+    };
+}
+
+/// Structured event record stored outside the timed loop.
+/// Source text is NEVER captured by default (P00.3).
+pub struct EventRecord {
+    pub event_id: u64;
+    pub process_id: u32;
+    pub thread_id: u64;
+    pub fixture_id: String;
+    pub fixture_digest: String;
+    pub iteration: u32;
+    pub input_rev: u64;
+    pub phases: PhaseTimestamps;
+    pub outcome: EventOutcome;
+    pub counters: CounterDeltas;
+}
+
+/// In-flight timer handle with zero heap allocation on capture.
+pub struct EventToken: Copy {
+    pub event_id: u64;
+    pub iteration: u32;
+    pub input_rev: u64;
+    pub queued_ns: u64;
+    pub started_ns: u64;
+}
+
+/// Invalid-run diagnostic flags computed automatically over a recorded run.
+pub struct RunValidation {
+    pub valid: bool;
+    pub sample_count: usize;
+    pub failed_events: usize;
+    pub wrong_digest_events: usize;
+    pub delayed_frame_events: usize;
+    pub non_monotonic_events: usize;
+    pub reason: String;
+}
+
+/// Summary statistics using nearest-rank percentiles and 95% bootstrap CI.
+pub struct SummaryStats: Copy {
+    pub count: usize;
+    pub failed_count: usize;
+    pub min_ns: u64;
+    pub median_ns: u64;
+    pub p95_ns: u64;
+    pub p99_ns: u64;
+    pub has_p99: bool;
+    pub max_ns: u64;
+    pub mean_ns: f64;
+    pub failure_rate: f64;
+}
+
+/// 95% bootstrap confidence interval over a summary statistic (nanoseconds).
+pub struct BootstrapCi: Copy, Plain {
+    pub low_ns: f64;
+    pub high_ns: f64;
+    pub resamples: usize;
+    pub seed: u64;
+}
+
+/// Result of measuring recorder instrumentation overhead on a controlled loop (P00.3).
+pub struct OverheadReport: Copy, Plain {
+    pub iterations: usize;
+    pub baseline_ns: u64;
+    pub instrumented_ns: u64;
+    pub overhead_pct: f64;
+    pub checksum: u64;
+}
+
+fn push_u64_dec(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push_byte(48);
+        return;
+    }
+    var buf: u8[24] = [0; 24];
+    var v = value;
+    var n: usize = 0;
+    while (v > 0) {
+        buf[n] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(buf[n]);
+    }
+}
+
+fn push_json_escaped(out: &mut String, text: StringView) {
+    let bytes = text.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b == 34) {
+            out.push_str("\\\"");
+        } else if (b == 92) {
+            out.push_str("\\\\");
+        } else if (b == 10) {
+            out.push_str("\\n");
+        } else if (b == 13) {
+            out.push_str("\\r");
+        } else if (b == 9) {
+            out.push_str("\\t");
+        } else if (b < 0x20) {
+            out.push_str("\\u00");
+            let hi = (b >> 4) & 0x0F;
+            let lo = b & 0x0F;
+            var hi_c: u8 = 87 + hi;
+            if (hi < 10) {
+                hi_c = 48 + hi;
+            }
+            var lo_c: u8 = 87 + lo;
+            if (lo < 10) {
+                lo_c = 48 + lo;
+            }
+            out.push_byte(hi_c);
+            out.push_byte(lo_c);
+        } else {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+}
+
+fn string_clone(text: StringView): String {
+    var s = String::with_capacity(text.byte_len());
+    s.push_str(text);
+    return s;
+}
+
+fn bytes_equal(a: Slice<u8>, b: Slice<u8>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Deferred raw timestamp handle captured with zero heap allocation inside tight loops.
+pub struct DeferredToken: Copy {
+    pub event_id: u64;
+    pub iteration: u32;
+    pub input_rev: u64;
+    pub queued: Instant;
+    pub started: Instant;
+}
+
+struct DeferredRecord {
+    event_id: u64;
+    iteration: u32;
+    input_rev: u64;
+    queued: Instant;
+    started: Instant;
+    completed: Instant;
+    outcome: EventOutcome;
+    counters: CounterDeltas;
+}
+
+/// Monotonic-clock event recorder that buffers events into pre-allocated storage
+/// outside the timed loop. Source text capture is disabled by default.
+pub struct EventRecorder {
+    origin: Instant;
+    process_id: u32;
+    thread_id: u64;
+    fixture_id: String;
+    fixture_digest: String;
+    capture_source: bool;
+    next_event_id: u64;
+    records: ArrayList<EventRecord>;
+    deferred: ArrayList<DeferredRecord>;
+}
+
+pub fn EventRecorder::new(
+    fixture_id: StringView,
+    fixture_digest: StringView,
+    capacity: usize
+): EventRecorder {
+    return EventRecorder {
+        origin: Instant::now(),
+        process_id: process::id(),
+        thread_id: thread::current_id().as_u64(),
+        fixture_id: string_clone(fixture_id),
+        fixture_digest: string_clone(fixture_digest),
+        capture_source: false,
+        next_event_id: 1,
+        records: ArrayList<EventRecord>::with_capacity(capacity),
+        deferred: ArrayList<DeferredRecord>::with_capacity(capacity),
+    };
+}
+
+/// Pre-faults deferred capture storage before entering a timed section.
+pub mut fn EventRecorder.reserve_deferred(capacity: usize) {
+    if (self.deferred.capacity() < capacity) {
+        self.deferred.reserve(capacity - self.deferred.len());
+    }
+}
+
+/// Starts a deferred event capture (zero heap allocation, no duration conversion).
+pub mut fn EventRecorder.begin_deferred(iteration: u32, input_rev: u64): DeferredToken {
+    let id = self.next_event_id;
+    self.next_event_id += 1;
+    let t = Instant::now();
+    return DeferredToken {
+        event_id: id,
+        iteration: iteration,
+        input_rev: input_rev,
+        queued: t,
+        started: t,
+    };
+}
+
+/// Ends a deferred event capture, appending raw `Instant` stamps into pre-allocated storage.
+/// Call `flush_deferred()` strictly outside the timed loop to materialize `EventRecord`s.
+pub mut fn EventRecorder.end_deferred(
+    token: DeferredToken,
+    outcome: EventOutcome,
+    counters: CounterDeltas
+) {
+    let completed = Instant::now();
+    self.deferred.push(DeferredRecord {
+        event_id: token.event_id,
+        iteration: token.iteration,
+        input_rev: token.input_rev,
+        queued: token.queued,
+        started: token.started,
+        completed: completed,
+        outcome: outcome,
+        counters: counters,
+    });
+}
+
+fn instant_to_ns(origin: Instant, ts: Instant): u64 {
+    if let ns = ts.duration_since(origin).as_nanos() {
+        return ns;
+    }
+    return 18446744073709551615;
+}
+
+/// Converts all buffered deferred `Instant` samples into full `EventRecord`s outside the timed loop.
+pub mut fn EventRecorder.flush_deferred(): usize {
+    let n = self.deferred.len();
+    var i: usize = 0;
+    while (i < n) {
+        let d = self.deferred[i];
+        let q_ns = instant_to_ns(self.origin, d.queued);
+        let s_ns = instant_to_ns(self.origin, d.started);
+        let c_ns = instant_to_ns(self.origin, d.completed);
+        let rec = EventRecord {
+            event_id: d.event_id,
+            process_id: self.process_id,
+            thread_id: self.thread_id,
+            fixture_id: string_clone(self.fixture_id.view()),
+            fixture_digest: string_clone(self.fixture_digest.view()),
+            iteration: d.iteration,
+            input_rev: d.input_rev,
+            phases: PhaseTimestamps {
+                queued_ns: q_ns,
+                started_ns: s_ns,
+                completed_ns: c_ns,
+                presented_ns: 0,
+            },
+            outcome: d.outcome,
+            counters: d.counters,
+        };
+        self.records.push(move rec);
+        i += 1;
+    }
+    // Pop consumed deferred entries while retaining backing capacity for reuse.
+    while (self.deferred.len() > 0) {
+        discard self.deferred.pop();
+    }
+    return n;
+}
+
+pub fn EventRecorder.source_capture_enabled(): bool {
+    return self.capture_source;
+}
+
+pub fn EventRecorder.len(): usize {
+    return self.records.len();
+}
+
+pub fn EventRecorder.capacity(): usize {
+    return self.records.capacity();
+}
+
+pub fn EventRecorder.get_fixture_id(): StringView {
+    return self.fixture_id.view();
+}
+
+pub fn EventRecorder.get_fixture_digest(): StringView {
+    return self.fixture_digest.view();
+}
+
+pub fn EventRecorder.now_ns(): u64 {
+    let d = Instant::now().duration_since(self.origin);
+    if let ns = d.as_nanos() {
+        return ns;
+    }
+    return 18446744073709551615;
+}
+
+/// Begins timing an event. Allocates nothing.
+pub mut fn EventRecorder.begin_event(iteration: u32, input_rev: u64): EventToken {
+    let id = self.next_event_id;
+    self.next_event_id += 1;
+    let t = self.now_ns();
+    return EventToken {
+        event_id: id,
+        iteration: iteration,
+        input_rev: input_rev,
+        queued_ns: t,
+        started_ns: t,
+    };
+}
+
+/// Completes timing an event and appends the record into the pre-allocated buffer.
+/// When the buffer was pre-reserved, no allocation occurs during push.
+pub mut fn EventRecorder.end_event(
+    token: EventToken,
+    presented_ns: u64,
+    outcome: EventOutcome,
+    counters: CounterDeltas
+) {
+    let completed = self.now_ns();
+    let rec = EventRecord {
+        event_id: token.event_id,
+        process_id: self.process_id,
+        thread_id: self.thread_id,
+        fixture_id: string_clone(self.fixture_id.view()),
+        fixture_digest: string_clone(self.fixture_digest.view()),
+        iteration: token.iteration,
+        input_rev: token.input_rev,
+        phases: PhaseTimestamps {
+            queued_ns: token.queued_ns,
+            started_ns: token.started_ns,
+            completed_ns: completed,
+            presented_ns: presented_ns,
+        },
+        outcome: outcome,
+        counters: counters,
+    };
+    self.records.push(move rec);
+}
+
+/// Fast-path event append taking explicit timestamps (used for replay/injection/tests).
+pub mut fn EventRecorder.record_raw(
+    iteration: u32,
+    input_rev: u64,
+    fixture_digest: StringView,
+    phases: PhaseTimestamps,
+    outcome: EventOutcome,
+    counters: CounterDeltas
+) {
+    let id = self.next_event_id;
+    self.next_event_id += 1;
+    let rec = EventRecord {
+        event_id: id,
+        process_id: self.process_id,
+        thread_id: self.thread_id,
+        fixture_id: string_clone(self.fixture_id.view()),
+        fixture_digest: string_clone(fixture_digest),
+        iteration: iteration,
+        input_rev: input_rev,
+        phases: phases,
+        outcome: outcome,
+        counters: counters,
+    };
+    self.records.push(move rec);
+}
+
+pub fn EventRecorder.get(index: usize): &EventRecord {
+    return &self.records[index];
+}
+
+/// Validates a recorded run against expected fixture digest, frame deadline, and monotonicity.
+/// Rejects wrong fixture digests, deliberately delayed frames, failed events, and empty runs.
+pub fn validate_run(
+    recorder: &EventRecorder,
+    expected_fixture_digest: StringView,
+    max_frame_ns: u64,
+    max_failed_events: usize
+): RunValidation {
+    let n = recorder.len();
+    if (n == 0) {
+        return RunValidation {
+            valid: false,
+            sample_count: 0,
+            failed_events: 0,
+            wrong_digest_events: 0,
+            delayed_frame_events: 0,
+            non_monotonic_events: 0,
+            reason: string_clone("empty_run: zero recorded events"),
+        };
+    }
+
+    var failed_events: usize = 0;
+    var wrong_digest_events: usize = 0;
+    var delayed_frame_events: usize = 0;
+    var non_monotonic_events: usize = 0;
+    let exp_bytes = expected_fixture_digest.bytes();
+
+    var i: usize = 0;
+    while (i < n) {
+        let rec = recorder.get(i);
+        if (!bytes_equal(rec.fixture_digest.as_bytes(), exp_bytes)) {
+            wrong_digest_events += 1;
+        }
+        if (rec.phases.completed_ns < rec.phases.started_ns ||
+            (rec.phases.presented_ns > 0 && rec.phases.presented_ns < rec.phases.completed_ns) ||
+            rec.phases.started_ns < rec.phases.queued_ns)
+        {
+            non_monotonic_events += 1;
+        }
+        let total = rec.phases.total_ns();
+        let present_lag = rec.phases.present_lag_ns();
+        if (outcome_code(rec.outcome) == outcome_code(.delayed_frame) ||
+            (max_frame_ns > 0 && (total > max_frame_ns || present_lag > max_frame_ns)) ||
+            rec.counters.frames_missed > 0)
+        {
+            delayed_frame_events += 1;
+        }
+        if (!outcome_is_ok(rec.outcome)) {
+            failed_events += 1;
+        }
+        i += 1;
+    }
+
+    var valid = true;
+    var reason = String::new();
+    if (wrong_digest_events > 0) {
+        valid = false;
+        reason.push_str("invalid_digest");
+    }
+    if (delayed_frame_events > 0) {
+        valid = false;
+        if (reason.len() > 0) {
+            reason.push_str(",");
+        }
+        reason.push_str("delayed_frame");
+    }
+    if (non_monotonic_events > 0) {
+        valid = false;
+        if (reason.len() > 0) {
+            reason.push_str(",");
+        }
+        reason.push_str("non_monotonic_clock");
+    }
+    if (failed_events > max_failed_events) {
+        valid = false;
+        if (reason.len() > 0) {
+            reason.push_str(",");
+        }
+        reason.push_str("failed_events_exceeded");
+    }
+    if (valid) {
+        reason.push_str("ok");
+    }
+
+    return RunValidation {
+        valid: valid,
+        sample_count: n,
+        failed_events: failed_events,
+        wrong_digest_events: wrong_digest_events,
+        delayed_frame_events: delayed_frame_events,
+        non_monotonic_events: non_monotonic_events,
+        reason: move reason,
+    };
+}
+
+/// Nearest-rank percentile over a pre-sorted ascending slice.
+/// `pct` is in 0..=100 (e.g. 50 for median, 95 for p95, 99 for p99).
+pub fn nearest_rank_percentile(sorted: Slice<u64>, pct: usize): u64 {
+    let n = sorted.len();
+    if (n == 0) {
+        return 0;
+    }
+    if (pct == 0) {
+        return sorted[0];
+    }
+    if (pct >= 100) {
+        return sorted[n - 1];
+    }
+    // ceil(pct / 100 * n) in integer math.
+    let num = pct * n;
+    var rank = (num + 99) / 100;
+    if (rank == 0) {
+        rank = 1;
+    }
+    if (rank > n) {
+        rank = n;
+    }
+    return sorted[rank - 1];
+}
+
+/// Computes summary stats (median, p95, p99 when n>=100, max, min, mean, failure rate).
+/// Never drops failed operations or outliers silently.
+pub fn summarize_recorder(recorder: &EventRecorder): SummaryStats {
+    let n = recorder.len();
+    if (n == 0) {
+        return SummaryStats {
+            count: 0,
+            failed_count: 0,
+            min_ns: 0,
+            median_ns: 0,
+            p95_ns: 0,
+            p99_ns: 0,
+            has_p99: false,
+            max_ns: 0,
+            mean_ns: 0.0,
+            failure_rate: 0.0,
+        };
+    }
+
+    var values = ArrayList<u64>::with_capacity(n);
+    var failed_count: usize = 0;
+    var sum: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) {
+        let rec = recorder.get(i);
+        let t = rec.phases.total_ns();
+        values.push(t);
+        sum = sum + (t as f64);
+        if (!outcome_is_ok(rec.outcome)) {
+            failed_count += 1;
+        }
+        i += 1;
+    }
+
+    slice::sort_order_unstable<u64>(values.as_mut_slice());
+    let sorted = values.as_slice();
+    let has_p99 = n >= 100;
+    var p99_val = sorted[n - 1];
+    if (has_p99) {
+        p99_val = nearest_rank_percentile(sorted, 99);
+    }
+    return SummaryStats {
+        count: n,
+        failed_count: failed_count,
+        min_ns: sorted[0],
+        median_ns: nearest_rank_percentile(sorted, 50),
+        p95_ns: nearest_rank_percentile(sorted, 95),
+        p99_ns: p99_val,
+        has_p99: has_p99,
+        max_ns: sorted[n - 1],
+        mean_ns: sum / (n as f64),
+        failure_rate: (failed_count as f64) / (n as f64),
+    };
+}
+
+/// Deterministic 95% bootstrap confidence interval over sample means (or p95? Here: sample mean)
+/// using SplitMix64. For small n, returns [min, max].
+pub fn bootstrap_ci_95(samples: Slice<u64>, seed: u64, resamples: usize): BootstrapCi {
+    let n = samples.len();
+    if (n == 0 || resamples == 0) {
+        return BootstrapCi { low_ns: 0.0, high_ns: 0.0, resamples: 0, seed: seed };
+    }
+    var rng = SplitMix64::new(seed);
+    var means = ArrayList<u64>::with_capacity(resamples);
+    var r: usize = 0;
+    while (r < resamples) {
+        var acc: u128 = 0;
+        var j: usize = 0;
+        while (j < n) {
+            let idx = (rng.next_u64() % (n as u64)) as usize;
+            acc += samples[idx] as u128;
+            j += 1;
+        }
+        let m = (acc / (n as u128)) as u64;
+        means.push(m);
+        r += 1;
+    }
+    slice::sort_order_unstable<u64>(means.as_mut_slice());
+    let sorted = means.as_slice();
+    // 2.5th and 97.5th percentile ranks.
+    let lo_idx = ((resamples * 25) / 1000);
+    var hi_idx = ((resamples * 975) / 1000);
+    if (hi_idx >= resamples) {
+        hi_idx = resamples - 1;
+    }
+    return BootstrapCi {
+        low_ns: sorted[lo_idx] as f64,
+        high_ns: sorted[hi_idx] as f64,
+        resamples: resamples,
+        seed: seed,
+    };
+}
+
+/// Checks whether two repeated measurements agree within `tolerance_pct` (e.g. 5.0 for P00.4).
+pub fn within_relative_tolerance(a: f64, b: f64, tolerance_pct: f64): bool {
+    var hi = b;
+    var diff = b - a;
+    if (a > b) {
+        hi = a;
+        diff = a - b;
+    }
+    if (hi <= 0.0) {
+        return true;
+    }
+    let rel_pct = (diff / hi) * 100.0;
+    return rel_pct <= tolerance_pct;
+}
+
+/// Formats a single event record as one JSONL line with ZERO source text fields.
+pub fn format_event_jsonl(rec: &EventRecord): String {
+    var out = String::with_capacity(256);
+    out.push_str("{\"event_id\":");
+    push_u64_dec(&mut out, rec.event_id);
+    out.push_str(",\"process\":");
+    push_u64_dec(&mut out, rec.process_id as u64);
+    out.push_str(",\"thread\":");
+    push_u64_dec(&mut out, rec.thread_id);
+    out.push_str(",\"fixture\":\"");
+    push_json_escaped(&mut out, rec.fixture_id.view());
+    out.push_str("\",\"fixture_digest\":\"");
+    push_json_escaped(&mut out, rec.fixture_digest.view());
+    out.push_str("\",\"iteration\":");
+    push_u64_dec(&mut out, rec.iteration as u64);
+    out.push_str(",\"input_rev\":");
+    push_u64_dec(&mut out, rec.input_rev);
+    out.push_str(",\"queued_ns\":");
+    push_u64_dec(&mut out, rec.phases.queued_ns);
+    out.push_str(",\"started_ns\":");
+    push_u64_dec(&mut out, rec.phases.started_ns);
+    out.push_str(",\"completed_ns\":");
+    push_u64_dec(&mut out, rec.phases.completed_ns);
+    out.push_str(",\"presented_ns\":");
+    push_u64_dec(&mut out, rec.phases.presented_ns);
+    out.push_str(",\"total_ns\":");
+    push_u64_dec(&mut out, rec.phases.total_ns());
+    out.push_str(",\"outcome\":\"");
+    out.push_str(outcome_name(rec.outcome));
+    out.push_str("\",\"allocs\":");
+    push_u64_dec(&mut out, rec.counters.allocs);
+    out.push_str(",\"bytes_allocated\":");
+    push_u64_dec(&mut out, rec.counters.bytes_allocated);
+    out.push_str(",\"bytes_copied\":");
+    push_u64_dec(&mut out, rec.counters.bytes_copied);
+    out.push_str(",\"pieces\":");
+    push_u64_dec(&mut out, rec.counters.pieces);
+    out.push_str(",\"shaped_runs\":");
+    push_u64_dec(&mut out, rec.counters.shaped_runs);
+    out.push_str(",\"frames_missed\":");
+    push_u64_dec(&mut out, rec.counters.frames_missed);
+    out.push_str("}");
+    return out;
+}
+
+/// Deterministic controlled edit-work kernel (piece patch + FNV-1a verification over a 4 KiB buffer).
+/// Used to verify recorder overhead (<=3%) and repeatability (<=5%).
+pub fn controlled_edit_step(buf: &mut ArrayList<u8>, step: usize, state: u64): u64 {
+    let n = buf.len();
+    var h = state ^ 14695981039346656037;
+    let pos = (step * 131 + (state as usize)) % n;
+    buf[pos] = ((buf[pos] as usize + (step & 255) + 17) & 255) as u8;
+    var i: usize = 0;
+    while (i < n) {
+        h = (h ^ (buf[i] as u64)) *% 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+/// Measures instrumentation overhead of recording `iterations * rounds` events through
+/// the real `EventRecorder` deferred API (`begin_deferred` / `end_deferred` / `flush_deferred`)
+/// versus running the identical uninstrumented edit loop.
+pub fn measure_recorder_overhead(
+    iterations: usize,
+    buf_size: usize,
+    rounds: usize
+): OverheadReport {
+    var buf_a = ArrayList<u8>::with_capacity(buf_size);
+    var buf_b = ArrayList<u8>::with_capacity(buf_size);
+    var i: usize = 0;
+    while (i < buf_size) {
+        let v = ((i * 37 + 11) & 255) as u8;
+        buf_a.push(v);
+        buf_b.push(v);
+        i += 1;
+    }
+
+    // Warm-up both buffers and engage P-core boost on hybrid CPUs before timing.
+    var w: usize = 0;
+    var warm_state: u64 = 1729;
+    while (w < 256) {
+        warm_state = controlled_edit_step(&mut buf_a, w, warm_state);
+        warm_state = controlled_edit_step(&mut buf_b, w, warm_state);
+        w += 1;
+    }
+
+    // Pre-allocate and pre-fault all expected_total deferred slots strictly outside the timed loop.
+    let expected_total = iterations * rounds;
+    var rec = EventRecorder::new(
+        "controlled_edit",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        expected_total
+    );
+    let zc = zero_counters();
+    var pf: usize = 0;
+    while (pf < expected_total) {
+        let ptok = rec.begin_deferred(0, 0);
+        rec.end_deferred(ptok, EventOutcome::ok, zc);
+        pf += 1;
+    }
+    while (rec.deferred.len() > 0) {
+        discard rec.deferred.pop();
+    }
+    rec.next_event_id = 1;
+
+    var base_rounds = ArrayList<u64>::with_capacity(rounds);
+    var inst_rounds = ArrayList<u64>::with_capacity(rounds);
+    var delta_bps_rounds = ArrayList<i64>::with_capacity(rounds);
+    var check_a: u64 = 1729;
+    var check_b: u64 = 1729;
+
+    var r: usize = 0;
+    while (r < rounds) {
+        var r_base: u64 = 0;
+        var r_inst: u64 = 0;
+        // Alternate AB/BA order across rounds to cancel thermal/frequency drift.
+        if ((r & 1) == 0) {
+            let t0 = Instant::now();
+            var k: usize = 0;
+            while (k < iterations) {
+                check_a = controlled_edit_step(&mut buf_a, r * iterations + k, check_a);
+                k += 1;
+            }
+            if let ns = Instant::now().duration_since(t0).as_nanos() {
+                r_base = ns;
+            }
+
+            let t1 = Instant::now();
+            k = 0;
+            while (k < iterations) {
+                let tok = rec.begin_deferred(r as u32, (k + 1) as u64);
+                check_b = controlled_edit_step(&mut buf_b, r * iterations + k, check_b);
+                rec.end_deferred(tok, EventOutcome::ok, zc);
+                k += 1;
+            }
+            if let ns = Instant::now().duration_since(t1).as_nanos() {
+                r_inst = ns;
+            }
+        } else {
+            let t1 = Instant::now();
+            var k: usize = 0;
+            while (k < iterations) {
+                let tok = rec.begin_deferred(r as u32, (k + 1) as u64);
+                check_b = controlled_edit_step(&mut buf_b, r * iterations + k, check_b);
+                rec.end_deferred(tok, EventOutcome::ok, zc);
+                k += 1;
+            }
+            if let ns = Instant::now().duration_since(t1).as_nanos() {
+                r_inst = ns;
+            }
+
+            let t0 = Instant::now();
+            k = 0;
+            while (k < iterations) {
+                check_a = controlled_edit_step(&mut buf_a, r * iterations + k, check_a);
+                k += 1;
+            }
+            if let ns = Instant::now().duration_since(t0).as_nanos() {
+                r_base = ns;
+            }
+        }
+        base_rounds.push(r_base);
+        inst_rounds.push(r_inst);
+        if (r_base > 0) {
+            let diff_ns: i128 = (r_inst as i128) - (r_base as i128);
+            let round_bps: i64 = ((diff_ns * 10000) / (r_base as i128)) as i64;
+            delta_bps_rounds.push(round_bps);
+        }
+        r += 1;
+    }
+
+    // Flush ALL deferred samples strictly AFTER all timed rounds complete (zero String clones between rounds).
+    let flushed = rec.flush_deferred();
+    assert(flushed == expected_total, "EventRecorder.flush_deferred must materialize every event");
+    assert(rec.len() == expected_total, "EventRecorder must retain every flushed record");
+
+    slice::sort_order_unstable<u64>(base_rounds.as_mut_slice());
+    slice::sort_order_unstable<u64>(inst_rounds.as_mut_slice());
+    slice::sort_order_unstable<i64>(delta_bps_rounds.as_mut_slice());
+    let base_med = nearest_rank_percentile(base_rounds.as_slice(), 50);
+    let inst_med = nearest_rank_percentile(inst_rounds.as_slice(), 50);
+
+    // Signed median of paired per-round relative deltas; clamp <0 to 0.0 only after taking the median.
+    var overhead: f64 = 0.0;
+    let dlen = delta_bps_rounds.len();
+    if (dlen > 0) {
+        let med_bps = delta_bps_rounds[dlen / 2];
+        if (med_bps > 0) {
+            overhead = (med_bps as f64) / 100.0;
+        }
+    }
+
+    return OverheadReport {
+        iterations: rec.len(),
+        baseline_ns: base_med,
+        instrumented_ns: inst_med,
+        overhead_pct: overhead,
+        checksum: check_a ^ check_b ^ warm_state,
+    };
+}
