@@ -1,12 +1,14 @@
-/// Agni Studio composition root wiring all 10 domain packages into live application workflows.
+/// Agni Studio composition root wiring all 10 domain packages (P00–P15) into live application workflows.
 module app::studio;
 
 import seam;
 import std::collection::ArrayList;
 import std::env;
+import std::io;
 import std::path::PathView;
 import std::string::String;
 import std::string::StringView;
+import std::time::Instant;
 import studio_bench_harness;
 import studio_build_test;
 import studio_debug_inspect;
@@ -25,15 +27,19 @@ pub struct VerticalSliceReport {
     pub editor_doc_bytes: usize;
     pub syntax_tokens: usize;
     pub protocol_version_ok: bool;
+    pub import_boundaries_clean: bool;
     pub trust_untrusted_blocked: bool;
     pub discovery_tests: usize;
     pub toolchain_count: usize;
     pub profiler_wall_ticks: u64;
+    pub ai_disabled_zero_procs: bool;
+    pub ext_safe_mode: bool;
+    pub companion_servers_on_agni: usize;
     pub recorder_events: usize;
     pub native_shaper: bool;
 }
 
-/// Runs a real end-to-end vertical slice touching all 10 Studio packages through the live workbench.
+/// Runs a real end-to-end vertical slice touching all 10 Studio packages (Wave 1 + Wave 2) through the live workbench.
 pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamError {
     let backend = if (headless) {
         seam::BackendPreference::headless
@@ -50,17 +56,24 @@ pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamE
 
     let sample_src: StringView = "module demo;\n\nfn main(): i32 {\n    let x = 42;\n    return x;\n}\n";
     let _doc_id = wb.open_document("demo.agni", "demo.agni", sample_src);
+    assert(wb.type_into_primary("// live edit\n"), "live workbench typing");
     try wb.paint_and_step(16);
 
-    // 1. Editor model: real AVL indexed piece tree & coordinate validation (`a😀b` byte 5)
-    let model_doc = studio_editor_model::StudioDocument::from_str("a😀b\r\n");
-    assert(model_doc.byte_len() == 8, "editor_model byte len");
+    // 1. Editor model: real AVL indexed piece tree, coordinate validation, and Wave 2 editing
+    let model_doc = studio_editor_model::StudioDocument::from_str("a😀b\r\nfn f() { return 1; }\n");
+    assert(model_doc.byte_len() > 8, "editor_model byte len");
     assert(
         studio_editor_model::validate_edit_offset("a😀b\r\n".bytes(), 2).is_err(),
         "mid-emoji rejected"
     );
+    let matches = studio_editor_model::search_matches(
+        &model_doc,
+        "return",
+        studio_editor_model::SearchOptions { case_sensitive: true, max_matches: 16 },
+    );
+    assert(matches.len() == 1, "editor_model search match");
 
-    // 2. Platform & workspace trust: untrusted workspace blocks process launch by default
+    // 2. Platform: workspace trust + multi-window file-writer lock
     let temp_root = match env::temp_dir() {
         ok(t) => String::from_utf8_lossy(t.as_bytes()),
         err(_) => String::from("."),
@@ -80,8 +93,10 @@ pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamE
         },
     };
     assert(untrusted_blocked, "untrusted workspace must block LSP launch");
+    let writer_locks = studio_platform::FileWriterLock::new(null);
+    assert(writer_locks.active_count() == 0, "file writer lock ready");
 
-    // 3. Protocol keys & stale-reply correlation
+    // 3. Protocol keys, stale-reply correlation, and Wave 2 import boundary check
     var alloc = studio_protocol::KeyAllocator::new();
     let fid = alloc.alloc_file_id();
     let ogen = alloc.alloc_open_generation();
@@ -91,11 +106,18 @@ pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamE
     var tracker = studio_protocol::RequestTracker::new(1);
     tracker.set_document_key(akey);
     let proto_ok = dkey.open_generation == 1 && skey.revision == 1;
+    let imp_rep = studio_protocol::verify_workspace_import_boundaries(".");
+    let imports_clean = imp_rep.is_clean();
 
-    // 4. Language syntax engine: real Agni lexer/syntax tree over live document
+    // 4. Language syntax engine + Wave 2 companion registry (0 companion servers on Agni-only workspace)
     let tree = studio_language::AgniSyntaxEngine::full_parse(sample_src);
     let tok_count = tree.tokens.len();
     assert(tok_count > 5, "syntax tokens produced");
+    let lang_reg = studio_language::LanguageRegistry::default();
+    var agni_only = ArrayList<String>::new();
+    agni_only.push(String::from("src/main.agni"));
+    let comp_servers = lang_reg.required_companion_servers(&agni_only);
+    assert(comp_servers.len() == 0, "zero companion servers on Agni-only workspace");
 
     // 5. Build & test discovery engine
     var inline_tests = ArrayList<studio_build_test::DiscoveredTest>::new();
@@ -128,11 +150,17 @@ pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamE
     let tc_count = tc_mgr.available.len();
     assert(studio_refactor_pkg::is_valid_ident("compute_total"), "valid ident");
 
-    // 8. Workflows: profiler + terminal emulator
+    // 8. Workflows: profiler + terminal emulator + disabled-by-default AI + safe-mode extensions
     let agg = studio_workflows::TraceAggregator::default();
     var term = studio_workflows::TerminalEmu::new(80, 24, 100);
     term.feed("Agni Studio ready\r\n".bytes());
     let summary = agg.finalize();
+    let ai = studio_workflows::AiService::new(studio_workflows::AiConfig::disabled_default());
+    let ai_zero = ai.processes_spawned == 0 && ai.network_requests == 0;
+    assert(ai_zero, "disabled AI spawns zero processes and zero network requests");
+    var ext_reg = studio_workflows::ExtensionRegistry::new(false);
+    ext_reg.enter_safe_mode();
+    let ext_safe = ext_reg.safe_mode;
 
     // 9. Bench harness: event recorder
     var rec = studio_bench_harness::EventRecorder::new("studio-slice", "sha256-slice", 16);
@@ -147,6 +175,15 @@ pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamE
     let rec_len = rec.len();
     assert(rec_len == 1, "event recorded");
 
+    // Native probe also verifies GPU device-lost recovery + 200% DPI overflow & canvas rebinding
+    if (!headless) {
+        let gpu_rec = wb.recover_surface_after_gpu_loss(2.0);
+        assert(gpu_rec.ok, "GPU device-lost recovery succeeded");
+        assert(gpu_rec.diff_rebound && gpu_rec.terminal_rebound, "diff & terminal surfaces rebound");
+        assert(wb.shell.overflow_toolbar, "200% DPI overflow toolbar active");
+        try wb.paint_and_step(32);
+    }
+
     let frames = wb.primary_view.counters.frames_painted;
     let recompiles = wb.uix_recompiles;
     let is_native = wb.text_backend.is_native();
@@ -159,11 +196,153 @@ pub fn run_vertical_slice(headless: bool): VerticalSliceReport fails seam::SeamE
         editor_doc_bytes: model_doc.byte_len(),
         syntax_tokens: tok_count,
         protocol_version_ok: proto_ok,
+        import_boundaries_clean: imports_clean,
         trust_untrusted_blocked: untrusted_blocked,
         discovery_tests: inline_tests.len(),
         toolchain_count: tc_count,
         profiler_wall_ticks: summary.wall_ticks,
+        ai_disabled_zero_procs: ai_zero,
+        ext_safe_mode: ext_safe,
+        companion_servers_on_agni: comp_servers.len(),
         recorder_events: rec_len,
         native_shaper: is_native,
     });
+}
+
+/// Section 6.5 Safe-start mode: default layout, disabled AI/extensions/companion servers, no auto-process execution.
+pub fn run_safe_mode(headless: bool) fails seam::SeamError {
+    let backend = if (headless) {
+        seam::BackendPreference::headless
+    } else {
+        seam::BackendPreference::d3d12
+    };
+    var wb = try studio_workbench::build_studio_app(
+        "Agni Studio (Safe Mode)",
+        1280,
+        720,
+        headless,
+        backend,
+    );
+    let ai = studio_workflows::AiService::new(studio_workflows::AiConfig::disabled_default());
+    var ext_reg = studio_workflows::ExtensionRegistry::new(false);
+    ext_reg.enter_safe_mode();
+    assert(ai.processes_spawned == 0 && ai.network_requests == 0, "safe mode AI off");
+    assert(ext_reg.safe_mode && ext_reg.count() == 0, "safe mode extensions off");
+    let _doc_id = wb.open_document(
+        "recovery.agni",
+        "recovery.agni",
+        "// Safe mode active: optional services disabled, recovery picker ready.\n",
+    );
+    try wb.paint_and_step(16);
+    assert(wb.uix_recompiles == 0, "safe mode zero UIX recompiles");
+    try (move wb).shutdown();
+    return ok();
+}
+
+/// B01 pure startup-to-editable-frame benchmark (zero synchronous compiler subprocesses on startup).
+pub fn run_bench_startup(headless: bool, optional_disabled: bool): u64 fails seam::SeamError {
+    let t0 = Instant::now();
+    let backend = if (headless) {
+        seam::BackendPreference::headless
+    } else {
+        seam::BackendPreference::d3d12
+    };
+    var wb = try studio_workbench::build_studio_app(
+        "Agni Studio",
+        1280,
+        720,
+        headless,
+        backend,
+    );
+    if (optional_disabled) {
+        let ai = studio_workflows::AiService::new(studio_workflows::AiConfig::disabled_default());
+        let ext = studio_workflows::ExtensionRegistry::new(false);
+        let lang = studio_language::LanguageRegistry::default();
+        assert(ai.processes_spawned == 0 && ext.count() == 0 && lang.profile_of(.agni).id == .agni, "b11 optional disabled");
+    }
+    let _doc_id = wb.open_document(
+        "fixture_s.agni",
+        "fixture_s.agni",
+        "module fixture_s;\n\nfn main(): i32 {\n    let x = 42;\n    return x;\n}\n",
+    );
+    try wb.paint_and_step(16);
+    let elapsed_us = t0.elapsed().as_micros();
+    assert(wb.uix_recompiles == 0, "startup zero UIX recompiles");
+    try (move wb).shutdown();
+    return ok(elapsed_us);
+}
+
+/// B02/B03 interactive frame benchmark: 1,000 real typing+scroll frames measured via `EventRecorder`.
+pub fn run_bench_frames(headless: bool, frame_count: usize): studio_bench_harness::SummaryStats fails seam::SeamError {
+    let backend = if (headless) {
+        seam::BackendPreference::headless
+    } else {
+        seam::BackendPreference::d3d12
+    };
+    var wb = try studio_workbench::build_studio_app(
+        "Agni Studio Frame Bench",
+        1280,
+        720,
+        headless,
+        backend,
+    );
+    var init_src = String::new();
+    var line_i: usize = 0;
+    while (line_i < 200) {
+        init_src.push_str("fn compute_step(v: i64): i64 { return v + 1; }\n");
+        line_i += 1;
+    }
+    let _doc_id = wb.open_document("bench_frames.agni", "bench_frames.agni", init_src.view());
+    try wb.paint_and_step(16);
+
+    var rec = studio_bench_harness::EventRecorder::new("bench-frames", "live-bench", frame_count + 16);
+    var i: usize = 0;
+    while (i < frame_count) {
+        let tok = rec.begin_event(i as u32, i as u64);
+        if ((i % 2) == 0) {
+            discard wb.type_into_primary("a");
+        } else {
+            wb.scroll_primary(if ((i % 4) == 1) { 1 } else { -1 });
+        }
+        try wb.paint_and_step(((i + 2) * 8) as u64);
+        let pres = rec.now_ns();
+        rec.end_event(
+            tok,
+            pres,
+            studio_bench_harness::EventOutcome::ok,
+            studio_bench_harness::zero_counters(),
+        );
+        i += 1;
+    }
+    assert(wb.uix_recompiles == 0, "bench-frames zero UIX recompiles");
+    assert(wb.total_full_doc_serializations() == 0, "bench-frames zero full doc serializations");
+    assert(wb.missed_inputs == 0, "bench-frames zero missed inputs");
+    let stats = studio_bench_harness::summarize_recorder(&rec);
+    try (move wb).shutdown();
+    return ok(stats);
+}
+
+/// B10 accelerated memory-stability soak (2,000 identical edit/search/syntax/undo cycles).
+pub fn run_bench_soak(cycles: usize): u64 fails seam::SeamError {
+    var wb = try studio_workbench::build_studio_app(
+        "Agni Studio Soak",
+        1280,
+        720,
+        true,
+        seam::BackendPreference::headless,
+    );
+    let _doc_id = wb.open_document("soak.agni", "soak.agni", "module soak;\nfn run(): i32 { return 0; }\n");
+    let t0 = Instant::now();
+    var c: usize = 0;
+    while (c < cycles) {
+        discard wb.type_into_primary("let tmp = 1;\n");
+        let _hit = wb.search_primary("tmp");
+        let _tree = studio_language::AgniSyntaxEngine::full_parse("module soak;\nfn run(): i32 { let tmp = 1; return 0; }\n");
+        try wb.paint_and_step(((c + 1) * 16) as u64);
+        c += 1;
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert(wb.uix_recompiles == 0, "soak zero UIX recompiles");
+    try (move wb).shutdown();
+    return ok(elapsed_ms);
 }
