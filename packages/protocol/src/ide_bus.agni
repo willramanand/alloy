@@ -1,0 +1,573 @@
+module ide_bus;
+
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::collection::deque::Deque;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::sync::Mutex;
+import std::time::Instant;
+
+/// Default maximum buffered entries in the bounded coalescing progress queue.
+pub const IDE_BUS_MAX_PROGRESS_QUEUE: usize = 256;
+/// Default UI per-frame event drain budget (1 ms at 120 Hz, spec section 2.2).
+pub const IDE_BUS_DEFAULT_DRAIN_BUDGET_US: u64 = 1000;
+
+/// Typed commands dispatched from the UI owner to background workers.
+pub enum IdeWorkerCommandKind: Eq, Copy {
+    open_workspace,
+    did_change_doc,
+    request_completion,
+    request_hover,
+    request_definition,
+    run_build,
+    run_tests,
+    run_exact_test,
+    start_debug,
+    debug_continue,
+    debug_step_over,
+    debug_step_into,
+    debug_step_out,
+    debug_stop,
+    debug_eval,
+    toggle_breakpoint,
+    spawn_terminal,
+    terminal_write,
+    refresh_git,
+    stage_hunk,
+    switch_toolchain,
+    create_project_from_template,
+}
+
+fn worker_cmd_code(k: IdeWorkerCommandKind): u32 {
+    return match k {
+        .open_workspace => 0,
+        .did_change_doc => 1,
+        .request_completion => 2,
+        .request_hover => 3,
+        .request_definition => 4,
+        .run_build => 5,
+        .run_tests => 6,
+        .run_exact_test => 7,
+        .start_debug => 8,
+        .debug_continue => 9,
+        .debug_step_over => 10,
+        .debug_step_into => 11,
+        .debug_step_out => 12,
+        .debug_stop => 13,
+        .debug_eval => 14,
+        .toggle_breakpoint => 15,
+        .spawn_terminal => 16,
+        .terminal_write => 17,
+        .refresh_git => 18,
+        .stage_hunk => 19,
+        .switch_toolchain => 20,
+        .create_project_from_template => 21,
+    };
+}
+
+pub fn IdeWorkerCommandKind.eq(other: &Self): bool {
+    return worker_cmd_code(*self) == worker_cmd_code(*other);
+}
+
+pub fn IdeWorkerCommandKind.as_str(): StringView {
+    return match *self {
+        .open_workspace => "open_workspace",
+        .did_change_doc => "did_change_doc",
+        .request_completion => "request_completion",
+        .request_hover => "request_hover",
+        .request_definition => "request_definition",
+        .run_build => "run_build",
+        .run_tests => "run_tests",
+        .run_exact_test => "run_exact_test",
+        .start_debug => "start_debug",
+        .debug_continue => "debug_continue",
+        .debug_step_over => "debug_step_over",
+        .debug_step_into => "debug_step_into",
+        .debug_step_out => "debug_step_out",
+        .debug_stop => "debug_stop",
+        .debug_eval => "debug_eval",
+        .toggle_breakpoint => "toggle_breakpoint",
+        .spawn_terminal => "spawn_terminal",
+        .terminal_write => "terminal_write",
+        .refresh_git => "refresh_git",
+        .stage_hunk => "stage_hunk",
+        .switch_toolchain => "switch_toolchain",
+        .create_project_from_template => "create_project_from_template",
+    };
+}
+
+/// Owned, `Transfer`-safe worker command envelope.
+pub struct IdeWorkerCommand {
+    pub command_id: u64;
+    pub kind: IdeWorkerCommandKind;
+    pub doc_version: u64;
+    pub line: usize;
+    pub col: usize;
+    pub flag: bool;
+    pub path: String;
+    pub text: String;
+    pub target_id: String;
+    pub profile: String;
+}
+
+pub fn IdeWorkerCommand::simple(command_id: u64, kind: IdeWorkerCommandKind): Self {
+    return IdeWorkerCommand {
+        command_id: command_id,
+        kind: kind,
+        doc_version: 0,
+        line: 0,
+        col: 0,
+        flag: false,
+        path: String::new(),
+        text: String::new(),
+        target_id: String::new(),
+        profile: String::new(),
+    };
+}
+
+pub fn IdeWorkerCommand::open_workspace(command_id: u64, root_path: StringView): Self {
+    var cmd = IdeWorkerCommand::simple(command_id, .open_workspace);
+    cmd.path = String::from(root_path);
+    return cmd;
+}
+
+pub fn IdeWorkerCommand::did_change_doc(
+    command_id: u64,
+    doc_path: StringView,
+    doc_version: u64,
+    new_text: StringView
+): Self {
+    var cmd = IdeWorkerCommand::simple(command_id, .did_change_doc);
+    cmd.path = String::from(doc_path);
+    cmd.doc_version = doc_version;
+    cmd.text = String::from(new_text);
+    return cmd;
+}
+
+pub fn IdeWorkerCommand::at_position(
+    command_id: u64,
+    kind: IdeWorkerCommandKind,
+    doc_path: StringView,
+    doc_version: u64,
+    line: usize,
+    col: usize
+): Self {
+    var cmd = IdeWorkerCommand::simple(command_id, kind);
+    cmd.path = String::from(doc_path);
+    cmd.doc_version = doc_version;
+    cmd.line = line;
+    cmd.col = col;
+    return cmd;
+}
+
+pub fn IdeWorkerCommand::run_exact_test(
+    command_id: u64,
+    workspace_path: StringView,
+    test_id: StringView,
+    release: bool
+): Self {
+    var cmd = IdeWorkerCommand::simple(command_id, .run_exact_test);
+    cmd.path = String::from(workspace_path);
+    cmd.target_id = String::from(test_id);
+    cmd.flag = release;
+    return cmd;
+}
+
+pub fn IdeWorkerCommand::debug_eval(command_id: u64, expr: StringView, frame_id: u64): Self {
+    var cmd = IdeWorkerCommand::simple(command_id, .debug_eval);
+    cmd.text = String::from(expr);
+    cmd.doc_version = frame_id;
+    return cmd;
+}
+
+pub fn IdeWorkerCommand::create_project(
+    command_id: u64,
+    dest_dir: StringView,
+    template_id: StringView,
+    project_name: StringView
+): Self {
+    var cmd = IdeWorkerCommand::simple(command_id, .create_project_from_template);
+    cmd.path = String::from(dest_dir);
+    cmd.target_id = String::from(template_id);
+    cmd.text = String::from(project_name);
+    return cmd;
+}
+
+/// Typed events delivered from background workers back to the single UI owner.
+pub enum IdeUiEventKind: Eq, Copy {
+    lsp_status,
+    lsp_diagnostics,
+    lsp_completions,
+    lsp_hover,
+    lsp_definition,
+    lsp_symbols,
+    build_log_line,
+    build_finished,
+    test_tree,
+    test_finished,
+    debug_paused,
+    debug_continued,
+    debug_terminated,
+    debug_eval_result,
+    terminal_output,
+    git_status_updated,
+    project_tree_updated,
+    toast_notification,
+}
+
+fn ui_event_code(k: IdeUiEventKind): u32 {
+    return match k {
+        .lsp_status => 0,
+        .lsp_diagnostics => 1,
+        .lsp_completions => 2,
+        .lsp_hover => 3,
+        .lsp_definition => 4,
+        .lsp_symbols => 5,
+        .build_log_line => 6,
+        .build_finished => 7,
+        .test_tree => 8,
+        .test_finished => 9,
+        .debug_paused => 10,
+        .debug_continued => 11,
+        .debug_terminated => 12,
+        .debug_eval_result => 13,
+        .terminal_output => 14,
+        .git_status_updated => 15,
+        .project_tree_updated => 16,
+        .toast_notification => 17,
+    };
+}
+
+pub fn IdeUiEventKind.eq(other: &Self): bool {
+    return ui_event_code(*self) == ui_event_code(*other);
+}
+
+pub fn IdeUiEventKind.as_str(): StringView {
+    return match *self {
+        .lsp_status => "lsp_status",
+        .lsp_diagnostics => "lsp_diagnostics",
+        .lsp_completions => "lsp_completions",
+        .lsp_hover => "lsp_hover",
+        .lsp_definition => "lsp_definition",
+        .lsp_symbols => "lsp_symbols",
+        .build_log_line => "build_log_line",
+        .build_finished => "build_finished",
+        .test_tree => "test_tree",
+        .test_finished => "test_finished",
+        .debug_paused => "debug_paused",
+        .debug_continued => "debug_continued",
+        .debug_terminated => "debug_terminated",
+        .debug_eval_result => "debug_eval_result",
+        .terminal_output => "terminal_output",
+        .git_status_updated => "git_status_updated",
+        .project_tree_updated => "project_tree_updated",
+        .toast_notification => "toast_notification",
+    };
+}
+
+/// True for events routed to the lossless critical channel (NEVER coalesced or evicted).
+pub fn IdeUiEventKind.is_critical(): bool {
+    return match *self {
+        .lsp_status => false,
+        .build_log_line => false,
+        .terminal_output => false,
+        .git_status_updated => false,
+        _ => true,
+    };
+}
+
+/// Owned, `Transfer`-safe UI event envelope.
+pub struct IdeUiEvent {
+    pub event_id: u64;
+    pub kind: IdeUiEventKind;
+    pub request_id: u64;
+    pub doc_version: u64;
+    pub stop_generation: u64;
+    pub exit_code: i64;
+    pub ok: bool;
+    pub line: usize;
+    pub col: usize;
+    pub path: String;
+    pub title: String;
+    pub payload: String;
+    pub coalesce_key: String;
+}
+
+pub fn IdeUiEvent::new(event_id: u64, kind: IdeUiEventKind, payload: StringView): Self {
+    return IdeUiEvent {
+        event_id: event_id,
+        kind: kind,
+        request_id: 0,
+        doc_version: 0,
+        stop_generation: 0,
+        exit_code: 0,
+        ok: true,
+        line: 0,
+        col: 0,
+        path: String::new(),
+        title: String::new(),
+        payload: String::from(payload),
+        coalesce_key: String::new(),
+    };
+}
+
+pub fn IdeUiEvent::progress(
+    event_id: u64,
+    kind: IdeUiEventKind,
+    coalesce_key: StringView,
+    payload: StringView
+): Self {
+    var ev = IdeUiEvent::new(event_id, kind, payload);
+    ev.coalesce_key = String::from(coalesce_key);
+    return ev;
+}
+
+pub struct IdeBusMetrics: Copy {
+    pub commands_pushed: u64;
+    pub commands_drained: u64;
+    pub critical_pushed: u64;
+    pub critical_drained: u64;
+    pub progress_pushed: u64;
+    pub progress_coalesced: u64;
+    pub progress_evicted: u64;
+    pub progress_drained: u64;
+    pub closed: bool;
+}
+
+pub struct IdeDrainBatch {
+    pub events: ArrayList<IdeUiEvent>;
+    pub remaining_critical: usize;
+    pub remaining_progress: usize;
+    pub elapsed_us: u64;
+}
+
+struct BusState {
+    commands: Deque<IdeWorkerCommand>;
+    critical_events: Deque<IdeUiEvent>;
+    progress_events: ArrayList<IdeUiEvent>;
+    max_progress: usize;
+    closed: bool;
+    metrics: IdeBusMetrics;
+}
+
+/// Thread-safe IDE event bus backed by `std::sync::Mutex`.
+/// Provides:
+/// - Lossless critical UI event channel (build/test/debug/LSP/toast completions never dropped)
+/// - Bounded coalescing progress channel (latest wins per `(kind, coalesce_key)`)
+/// - FIFO worker command channel
+/// - Atomic wake counter so sleeping UI hosts wake promptly on cross-thread completions
+pub struct IdeEventBus {
+    state: Mutex<BusState>;
+    wake_counter: Atomic<u64>;
+}
+
+pub fn IdeEventBus::new(): Self {
+    return IdeEventBus::with_progress_cap(IDE_BUS_MAX_PROGRESS_QUEUE);
+}
+
+pub fn IdeEventBus::with_progress_cap(max_progress: usize): Self {
+    let cap = if (max_progress == 0) { 1 } else { max_progress };
+    let initial = BusState {
+        commands: Deque<IdeWorkerCommand>::new(),
+        critical_events: Deque<IdeUiEvent>::new(),
+        progress_events: ArrayList<IdeUiEvent>::new(),
+        max_progress: cap,
+        closed: false,
+        metrics: IdeBusMetrics {
+            commands_pushed: 0,
+            commands_drained: 0,
+            critical_pushed: 0,
+            critical_drained: 0,
+            progress_pushed: 0,
+            progress_coalesced: 0,
+            progress_evicted: 0,
+            progress_drained: 0,
+            closed: false,
+        },
+    };
+    return IdeEventBus {
+        state: Mutex<BusState>::new(move initial),
+        wake_counter: Atomic<u64>::new(0),
+    };
+}
+
+/// Monotonic wake counter incremented on every accepted push or close.
+pub fn IdeEventBus.wake_seq(): u64 {
+    return self.wake_counter.load_explicit(.acquire);
+}
+
+pub fn IdeEventBus.metrics(): IdeBusMetrics {
+    var guard = self.state.lock();
+    return guard.get().metrics;
+}
+
+pub fn IdeEventBus.is_closed(): bool {
+    var guard = self.state.lock();
+    return guard.get().closed;
+}
+
+/// Marks the bus closed. Further pushes return `false`, while already-queued
+/// critical events remain drainable so no in-flight completion is lost during close.
+pub fn IdeEventBus.close() {
+    var guard = self.state.lock();
+    let st = guard.get_mut();
+    st.closed = true;
+    st.metrics.closed = true;
+    self.wake_counter.fetch_add_wrapping_explicit(1, .release);
+}
+
+/// Enqueues a typed command from the UI thread to background workers.
+pub fn IdeEventBus.push_command(cmd: IdeWorkerCommand): bool {
+    var accepted = false;
+    {
+        var guard = self.state.lock();
+        let st = guard.get_mut();
+        if (!st.closed) {
+            st.commands.push_back(move cmd);
+            st.metrics.commands_pushed += 1;
+            accepted = true;
+        }
+    }
+    if (accepted) {
+        self.wake_counter.fetch_add_wrapping_explicit(1, .release);
+    }
+    return accepted;
+}
+
+/// Drains up to `max_cmds` pending worker commands in FIFO order.
+pub fn IdeEventBus.drain_commands(max_cmds: usize): ArrayList<IdeWorkerCommand> {
+    var out = ArrayList<IdeWorkerCommand>::new();
+    let limit = if (max_cmds == 0) { 1024 } else { max_cmds };
+    var guard = self.state.lock();
+    let st = guard.get_mut();
+    while (out.len() < limit) {
+        if let cmd = st.commands.pop_front() {
+            out.push(move cmd);
+            st.metrics.commands_drained += 1;
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+/// Routes `event` automatically to the lossless critical channel or bounded coalescing
+/// progress channel based on `event.kind.is_critical()`.
+pub fn IdeEventBus.push_event(event: IdeUiEvent): bool {
+    if (event.kind.is_critical()) {
+        return self.push_critical(move event);
+    }
+    return self.push_progress(move event);
+}
+
+/// Pushes an event to the unbounded lossless critical channel (NEVER dropped or coalesced).
+pub fn IdeEventBus.push_critical(event: IdeUiEvent): bool {
+    var accepted = false;
+    {
+        var guard = self.state.lock();
+        let st = guard.get_mut();
+        if (!st.closed) {
+            st.critical_events.push_back(move event);
+            st.metrics.critical_pushed += 1;
+            accepted = true;
+        }
+    }
+    if (accepted) {
+        self.wake_counter.fetch_add_wrapping_explicit(1, .release);
+    }
+    return accepted;
+}
+
+/// Pushes an event to the bounded coalescing progress channel.
+/// When `coalesce_key` is non-empty and matches an existing `(kind, coalesce_key)` entry,
+/// the entry is replaced in place (`progress_coalesced += 1`).
+/// When full with no matching key, the oldest progress entry is evicted (`progress_evicted += 1`).
+pub fn IdeEventBus.push_progress(event: IdeUiEvent): bool {
+    var accepted = false;
+    {
+        var guard = self.state.lock();
+        let st = guard.get_mut();
+        if (!st.closed) {
+            st.metrics.progress_pushed += 1;
+            var match_idx: usize? = null;
+            if (!event.coalesce_key.is_empty()) {
+                var i: usize = 0;
+                while (i < st.progress_events.len()) {
+                    if (st.progress_events[i].kind == event.kind &&
+                        st.progress_events[i].coalesce_key.view() == event.coalesce_key.view()) {
+                        match_idx = i;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if let idx = match_idx {
+                st.progress_events[idx] = move event;
+                st.metrics.progress_coalesced += 1;
+            } else {
+                if (st.progress_events.len() >= st.max_progress) {
+                    let _evicted = st.progress_events.remove(0);
+                    st.metrics.progress_evicted += 1;
+                }
+                st.progress_events.push(move event);
+            }
+            accepted = true;
+        }
+    }
+    if (accepted) {
+        self.wake_counter.fetch_add_wrapping_explicit(1, .release);
+    }
+    return accepted;
+}
+
+/// Drains UI events prioritizing the lossless critical channel first, respecting
+/// `budget_us` (typically 1000 us = 1 ms per frame) and `max_events`.
+/// Always drains at least one event when any queue is non-empty.
+pub fn IdeEventBus.drain_ui_budget(budget_us: u64, max_events: usize): IdeDrainBatch {
+    let started = Instant::now();
+    var out = ArrayList<IdeUiEvent>::new();
+    let cap = if (max_events == 0) { 64 } else { max_events };
+
+    var rem_crit: usize = 0;
+    var rem_prog: usize = 0;
+
+    {
+        var guard = self.state.lock();
+        let st = guard.get_mut();
+
+        // 1. Drain lossless critical events first.
+        while (out.len() < cap) {
+            if (!out.is_empty() && budget_us > 0 && started.elapsed().as_micros() >= budget_us) {
+                break;
+            }
+            if let ev = st.critical_events.pop_front() {
+                out.push(move ev);
+                st.metrics.critical_drained += 1;
+            } else {
+                break;
+            }
+        }
+
+        // 2. Fill remaining budget with coalesced progress events.
+        while (out.len() < cap && !st.progress_events.is_empty()) {
+            if (!out.is_empty() && budget_us > 0 && started.elapsed().as_micros() >= budget_us) {
+                break;
+            }
+            let ev = st.progress_events.remove(0);
+            out.push(move ev);
+            st.metrics.progress_drained += 1;
+        }
+
+        rem_crit = st.critical_events.len();
+        rem_prog = st.progress_events.len();
+    }
+
+    return IdeDrainBatch {
+        events: move out,
+        remaining_critical: rem_crit,
+        remaining_progress: rem_prog,
+        elapsed_us: started.elapsed().as_micros(),
+    };
+}

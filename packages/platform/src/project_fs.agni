@@ -1,0 +1,689 @@
+/// Project tree scanner, scope-checked project file operations, and persisted
+/// user-controlled RecentProjectsStore (Wave 4).
+module project_fs;
+
+import file_io;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::OpenOptions;
+import std::io::stream as io_stream;
+import std::json;
+import std::path::Path;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+
+/// One node in the IDE Project Explorer tree (dirs-first DFS display order).
+pub struct ProjectTreeEntry {
+    pub rel_path: String;
+    pub name: String;
+    pub is_dir: bool;
+    pub depth: usize;
+    pub size_bytes: u64;
+    pub lang_badge: String;
+}
+
+/// One entry persisted in `RecentProjectsStore`.
+pub struct RecentProjectEntry {
+    pub path: String;
+    pub name: String;
+    pub last_opened_ms: u64;
+    pub toolchain_hint: String;
+}
+
+/// Maximum entries retained in `RecentProjectsStore`.
+pub const MAX_RECENT_PROJECTS: usize = 20;
+
+fn lower_byte(b: u8): u8 {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn ci_cmp(a: StringView, b: StringView): i32 {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let n = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    for (i in 0..n) {
+        let la = lower_byte(ab[i]);
+        let lb = lower_byte(bb[i]);
+        if (la != lb) {
+            return if (la < lb) { -1 } else { 1 };
+        }
+    }
+    if (ab.len() < bb.len()) {
+        return -1;
+    }
+    if (ab.len() > bb.len()) {
+        return 1;
+    }
+    return 0;
+}
+
+fn ends_with_ci(name: Slice<u8>, suffix: Slice<u8>): bool {
+    if (suffix.len() > name.len()) {
+        return false;
+    }
+    let off = name.len() - suffix.len();
+    for (i in 0..suffix.len()) {
+        if (lower_byte(name[off + i]) != lower_byte(suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Compact 2-character language badge for Project Explorer rows.
+pub fn lang_badge_for_name(name: StringView, is_dir: bool): StringView {
+    if (is_dir) {
+        return "DR";
+    }
+    let b = name.bytes();
+    if (ends_with_ci(b, ".agni".bytes())) {
+        return "AG";
+    }
+    if (ends_with_ci(b, ".uix".bytes())) {
+        return "UI";
+    }
+    if (ends_with_ci(b, "agni.toml".bytes()) || ends_with_ci(b, ".toml".bytes())) {
+        return "TM";
+    }
+    if (ends_with_ci(b, "agni.lock".bytes()) || ends_with_ci(b, ".lock".bytes())) {
+        return "LK";
+    }
+    if (ends_with_ci(b, ".json".bytes())) {
+        return "JS";
+    }
+    if (ends_with_ci(b, ".md".bytes())) {
+        return "MD";
+    }
+    if (ends_with_ci(b, ".c".bytes())) {
+        return "C ";
+    }
+    if (ends_with_ci(b, ".h".bytes())) {
+        return "H ";
+    }
+    if (ends_with_ci(b, ".cpp".bytes()) || ends_with_ci(b, ".hpp".bytes())) {
+        return "CP";
+    }
+    if (ends_with_ci(b, ".wgsl".bytes()) || ends_with_ci(b, ".hlsl".bytes()) || ends_with_ci(b, ".glsl".bytes())) {
+        return "SH";
+    }
+    if (ends_with_ci(b, ".ps1".bytes())) {
+        return "PS";
+    }
+    if (ends_with_ci(b, ".sh".bytes())) {
+        return "SH";
+    }
+    if (ends_with_ci(b, ".py".bytes())) {
+        return "PY";
+    }
+    if (ends_with_ci(b, ".sql".bytes())) {
+        return "SQ";
+    }
+    if (ends_with_ci(b, ".yml".bytes()) || ends_with_ci(b, ".yaml".bytes())) {
+        return "YM";
+    }
+    return "TX";
+}
+
+fn should_skip_tree_dir(name: Slice<u8>): bool {
+    return file_io::bytes_eq(name, ".git".bytes()) ||
+        file_io::bytes_eq(name, ".agni".bytes()) ||
+        file_io::bytes_eq(name, "node_modules".bytes()) ||
+        file_io::bytes_eq(name, "target".bytes());
+}
+
+fn join_rel(prefix: StringView, leaf: StringView): String {
+    var out = String::new();
+    if (!prefix.is_empty()) {
+        out.push_str(prefix);
+        out.push_byte(47); // '/'
+    }
+    out.push_str(leaf);
+    return out;
+}
+
+struct RawChild {
+    name: String;
+    is_dir: bool;
+    size_bytes: u64;
+}
+
+fn sort_raw_children(items: &mut ArrayList<RawChild>) {
+    var sorted = ArrayList<RawChild>::new();
+    while (items.len() > 0) {
+        var best: usize = 0;
+        for (i in 1..items.len()) {
+            let a = &items[i];
+            let b = &items[best];
+            var better = false;
+            if (a.is_dir && !b.is_dir) {
+                better = true;
+            } else if (a.is_dir == b.is_dir && ci_cmp(&a.name, &b.name) < 0) {
+                better = true;
+            }
+            if (better) {
+                best = i;
+            }
+        }
+        sorted.push(items.remove(best));
+    }
+    *items = move sorted;
+}
+
+fn walk_tree(
+    abs_dir: PathView,
+    rel_prefix: StringView,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    out: &mut ArrayList<ProjectTreeEntry>
+) {
+    if (depth > max_depth || out.len() >= max_entries) {
+        return;
+    }
+    let dir_entries = match fs::read_dir(abs_dir) {
+        ok(es) => move es,
+        err(_e) => {
+            return;
+        },
+    };
+    var children = ArrayList<RawChild>::new();
+    for (i in 0..dir_entries.len()) {
+        let e = &dir_entries[i];
+        let nb = e.name.as_bytes();
+        let child_abs = abs_dir.join(PathView::from_bytes(nb));
+        var id_opt: file_io::FileIdentity? = null;
+        match file_io::probe_file_identity(child_abs.view()) {
+            ok(id) => {
+                id_opt = id;
+            },
+            err(_e) => {},
+        }
+        let id = id_opt ?? continue;
+        if (id.is_symlink || id.is_junction || id.is_reparse_point) {
+            continue;
+        }
+        if (id.is_dir && should_skip_tree_dir(nb)) {
+            continue;
+        }
+        if (!id.is_dir && !id.is_regular) {
+            continue;
+        }
+        children.push(
+            RawChild {
+                name: String::from_utf8_lossy(nb),
+                is_dir: id.is_dir,
+                size_bytes: if (id.is_dir) { 0 } else { id.size },
+            }
+        );
+    }
+    sort_raw_children(&mut children);
+    for (i in 0..children.len()) {
+        if (out.len() >= max_entries) {
+            return;
+        }
+        let c = &children[i];
+        let rel = join_rel(rel_prefix, &c.name);
+        let badge = lang_badge_for_name(&c.name, c.is_dir);
+        let is_d = c.is_dir;
+        let cname = c.name.clone();
+        let sz = c.size_bytes;
+        out.push(
+            ProjectTreeEntry {
+                rel_path: rel.clone(),
+                name: move cname,
+                is_dir: is_d,
+                depth: depth,
+                size_bytes: sz,
+                lang_badge: String::from(badge),
+            }
+        );
+        if (is_d && out.len() < max_entries) {
+            let sub_abs = abs_dir.join(PathView::new(&c.name));
+            walk_tree(sub_abs.view(), &rel, depth + 1, max_depth, max_entries, out);
+        }
+    }
+}
+
+/// Scans `root` into a dirs-first sorted DFS tree for Project Explorer, skipping
+/// `.git`, `.agni`, `node_modules`, `target`, and symlinks/junctions.
+pub fn scan_project_tree(root: PathView, max_entries: usize): ArrayList<ProjectTreeEntry> {
+    var out = ArrayList<ProjectTreeEntry>::new();
+    let cap = if (max_entries == 0) { 2000 } else { max_entries };
+    walk_tree(root, "", 0, 16, cap, &mut out);
+    return move out;
+}
+
+// ---- Scope-checked project file operations ----
+
+fn validate_rel_path(rel: StringView): bool {
+    let b = rel.bytes();
+    if (b.len() == 0) {
+        return false;
+    }
+    if (b[0] == 47 || b[0] == 92) {
+        return false; // reject absolute leading slash
+    }
+    if (b.len() >= 2 && b[1] == 58) {
+        return false; // reject Windows drive prefix C:
+    }
+    var seg_start: usize = 0;
+    for (i in 0..=b.len()) {
+        if (i < b.len() && b[i] == 0) {
+            return false;
+        }
+        let is_sep = i < b.len() && (b[i] == 47 || b[i] == 92);
+        if (i < b.len() && !is_sep) {
+            continue;
+        }
+        let seg = b[seg_start..i];
+        if (seg.len() == 1 && seg[0] == 46) {
+            return false; // reject '.' targeting root itself
+        }
+        if (seg.len() == 2 && seg[0] == 46 && seg[1] == 46) {
+            return false;
+        }
+        seg_start = i + 1;
+    }
+    return true;
+}
+
+fn check_scoped_target(root: PathView, rel: StringView): Path fails file_io::PlatformError {
+    if (!validate_rel_path(rel)) {
+        return err(
+            file_io::PlatformError::new(-1, "invalid or traversal relative path refused")
+        );
+    }
+    let target = root.join(PathView::new(rel));
+    let scope = file_io::verify_destination_scope(root, target.view(), false);
+    if (!scope.allowed) {
+        return err(file_io::PlatformError::new(-1, &scope.reason));
+    }
+    return ok(move target);
+}
+
+/// Safely creates a new file inside `root` (creates parent dirs, refuses traversal & overwrite).
+pub fn create_project_file(
+    root: PathView,
+    rel_path: StringView,
+    initial_bytes: Slice<u8>
+) fails file_io::PlatformError {
+    if (!validate_rel_path(rel_path)) {
+        return err(file_io::PlatformError::new(-1, "invalid or traversal relative path refused"));
+    }
+    let target = root.join(PathView::new(rel_path));
+    // Verify parent directory (or root) is within scope before creating missing subdirs.
+    let tv = target.view();
+    var parent_opt: Path? = null;
+    if let p = tv.parent() {
+        parent_opt = p.to_path();
+    }
+    if let parent = move parent_opt {
+        let pe = match fs::exists(parent.view()) {
+            ok(b) => b,
+            err(_e) => false,
+        };
+        if (!pe) {
+            // Walk up to deepest existing ancestor and verify it stays strictly within `root`
+            // without traversing any symlink or junction BEFORE calling `create_dir_all`.
+            var anc = parent.view().to_path();
+            var steps: usize = 0;
+            while (steps < 64) {
+                steps += 1;
+                let ae = match fs::exists(anc.view()) {
+                    ok(b) => b,
+                    err(_e) => false,
+                };
+                if (ae) {
+                    break;
+                }
+                var next_p: Path? = null;
+                {
+                    let av = anc.view();
+                    if let par = av.parent() {
+                        let pp = par.to_path();
+                        if (!file_io::bytes_eq(pp.as_bytes(), av.as_bytes())) {
+                            next_p = move pp;
+                        }
+                    }
+                }
+                if let np = move next_p {
+                    anc = move np;
+                } else {
+                    break;
+                }
+            }
+            let anc_scope = file_io::verify_destination_scope(root, anc.view(), false);
+            if (!anc_scope.allowed) {
+                return err(file_io::PlatformError::new(-1, &anc_scope.reason));
+            }
+            match fs::create_dir_all(parent.view()) {
+                ok() => {},
+                err(e) => {
+                    return err(file_io::PlatformError::from_io(e));
+                },
+            }
+        }
+    }
+    let scope = file_io::verify_destination_scope(root, target.view(), false);
+    if (!scope.allowed) {
+        return err(file_io::PlatformError::new(-1, &scope.reason));
+    }
+    var opts = OpenOptions::new();
+    opts.write = true;
+    opts.create_new = true;
+    var f = match fs::File::open_with(target.view(), &opts) {
+        ok(file) => move file,
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    };
+    match io_stream::write_all(&mut f, initial_bytes) {
+        ok() => {},
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+    match f.sync_all() {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+}
+
+/// Safely creates a directory inside `root` (refuses traversal & symlink escape).
+pub fn create_project_dir(
+    root: PathView,
+    rel_path: StringView
+) fails file_io::PlatformError {
+    let target = try check_scoped_target(root, rel_path);
+    match fs::create_dir(target.view()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+}
+
+/// Safely renames a file or directory inside `root` (checks scope on both ends, refuses overwrite).
+pub fn rename_project_entry(
+    root: PathView,
+    old_rel: StringView,
+    new_rel: StringView
+) fails file_io::PlatformError {
+    let src = try check_scoped_target(root, old_rel);
+    let dst = try check_scoped_target(root, new_rel);
+    let dst_exists = match fs::exists(dst.view()) {
+        ok(b) => b,
+        err(_e) => false,
+    };
+    if (dst_exists) {
+        return err(
+            file_io::PlatformError::new(-1, "rename destination already exists; refusing overwrite")
+        );
+    }
+    match fs::rename(src.view(), dst.view()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+}
+
+/// Safely deletes a regular file inside `root` (refuses traversal, symlinks, and directories).
+pub fn delete_project_file(
+    root: PathView,
+    rel_path: StringView
+) fails file_io::PlatformError {
+    let target = try check_scoped_target(root, rel_path);
+    let id = try file_io::probe_file_identity(target.view());
+    if (id.is_dir || id.is_symlink || id.is_junction) {
+        return err(
+            file_io::PlatformError::new(-1, "delete_project_file refuses directories and links")
+        );
+    }
+    match fs::remove_file(target.view()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+}
+
+// ---- RecentProjectsStore ----
+
+fn push_json_str(out: &mut String, s: StringView) {
+    out.push_byte(34);
+    let b = s.bytes();
+    for (i in 0..b.len()) {
+        let ch = b[i];
+        if (ch == 34) {
+            out.push_str("\\\"");
+        } else if (ch == 92) {
+            out.push_str("\\\\");
+        } else if (ch == 10) {
+            out.push_str("\\n");
+        } else if (ch == 13) {
+            out.push_str("\\r");
+        } else if (ch == 9) {
+            out.push_str("\\t");
+        } else if (ch < 32) {
+            let hex: Slice<u8> = "0123456789abcdef".bytes();
+            out.push_str("\\u00");
+            out.push_byte(hex[(ch >> 4) as usize]);
+            out.push_byte(hex[(ch & 0x0F) as usize]);
+        } else {
+            out.push_byte(ch);
+        }
+    }
+    out.push_byte(34);
+}
+
+fn norm_recent_key(path: StringView): String {
+    let stripped = file_io::strip_verbatim_prefix(path);
+    let b = stripped.as_bytes();
+    var out = ArrayList<u8>::new();
+    var win = false;
+    @target::os("windows") {
+        win = true;
+    }
+    for (i in 0..b.len()) {
+        var ch = b[i];
+        if (win) {
+            if (ch == 47) {
+                ch = 92;
+            }
+            ch = lower_byte(ch);
+        }
+        out.push(ch);
+    }
+    while (out.len() > 1 && (out[out.len() - 1] == 92 || out[out.len() - 1] == 47)) {
+        discard out.pop();
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => move s,
+        err(_e) => stripped,
+    };
+}
+
+/// Persisted list of recently opened workspaces stored in user-controlled JSON.
+pub struct RecentProjectsStore {
+    store_path: Path;
+    entries: ArrayList<RecentProjectEntry>;
+}
+
+/// Opens or creates a `RecentProjectsStore` at `user_store_path`.
+pub fn RecentProjectsStore::open(
+    user_store_path: PathView
+): Self fails file_io::PlatformError {
+    var store = RecentProjectsStore {
+        store_path: user_store_path.to_path(),
+        entries: ArrayList<RecentProjectEntry>::new(),
+    };
+    let exists = match fs::exists(user_store_path) {
+        ok(b) => b,
+        err(_e) => false,
+    };
+    if (exists) {
+        match fs::read_to_string(user_store_path) {
+            ok(text) => {
+                store.load_json(&text);
+            },
+            err(_e) => {},
+        }
+    }
+    return ok(move store);
+}
+
+mut fn RecentProjectsStore.load_json(text: StringView) {
+    let doc = match json::parse(text) {
+        ok(d) => move d,
+        err(_e) => {
+            return;
+        },
+    };
+    let arr = doc.root().get("recent");
+    var it = arr.items();
+    while (self.entries.len() < MAX_RECENT_PROJECTS) {
+        if let item = it.next() {
+            if let p = item.get("path").as_str() {
+                let name = item.get("name").as_str() ?? "";
+                let ts = item.get("last_opened_ms").as_u64() ?? 0;
+                let tc = item.get("toolchain_hint").as_str() ?? "";
+                self.entries.push(
+                    RecentProjectEntry {
+                        path: String::from(p),
+                        name: String::from(name),
+                        last_opened_ms: ts,
+                        toolchain_hint: String::from(tc),
+                    }
+                );
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Persists recent projects atomically to user-controlled storage.
+pub fn RecentProjectsStore.save() fails file_io::PlatformError {
+    let sv = self.store_path.view();
+    if let parent = sv.parent() {
+        discard fs::create_dir_all(parent);
+    }
+    var out = String::from("{\"schema_version\":1,\"recent\":[");
+    for (i in 0..self.entries.len()) {
+        if (i > 0) {
+            out.push_byte(44);
+        }
+        let e = &self.entries[i];
+        out.push_str("{\"path\":");
+        push_json_str(&mut out, &e.path);
+        out.push_str(",\"name\":");
+        push_json_str(&mut out, &e.name);
+        out.push_str(",\"last_opened_ms\":");
+        out.push_str(&file_io::format_u64(e.last_opened_ms));
+        out.push_str(",\"toolchain_hint\":");
+        push_json_str(&mut out, &e.toolchain_hint);
+        out.push_byte(125);
+    }
+    out.push_str("]}\n");
+    match fs::write_atomic_durable(self.store_path.view(), out.as_bytes()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(file_io::PlatformError::from_io(e));
+        },
+    }
+}
+
+/// Adds or promotes `path` to index 0, deduplicating and capping at `MAX_RECENT_PROJECTS`.
+pub mut fn RecentProjectsStore.add_recent(
+    path: StringView,
+    name: StringView,
+    toolchain_hint: StringView
+) fails file_io::PlatformError {
+    let pb = path.bytes();
+    if (pb.len() == 0) {
+        return err(file_io::PlatformError::new(-1, "recent project path must not be empty"));
+    }
+    for (k in 0..pb.len()) {
+        if (pb[k] == 0) {
+            return err(file_io::PlatformError::new(-1, "recent project path contains NUL byte"));
+        }
+    }
+    let key = norm_recent_key(path);
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        let ek = norm_recent_key(&self.entries[i].path);
+        if (file_io::bytes_eq(ek.as_bytes(), key.as_bytes())) {
+            discard self.entries.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+    let clean_path = file_io::strip_verbatim_prefix(path);
+    var next = ArrayList<RecentProjectEntry>::new();
+    next.push(
+        RecentProjectEntry {
+            path: move clean_path,
+            name: String::from(name),
+            last_opened_ms: file_io::now_unix_ms(),
+            toolchain_hint: String::from(toolchain_hint),
+        }
+    );
+    var idx: usize = 0;
+    while (idx < self.entries.len() && next.len() < MAX_RECENT_PROJECTS) {
+        let e = &self.entries[idx];
+        next.push(
+            RecentProjectEntry {
+                path: e.path.clone(),
+                name: e.name.clone(),
+                last_opened_ms: e.last_opened_ms,
+                toolchain_hint: e.toolchain_hint.clone(),
+            }
+        );
+        idx += 1;
+    }
+    self.entries = move next;
+    try self.save();
+    return ok();
+}
+
+/// Removes `path` from the recent projects list.
+pub mut fn RecentProjectsStore.remove_recent(path: StringView): bool fails file_io::PlatformError {
+    let key = norm_recent_key(path);
+    var removed = false;
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        let ek = norm_recent_key(&self.entries[i].path);
+        if (file_io::bytes_eq(ek.as_bytes(), key.as_bytes())) {
+            discard self.entries.remove(i);
+            removed = true;
+            continue;
+        }
+        i += 1;
+    }
+    if (removed) {
+        try self.save();
+    }
+    return ok(removed);
+}
+
+/// Read-only view of all recent projects (most recent first).
+pub fn RecentProjectsStore.list_recent(): &ArrayList<RecentProjectEntry> {
+    return &self.entries;
+}

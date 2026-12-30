@@ -1,0 +1,1124 @@
+/// Editor visual decoration models: O(log N) syntax highlight span buffer, diagnostic
+/// underlines, gutter annotations (breakpoints, execution line, diagnostics, git bars, folds),
+/// inline debug/inlay/borrow overlays, O(log F) code fold map, and completion/hover popup state.
+module decorations;
+
+import std::collection::ArrayList;
+import std::ops;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+
+/// Unified syntax highlight categories aligned with the Darcula / Light IDE theme palettes.
+pub enum HighlightKind: Copy, ops::Eq {
+    plain,
+    keyword,
+    control_keyword,
+    type_name,
+    function_name,
+    method_name,
+    variable,
+    parameter,
+    field,
+    constant,
+    string_lit,
+    number_lit,
+    comment,
+    doc_comment,
+    annotation,
+    lifetime_borrow,
+    operator,
+    punctuation,
+    macro_builtin,
+    error_token,
+}
+
+/// Converts a compact numeric highlight ID (`0..=19`) to `HighlightKind`.
+pub fn highlight_kind_from_id(id: u8): HighlightKind {
+    if (id == 1) { return .keyword; }
+    if (id == 2) { return .control_keyword; }
+    if (id == 3) { return .type_name; }
+    if (id == 4) { return .function_name; }
+    if (id == 5) { return .method_name; }
+    if (id == 6) { return .variable; }
+    if (id == 7) { return .parameter; }
+    if (id == 8) { return .field; }
+    if (id == 9) { return .constant; }
+    if (id == 10) { return .string_lit; }
+    if (id == 11) { return .number_lit; }
+    if (id == 12) { return .comment; }
+    if (id == 13) { return .doc_comment; }
+    if (id == 14) { return .annotation; }
+    if (id == 15) { return .lifetime_borrow; }
+    if (id == 16) { return .operator; }
+    if (id == 17) { return .punctuation; }
+    if (id == 18) { return .macro_builtin; }
+    if (id == 19) { return .error_token; }
+    return .plain;
+}
+
+/// Converts a `HighlightKind` to its compact numeric ID (`0..=19`).
+pub fn highlight_kind_to_id(kind: HighlightKind): u8 {
+    return match kind {
+        .plain => 0,
+        .keyword => 1,
+        .control_keyword => 2,
+        .type_name => 3,
+        .function_name => 4,
+        .method_name => 5,
+        .variable => 6,
+        .parameter => 7,
+        .field => 8,
+        .constant => 9,
+        .string_lit => 10,
+        .number_lit => 11,
+        .comment => 12,
+        .doc_comment => 13,
+        .annotation => 14,
+        .lifetime_borrow => 15,
+        .operator => 16,
+        .punctuation => 17,
+        .macro_builtin => 18,
+        .error_token => 19,
+    };
+}
+
+/// Half-open byte span `[start_byte, end_byte)` carrying a syntax highlight category.
+pub struct HighlightSpan: Copy, ops::Eq {
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub kind: HighlightKind;
+}
+
+fn sort_highlight_spans(spans: &mut ArrayList<HighlightSpan>) {
+    let n = spans.len();
+    var gap = n / 2;
+    while (gap > 0) {
+        var i = gap;
+        while (i < n) {
+            let tmp = spans[i];
+            var j = i;
+            while (j >= gap) {
+                let prev = spans[j - gap];
+                if (prev.start_byte > tmp.start_byte || (prev.start_byte == tmp.start_byte && prev.end_byte > tmp.end_byte)) {
+                    spans[j] = prev;
+                    j -= gap;
+                } else {
+                    break;
+                }
+            }
+            spans[j] = tmp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+/// Sorted syntax highlight span buffer with O(log N + K) viewport range queries
+/// and incremental byte-offset shifting across live edits.
+pub struct SyntaxHighlightBuffer {
+    spans: ArrayList<HighlightSpan>;
+    rev: u64;
+}
+
+/// Creates an empty `SyntaxHighlightBuffer`.
+pub fn SyntaxHighlightBuffer::new(): SyntaxHighlightBuffer {
+    return SyntaxHighlightBuffer {
+        spans: ArrayList<HighlightSpan>::new(),
+        rev: 0,
+    };
+}
+
+/// Clears all spans and resets revision to 0.
+pub mut fn SyntaxHighlightBuffer.clear() {
+    self.spans.clear();
+    self.rev = 0;
+}
+
+/// Document revision that produced the currently stored spans.
+pub fn SyntaxHighlightBuffer.revision(): u64 => self.rev;
+
+/// Total number of stored highlight spans.
+pub fn SyntaxHighlightBuffer.len(): usize => self.spans.len();
+
+/// True iff no spans are stored.
+pub fn SyntaxHighlightBuffer.is_empty(): bool => self.spans.is_empty();
+
+/// Replaces stored spans, discarding empty spans and sorting by `(start_byte, end_byte)`.
+pub mut fn SyntaxHighlightBuffer.set_spans(rev: u64, raw: Slice<HighlightSpan>) {
+    self.spans.clear();
+    self.spans.reserve(raw.len());
+    var already_sorted = true;
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let s = raw[i];
+        if (s.end_byte > s.start_byte) {
+            if (!self.spans.is_empty()) {
+                let prev = self.spans[self.spans.len() - 1];
+                if (prev.start_byte > s.start_byte || (prev.start_byte == s.start_byte && prev.end_byte > s.end_byte)) {
+                    already_sorted = false;
+                }
+            }
+            self.spans.push(s);
+        }
+        i += 1;
+    }
+    if (!already_sorted) {
+        sort_highlight_spans(&mut self.spans);
+    }
+    self.rev = rev;
+}
+
+/// Binary searches for the first span whose `end_byte > target_start`.
+fn SyntaxHighlightBuffer.lower_bound_end(target_start: usize): usize {
+    var lo: usize = 0;
+    var hi = self.spans.len();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (self.spans[mid].end_byte <= target_start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Returns all highlight spans overlapping half-open byte range `[start_byte, end_byte)`
+/// in O(log N + K) time (assuming non-overlapping sorted spans).
+pub fn SyntaxHighlightBuffer.spans_in_range(
+    start_byte: usize,
+    end_byte: usize
+): ArrayList<HighlightSpan> {
+    var out = ArrayList<HighlightSpan>::new();
+    if (start_byte >= end_byte || self.spans.is_empty()) {
+        return out;
+    }
+    var idx = self.lower_bound_end(start_byte);
+    let n = self.spans.len();
+    while (idx < n) {
+        let s = self.spans[idx];
+        if (s.start_byte >= end_byte) {
+            break;
+        }
+        if (s.end_byte > start_byte) {
+            out.push(s);
+        }
+        idx += 1;
+    }
+    return out;
+}
+
+/// Looks up the highlight category covering `byte_off` in O(log N).
+pub fn SyntaxHighlightBuffer.kind_at_byte(byte_off: usize): HighlightKind {
+    if (self.spans.is_empty()) {
+        return .plain;
+    }
+    let idx = self.lower_bound_end(byte_off);
+    if (idx < self.spans.len()) {
+        let s = self.spans[idx];
+        if (s.start_byte <= byte_off && byte_off < s.end_byte) {
+            return s.kind;
+        }
+    }
+    return .plain;
+}
+
+/// Incrementally shifts span byte offsets after a splice `[start_byte, start_byte + deleted_len)`
+/// replaced by `inserted_len` bytes, keeping unchanged regions aligned until fresh tokens arrive.
+pub mut fn SyntaxHighlightBuffer.shift_for_edit(
+    start_byte: usize,
+    deleted_len: usize,
+    inserted_len: usize
+) {
+    let edit_end = start_byte + deleted_len;
+    var next = ArrayList<HighlightSpan>::new();
+    next.reserve(self.spans.len());
+    var i: usize = 0;
+    while (i < self.spans.len()) {
+        var s = self.spans[i];
+        if (s.end_byte <= start_byte) {
+            next.push(s);
+        } else if (s.start_byte >= edit_end) {
+            s.start_byte = (s.start_byte - deleted_len) + inserted_len;
+            s.end_byte = (s.end_byte - deleted_len) + inserted_len;
+            next.push(s);
+        } else if (s.start_byte < start_byte) {
+            // Partially overlaps start of edit: keep untouched prefix.
+            s.end_byte = start_byte;
+            if (s.end_byte > s.start_byte) {
+                next.push(s);
+            }
+        }
+        i += 1;
+    }
+    self.spans = move next;
+}
+
+// ============================================================================
+// Diagnostic Underlines
+// ============================================================================
+
+/// Diagnostic severity level ordered from highest (error) to lowest (hint).
+pub enum DiagnosticSeverity: Copy, ops::Eq {
+    error,
+    warning,
+    info,
+    hint,
+}
+
+/// Numeric priority rank for comparing severities (`error=4 > warning=3 > info=2 > hint=1`).
+pub fn diag_severity_rank(sev: DiagnosticSeverity): u8 {
+    return match sev {
+        .error => 4,
+        .warning => 3,
+        .info => 2,
+        .hint => 1,
+    };
+}
+
+/// Wavy underline diagnostic anchored to a half-open byte range.
+pub struct DiagnosticUnderline {
+    pub start_byte: usize;
+    pub end_byte: usize;
+    pub severity: DiagnosticSeverity;
+    pub code: String;
+    pub message: String;
+}
+
+/// Clones a `DiagnosticUnderline`.
+pub fn clone_diag_underline(d: &DiagnosticUnderline): DiagnosticUnderline {
+    return DiagnosticUnderline {
+        start_byte: d.start_byte,
+        end_byte: d.end_byte,
+        severity: d.severity,
+        code: d.code.clone(),
+        message: d.message.clone(),
+    };
+}
+
+/// Stores sorted diagnostic underlines for fast viewport queries.
+pub struct DiagnosticOverlayBuffer {
+    items: ArrayList<DiagnosticUnderline>;
+    rev: u64;
+}
+
+/// Creates an empty `DiagnosticOverlayBuffer`.
+pub fn DiagnosticOverlayBuffer::new(): DiagnosticOverlayBuffer {
+    return DiagnosticOverlayBuffer {
+        items: ArrayList<DiagnosticUnderline>::new(),
+        rev: 0,
+    };
+}
+
+/// Clears all diagnostics.
+pub mut fn DiagnosticOverlayBuffer.clear() {
+    self.items.clear();
+    self.rev = 0;
+}
+
+/// Current revision tag.
+pub fn DiagnosticOverlayBuffer.revision(): u64 => self.rev;
+
+/// Number of stored diagnostic underlines.
+pub fn DiagnosticOverlayBuffer.len(): usize => self.items.len();
+
+/// Replaces stored diagnostics and sorts ascending by `(start_byte, end_byte)`.
+pub mut fn DiagnosticOverlayBuffer.set_diagnostics(rev: u64, raw: Slice<DiagnosticUnderline>) {
+    self.items.clear();
+    self.items.reserve(raw.len());
+    var i: usize = 0;
+    while (i < raw.len()) {
+        self.items.push(clone_diag_underline(&raw[i]));
+        i += 1;
+    }
+    // Insertion sort (diagnostic lists per file are typically small).
+    let n = self.items.len();
+    var k: usize = 1;
+    while (k < n) {
+        var j = k;
+        while (j > 0 && self.items[j - 1].start_byte > self.items[j].start_byte) {
+            let tmp = clone_diag_underline(&self.items[j]);
+            self.items[j] = clone_diag_underline(&self.items[j - 1]);
+            self.items[j - 1] = move tmp;
+            j -= 1;
+        }
+        k += 1;
+    }
+    self.rev = rev;
+}
+
+/// Returns diagnostics overlapping `[start_byte, end_byte)`.
+pub fn DiagnosticOverlayBuffer.diagnostics_in_range(
+    start_byte: usize,
+    end_byte: usize
+): ArrayList<DiagnosticUnderline> {
+    var out = ArrayList<DiagnosticUnderline>::new();
+    var i: usize = 0;
+    while (i < self.items.len()) {
+        let d = &self.items[i];
+        if (d.start_byte >= end_byte && d.start_byte > start_byte) {
+            break;
+        }
+        if (d.end_byte > start_byte && d.start_byte < end_byte) {
+            out.push(clone_diag_underline(d));
+        } else if (d.start_byte == d.end_byte && d.start_byte >= start_byte && d.start_byte <= end_byte) {
+            out.push(clone_diag_underline(d));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// Returns the highest severity overlapping `[start_byte, end_byte)`, or `null` if none.
+pub fn DiagnosticOverlayBuffer.worst_severity_in_range(
+    start_byte: usize,
+    end_byte: usize
+): DiagnosticSeverity? {
+    var has_any = false;
+    var best: DiagnosticSeverity = .hint;
+    var i: usize = 0;
+    while (i < self.items.len()) {
+        let d = &self.items[i];
+        if (d.start_byte > end_byte) {
+            break;
+        }
+        let overlaps = (d.end_byte > start_byte && d.start_byte < end_byte)
+            || (d.start_byte == d.end_byte && d.start_byte >= start_byte && d.start_byte <= end_byte);
+        if (overlaps) {
+            if (!has_any || diag_severity_rank(d.severity) > diag_severity_rank(best)) {
+                best = d.severity;
+                has_any = true;
+            }
+        }
+        i += 1;
+    }
+    if (has_any) {
+        return best;
+    }
+    return null;
+}
+
+// ============================================================================
+// Gutter Annotations
+// ============================================================================
+
+/// Debugger breakpoint marker rendered in the editor gutter.
+pub enum GutterBreakpointKind: Copy, ops::Eq {
+    none,
+    active,
+    disabled,
+    conditional,
+    logpoint,
+    unverified,
+}
+
+/// Source-control change bar rendered along the gutter edge.
+pub enum GitGutterKind: Copy, ops::Eq {
+    none,
+    added,
+    modified,
+    deleted,
+}
+
+/// Combined gutter state for a single zero-based logical document line.
+pub struct GutterAnnotation: Copy, ops::Eq {
+    pub line: usize;
+    pub breakpoint: GutterBreakpointKind;
+    pub is_exec_line: bool;
+    pub has_diag: bool;
+    pub diag_severity: DiagnosticSeverity;
+    pub git_kind: GitGutterKind;
+    pub is_fold_start: bool;
+    pub is_folded: bool;
+}
+
+/// Creates a clean empty `GutterAnnotation` for `line`.
+pub fn GutterAnnotation::empty(line: usize): GutterAnnotation {
+    return GutterAnnotation {
+        line: line,
+        breakpoint: .none,
+        is_exec_line: false,
+        has_diag: false,
+        diag_severity: .hint,
+        git_kind: .none,
+        is_fold_start: false,
+        is_folded: false,
+    };
+}
+
+/// Deterministic gutter primary-icon priority (higher wins):
+/// `exec_line (100) > active/cond/logpoint BP (90..85) > unverified (80) > disabled (75)
+/// > error (70) > warning (60) > info (50) > hint (40) > git (20) > fold (10) > none (0)`.
+pub fn GutterAnnotation.primary_priority(): u8 {
+    if (self.is_exec_line) { return 100; }
+    if (self.breakpoint == .active) { return 90; }
+    if (self.breakpoint == .conditional) { return 88; }
+    if (self.breakpoint == .logpoint) { return 85; }
+    if (self.breakpoint == .unverified) { return 80; }
+    if (self.breakpoint == .disabled) { return 75; }
+    if (self.has_diag) {
+        return match self.diag_severity {
+            .error => 70,
+            .warning => 60,
+            .info => 50,
+            .hint => 40,
+        };
+    }
+    if (self.git_kind != .none) { return 20; }
+    if (self.is_fold_start) { return 10; }
+    return 0;
+}
+
+/// Manages per-line gutter annotations across breakpoints, execution pointer, diagnostics, git, and folds.
+pub struct GutterAnnotationMap {
+    entries: ArrayList<GutterAnnotation>;
+    exec_line: usize?;
+}
+
+/// Creates an empty `GutterAnnotationMap`.
+pub fn GutterAnnotationMap::new(): GutterAnnotationMap {
+    return GutterAnnotationMap {
+        entries: ArrayList<GutterAnnotation>::new(),
+        exec_line: null,
+    };
+}
+
+mut fn GutterAnnotationMap.find_or_insert(line: usize): usize {
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].line == line) {
+            return i;
+        }
+        i += 1;
+    }
+    let idx = self.entries.len();
+    self.entries.push(GutterAnnotation::empty(line));
+    return idx;
+}
+
+/// Sets the breakpoint kind for `line`.
+pub mut fn GutterAnnotationMap.set_breakpoint(line: usize, kind: GutterBreakpointKind) {
+    let idx = self.find_or_insert(line);
+    var e = self.entries[idx];
+    e.breakpoint = kind;
+    self.entries[idx] = e;
+}
+
+/// Toggles an active breakpoint on `line` and returns its new kind.
+pub mut fn GutterAnnotationMap.toggle_breakpoint(line: usize): GutterBreakpointKind {
+    let idx = self.find_or_insert(line);
+    var e = self.entries[idx];
+    if (e.breakpoint == .none) {
+        e.breakpoint = .active;
+    } else {
+        e.breakpoint = .none;
+    }
+    self.entries[idx] = e;
+    return e.breakpoint;
+}
+
+/// Sets or clears the paused debugger execution line.
+pub mut fn GutterAnnotationMap.set_exec_line(line: usize?) {
+    if let prev = self.exec_line {
+        var i: usize = 0;
+        while (i < self.entries.len()) {
+            if (self.entries[i].line == prev) {
+                var e = self.entries[i];
+                e.is_exec_line = false;
+                self.entries[i] = e;
+                break;
+            }
+            i += 1;
+        }
+    }
+    self.exec_line = line;
+    if let next = line {
+        let idx = self.find_or_insert(next);
+        var e = self.entries[idx];
+        e.is_exec_line = true;
+        self.entries[idx] = e;
+    }
+}
+
+/// Sets git change stripe kind for `line`.
+pub mut fn GutterAnnotationMap.set_git_kind(line: usize, kind: GitGutterKind) {
+    let idx = self.find_or_insert(line);
+    var e = self.entries[idx];
+    e.git_kind = kind;
+    self.entries[idx] = e;
+}
+
+/// Clears all diagnostic flags while preserving breakpoints, execution line, git bars, and folds.
+pub mut fn GutterAnnotationMap.clear_diags() {
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        var e = self.entries[i];
+        e.has_diag = false;
+        e.diag_severity = .hint;
+        self.entries[i] = e;
+        i += 1;
+    }
+}
+
+/// Records the highest-priority diagnostic severity on `line`.
+pub mut fn GutterAnnotationMap.set_diag(line: usize, sev: DiagnosticSeverity) {
+    let idx = self.find_or_insert(line);
+    var e = self.entries[idx];
+    if (!e.has_diag || diag_severity_rank(sev) > diag_severity_rank(e.diag_severity)) {
+        e.has_diag = true;
+        e.diag_severity = sev;
+        self.entries[idx] = e;
+    }
+}
+
+/// Updates fold chevron metadata on `line`.
+pub mut fn GutterAnnotationMap.set_fold_state(line: usize, is_fold_start: bool, is_folded: bool) {
+    let idx = self.find_or_insert(line);
+    var e = self.entries[idx];
+    e.is_fold_start = is_fold_start;
+    e.is_folded = is_folded;
+    self.entries[idx] = e;
+}
+
+/// Returns the combined `GutterAnnotation` for `line` (or an empty annotation if none set).
+pub fn GutterAnnotationMap.annotation_for_line(line: usize): GutterAnnotation {
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].line == line) {
+            return self.entries[i];
+        }
+        i += 1;
+    }
+    return GutterAnnotation::empty(line);
+}
+
+// ============================================================================
+// Inline Overlays (Debug values, Inlay hints, Borrow/Move hints)
+// ============================================================================
+
+/// Category for inline end-of-line or parameter pills rendered in the code canvas.
+pub enum InlineOverlayKind: Copy, ops::Eq {
+    debug_value,
+    type_inlay,
+    param_name,
+    borrow_source,
+    move_hint,
+}
+
+/// Inline overlay pill attached to a zero-based logical document line.
+pub struct InlineOverlay {
+    pub line: usize;
+    pub kind: InlineOverlayKind;
+    pub text: String;
+}
+
+/// Clones an `InlineOverlay`.
+pub fn clone_inline_overlay(o: &InlineOverlay): InlineOverlay {
+    return InlineOverlay { line: o.line, kind: o.kind, text: o.text.clone() };
+}
+
+/// Stores inline debug values, type inlays, parameter names, and borrow/move hints.
+pub struct InlineOverlayBuffer {
+    items: ArrayList<InlineOverlay>;
+}
+
+/// Creates an empty `InlineOverlayBuffer`.
+pub fn InlineOverlayBuffer::new(): InlineOverlayBuffer {
+    return InlineOverlayBuffer { items: ArrayList<InlineOverlay>::new() };
+}
+
+/// Removes all inline overlays.
+pub mut fn InlineOverlayBuffer.clear() {
+    self.items.clear();
+}
+
+/// Removes all overlays matching `kind` while preserving other categories
+/// (e.g., clearing `debug_value` on resume keeps `type_inlay` and `borrow_source`).
+pub mut fn InlineOverlayBuffer.clear_kind(kind: InlineOverlayKind) {
+    var next = ArrayList<InlineOverlay>::new();
+    var i: usize = 0;
+    while (i < self.items.len()) {
+        if (self.items[i].kind != kind) {
+            next.push(clone_inline_overlay(&self.items[i]));
+        }
+        i += 1;
+    }
+    self.items = move next;
+}
+
+/// Appends an inline overlay pill on `line`.
+pub mut fn InlineOverlayBuffer.push(line: usize, kind: InlineOverlayKind, text: StringView) {
+    self.items.push(InlineOverlay { line: line, kind: kind, text: String::from(text) });
+}
+
+/// Total number of inline overlays stored.
+pub fn InlineOverlayBuffer.len(): usize => self.items.len();
+
+/// Returns all overlays attached to `line`.
+pub fn InlineOverlayBuffer.overlays_for_line(line: usize): ArrayList<InlineOverlay> {
+    var out = ArrayList<InlineOverlay>::new();
+    var i: usize = 0;
+    while (i < self.items.len()) {
+        if (self.items[i].line == line) {
+            out.push(clone_inline_overlay(&self.items[i]));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ============================================================================
+// Code Folding & O(log H) Visible Row <-> Logical Line Map
+// ============================================================================
+
+/// Foldable multi-line range `[start_line, end_line]` where `start_line` stays visible
+/// and lines `(start_line + 1)..=end_line` collapse into `placeholder`.
+pub struct CodeFoldRegion {
+    pub start_line: usize;
+    pub end_line: usize;
+    pub collapsed: bool;
+    pub placeholder: String;
+}
+
+/// Clones a `CodeFoldRegion`.
+pub fn clone_fold_region(r: &CodeFoldRegion): CodeFoldRegion {
+    return CodeFoldRegion {
+        start_line: r.start_line,
+        end_line: r.end_line,
+        collapsed: r.collapsed,
+        placeholder: r.placeholder.clone(),
+    };
+}
+
+/// Disjoint merged hidden line interval `(first_hidden..=last_hidden)` with prefix sum.
+struct HiddenInterval {
+    first_hidden: usize;
+    last_hidden: usize;
+    cum_hidden_before: usize;
+}
+
+/// Maps visible display rows <-> logical document lines across nested foldable regions
+/// in O(log H) time where `H` is the number of active merged collapsed intervals.
+pub struct FoldMap {
+    regions: ArrayList<CodeFoldRegion>;
+    hidden: ArrayList<HiddenInterval>;
+    total_hidden: usize;
+}
+
+/// Creates an empty `FoldMap`.
+pub fn FoldMap::new(): FoldMap {
+    return FoldMap {
+        regions: ArrayList<CodeFoldRegion>::new(),
+        hidden: ArrayList<HiddenInterval>::new(),
+        total_hidden: 0,
+    };
+}
+
+/// Number of foldable regions tracked.
+pub fn FoldMap.region_count(): usize => self.regions.len();
+
+/// Rebuilds the disjoint merged hidden intervals from collapsed regions.
+mut fn FoldMap.rebuild_hidden() {
+    self.hidden.clear();
+    self.total_hidden = 0;
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        let r = &self.regions[i];
+        if (r.collapsed && r.end_line > r.start_line) {
+            let fh = r.start_line + 1;
+            let lh = r.end_line;
+            if (!self.hidden.is_empty()) {
+                let last_idx = self.hidden.len() - 1;
+                var prev = self.hidden[last_idx];
+                if (fh <= prev.last_hidden + 1) {
+                    if (lh > prev.last_hidden) {
+                        self.total_hidden += (lh - prev.last_hidden);
+                        prev.last_hidden = lh;
+                        self.hidden[last_idx] = prev;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            self.hidden.push(HiddenInterval {
+                first_hidden: fh,
+                last_hidden: lh,
+                cum_hidden_before: self.total_hidden,
+            });
+            self.total_hidden += (lh - fh) + 1;
+        }
+        i += 1;
+    }
+}
+
+/// Replaces fold regions, sorting by `(start_line asc, end_line desc)` and preserving
+/// collapsed state for matching `(start_line, end_line)` pairs.
+pub mut fn FoldMap.set_regions(raw: Slice<CodeFoldRegion>) {
+    var next = ArrayList<CodeFoldRegion>::new();
+    next.reserve(raw.len());
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let r = &raw[i];
+        if (r.end_line > r.start_line) {
+            var copy = clone_fold_region(r);
+            // Preserve prior collapsed state if matching range existed.
+            var j: usize = 0;
+            while (j < self.regions.len()) {
+                if (self.regions[j].start_line == copy.start_line && self.regions[j].end_line == copy.end_line) {
+                    copy.collapsed = self.regions[j].collapsed;
+                    break;
+                }
+                j += 1;
+            }
+            next.push(move copy);
+        }
+        i += 1;
+    }
+    // Sort by start_line asc, end_line desc.
+    let n = next.len();
+    var a: usize = 1;
+    while (a < n) {
+        var b = a;
+        while (b > 0) {
+            let p_s = next[b - 1].start_line;
+            let p_e = next[b - 1].end_line;
+            let c_s = next[b].start_line;
+            let c_e = next[b].end_line;
+            if (p_s > c_s || (p_s == c_s && p_e < c_e)) {
+                let tmp = clone_fold_region(&next[b]);
+                next[b] = clone_fold_region(&next[b - 1]);
+                next[b - 1] = move tmp;
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        a += 1;
+    }
+    self.regions = move next;
+    self.rebuild_hidden();
+}
+
+/// Collapses the fold region starting at `start_line`. Returns true if found.
+pub mut fn FoldMap.collapse(start_line: usize): bool {
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        if (self.regions[i].start_line == start_line) {
+            self.regions[i].collapsed = true;
+            self.rebuild_hidden();
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Expands the fold region starting at `start_line`. Returns true if found.
+pub mut fn FoldMap.expand(start_line: usize): bool {
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        if (self.regions[i].start_line == start_line) {
+            self.regions[i].collapsed = false;
+            self.rebuild_hidden();
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Toggles collapsed state for the fold region starting at `start_line`.
+pub mut fn FoldMap.toggle(start_line: usize): bool {
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        if (self.regions[i].start_line == start_line) {
+            self.regions[i].collapsed = !self.regions[i].collapsed;
+            self.rebuild_hidden();
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Collapses all foldable regions.
+pub mut fn FoldMap.collapse_all() {
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        self.regions[i].collapsed = true;
+        i += 1;
+    }
+    self.rebuild_hidden();
+}
+
+/// Expands all foldable regions.
+pub mut fn FoldMap.expand_all() {
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        self.regions[i].collapsed = false;
+        i += 1;
+    }
+    self.rebuild_hidden();
+}
+
+/// True iff `logical_line` is currently hidden inside a collapsed fold region.
+pub fn FoldMap.is_line_hidden(logical_line: usize): bool {
+    var lo: usize = 0;
+    var hi = self.hidden.len();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        let iv = self.hidden[mid];
+        if (logical_line < iv.first_hidden) {
+            hi = mid;
+        } else if (logical_line > iv.last_hidden) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Total visible display row count for a document with `total_logical_lines`.
+pub fn FoldMap.visible_line_count(total_logical_lines: usize): usize {
+    if (total_logical_lines == 0) {
+        return 0;
+    }
+    var hidden_in_doc: usize = 0;
+    var i: usize = 0;
+    while (i < self.hidden.len()) {
+        let iv = self.hidden[i];
+        if (iv.first_hidden >= total_logical_lines) {
+            break;
+        }
+        let end_clamped = if (iv.last_hidden >= total_logical_lines) {
+            total_logical_lines - 1
+        } else {
+            iv.last_hidden
+        };
+        hidden_in_doc += (end_clamped - iv.first_hidden) + 1;
+        i += 1;
+    }
+    return total_logical_lines - hidden_in_doc;
+}
+
+/// Maps a logical line to its visible display row in O(log H), or `null` if hidden.
+pub fn FoldMap.logical_to_visible(logical_line: usize): usize? {
+    var lo: usize = 0;
+    var hi = self.hidden.len();
+    var hidden_before: usize = 0;
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        let iv = self.hidden[mid];
+        if (logical_line < iv.first_hidden) {
+            hi = mid;
+        } else if (logical_line > iv.last_hidden) {
+            hidden_before = iv.cum_hidden_before + (iv.last_hidden - iv.first_hidden) + 1;
+            lo = mid + 1;
+        } else {
+            return null;
+        }
+    }
+    return logical_line - hidden_before;
+}
+
+/// Maps a zero-based visible display row to its logical document line in O(log H),
+/// clamped to `total_logical_lines - 1` when non-empty.
+pub fn FoldMap.visible_to_logical(visible_row: usize, total_logical_lines: usize): usize {
+    if (total_logical_lines == 0) {
+        return 0;
+    }
+    var lo: usize = 0;
+    var hi = self.hidden.len();
+    var hidden_before: usize = 0;
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        let iv = self.hidden[mid];
+        let first_hidden_vis = iv.first_hidden - iv.cum_hidden_before;
+        if (visible_row < first_hidden_vis) {
+            hi = mid;
+        } else {
+            hidden_before = iv.cum_hidden_before + (iv.last_hidden - iv.first_hidden) + 1;
+            lo = mid + 1;
+        }
+    }
+    let logical = visible_row + hidden_before;
+    if (logical >= total_logical_lines) {
+        return total_logical_lines - 1;
+    }
+    return logical;
+}
+
+/// Returns the fold region starting at `start_line`, if present.
+pub fn FoldMap.region_at_start(start_line: usize): CodeFoldRegion? {
+    var i: usize = 0;
+    while (i < self.regions.len()) {
+        if (self.regions[i].start_line == start_line) {
+            return clone_fold_region(&self.regions[i]);
+        }
+        i += 1;
+    }
+    return null;
+}
+
+// ============================================================================
+// Completion Popup & Hover Tooltip State
+// ============================================================================
+
+/// Single autocomplete suggestion entry rendered in the floating popup.
+pub struct CompletionPopupItem {
+    pub label: String;
+    pub detail: String;
+    pub kind: String;
+    pub insert_text: String;
+    pub score: i32;
+}
+
+/// Clones a `CompletionPopupItem`.
+pub fn clone_completion_item(item: &CompletionPopupItem): CompletionPopupItem {
+    return CompletionPopupItem {
+        label: item.label.clone(),
+        detail: item.detail.clone(),
+        kind: item.kind.clone(),
+        insert_text: item.insert_text.clone(),
+        score: item.score,
+    };
+}
+
+/// View-local floating autocomplete popup state.
+pub struct CompletionPopupState {
+    pub visible: bool;
+    pub anchor_line: usize;
+    pub anchor_col: usize;
+    pub selected_idx: usize;
+    pub items: ArrayList<CompletionPopupItem>;
+}
+
+/// Creates a hidden empty `CompletionPopupState`.
+pub fn CompletionPopupState::new(): CompletionPopupState {
+    return CompletionPopupState {
+        visible: false,
+        anchor_line: 0,
+        anchor_col: 0,
+        selected_idx: 0,
+        items: ArrayList<CompletionPopupItem>::new(),
+    };
+}
+
+/// Shows the popup at `(anchor_line, anchor_col)` with items sorted descending by `score`.
+pub mut fn CompletionPopupState.show(
+    anchor_line: usize,
+    anchor_col: usize,
+    raw: Slice<CompletionPopupItem>
+) {
+    self.items.clear();
+    if (raw.is_empty()) {
+        self.visible = false;
+        self.selected_idx = 0;
+        return;
+    }
+    self.items.reserve(raw.len());
+    var i: usize = 0;
+    while (i < raw.len()) {
+        self.items.push(clone_completion_item(&raw[i]));
+        i += 1;
+    }
+    let n = self.items.len();
+    var a: usize = 1;
+    while (a < n) {
+        var b = a;
+        while (b > 0 && self.items[b - 1].score < self.items[b].score) {
+            let tmp = clone_completion_item(&self.items[b]);
+            self.items[b] = clone_completion_item(&self.items[b - 1]);
+            self.items[b - 1] = move tmp;
+            b -= 1;
+        }
+        a += 1;
+    }
+    self.anchor_line = anchor_line;
+    self.anchor_col = anchor_col;
+    self.selected_idx = 0;
+    self.visible = true;
+}
+
+/// Hides the completion popup and clears its entries.
+pub mut fn CompletionPopupState.hide() {
+    self.visible = false;
+    self.selected_idx = 0;
+    self.items.clear();
+}
+
+/// Moves selection down by one item (wrapping to 0).
+pub mut fn CompletionPopupState.select_next() {
+    if (!self.visible || self.items.is_empty()) {
+        return;
+    }
+    self.selected_idx = (self.selected_idx + 1) % self.items.len();
+}
+
+/// Moves selection up by one item (wrapping to last item).
+pub mut fn CompletionPopupState.select_prev() {
+    if (!self.visible || self.items.is_empty()) {
+        return;
+    }
+    if (self.selected_idx == 0) {
+        self.selected_idx = self.items.len() - 1;
+    } else {
+        self.selected_idx -= 1;
+    }
+}
+
+/// Returns a cloned copy of the currently selected completion item, if visible & non-empty.
+pub fn CompletionPopupState.selected_item(): CompletionPopupItem? {
+    if (!self.visible || self.items.is_empty() || self.selected_idx >= self.items.len()) {
+        return null;
+    }
+    return clone_completion_item(&self.items[self.selected_idx]);
+}
+
+/// View-local floating hover tooltip card state.
+pub struct HoverTooltipState {
+    pub visible: bool;
+    pub anchor_line: usize;
+    pub anchor_col: usize;
+    pub title: String;
+    pub signature: String;
+    pub body: String;
+}
+
+/// Creates a hidden `HoverTooltipState`.
+pub fn HoverTooltipState::new(): HoverTooltipState {
+    return HoverTooltipState {
+        visible: false,
+        anchor_line: 0,
+        anchor_col: 0,
+        title: String::new(),
+        signature: String::new(),
+        body: String::new(),
+    };
+}
+
+/// Shows the hover tooltip card at `(anchor_line, anchor_col)`.
+pub mut fn HoverTooltipState.show(
+    anchor_line: usize,
+    anchor_col: usize,
+    title: StringView,
+    signature: StringView,
+    body: StringView
+) {
+    self.anchor_line = anchor_line;
+    self.anchor_col = anchor_col;
+    self.title = String::from(title);
+    self.signature = String::from(signature);
+    self.body = String::from(body);
+    self.visible = true;
+}
+
+/// Hides the hover tooltip card.
+pub mut fn HoverTooltipState.hide() {
+    self.visible = false;
+    self.title.clear();
+    self.signature.clear();
+    self.body.clear();
+}

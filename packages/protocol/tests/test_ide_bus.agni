@@ -1,0 +1,187 @@
+module test_ide_bus;
+
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::sync::AtomicShared;
+import std::thread;
+import studio_protocol::ide_bus::{
+    IDE_BUS_DEFAULT_DRAIN_BUDGET_US,
+    IdeEventBus,
+    IdeUiEvent,
+    IdeUiEventKind,
+    IdeWorkerCommand,
+    IdeWorkerCommandKind,
+};
+
+fn main() {
+    // 1. Verify all 22 worker command kinds and 18 UI event kinds
+    let all_cmds: IdeWorkerCommandKind[22] = [
+        .open_workspace, .did_change_doc, .request_completion, .request_hover,
+        .request_definition, .run_build, .run_tests, .run_exact_test,
+        .start_debug, .debug_continue, .debug_step_over, .debug_step_into,
+        .debug_step_out, .debug_stop, .debug_eval, .toggle_breakpoint,
+        .spawn_terminal, .terminal_write, .refresh_git, .stage_hunk,
+        .switch_toolchain, .create_project_from_template,
+    ];
+    var ci: usize = 0;
+    while (ci < 22) {
+        assert(!all_cmds[ci].as_str().is_empty(), "command kind name must be non-empty");
+        ci += 1;
+    }
+
+    let all_evs: IdeUiEventKind[18] = [
+        .lsp_status, .lsp_diagnostics, .lsp_completions, .lsp_hover,
+        .lsp_definition, .lsp_symbols, .build_log_line, .build_finished,
+        .test_tree, .test_finished, .debug_paused, .debug_continued,
+        .debug_terminated, .debug_eval_result, .terminal_output,
+        .git_status_updated, .project_tree_updated, .toast_notification,
+    ];
+    var ei: usize = 0;
+    while (ei < 18) {
+        assert(!all_evs[ei].as_str().is_empty(), "event kind name must be non-empty");
+        ei += 1;
+    }
+    assert(!IdeUiEventKind::lsp_status.is_critical(), "lsp_status is coalescable progress");
+    assert(!IdeUiEventKind::build_log_line.is_critical(), "build_log_line is coalescable progress");
+    assert(!IdeUiEventKind::terminal_output.is_critical(), "terminal_output is coalescable progress");
+    assert(!IdeUiEventKind::git_status_updated.is_critical(), "git_status_updated is coalescable progress");
+    assert(IdeUiEventKind::build_finished.is_critical(), "build_finished must be lossless critical");
+    assert(IdeUiEventKind::debug_paused.is_critical(), "debug_paused must be lossless critical");
+    assert(IdeUiEventKind::test_finished.is_critical(), "test_finished must be lossless critical");
+
+    // 2. Worker command FIFO ordering
+    let bus = AtomicShared<IdeEventBus>::new(IdeEventBus::with_progress_cap(16));
+    assert(bus.get().push_command(IdeWorkerCommand::open_workspace(1, "c:/demo")), "push cmd 1");
+    assert(bus.get().push_command(IdeWorkerCommand::did_change_doc(2, "src/main.agni", 3, "fn main() {}")), "push cmd 2");
+    assert(bus.get().push_command(IdeWorkerCommand::run_exact_test(3, "c:/demo", "case-1", false)), "push cmd 3");
+    assert(bus.get().push_command(IdeWorkerCommand::create_project(4, "c:/new", "cli", "my_app")), "push cmd 4");
+    let cmds = bus.get().drain_commands(10);
+    assert(cmds.len() == 4, "must drain all 4 commands");
+    assert(cmds[0].command_id == 1 && cmds[0].kind == .open_workspace, "cmd 0 FIFO mismatch");
+    assert(cmds[1].command_id == 2 && cmds[1].doc_version == 3, "cmd 1 FIFO mismatch");
+    assert(cmds[2].command_id == 3 && cmds[2].target_id.view() == "case-1", "cmd 2 FIFO mismatch");
+    assert(cmds[3].command_id == 4 && cmds[3].kind == .create_project_from_template, "cmd 3 FIFO mismatch");
+
+    // 3. Multi-threaded producer/consumer stress test:
+    //    4 OS worker threads x 250 critical events = 1,000 lossless critical events
+    //    4 OS worker threads x 100 coalesced progress events = 400 progress events
+    let workers: u64 = 4;
+    let crit_per_worker: u64 = 250;
+    let prog_per_worker: u64 = 100;
+    let expected_crit: usize = (workers * crit_per_worker) as usize;
+
+    var handles = ArrayList<thread::VoidJoinHandle>::new();
+    var w: u64 = 0;
+    while (w < workers) {
+        let worker_id = w;
+        let bus_clone = bus.clone();
+        let h = thread::start_void(fn [move bus_clone, move worker_id, move crit_per_worker, move prog_per_worker] (): void {
+            var i: u64 = 0;
+            while (i < crit_per_worker) {
+                let id = worker_id * crit_per_worker + i;
+                var ev = IdeUiEvent::new(id, .build_finished, "done");
+                ev.request_id = worker_id;
+                assert(bus_clone.get().push_event(move ev), "critical push before close must succeed");
+                i += 1;
+            }
+            var p: u64 = 0;
+            while (p < prog_per_worker) {
+                let key = if (p % 2 == 0) { "lsp-indexing" } else { "git-refresh" };
+                let pev = IdeUiEvent::progress(10000 + worker_id * prog_per_worker + p, .lsp_status, key, "working");
+                assert(bus_clone.get().push_event(move pev), "progress push before close must succeed");
+                p += 1;
+            }
+        });
+        handles.push(move h);
+        w += 1;
+    }
+
+    // Drain concurrently on the UI thread with 1 ms per-frame budget while workers run!
+    var seen_ids = ArrayList<bool>::with_capacity(expected_crit);
+    var s: usize = 0;
+    while (s < expected_crit) {
+        seen_ids.push(false);
+        s += 1;
+    }
+    var crit_received: usize = 0;
+    var prog_received: usize = 0;
+
+    // Drain a few passes while workers produce
+    var pass: usize = 0;
+    while (pass < 4) {
+        let batch = bus.get().drain_ui_budget(IDE_BUS_DEFAULT_DRAIN_BUDGET_US, 64);
+        var bi: usize = 0;
+        while (bi < batch.events.len()) {
+            let ev_ref = &batch.events[bi];
+            if (ev_ref.kind.is_critical()) {
+                let idx = ev_ref.event_id as usize;
+                assert(idx < expected_crit, "critical event_id out of range");
+                assert(!seen_ids[idx], "duplicate critical event detected");
+                seen_ids[idx] = true;
+                crit_received += 1;
+            } else {
+                prog_received += 1;
+            }
+            bi += 1;
+        }
+        pass += 1;
+    }
+
+    // Join all 4 producer threads
+    while (!handles.is_empty()) {
+        let h = handles.remove(0);
+        (move h).join();
+    }
+
+    // Graceful close: reject new pushes while keeping already-queued critical events drainable!
+    let wake_before_close = bus.get().wake_seq();
+    bus.get().close();
+    assert(bus.get().is_closed(), "bus must report closed");
+    assert(bus.get().wake_seq() > wake_before_close, "close must bump wake_seq");
+    assert(!bus.get().push_event(IdeUiEvent::new(99999, .toast_notification, "after close")), "push after close must fail");
+    assert(!bus.get().push_command(IdeWorkerCommand::simple(99999, .refresh_git)), "command after close must fail");
+
+    // Final drain must recover EVERY remaining critical event!
+    while (true) {
+        let batch = bus.get().drain_ui_budget(IDE_BUS_DEFAULT_DRAIN_BUDGET_US, 64);
+        if (batch.events.is_empty()) {
+            assert(batch.remaining_critical == 0 && batch.remaining_progress == 0, "queues must be empty");
+            break;
+        }
+        var bi: usize = 0;
+        while (bi < batch.events.len()) {
+            let ev_ref = &batch.events[bi];
+            if (ev_ref.kind.is_critical()) {
+                let idx = ev_ref.event_id as usize;
+                assert(idx < expected_crit, "critical event_id out of range");
+                assert(!seen_ids[idx], "duplicate critical event detected");
+                seen_ids[idx] = true;
+                crit_received += 1;
+            } else {
+                prog_received += 1;
+            }
+            bi += 1;
+        }
+    }
+
+    assert(crit_received == expected_crit, "ZERO critical events may be lost across threads");
+    let m = bus.get().metrics();
+    assert(m.critical_pushed == (expected_crit as u64), "critical_pushed must equal 1000");
+    assert(m.critical_drained == (expected_crit as u64), "critical_drained must equal 1000");
+    assert(m.progress_pushed == workers * prog_per_worker, "progress_pushed must equal 400");
+    assert(m.progress_coalesced + m.progress_evicted > 0 || prog_received < 400, "progress channel must coalesce under load");
+    assert(m.closed, "metrics must reflect closed state");
+
+    // 4. Deterministic coalescing + bounded eviction test (single-threaded)
+    let cbus = IdeEventBus::with_progress_cap(2);
+    assert(cbus.push_progress(IdeUiEvent::progress(1, .lsp_status, "k1", "v1")), "p1");
+    assert(cbus.push_progress(IdeUiEvent::progress(2, .lsp_status, "k1", "v2")), "p2 coalesces");
+    assert(cbus.push_progress(IdeUiEvent::progress(3, .lsp_status, "k2", "v3")), "p3");
+    assert(cbus.push_progress(IdeUiEvent::progress(4, .lsp_status, "k3", "v4")), "p4 evicts oldest");
+    let cm = cbus.metrics();
+    assert(cm.progress_coalesced == 1, "expected 1 coalesced progress update");
+    assert(cm.progress_evicted == 1, "expected 1 evicted oldest progress update");
+    let cbatch = cbus.drain_ui_budget(1000, 10);
+    assert(cbatch.events.len() == 2, "cap=2 must retain at most 2 progress entries");
+    assert(cbatch.events[0].event_id == 3 && cbatch.events[1].event_id == 4, "oldest k1 must be evicted, k2+k3 kept");
+}

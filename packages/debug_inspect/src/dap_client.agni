@@ -148,6 +148,23 @@ pub struct StopHandle: Copy {
     pub raw_id: i64;
 }
 
+/// Breakpoint request specification supporting conditional, hit-count, and logpoint breakpoints.
+pub struct BreakpointSpec {
+    pub line: i64;
+    pub condition: String;
+    pub hit_condition: String;
+    pub log_message: String;
+}
+
+pub fn BreakpointSpec::simple(line: i64): BreakpointSpec {
+    return BreakpointSpec {
+        line: line,
+        condition: String::new(),
+        hit_condition: String::new(),
+        log_message: String::new(),
+    };
+}
+
 pub struct BreakpointRecord {
     pub id: i64;
     pub requested_path: String;
@@ -679,15 +696,37 @@ pub mut fn DapSession.initialize(client_id: StringView, timeout_ms: u64): qualif
     return ok(qualify::parse_capabilities_from_body(doc.root().get("body")));
 }
 
-/// Synchronizes logical breakpoints for `source_path` and records verified/relocated outcomes.
-pub mut fn DapSession.set_breakpoints(
+/// Synchronizes logical breakpoints with optional condition, hitCondition, and logMessage fields.
+/// Gated honestly on advertised adapter capabilities.
+pub mut fn DapSession.set_breakpoints_detailed(
     source_path: StringView,
-    lines: Slice<i64>,
+    specs: Slice<BreakpointSpec>,
     timeout_ms: u64
 ): ArrayList<BreakpointRecord> fails DapError {
     let seq = self.next_seq;
     self.next_seq += 1;
-    let req_lines = ArrayList<i64>::from_slice(lines);
+    var owned = ArrayList<BreakpointSpec>::new();
+    for (i in 0..specs.len()) {
+        let sp = &specs[i];
+        var cond = String::new();
+        if (!sp.condition.is_empty() && self.capabilities.supports_conditional_breakpoints) {
+            cond = sp.condition.clone();
+        }
+        var hit_c = String::new();
+        if (!sp.hit_condition.is_empty() && self.capabilities.supports_hit_conditional_breakpoints) {
+            hit_c = sp.hit_condition.clone();
+        }
+        var log_m = String::new();
+        if (!sp.log_message.is_empty() && self.capabilities.supports_log_points) {
+            log_m = sp.log_message.clone();
+        }
+        owned.push(BreakpointSpec {
+            line: sp.line,
+            condition: move cond,
+            hit_condition: move hit_c,
+            log_message: move log_m,
+        });
+    }
     let src_copy = String::from(source_path);
     let payload = match writer::to_compact_string(fn(w: &mut writer::Writer): Result<void, JsonError> {
         try w.begin_object();
@@ -706,10 +745,22 @@ pub mut fn DapSession.set_breakpoints(
         try w.end_object();
         try w.key("breakpoints");
         try w.begin_array();
-        for (i in 0..req_lines.len()) {
+        for (i in 0..owned.len()) {
             try w.begin_object();
             try w.key("line");
-            try w.int(req_lines[i]);
+            try w.int(owned[i].line);
+            if (!owned[i].condition.is_empty()) {
+                try w.key("condition");
+                try w.string(owned[i].condition.view());
+            }
+            if (!owned[i].hit_condition.is_empty()) {
+                try w.key("hitCondition");
+                try w.string(owned[i].hit_condition.view());
+            }
+            if (!owned[i].log_message.is_empty()) {
+                try w.key("logMessage");
+                try w.string(owned[i].log_message.view());
+            }
             try w.end_object();
         }
         try w.end_array();
@@ -730,7 +781,6 @@ pub mut fn DapSession.set_breakpoints(
     };
     var out = ArrayList<BreakpointRecord>::new();
     let arr = doc.root().get("body").get("breakpoints");
-    // Replace prior logical breakpoint records for this source file (never accumulate duplicates).
     var kept = ArrayList<BreakpointRecord>::new();
     for (k in 0..self.breakpoints.len()) {
         if (self.breakpoints[k].requested_path.view() != source_path) {
@@ -753,8 +803,8 @@ pub mut fn DapSession.set_breakpoints(
         while (true) {
             if let bp = it.next() {
                 var req_line: i64 = 0;
-                if (idx < lines.len()) {
-                    req_line = lines[idx];
+                if (idx < specs.len()) {
+                    req_line = specs[idx].line;
                 }
                 let id_v = json_i64_or_zero(bp.get("id"));
                 let ver_v = json_bool_or_false(bp.get("verified"));
@@ -793,7 +843,90 @@ pub mut fn DapSession.set_breakpoints(
             }
         }
     }
-    return ok(out);
+    return ok(move out);
+}
+
+/// Synchronizes logical breakpoints for `source_path` and records verified/relocated outcomes.
+pub mut fn DapSession.set_breakpoints(
+    source_path: StringView,
+    lines: Slice<i64>,
+    timeout_ms: u64
+): ArrayList<BreakpointRecord> fails DapError {
+    var specs = ArrayList<BreakpointSpec>::new();
+    for (i in 0..lines.len()) {
+        specs.push(BreakpointSpec::simple(lines[i]));
+    }
+    return self.set_breakpoints_detailed(source_path, specs.as_slice(), timeout_ms);
+}
+
+/// Launches with detailed breakpoint specs (conditional/hit/logpoint) plus optional function breakpoints.
+pub mut fn DapSession.launch_with_specs(
+    program: StringView,
+    cwd: StringView,
+    stop_on_entry: bool,
+    bp_path: StringView,
+    bp_specs: Slice<BreakpointSpec>,
+    fn_names: Slice<StringView>,
+    timeout_ms: u64
+): ArrayList<BreakpointRecord> fails DapError {
+    let seq = try self.begin_launch_deferred(program, cwd, stop_on_entry);
+    var launch_done = false;
+    var config_done = false;
+    var bps = ArrayList<BreakpointRecord>::new();
+    let start = Instant::now();
+
+    while (!launch_done || !config_done) {
+        let elapsed = start.elapsed().as_millis();
+        if (elapsed >= timeout_ms) {
+            return err(dap_err(.timeout, "launch", "timed out completing launch_with_specs"));
+        }
+        if (!launch_done) {
+            if let cached_resp = find_pending_response_seq(&mut self.pending_responses, seq) {
+                try ensure_response_ok(cached_resp.view(), "launch");
+                launch_done = true;
+            }
+        }
+        if (self.initialized_seen && !config_done) {
+            if (!bp_path.is_empty() && bp_specs.len() > 0) {
+                bps = try self.set_breakpoints_detailed(bp_path, bp_specs, timeout_ms);
+            }
+            if (fn_names.len() > 0 && self.capabilities.supports_function_breakpoints) {
+                discard self.set_function_breakpoints(fn_names, timeout_ms);
+            }
+            try self.send_configuration_done(timeout_ms);
+            config_done = true;
+            continue;
+        }
+        if (launch_done && config_done) {
+            break;
+        }
+        let el2 = start.elapsed().as_millis();
+        if (el2 >= timeout_ms) {
+            return err(dap_err(.timeout, "launch", "timed out waiting for adapter"));
+        }
+        let raw = try self.recv_frame("launch", timeout_ms - el2);
+        self.record_side_effects(raw.view());
+        match json::parse(raw.view()) {
+            ok(doc) => {
+                if let mtype = doc.root().get("type").as_str() {
+                    if (mtype == "response") {
+                        if let rseq = doc.root().get("request_seq").as_i64() {
+                            if (rseq == seq) {
+                                try ensure_response_ok(raw.view(), "launch");
+                                launch_done = true;
+                                continue;
+                            }
+                        }
+                        self.pending_responses.push(move raw);
+                    } else if (mtype == "event") {
+                        self.pending_events.push(move raw);
+                    }
+                }
+            },
+            err(_e) => {},
+        }
+    }
+    return ok(move bps);
 }
 
 mut fn DapSession.send_configuration_done(timeout_ms: u64) fails DapError {

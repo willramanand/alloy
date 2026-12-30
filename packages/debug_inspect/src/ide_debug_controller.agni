@@ -1,0 +1,890 @@
+/// Wave 4 JetBrains-Class Debug Controller (`ide_debug_controller`).
+/// Manages conditional/hit-count/logpoint breakpoints, watches, inline debug value overlays,
+/// debug console history, call-stack frame switching, live `lldb-dap.exe` session orchestration,
+/// and proportional byte-offset/padding bars for the Right Dock Type Layout Visualizer.
+module ide_debug_controller;
+
+import dap_client;
+import layout;
+import value_format;
+
+import std::collection::array_list::ArrayList;
+import std::memory::core as mem_core;
+import std::string::String;
+import std::string::StringView;
+
+/// User-managed breakpoint with optional condition, hit condition, logpoint, and hit counter.
+pub struct ManagedBreakpoint {
+    pub id: u64;
+    pub adapter_id: i64;
+    pub file_path: String;
+    pub line: i64;
+    pub enabled: bool;
+    pub condition: String;
+    pub hit_condition: String;
+    pub log_message: String;
+    pub verified: bool;
+    pub verified_line: i64;
+    pub hit_count: u64;
+    pub status_message: String;
+}
+
+/// Persistent logical breakpoint collection synchronized per-file with `DapSession`.
+pub struct BreakpointStore {
+    next_id: u64;
+    pub items: ArrayList<ManagedBreakpoint>;
+}
+
+pub fn BreakpointStore::new(): BreakpointStore {
+    return BreakpointStore {
+        next_id: 1,
+        items: ArrayList<ManagedBreakpoint>::new(),
+    };
+}
+
+pub mut fn BreakpointStore.add_full(
+    file_path: StringView,
+    line: i64,
+    condition: StringView,
+    hit_condition: StringView,
+    log_message: StringView
+): u64 {
+    let id = self.next_id;
+    self.next_id += 1;
+    self.items.push(ManagedBreakpoint {
+        id: id,
+        adapter_id: 0,
+        file_path: String::from(file_path),
+        line: line,
+        enabled: true,
+        condition: String::from(condition),
+        hit_condition: String::from(hit_condition),
+        log_message: String::from(log_message),
+        verified: false,
+        verified_line: line,
+        hit_count: 0,
+        status_message: String::new(),
+    });
+    return id;
+}
+
+pub mut fn BreakpointStore.add_line(file_path: StringView, line: i64): u64 {
+    return self.add_full(file_path, line, "", "", "");
+}
+
+pub mut fn BreakpointStore.add_conditional(file_path: StringView, line: i64, condition: StringView): u64 {
+    return self.add_full(file_path, line, condition, "", "");
+}
+
+pub mut fn BreakpointStore.add_hit_conditional(file_path: StringView, line: i64, hit_condition: StringView): u64 {
+    return self.add_full(file_path, line, "", hit_condition, "");
+}
+
+pub mut fn BreakpointStore.add_logpoint(file_path: StringView, line: i64, log_message: StringView): u64 {
+    return self.add_full(file_path, line, "", "", log_message);
+}
+
+pub mut fn BreakpointStore.remove(id: u64): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].id == id) {
+            discard self.items.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Toggles a breakpoint at `(file_path, line)`. Returns `true` if added, `false` if removed.
+pub mut fn BreakpointStore.toggle(file_path: StringView, line: i64): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].file_path.view() == file_path && self.items[i].line == line) {
+            discard self.items.remove(i);
+            return false;
+        }
+    }
+    discard self.add_line(file_path, line);
+    return true;
+}
+
+pub mut fn BreakpointStore.set_enabled(id: u64, enabled: bool): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].id == id) {
+            self.items[i].enabled = enabled;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub mut fn BreakpointStore.set_condition(id: u64, condition: StringView): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].id == id) {
+            self.items[i].condition = String::from(condition);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub mut fn BreakpointStore.set_hit_condition(id: u64, hit_condition: StringView): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].id == id) {
+            self.items[i].hit_condition = String::from(hit_condition);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub mut fn BreakpointStore.set_log_message(id: u64, log_message: StringView): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].id == id) {
+            self.items[i].log_message = String::from(log_message);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn BreakpointStore.enabled_specs_for_file(file_path: StringView): ArrayList<dap_client::BreakpointSpec> {
+    var specs = ArrayList<dap_client::BreakpointSpec>::new();
+    for (i in 0..self.items.len()) {
+        let bp = &self.items[i];
+        if (bp.enabled && bp.file_path.view() == file_path) {
+            specs.push(dap_client::BreakpointSpec {
+                line: bp.line,
+                condition: bp.condition.clone(),
+                hit_condition: bp.hit_condition.clone(),
+                log_message: bp.log_message.clone(),
+            });
+        }
+    }
+    return specs;
+}
+
+/// Applies adapter verification records returned by `setBreakpoints` back to matching entries.
+/// Clears `verified` and `adapter_id` on disabled breakpoints for `file_path`.
+pub mut fn BreakpointStore.apply_verified_records(
+    file_path: StringView,
+    records: Slice<dap_client::BreakpointRecord>
+) {
+    var rec_idx: usize = 0;
+    for (i in 0..self.items.len()) {
+        if (self.items[i].file_path.view() == file_path) {
+            if (self.items[i].enabled) {
+                if (rec_idx < records.len()) {
+                    self.items[i].adapter_id = records[rec_idx].id;
+                    self.items[i].verified = records[rec_idx].verified;
+                    self.items[i].verified_line = records[rec_idx].actual_line;
+                    self.items[i].status_message = records[rec_idx].message.clone();
+                    rec_idx += 1;
+                } else {
+                    self.items[i].adapter_id = 0;
+                    self.items[i].verified = false;
+                }
+            } else {
+                self.items[i].adapter_id = 0;
+                self.items[i].verified = false;
+                self.items[i].status_message = String::from("disabled");
+            }
+        }
+    }
+}
+
+/// Increments `hit_count` for breakpoints matching adapter `hitBreakpointIds`.
+pub mut fn BreakpointStore.record_hit_ids(hit_ids: Slice<i64>) {
+    for (h in 0..hit_ids.len()) {
+        let target_id = hit_ids[h];
+        for (i in 0..self.items.len()) {
+            if (self.items[i].adapter_id == target_id && target_id != 0) {
+                self.items[i].hit_count += 1;
+            }
+        }
+    }
+}
+
+/// Explicit watch expression entry tied to a stop generation.
+pub struct WatchEntry {
+    pub id: u64;
+    pub expression: String;
+    pub value_text: String;
+    pub type_name: String;
+    pub state: value_format::ValueState;
+    pub evaluated_gen: u64;
+    pub is_error: bool;
+}
+
+/// Watch expression store invalidated on every resume and explicitly evaluated when paused.
+pub struct WatchStore {
+    next_id: u64;
+    pub items: ArrayList<WatchEntry>;
+}
+
+pub fn WatchStore::new(): WatchStore {
+    return WatchStore {
+        next_id: 1,
+        items: ArrayList<WatchEntry>::new(),
+    };
+}
+
+pub mut fn WatchStore.add(expression: StringView): u64 {
+    let id = self.next_id;
+    self.next_id += 1;
+    self.items.push(WatchEntry {
+        id: id,
+        expression: String::from(expression),
+        value_text: String::from("<not evaluated>"),
+        type_name: String::new(),
+        state: .unsupported,
+        evaluated_gen: 0,
+        is_error: false,
+    });
+    return id;
+}
+
+pub mut fn WatchStore.remove(id: u64): bool {
+    for (i in 0..self.items.len()) {
+        if (self.items[i].id == id) {
+            discard self.items.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub mut fn WatchStore.invalidate_all() {
+    for (i in 0..self.items.len()) {
+        self.items[i].value_text = String::from("<stale>");
+        self.items[i].state = .unsupported;
+        self.items[i].evaluated_gen = 0;
+        self.items[i].is_error = false;
+    }
+}
+
+pub mut fn WatchStore.evaluate_all(
+    session: &mut dap_client::DapSession,
+    frame_handle: dap_client::StopHandle,
+    timeout_ms: u64
+) {
+    for (i in 0..self.items.len()) {
+        let expr = self.items[i].expression.clone();
+        match session.evaluate_explicit(frame_handle, expr.view(), "watch", timeout_ms) {
+            ok(val) => {
+                self.items[i].value_text = val.summary.clone();
+                self.items[i].type_name = val.type_name.clone();
+                self.items[i].state = val.state;
+                self.items[i].evaluated_gen = frame_handle.generation;
+                self.items[i].is_error = val.state != .available;
+            },
+            err(e) => {
+                self.items[i].value_text = e.message.clone();
+                self.items[i].type_name = String::new();
+                self.items[i].state = .unreadable;
+                self.items[i].evaluated_gen = frame_handle.generation;
+                self.items[i].is_error = true;
+            },
+        }
+    }
+}
+
+/// JetBrains-style inline debug overlay attached to a source line.
+pub struct InlineDebugValue {
+    pub line: u32;
+    pub text: String;
+}
+
+fn is_ident_char(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'_';
+}
+
+fn line_mentions_ident(line: StringView, ident: StringView): bool {
+    if (ident.is_empty()) {
+        return false;
+    }
+    let lb = line.bytes();
+    let ib = ident.bytes();
+    if (ib.len() > lb.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + ib.len() <= lb.len()) {
+        var matched = true;
+        for (j in 0..ib.len()) {
+            if (lb[i + j] != ib[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            var left_ok = true;
+            if (i > 0 && is_ident_char(lb[i - 1])) {
+                left_ok = false;
+            }
+            var right_ok = true;
+            if (i + ib.len() < lb.len() && is_ident_char(lb[i + ib.len()])) {
+                right_ok = false;
+            }
+            if (left_ok && right_ok) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Scans a bounded window around `active_line` and attaches JetBrains-style inline overlays
+/// (`name = value`) for locals actually referenced on each line. Never fabricates values.
+pub fn extract_inline_debug_values(
+    source_text: StringView,
+    active_line: u32,
+    locals: Slice<value_format::DecodedValue>
+): ArrayList<InlineDebugValue> {
+    var out = ArrayList<InlineDebugValue>::new();
+    if (locals.len() == 0 || source_text.is_empty()) {
+        return out;
+    }
+    var min_line: u32 = 1;
+    if (active_line > 40) {
+        min_line = active_line - 40;
+    }
+    let max_line = active_line + 10;
+
+    var pos: usize = 0;
+    let total = source_text.byte_len();
+    var line_no: u32 = 1;
+    while (pos < total && line_no <= max_line) {
+        var end = pos;
+        while (end < total && source_text.byte(end) != b'\n') {
+            end += 1;
+        }
+        if (line_no >= min_line) {
+            let line = source_text.slice(pos, end).trim();
+            if (!line.starts_with("//") && !line.is_empty()) {
+                var overlay = String::new();
+                var count: usize = 0;
+                for (k in 0..locals.len()) {
+                    let loc = &locals[k];
+                    if (loc.name.is_empty()) {
+                        continue;
+                    }
+                    if (line_mentions_ident(line, loc.name.view())) {
+                        if (count > 0) {
+                            overlay.push_str(", ");
+                        }
+                        overlay.push_str(loc.name.view());
+                        overlay.push_str(" = ");
+                        overlay.push_str(loc.summary.view());
+                        count += 1;
+                        if (count >= 4) {
+                            break;
+                        }
+                    }
+                }
+                if (count > 0) {
+                    out.push(InlineDebugValue {
+                        line: line_no,
+                        text: move overlay,
+                    });
+                }
+            }
+        }
+        if (end < total) {
+            pos = end + 1;
+        } else {
+            pos = total;
+        }
+        line_no += 1;
+    }
+    return out;
+}
+
+/// Interactive debug console transcript entry.
+pub struct DebugConsoleEntry {
+    pub input_expr: String;
+    pub output_text: String;
+    pub is_error: bool;
+}
+
+/// Proportional segment for the Right Dock Type Layout Visualizer.
+pub struct LayoutBarSegment {
+    pub kind: String;
+    pub label: String;
+    pub offset: usize;
+    pub size: usize;
+    pub pct: f64;
+    pub is_padding: bool;
+}
+
+/// Builds proportional field/internal-padding/tail-padding byte segments summing to 100% of `size`.
+/// Reserves `"symbolic"` strictly for `!is_concrete || is_symbolic`; concrete zero-sized structs emit `"empty"`.
+pub fn build_layout_visual_bars(lay: &layout::TypeLayout): ArrayList<LayoutBarSegment> {
+    var bars = ArrayList<LayoutBarSegment>::new();
+    if (!lay.is_concrete || lay.is_symbolic) {
+        var lbl = String::from("symbolic");
+        if (!lay.unknown_reason.is_empty()) {
+            lbl = lay.unknown_reason.clone();
+        }
+        bars.push(LayoutBarSegment {
+            kind: String::from("symbolic"),
+            label: move lbl,
+            offset: 0,
+            size: 0,
+            pct: 100.0,
+            is_padding: false,
+        });
+        return bars;
+    }
+    if (lay.size == 0) {
+        bars.push(LayoutBarSegment {
+            kind: String::from("empty"),
+            label: String::from("empty (0 B)"),
+            offset: 0,
+            size: 0,
+            pct: 0.0,
+            is_padding: false,
+        });
+        return bars;
+    }
+    let total_f = lay.size as f64;
+    var cursor: usize = 0;
+    for (i in 0..lay.fields.len()) {
+        let f = &lay.fields[i];
+        if (f.padding_before > 0) {
+            let p_sz = f.padding_before;
+            bars.push(LayoutBarSegment {
+                kind: String::from("padding"),
+                label: String::from("pad"),
+                offset: cursor,
+                size: p_sz,
+                pct: ((p_sz as f64) / total_f) * 100.0,
+                is_padding: true,
+            });
+            cursor += p_sz;
+        }
+        bars.push(LayoutBarSegment {
+            kind: String::from("field"),
+            label: f.name.clone(),
+            offset: f.offset,
+            size: f.size,
+            pct: ((f.size as f64) / total_f) * 100.0,
+            is_padding: false,
+        });
+        cursor = f.offset + f.size;
+    }
+    if (lay.tail_padding > 0) {
+        let t_sz = lay.tail_padding;
+        bars.push(LayoutBarSegment {
+            kind: String::from("tail_padding"),
+            label: String::from("tail_pad"),
+            offset: cursor,
+            size: t_sz,
+            pct: ((t_sz as f64) / total_f) * 100.0,
+            is_padding: true,
+        });
+    }
+    return bars;
+}
+
+/// Complete JetBrains-class interactive debug controller driving a real `DapSession`.
+pub struct IdeDebugController {
+    session: dap_client::DapSession?;
+    pub breakpoints: BreakpointStore;
+    pub watches: WatchStore;
+    pub console: ArrayList<DebugConsoleEntry>;
+    pub frames: ArrayList<dap_client::FrameInfo>;
+    pub active_frame_idx: usize;
+    pub active_locals: ArrayList<value_format::DecodedValue>;
+    pub active_local_handles: ArrayList<dap_client::StopHandle>;
+    pub inline_values: ArrayList<InlineDebugValue>;
+    pub active_thread_id: i64;
+    pub is_running: bool;
+    pub is_paused: bool;
+    pub stop_reason: String;
+    pub active_source_text: String;
+    pub active_file: String;
+    pub active_line: i64;
+    pub last_debuggee_pid: u32;
+}
+
+drop fn IdeDebugController(self: &mut IdeDebugController) {
+    self.stop_session(1000);
+}
+
+pub fn IdeDebugController::new(): IdeDebugController {
+    return IdeDebugController {
+        session: null,
+        breakpoints: BreakpointStore::new(),
+        watches: WatchStore::new(),
+        console: ArrayList<DebugConsoleEntry>::new(),
+        frames: ArrayList<dap_client::FrameInfo>::new(),
+        active_frame_idx: 0,
+        active_locals: ArrayList<value_format::DecodedValue>::new(),
+        active_local_handles: ArrayList<dap_client::StopHandle>::new(),
+        inline_values: ArrayList<InlineDebugValue>::new(),
+        active_thread_id: 0,
+        is_running: false,
+        is_paused: false,
+        stop_reason: String::new(),
+        active_source_text: String::new(),
+        active_file: String::new(),
+        active_line: 0,
+        last_debuggee_pid: 0,
+    };
+}
+
+mut fn IdeDebugController.clear_stop_view() {
+    self.is_paused = false;
+    self.frames.clear();
+    self.active_frame_idx = 0;
+    self.active_locals.clear();
+    self.active_local_handles.clear();
+    self.inline_values.clear();
+    self.watches.invalidate_all();
+}
+
+/// Spawns `adapter_path`, initializes DAP, and launches `binary_path` with all enabled
+/// breakpoints for `source_path` (plus optional panic function breakpoint on `abort`).
+pub mut fn IdeDebugController.start_debug(
+    adapter_path: StringView,
+    binary_path: StringView,
+    cwd: StringView,
+    source_path: StringView,
+    source_text: StringView,
+    break_on_panic: bool,
+    timeout_ms: u64
+) fails dap_client::DapError {
+    self.stop_session(1000);
+    self.active_file = String::from(source_path);
+    self.active_source_text = String::from(source_text);
+
+    var sess = try dap_client::DapSession::spawn(adapter_path, null);
+    match sess.initialize("agni-studio-ide-debug", timeout_ms) {
+        ok(_caps) => {},
+        err(e) => {
+            sess.stop_and_close(1000);
+            return err(move e);
+        },
+    }
+    let bp_specs = self.breakpoints.enabled_specs_for_file(source_path);
+    let abort_bp = ["abort"];
+    var fn_slice: Slice<StringView> = abort_bp[0..0];
+    if (break_on_panic) {
+        fn_slice = abort_bp[0..1];
+    }
+    match sess.launch_with_specs(
+        binary_path,
+        cwd,
+        false,
+        source_path,
+        bp_specs.as_slice(),
+        fn_slice,
+        timeout_ms
+    ) {
+        ok(records) => {
+            self.breakpoints.apply_verified_records(source_path, records.as_slice());
+        },
+        err(e) => {
+            sess.stop_and_close(1000);
+            return err(move e);
+        },
+    }
+    self.last_debuggee_pid = sess.debuggee_pid;
+    self.is_running = true;
+    self.is_paused = false;
+    self.session = move sess;
+    return ok();
+}
+
+/// Waits for the next pause event, populates call stack, selects frame 0, loads paged locals,
+/// evaluates all watches, and builds inline overlays.
+pub mut fn IdeDebugController.wait_for_pause(timeout_ms: u64): dap_client::StoppedEvent fails dap_client::DapError {
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        var ev_opt: dap_client::StoppedEvent? = null;
+        var err_opt: dap_client::DapError? = null;
+        match sess.wait_for_stopped(timeout_ms) {
+            ok(ev) => { ev_opt = move ev; },
+            err(e) => { err_opt = move e; },
+        }
+        self.last_debuggee_pid = sess.debuggee_pid;
+        self.session = move sess;
+        if let e = move err_opt {
+            self.is_running = false;
+            self.clear_stop_view();
+            return err(move e);
+        }
+        if let ev = move ev_opt {
+            self.is_paused = true;
+            self.active_thread_id = ev.thread_id;
+            self.stop_reason = ev.reason.clone();
+            self.breakpoints.record_hit_ids(ev.hit_breakpoint_ids.as_slice());
+            self.refresh_frames(timeout_ms);
+            if (self.frames.len() > 0) {
+                discard self.select_frame(0, timeout_ms);
+            }
+            return ok(move ev);
+        }
+    }
+    return err(dap_client::DapError {
+        kind: .adapter_exited,
+        command: String::from("wait_for_pause"),
+        message: String::from("no active debug session"),
+    });
+}
+
+mut fn IdeDebugController.refresh_frames(timeout_ms: u64) {
+    self.frames.clear();
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        match sess.stack_trace(self.active_thread_id, 0, 32, timeout_ms) {
+            ok(flist) => {
+                self.frames = move flist;
+            },
+            err(_e) => {},
+        }
+        self.session = move sess;
+    }
+}
+
+fn path_basename(p: StringView): StringView {
+    var last: usize = 0;
+    let bs = p.bytes();
+    for (i in 0..bs.len()) {
+        if (bs[i] == b'\\' || bs[i] == b'/') {
+            last = i + 1;
+        }
+    }
+    return p.slice(last, p.byte_len());
+}
+
+fn source_paths_match(a: StringView, b: StringView): bool {
+    if (a.is_empty() || b.is_empty()) {
+        return false;
+    }
+    if (a.eq_ignore_ascii_case(b)) {
+        return true;
+    }
+    return path_basename(a).eq_ignore_ascii_case(path_basename(b));
+}
+
+/// Synchronizes all breakpoints for `file_path` with the live DAP adapter and updates
+/// verified/disabled states in `self.breakpoints`.
+pub mut fn IdeDebugController.sync_breakpoints(file_path: StringView, timeout_ms: u64) fails dap_client::DapError {
+    let specs = self.breakpoints.enabled_specs_for_file(file_path);
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        var res_err: dap_client::DapError? = null;
+        match sess.set_breakpoints_detailed(file_path, specs.as_slice(), timeout_ms) {
+            ok(records) => {
+                self.breakpoints.apply_verified_records(file_path, records.as_slice());
+            },
+            err(e) => {
+                res_err = move e;
+            },
+        }
+        self.session = move sess;
+        if let e = move res_err {
+            return err(move e);
+        }
+        return ok();
+    }
+    return err(dap_client::DapError {
+        kind: .adapter_exited,
+        command: String::from("sync_breakpoints"),
+        message: String::from("no active debug session"),
+    });
+}
+
+/// Switches the active stack frame, loads its bounded locals page (100-item cap),
+/// re-evaluates watches, refreshes inline debug values (only when source matches),
+/// propagates adapter/session errors, and returns `(file_path, line)`.
+pub mut fn IdeDebugController.select_frame(
+    frame_idx: usize,
+    timeout_ms: u64
+): (String, i64) fails dap_client::DapError {
+    if (!self.is_paused) {
+        return err(dap_client::DapError {
+            kind: .not_paused,
+            command: String::from("select_frame"),
+            message: String::from("target is not currently paused"),
+        });
+    }
+    if (frame_idx >= self.frames.len()) {
+        return err(dap_client::DapError {
+            kind: .request_failed,
+            command: String::from("select_frame"),
+            message: String::from("frame index out of range"),
+        });
+    }
+    self.active_frame_idx = frame_idx;
+    let fh = self.frames[frame_idx].frame_handle;
+    let f_path = self.frames[frame_idx].source_path.clone();
+    let f_line = self.frames[frame_idx].line;
+    self.active_line = f_line;
+
+    self.active_locals.clear();
+    self.active_local_handles.clear();
+    self.inline_values.clear();
+
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        var op_err: dap_client::DapError? = null;
+        match sess.scopes(fh, timeout_ms) {
+            ok(scopes) => {
+                if (scopes.len() > 0) {
+                    match sess.variables_page(scopes[0].variables_handle, 0, 100, 0, 65536, timeout_ms) {
+                        ok(page) => {
+                            self.active_locals = move page.items;
+                            self.active_local_handles = move page.handles;
+                        },
+                        err(e) => {
+                            op_err = move e;
+                        },
+                    }
+                }
+            },
+            err(e) => {
+                op_err = move e;
+            },
+        }
+        if (op_err == null) {
+            self.watches.evaluate_all(&mut sess, fh, timeout_ms);
+        }
+        self.session = move sess;
+        if let e = move op_err {
+            return err(move e);
+        }
+        if (f_line > 0 && !self.active_source_text.is_empty() && source_paths_match(f_path.view(), self.active_file.view())) {
+            self.inline_values = extract_inline_debug_values(
+                self.active_source_text.view(),
+                f_line as u32,
+                self.active_locals.as_slice()
+            );
+        }
+        return ok((move f_path, f_line));
+    }
+    return err(dap_client::DapError {
+        kind: .adapter_exited,
+        command: String::from("select_frame"),
+        message: String::from("no active debug session"),
+    });
+}
+
+mut fn IdeDebugController.resume_step(cmd_kind: u8, timeout_ms: u64) fails dap_client::DapError {
+    self.clear_stop_view();
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        if (cmd_kind == 0) {
+            let res = sess.continue_exec(self.active_thread_id, timeout_ms);
+            self.session = move sess;
+            return move res;
+        }
+        if (cmd_kind == 1) {
+            let res = sess.step_over(self.active_thread_id, timeout_ms);
+            self.session = move sess;
+            return move res;
+        }
+        if (cmd_kind == 2) {
+            let res = sess.step_in(self.active_thread_id, timeout_ms);
+            self.session = move sess;
+            return move res;
+        }
+        let res = sess.step_out(self.active_thread_id, timeout_ms);
+        self.session = move sess;
+        return move res;
+    }
+    return err(dap_client::DapError {
+        kind: .adapter_exited,
+        command: String::from("resume"),
+        message: String::from("no active debug session"),
+    });
+}
+
+pub mut fn IdeDebugController.continue_exec(timeout_ms: u64) fails dap_client::DapError {
+    return self.resume_step(0, timeout_ms);
+}
+
+pub mut fn IdeDebugController.step_over(timeout_ms: u64) fails dap_client::DapError {
+    return self.resume_step(1, timeout_ms);
+}
+
+pub mut fn IdeDebugController.step_into(timeout_ms: u64) fails dap_client::DapError {
+    return self.resume_step(2, timeout_ms);
+}
+
+pub mut fn IdeDebugController.step_out(timeout_ms: u64) fails dap_client::DapError {
+    return self.resume_step(3, timeout_ms);
+}
+
+/// Evaluates an expression explicitly in the currently selected frame and appends to console log.
+pub mut fn IdeDebugController.eval_console(expression: StringView, timeout_ms: u64): DebugConsoleEntry {
+    if (!self.is_paused || self.active_frame_idx >= self.frames.len()) {
+        let entry = DebugConsoleEntry {
+            input_expr: String::from(expression),
+            output_text: String::from("error: target is not paused"),
+            is_error: true,
+        };
+        self.console.push(DebugConsoleEntry {
+            input_expr: entry.input_expr.clone(),
+            output_text: entry.output_text.clone(),
+            is_error: true,
+        });
+        return move entry;
+    }
+    let fh = self.frames[self.active_frame_idx].frame_handle;
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        var out_text = String::new();
+        var is_err = false;
+        var eval_ctx: StringView = "watch";
+        if (expression.starts_with("`")) {
+            eval_ctx = "repl";
+        }
+        match sess.evaluate_explicit(fh, expression, eval_ctx, timeout_ms) {
+            ok(val) => {
+                out_text = val.summary.clone();
+                is_err = val.state != .available;
+            },
+            err(e) => {
+                out_text = e.message.clone();
+                is_err = true;
+            },
+        }
+        self.session = move sess;
+        self.console.push(DebugConsoleEntry {
+            input_expr: String::from(expression),
+            output_text: out_text.clone(),
+            is_error: is_err,
+        });
+        return DebugConsoleEntry {
+            input_expr: String::from(expression),
+            output_text: move out_text,
+            is_error: is_err,
+        };
+    }
+    return DebugConsoleEntry {
+        input_expr: String::from(expression),
+        output_text: String::from("error: no active session"),
+        is_error: true,
+    };
+}
+
+/// Cleanly stops and reaps the live debug session and any owned debuggee PID.
+pub mut fn IdeDebugController.stop_session(timeout_ms: u64) {
+    self.is_running = false;
+    self.clear_stop_view();
+    var sess_opt = mem_core::replace(&mut self.session, null);
+    if let s_in = move sess_opt {
+        var sess = move s_in;
+        self.last_debuggee_pid = sess.debuggee_pid;
+        sess.stop_and_close(timeout_ms);
+    }
+}

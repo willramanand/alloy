@@ -1,0 +1,840 @@
+/// Easy Project & Run Configuration Manager for Agni Studio.
+/// Opens any Agni package directory, parses `agni.toml`, builds the P01 test discovery tree,
+/// auto-generates & persists `.agni-studio/configs.json`, and executes any configuration
+/// against real `agni 0.18.0`.
+module project_manager;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json;
+import std::path::PathView;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import std::time::Instant;
+import discovery;
+import discovery::TestDiscovery;
+import exact_runner;
+import reports;
+import reports::AgniInvocationOptions;
+import reports::AgniReport;
+
+/// Supported run/build/test configuration kinds.
+pub enum RunConfigKind: Copy {
+    run,
+    debug,
+    test_all,
+    test_exact,
+    build_dev,
+    build_release,
+    check,
+    fmt_check,
+    lint,
+}
+
+/// String representation of `RunConfigKind`.
+pub fn RunConfigKind.as_str(): StringView {
+    return match *self {
+        .run => "run",
+        .debug => "debug",
+        .test_all => "test_all",
+        .test_exact => "test_exact",
+        .build_dev => "build_dev",
+        .build_release => "build_release",
+        .check => "check",
+        .fmt_check => "fmt_check",
+        .lint => "lint",
+    };
+}
+
+/// Parses a `RunConfigKind` string (defaults to `.check` if unrecognized).
+pub fn parse_run_config_kind(s: StringView): (RunConfigKind, bool) {
+    if (s == "run") { return (RunConfigKind::run, true); }
+    if (s == "debug") { return (RunConfigKind::debug, true); }
+    if (s == "test_all") { return (RunConfigKind::test_all, true); }
+    if (s == "test_exact") { return (RunConfigKind::test_exact, true); }
+    if (s == "build_dev") { return (RunConfigKind::build_dev, true); }
+    if (s == "build_release") { return (RunConfigKind::build_release, true); }
+    if (s == "check") { return (RunConfigKind::check, true); }
+    if (s == "fmt_check") { return (RunConfigKind::fmt_check, true); }
+    if (s == "lint") { return (RunConfigKind::lint, true); }
+    return (RunConfigKind::check, false);
+}
+
+/// Typed run/build/test configuration entry stored in `.agni-studio/configs.json`.
+pub struct RunConfiguration {
+    pub id: String;
+    pub name: String;
+    pub kind: RunConfigKind;
+    pub member: String;
+    pub target: String;
+    pub profile: String;
+    pub args: ArrayList<String>;
+    pub env_keys: ArrayList<String>;
+    pub env_vals: ArrayList<String>;
+    pub exact_test_id: String;
+}
+
+/// One parsed `[dependencies]` entry from `agni.toml`.
+pub struct ManifestDependency {
+    pub name: String;
+    pub spec: String;
+    pub path_dep: String;
+}
+
+/// Parsed fields from a package's `agni.toml`.
+pub struct ParsedManifest {
+    pub name: String;
+    pub version: String;
+    pub license: String;
+    pub entry: String;
+    pub dependencies: ArrayList<ManifestDependency>;
+    pub path_members: ArrayList<String>;
+    pub parse_error: String;
+}
+
+/// Structured result of executing a `RunConfiguration` against real `agni 0.18.0`.
+pub struct RunExecutionResult {
+    pub config_id: String;
+    pub kind: RunConfigKind;
+    pub command_summary: String;
+    pub exit_code: i32;
+    pub succeeded: bool;
+    pub stdout: String;
+    pub stderr: String;
+    pub error_message: String;
+    pub duration_ms: f64;
+    pub report: AgniReport;
+}
+
+/// Project & run-configuration manager bound to one opened workspace/package directory.
+pub struct ProjectManager {
+    pub root_dir: String;
+    pub toolchain_exe: String;
+    pub manifest: ParsedManifest;
+    pub discovery_snap: TestDiscovery;
+    pub configs: ArrayList<RunConfiguration>;
+    pub configs_path: String;
+}
+
+fn slice_to_string_lossy(bytes: Slice<u8>): String {
+    var out = String::new();
+    out.push_utf8_lossy(bytes);
+    return move out;
+}
+
+fn extract_quoted_value(val: StringView): String {
+    let trimmed = val.trim();
+    let b = trimmed.bytes();
+    if (b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'')) {
+        let q = b[0];
+        var i: usize = 1;
+        while (i < b.len() && b[i] != q) {
+            i += 1;
+        }
+        return slice_to_string_lossy(b[1..i]);
+    }
+    return String::from(trimmed);
+}
+
+fn extract_path_field(inline_table: StringView): String {
+    let b = inline_table.bytes();
+    var i: usize = 0;
+    while (i + 4 < b.len()) {
+        if (b[i] == b'p' && b[i + 1] == b'a' && b[i + 2] == b't' && b[i + 3] == b'h') {
+            var p = i + 4;
+            while (p < b.len() && (b[p] == b' ' || b[p] == b'\t')) {
+                p += 1;
+            }
+            if (p < b.len() && b[p] == b'=') {
+                p += 1;
+                while (p < b.len() && (b[p] == b' ' || b[p] == b'\t')) {
+                    p += 1;
+                }
+                if (p < b.len() && (b[p] == b'"' || b[p] == b'\'')) {
+                    let q = b[p];
+                    p += 1;
+                    let start = p;
+                    while (p < b.len() && b[p] != q) {
+                        p += 1;
+                    }
+                    return slice_to_string_lossy(b[start..p]);
+                }
+            }
+        }
+        i += 1;
+    }
+    return String::new();
+}
+
+/// Parses `[package]` metadata and `[dependencies]` / path members from `agni.toml` text.
+pub fn parse_manifest_full(toml_text: StringView): ParsedManifest {
+    var name = String::new();
+    var version = String::new();
+    var license = String::new();
+    var entry = String::new();
+    var deps = ArrayList<ManifestDependency>::new();
+    var path_members = ArrayList<String>::new();
+    var section = String::new();
+
+    let bytes = toml_text.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let line_start = i;
+        while (i < bytes.len() && bytes[i] != b'\n') {
+            i += 1;
+        }
+        let raw_line = slice_to_string_lossy(bytes[line_start..i]);
+        if (i < bytes.len()) {
+            i += 1;
+        }
+        let line = raw_line.view().trim();
+        let lb = line.bytes();
+        if (lb.len() == 0 || lb[0] == b'#') {
+            continue;
+        }
+        if (lb[0] == b'[') {
+            var end: usize = 1;
+            while (end < lb.len() && lb[end] != b']') {
+                end += 1;
+            }
+            let sec_s = slice_to_string_lossy(lb[1..end]);
+            section = String::from(sec_s.view().trim());
+            continue;
+        }
+        // Split key = value
+        var eq: usize = 0;
+        var found_eq = false;
+        while (eq < lb.len()) {
+            if (lb[eq] == b'=') {
+                found_eq = true;
+                break;
+            }
+            eq += 1;
+        }
+        if (!found_eq) {
+            continue;
+        }
+        let key_s = slice_to_string_lossy(lb[0..eq]);
+        let key = key_s.view().trim();
+        let val_s = slice_to_string_lossy(lb[eq + 1..lb.len()]);
+        let val = val_s.view().trim();
+        let sec = section.view();
+        if (sec == "package") {
+            if (key == "name") {
+                name = extract_quoted_value(val);
+            } else if (key == "version") {
+                version = extract_quoted_value(val);
+            } else if (key == "license") {
+                license = extract_quoted_value(val);
+            } else if (key == "entry") {
+                entry = extract_quoted_value(val);
+            }
+        } else if (sec == "dependencies") {
+            let pdep = extract_path_field(val);
+            if (pdep.len() > 0) {
+                path_members.push(pdep.clone());
+            }
+            deps.push(ManifestDependency {
+                name: String::from(key),
+                spec: String::from(val),
+                path_dep: move pdep,
+            });
+        }
+    }
+
+    return ParsedManifest {
+        name: move name,
+        version: move version,
+        license: move license,
+        entry: move entry,
+        dependencies: move deps,
+        path_members: move path_members,
+        parse_error: String::new(),
+    };
+}
+
+fn clone_strs(src: &ArrayList<String>): ArrayList<String> {
+    var out = ArrayList<String>::with_capacity(src.len());
+    let s = src.as_slice();
+    var i: usize = 0;
+    while (i < s.len()) {
+        out.push(s[i].clone());
+        i += 1;
+    }
+    return move out;
+}
+
+/// Auto-generates standard `RunConfiguration` presets based on package entry point.
+pub fn default_configs_for_manifest(manifest: &ParsedManifest): ArrayList<RunConfiguration> {
+    var list = ArrayList<RunConfiguration>::new();
+    let is_bin = !manifest.entry.view().ends_with("lib.agni");
+    if (is_bin) {
+        list.push(RunConfiguration {
+            id: String::from("cfg-run"),
+            name: String::from("Run"),
+            kind: RunConfigKind::run,
+            member: String::new(),
+            target: String::new(),
+            profile: String::from("dev"),
+            args: ArrayList<String>::new(),
+            env_keys: ArrayList<String>::new(),
+            env_vals: ArrayList<String>::new(),
+            exact_test_id: String::new(),
+        });
+    }
+    list.push(RunConfiguration {
+        id: String::from("cfg-debug"),
+        name: String::from("Debug"),
+        kind: RunConfigKind::debug,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("dev"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    list.push(RunConfiguration {
+        id: String::from("cfg-test"),
+        name: String::from("Test All"),
+        kind: RunConfigKind::test_all,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("dev"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    list.push(RunConfiguration {
+        id: String::from("cfg-build-dev"),
+        name: String::from("Build Dev"),
+        kind: RunConfigKind::build_dev,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("dev"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    list.push(RunConfiguration {
+        id: String::from("cfg-build-rel"),
+        name: String::from("Build Release"),
+        kind: RunConfigKind::build_release,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("release"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    list.push(RunConfiguration {
+        id: String::from("cfg-check"),
+        name: String::from("Check"),
+        kind: RunConfigKind::check,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("dev"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    list.push(RunConfiguration {
+        id: String::from("cfg-lint"),
+        name: String::from("Lint"),
+        kind: RunConfigKind::lint,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("dev"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    list.push(RunConfiguration {
+        id: String::from("cfg-fmt"),
+        name: String::from("Format Check"),
+        kind: RunConfigKind::fmt_check,
+        member: String::new(),
+        target: String::new(),
+        profile: String::from("dev"),
+        args: ArrayList<String>::new(),
+        env_keys: ArrayList<String>::new(),
+        env_vals: ArrayList<String>::new(),
+        exact_test_id: String::new(),
+    });
+    return move list;
+}
+
+/// Serializes run configurations as `studio.run-configs/1` JSON.
+pub fn configs_to_json(project_name: StringView, configs: &ArrayList<RunConfiguration>): String {
+    var out = String::from("{\"schema\":\"studio.run-configs/1\",\"project\":");
+    discovery::append_json_string(&mut out, project_name);
+    out.push_str(",\"configs\":[");
+    let cs = configs.as_slice();
+    var i: usize = 0;
+    while (i < cs.len()) {
+        if (i > 0) {
+            out.push_byte(b',');
+        }
+        let c = &cs[i];
+        out.push_str("{\"id\":");
+        discovery::append_json_string(&mut out, c.id.view());
+        out.push_str(",\"name\":");
+        discovery::append_json_string(&mut out, c.name.view());
+        out.push_str(",\"kind\":");
+        discovery::append_json_string(&mut out, c.kind.as_str());
+        out.push_str(",\"member\":");
+        discovery::append_json_string(&mut out, c.member.view());
+        out.push_str(",\"target\":");
+        discovery::append_json_string(&mut out, c.target.view());
+        out.push_str(",\"profile\":");
+        discovery::append_json_string(&mut out, c.profile.view());
+        out.push_str(",\"args\":[");
+        let a_s = c.args.as_slice();
+        var ai: usize = 0;
+        while (ai < a_s.len()) {
+            if (ai > 0) {
+                out.push_byte(b',');
+            }
+            discovery::append_json_string(&mut out, a_s[ai].view());
+            ai += 1;
+        }
+        out.push_str("],\"env\":{");
+        let eks = c.env_keys.as_slice();
+        let evs = c.env_vals.as_slice();
+        var ei: usize = 0;
+        while (ei < eks.len() && ei < evs.len()) {
+            if (ei > 0) {
+                out.push_byte(b',');
+            }
+            discovery::append_json_string(&mut out, eks[ei].view());
+            out.push_byte(b':');
+            discovery::append_json_string(&mut out, evs[ei].view());
+            ei += 1;
+        }
+        out.push_str("},\"exactTestId\":");
+        discovery::append_json_string(&mut out, c.exact_test_id.view());
+        out.push_byte(b'}');
+        i += 1;
+    }
+    out.push_str("]}");
+    return move out;
+}
+
+/// Parses `.agni-studio/configs.json` (`studio.run-configs/1`).
+pub fn parse_configs_json(json_text: StringView): (ArrayList<RunConfiguration>, bool) {
+    var out = ArrayList<RunConfiguration>::new();
+    let doc = match json::parse(json_text) {
+        ok(d) => move d,
+        err(_) => {
+            return (move out, false);
+        },
+    };
+    let root = doc.root();
+    let arr = root.get("configs");
+    if (arr.kind() != .array) {
+        return (move out, false);
+    }
+    for (item in arr.items()) {
+        let (kind, _) = parse_run_config_kind(item.get("kind").as_str() ?? "check");
+        var args = ArrayList<String>::new();
+        let av = item.get("args");
+        if (av.kind() == .array) {
+            for (a in av.items()) {
+                if let s = a.as_str() {
+                    args.push(String::from(s));
+                }
+            }
+        }
+        var ekeys = ArrayList<String>::new();
+        var evals = ArrayList<String>::new();
+        let ev = item.get("env");
+        if (ev.kind() == .object) {
+            for (m in ev.members()) {
+                if let vs = m.value.as_str() {
+                    ekeys.push(String::from(m.key));
+                    evals.push(String::from(vs));
+                }
+            }
+        }
+        out.push(RunConfiguration {
+            id: String::from(item.get("id").as_str() ?? ""),
+            name: String::from(item.get("name").as_str() ?? ""),
+            kind: kind,
+            member: String::from(item.get("member").as_str() ?? ""),
+            target: String::from(item.get("target").as_str() ?? ""),
+            profile: String::from(item.get("profile").as_str() ?? "dev"),
+            args: move args,
+            env_keys: move ekeys,
+            env_vals: move evals,
+            exact_test_id: String::from(item.get("exactTestId").as_str() ?? ""),
+        });
+    }
+    return (move out, true);
+}
+
+/// Opens any Agni package directory, parses `agni.toml`, discovers tests, and loads/generates
+/// `.agni-studio/configs.json` run configurations.
+pub fn open_project(root_dir: StringView, toolchain_exe: StringView): ProjectManager {
+    let root_pv = PathView::new(root_dir);
+    let manifest_p = root_pv.join("agni.toml");
+    var manifest = ParsedManifest {
+        name: String::new(),
+        version: String::new(),
+        license: String::new(),
+        entry: String::new(),
+        dependencies: ArrayList<ManifestDependency>::new(),
+        path_members: ArrayList<String>::new(),
+        parse_error: String::new(),
+    };
+    match fs::read_file(&manifest_p) {
+        ok(bytes) => {
+            let txt = slice_to_string_lossy(bytes.as_slice());
+            manifest = parse_manifest_full(txt.view());
+        },
+        err(_) => {
+            manifest.parse_error = String::from("missing or unreadable agni.toml");
+        },
+    }
+
+    let disc = discovery::discover_package(root_dir, "studio-pm");
+    let cfg_p = root_pv.join(".agni-studio/configs.json");
+    let cfg_path_s = cfg_p.as_path_view().to_string_lossy();
+    var configs = ArrayList<RunConfiguration>::new();
+    var loaded = false;
+    match fs::read_file(&cfg_p) {
+        ok(bytes) => {
+            let txt = slice_to_string_lossy(bytes.as_slice());
+            let (parsed, ok_p) = parse_configs_json(txt.view());
+            if (ok_p && parsed.len() > 0) {
+                configs = move parsed;
+                loaded = true;
+            }
+        },
+        err(_) => {},
+    }
+    if (!loaded) {
+        configs = default_configs_for_manifest(&manifest);
+    }
+
+    return ProjectManager {
+        root_dir: String::from(root_dir),
+        toolchain_exe: String::from(toolchain_exe),
+        manifest: move manifest,
+        discovery_snap: move disc,
+        configs: move configs,
+        configs_path: move cfg_path_s,
+    };
+}
+
+/// Refreshes the P01 test discovery tree from disk without executing user tests.
+pub mut fn ProjectManager.refresh_discovery() {
+    self.discovery_snap = discovery::discover_package(self.root_dir.view(), "studio-pm");
+}
+
+/// Adds or replaces a `RunConfiguration` by ID.
+pub mut fn ProjectManager.upsert_config(cfg: RunConfiguration) {
+    let cs = self.configs.as_mut_slice();
+    var i: usize = 0;
+    while (i < cs.len()) {
+        if (cs[i].id.view() == cfg.id.view()) {
+            cs[i] = move cfg;
+            return;
+        }
+        i += 1;
+    }
+    self.configs.push(move cfg);
+}
+
+/// Finds index of a `RunConfiguration` by ID.
+pub fn ProjectManager.find_config_index(id: StringView): usize? {
+    let cs = self.configs.as_slice();
+    var i: usize = 0;
+    while (i < cs.len()) {
+        if (cs[i].id.view() == id) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Saves current run configurations to `.agni-studio/configs.json`.
+pub fn ProjectManager.save_configs(): bool {
+    let cfg_pv = PathView::new(self.configs_path.view());
+    if let parent = cfg_pv.parent() {
+        discard fs::create_dir_all(&parent);
+    }
+    let text = configs_to_json(self.manifest.name.view(), &self.configs);
+    return match fs::write_file(&cfg_pv, text.as_bytes()) {
+        ok() => true,
+        err(_) => false,
+    };
+}
+
+/// Reloads run configurations from `.agni-studio/configs.json`.
+pub mut fn ProjectManager.reload_configs(): bool {
+    let cfg_pv = PathView::new(self.configs_path.view());
+    match fs::read_file(&cfg_pv) {
+        ok(bytes) => {
+            let txt = slice_to_string_lossy(bytes.as_slice());
+            let (parsed, ok_p) = parse_configs_json(txt.view());
+            if (ok_p) {
+                self.configs = move parsed;
+                return true;
+            }
+            return false;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+}
+
+/// Executes a configured `RunConfiguration` against real `agni 0.18.0`.
+pub fn ProjectManager.execute_config(config_id: StringView): RunExecutionResult {
+    let idx = if let found = self.find_config_index(config_id) {
+        found
+    } else {
+        return RunExecutionResult {
+            config_id: String::from(config_id),
+            kind: RunConfigKind::check,
+            command_summary: String::new(),
+            exit_code: -1,
+            succeeded: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            error_message: String::from("run configuration not found"),
+            duration_ms: 0.0,
+            report: reports::parse_agni_report("", "run configuration not found", -1),
+        };
+    };
+
+    let cfg = &self.configs.as_slice()[idx];
+    var opts = AgniInvocationOptions::default();
+    opts.manifest_path = self.root_dir.clone();
+    if (cfg.member.len() > 0) {
+        opts.member = PathView::new(self.root_dir.view()).join(cfg.member.view()).as_path_view().to_string_lossy();
+    }
+    if (cfg.target.len() > 0) {
+        opts.target = cfg.target.clone();
+    }
+    if (cfg.profile.view() == "release") {
+        opts.release = true;
+    } else if (cfg.profile.len() > 0 && cfg.profile.view() != "dev") {
+        opts.profile = cfg.profile.clone();
+    }
+
+    let t0 = Instant::now();
+    var summary = String::from("agni ");
+    summary.push_str(cfg.kind.as_str());
+
+    match cfg.kind {
+        .run => {
+            let rep = reports::run_agni_run(self.toolchain_exe.view(), &opts, &cfg.args);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .debug => {
+            // Build dev binary ready for DAP attach/launch
+            let rep = reports::run_agni_build(self.toolchain_exe.view(), &opts);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .build_dev => {
+            opts.release = false;
+            let rep = reports::run_agni_build(self.toolchain_exe.view(), &opts);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .build_release => {
+            opts.release = true;
+            let rep = reports::run_agni_build(self.toolchain_exe.view(), &opts);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .check => {
+            let rep = reports::run_agni_check(self.toolchain_exe.view(), &opts);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .lint => {
+            opts.lint = true;
+            let rep = reports::run_agni_check(self.toolchain_exe.view(), &opts);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .fmt_check => {
+            let cmd = Command::new(self.toolchain_exe.view())
+                .arg("fmt")
+                .arg("--check")
+                .cwd(self.root_dir.view())
+                .stdout(.piped)
+                .stderr(.piped);
+            match cmd.output() {
+                ok(o) => {
+                    let ec = o.status.code() ?? -1;
+                    let so = String::from_utf8_lossy(o.stdout.as_slice());
+                    let se = String::from_utf8_lossy(o.stderr.as_slice());
+                    let rep = reports::parse_agni_report("", se.view(), ec);
+                    return RunExecutionResult {
+                        config_id: cfg.id.clone(),
+                        kind: cfg.kind,
+                        command_summary: move summary,
+                        exit_code: ec,
+                        succeeded: ec == 0,
+                        stdout: move so,
+                        stderr: move se,
+                        error_message: String::new(),
+                        duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        report: move rep,
+                    };
+                },
+                err(_) => {
+                    return RunExecutionResult {
+                        config_id: cfg.id.clone(),
+                        kind: cfg.kind,
+                        command_summary: move summary,
+                        exit_code: -1,
+                        succeeded: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        error_message: String::from("failed spawning agni fmt --check"),
+                        duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        report: reports::parse_agni_report("", "failed spawning agni fmt --check", -1),
+                    };
+                },
+            }
+        },
+        .test_all => {
+            let no_ex = ArrayList<String>::new();
+            let rep = reports::run_agni_test(self.toolchain_exe.view(), &opts, "", &no_ex);
+            let ec = rep.exit_code;
+            let so = rep.stdout_raw.clone();
+            let se = rep.stderr_raw.clone();
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: ec,
+                succeeded: ec == 0,
+                stdout: move so,
+                stderr: move se,
+                error_message: String::new(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+        .test_exact => {
+            var req = ArrayList<String>::new();
+            if (cfg.exact_test_id.len() > 0) {
+                req.push(cfg.exact_test_id.clone());
+            }
+            let er = exact_runner::run_exact_tests(
+                self.toolchain_exe.view(),
+                &self.discovery_snap,
+                self.discovery_snap.context_id.view(),
+                self.discovery_snap.revision.view(),
+                &req,
+                "pm-exact",
+                &opts
+            );
+            let rep = reports::parse_agni_report("", er.error_message.view(), er.exit_code);
+            return RunExecutionResult {
+                config_id: cfg.id.clone(),
+                kind: cfg.kind,
+                command_summary: move summary,
+                exit_code: er.exit_code,
+                succeeded: er.exit_code == 0 && er.failed_count == 0 && er.passed_count > 0,
+                stdout: String::new(),
+                stderr: er.error_message.clone(),
+                error_message: er.error_message.clone(),
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                report: move rep,
+            };
+        },
+    }
+}

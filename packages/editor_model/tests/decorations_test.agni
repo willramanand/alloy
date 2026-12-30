@@ -1,0 +1,238 @@
+/// Wave 4 tests for `decorations`:
+/// - O(log N) binary-search `SyntaxHighlightBuffer` queries, sorting, ID mapping, edit shift
+/// - `DiagnosticOverlayBuffer` range queries & worst severity
+/// - `FoldMap` flat + nested collapse/expand/toggle & visible <-> logical line mapping
+/// - `GutterAnnotationMap` breakpoint/exec-line/diag/git/fold priority ordering
+/// - `InlineOverlayBuffer` per-kind clear & line lookup
+/// - `CompletionPopupState` score sort, wrap-around selection & `HoverTooltipState`
+module main;
+
+import std::collection::ArrayList;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+import studio_editor_model as em;
+
+fn test_syntax_highlight_buffer_and_id_roundtrip() {
+    // Roundtrip all 20 HighlightKind IDs.
+    var id: u8 = 0;
+    while (id < 20) {
+        let k = em::highlight_kind_from_id(id);
+        assert(em::highlight_kind_to_id(k) == id, "highlight kind ID roundtrip");
+        id += 1;
+    }
+    assert(em::highlight_kind_from_id(255) == .plain, "unknown ID defaults to plain");
+
+    // Populate 5,000 spans (deliberately reversing two entries to exercise sorting).
+    var raw = ArrayList<em::HighlightSpan>::new();
+    raw.reserve(5000);
+    var i: usize = 0;
+    while (i < 5000) {
+        let base = i * 10;
+        let kind = em::highlight_kind_from_id((i % 20) as u8);
+        raw.push(em::HighlightSpan { start_byte: base, end_byte: base + 6, kind: kind });
+        i += 1;
+    }
+    // Swap index 0 and 1 to force sort path.
+    let tmp = raw[0];
+    raw[0] = raw[1];
+    raw[1] = tmp;
+
+    var buf = em::SyntaxHighlightBuffer::new();
+    buf.set_spans(7, raw.as_slice());
+    assert(buf.revision() == 7, "revision recorded");
+    assert(buf.len() == 5000, "all 5,000 spans stored");
+
+    // Binary-search range query across exact boundary [1002, 1024).
+    let hit = buf.spans_in_range(1002, 1024);
+    assert(hit.len() == 3, "spans at 1000..1006, 1010..1016, 1020..1026");
+    assert(hit[0].start_byte == 1000 && hit[2].start_byte == 1020, "exact range hits");
+
+    // Empty / disjoint gap query.
+    assert(buf.spans_in_range(1006, 1010).is_empty(), "gap returns empty");
+    assert(buf.spans_in_range(100, 100).is_empty(), "empty range returns empty");
+    assert(buf.kind_at_byte(1003) == em::highlight_kind_from_id((100 % 20) as u8), "kind_at_byte hit");
+    assert(buf.kind_at_byte(1008) == .plain, "kind_at_byte gap returns plain");
+
+    // Incremental shift: insert 4 bytes at offset 1008 (gap before span 1010..1016).
+    buf.shift_for_edit(1008, 0, 4);
+    assert(buf.kind_at_byte(1003) == em::highlight_kind_from_id((100 % 20) as u8), "prefix span untouched");
+    assert(buf.kind_at_byte(1015) == em::highlight_kind_from_id((101 % 20) as u8), "suffix span shifted +4");
+}
+
+fn test_diagnostic_underlines() {
+    var raw = ArrayList<em::DiagnosticUnderline>::new();
+    raw.push(em::DiagnosticUnderline {
+        start_byte: 10,
+        end_byte: 20,
+        severity: .warning,
+        code: String::from("W0100"),
+        message: String::from("unused variable"),
+    });
+    raw.push(em::DiagnosticUnderline {
+        start_byte: 15,
+        end_byte: 25,
+        severity: .error,
+        code: String::from("E0202"),
+        message: String::from("borrow conflict"),
+    });
+    var db = em::DiagnosticOverlayBuffer::new();
+    db.set_diagnostics(3, raw.as_slice());
+    assert(db.len() == 2 && db.revision() == 3, "2 diags stored");
+    let found = db.diagnostics_in_range(12, 18);
+    assert(found.len() == 2, "both diags overlap [12, 18)");
+    assert(db.worst_severity_in_range(12, 18).expect("worst") == .error, "error beats warning");
+    assert(db.worst_severity_in_range(10, 14).expect("worst warn") == .warning, "warning only");
+    assert(db.worst_severity_in_range(30, 40).is_none(), "no diag outside range");
+}
+
+fn test_fold_map_nested_and_flat_mapping() {
+    // 20 logical lines (0..19).
+    // Fold A: 2..8 (outer), Fold B: 4..6 (nested inside A), Fold C: 12..15 (disjoint).
+    var raw = ArrayList<em::CodeFoldRegion>::new();
+    raw.push(em::CodeFoldRegion { start_line: 12, end_line: 15, collapsed: false, placeholder: String::from("{...}") });
+    raw.push(em::CodeFoldRegion { start_line: 4, end_line: 6, collapsed: false, placeholder: String::from("{...}") });
+    raw.push(em::CodeFoldRegion { start_line: 2, end_line: 8, collapsed: false, placeholder: String::from("{...}") });
+
+    var fm = em::FoldMap::new();
+    fm.set_regions(raw.as_slice());
+    assert(fm.region_count() == 3, "3 fold regions");
+    assert(fm.visible_line_count(20) == 20, "all 20 visible initially");
+    assert(fm.visible_to_logical(9, 20) == 9, "identity when expanded");
+
+    // Collapse inner fold B (4..6): hides lines 5, 6 (2 lines hidden).
+    assert(fm.collapse(4), "collapsed inner fold B");
+    assert(fm.is_line_hidden(5) && fm.is_line_hidden(6), "lines 5..6 hidden");
+    assert(!fm.is_line_hidden(4) && !fm.is_line_hidden(7), "boundaries visible");
+    assert(fm.visible_line_count(20) == 18, "18 visible lines");
+    assert(fm.logical_to_visible(5).is_none(), "hidden line has null visible row");
+    assert(fm.logical_to_visible(7).expect("l7") == 5, "line 7 at row 5");
+    assert(fm.visible_to_logical(5, 20) == 7, "row 5 maps to line 7");
+
+    // Collapse outer fold A (2..8): merges nested fold B cleanly, hides 3..8 (6 lines total).
+    assert(fm.collapse(2), "collapsed outer fold A");
+    assert(fm.visible_line_count(20) == 14, "14 visible lines");
+    assert(fm.visible_to_logical(2, 20) == 2, "row 2 is fold A header");
+    assert(fm.visible_to_logical(3, 20) == 9, "row 3 jumps to line 9");
+
+    // Collapse disjoint fold C (12..15): hides 13..15 (3 more lines -> 11 visible total).
+    assert(fm.toggle(12), "toggled fold C closed");
+    assert(fm.visible_line_count(20) == 11, "11 visible lines");
+    assert(fm.logical_to_visible(16).expect("l16") == 7, "line 16 at row 7");
+    assert(fm.visible_to_logical(7, 20) == 16, "row 7 maps to line 16");
+
+    // Re-running set_regions preserves collapsed state on matching ranges!
+    fm.set_regions(raw.as_slice());
+    assert(fm.visible_line_count(20) == 11, "collapsed state preserved across refresh");
+
+    // Expand outer fold A -> inner fold B remains collapsed!
+    assert(fm.expand(2), "expanded A");
+    assert(!fm.is_line_hidden(3) && fm.is_line_hidden(5), "A expanded, nested B still collapsed");
+    assert(fm.visible_line_count(20) == 15, "15 visible (B hides 2, C hides 3)");
+
+    // Expand all / collapse all.
+    fm.expand_all();
+    assert(fm.visible_line_count(20) == 20, "expand_all restores 20");
+    fm.collapse_all();
+    assert(fm.visible_line_count(20) == 11, "collapse_all merges nested folds");
+}
+
+fn test_gutter_annotations_and_priority() {
+    var gm = em::GutterAnnotationMap::new();
+    gm.set_fold_state(10, true, false);
+    assert(gm.annotation_for_line(10).primary_priority() == 10, "fold priority 10");
+
+    gm.set_git_kind(10, .modified);
+    assert(gm.annotation_for_line(10).primary_priority() == 20, "git beats fold");
+
+    gm.set_diag(10, .warning);
+    assert(gm.annotation_for_line(10).primary_priority() == 60, "warning beats git");
+
+    gm.set_diag(10, .error);
+    assert(gm.annotation_for_line(10).primary_priority() == 70, "error beats warning");
+
+    assert(gm.toggle_breakpoint(10) == .active, "bp toggled on");
+    assert(gm.annotation_for_line(10).primary_priority() == 90, "active BP beats error");
+
+    gm.set_exec_line(10);
+    assert(gm.annotation_for_line(10).primary_priority() == 100, "exec line highest priority");
+
+    // Moving exec line clears previous line.
+    gm.set_exec_line(11);
+    assert(!gm.annotation_for_line(10).is_exec_line, "old exec cleared");
+    assert(gm.annotation_for_line(11).is_exec_line, "new exec set");
+
+    // Clearing diagnostics preserves breakpoints, git, and fold.
+    gm.clear_diags();
+    let ann = gm.annotation_for_line(10);
+    assert(!ann.has_diag && ann.breakpoint == .active && ann.git_kind == .modified && ann.is_fold_start, "clear_diags scoped");
+}
+
+fn test_inline_overlays_and_popups() {
+    var ov = em::InlineOverlayBuffer::new();
+    ov.push(5, .type_inlay, ": i32");
+    ov.push(5, .debug_value, "x = 42");
+    ov.push(5, .borrow_source, "&'a");
+    ov.push(6, .debug_value, "y = 9");
+    assert(ov.overlays_for_line(5).len() == 3, "3 overlays on line 5");
+
+    // Clearing debug_value preserves type_inlay & borrow_source.
+    ov.clear_kind(.debug_value);
+    assert(ov.overlays_for_line(5).len() == 2, "debug cleared, inlays preserved");
+    assert(ov.overlays_for_line(6).is_empty(), "line 6 cleared");
+
+    // Completion popup: sorted by score desc, wrap-around selection.
+    var items = ArrayList<em::CompletionPopupItem>::new();
+    items.push(em::CompletionPopupItem {
+        label: String::from("beta"),
+        detail: String::from("fn()"),
+        kind: String::from("fn"),
+        insert_text: String::from("beta()"),
+        score: 10,
+    });
+    items.push(em::CompletionPopupItem {
+        label: String::from("alpha"),
+        detail: String::from("fn(i32)"),
+        kind: String::from("fn"),
+        insert_text: String::from("alpha("),
+        score: 90,
+    });
+    items.push(em::CompletionPopupItem {
+        label: String::from("gamma"),
+        detail: String::from("struct"),
+        kind: String::from("st"),
+        insert_text: String::from("gamma"),
+        score: 50,
+    });
+
+    var pop = em::CompletionPopupState::new();
+    assert(!pop.visible && pop.selected_item().is_none(), "hidden initially");
+    pop.show(4, 12, items.as_slice());
+    assert(pop.visible && pop.selected_item().expect("top").label == "alpha", "highest score selected first");
+    pop.select_next();
+    assert(pop.selected_item().expect("2nd").label == "gamma", "select_next -> gamma");
+    pop.select_next();
+    assert(pop.selected_item().expect("3rd").label == "beta", "select_next -> beta");
+    pop.select_next();
+    assert(pop.selected_item().expect("wrap").label == "alpha", "select_next wraps to 0");
+    pop.select_prev();
+    assert(pop.selected_item().expect("wrap back").label == "beta", "select_prev wraps to end");
+    pop.hide();
+    assert(!pop.visible && pop.selected_item().is_none(), "hidden after hide()");
+
+    // Hover tooltip state.
+    var tip = em::HoverTooltipState::new();
+    assert(!tip.visible, "tooltip hidden initially");
+    tip.show(7, 4, "StudioDocument", "pub struct StudioDocument", "Indexed AVL piece tree.");
+    assert(tip.visible && tip.title == "StudioDocument", "tooltip visible with title");
+    tip.hide();
+    assert(!tip.visible && tip.body.is_empty(), "tooltip cleared on hide");
+}
+
+fn main() {
+    test_syntax_highlight_buffer_and_id_roundtrip();
+    test_diagnostic_underlines();
+    test_fold_map_nested_and_flat_mapping();
+    test_gutter_annotations_and_priority();
+    test_inline_overlays_and_popups();
+}

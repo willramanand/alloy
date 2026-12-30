@@ -1,0 +1,155 @@
+/// Wave 4 tests for `ide_refactor_pkg_controller`: quick-fix suggestions + journaled apply/undo,
+/// `RefactorPreviewModel` per-file toggle, `PackageManagerViewModel`, toolchain switch, and doc cards.
+module ide_refactor_pkg_controller_test;
+
+import ide_refactor_pkg_controller as ctrl;
+import refactor;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::process::Command;
+import std::string::String;
+import std::string::StringView;
+import toolchain;
+import tx_journal;
+
+fn join_p(base: StringView, child: StringView): String {
+    var out = String::from(base);
+    if (!base.ends_with("/") && !base.ends_with("\\")) {
+        out.push('/');
+    }
+    out.push_str(child);
+    return out;
+}
+
+fn read_str_or_empty(path: StringView): String {
+    match fs::read_to_string(path) {
+        ok(s) => { return move s; },
+        err(_) => { return String::new(); },
+    }
+}
+
+fn test_quick_fixes_and_preview_model() {
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_) => { assert(false, "tmpdir failed"); return; } };
+    let root = tmp.path().to_string_lossy();
+    let fp = join_p(root.view(), "qf_missing.agni");
+    let src = "module qf_missing;\n/// Returns greeting.\npub fn greet(): StringView {\n    return \"hi\";\n}\n";
+    discard fs::write_atomic_durable(fp.view(), src.bytes());
+    let orig_sha = tx_journal::sha256_text(src);
+
+    // 1. E0100 missing StringView import -> real `plan_add_import` quick fix!
+    var fixes = ctrl::suggest_quick_fixes(
+        root.view(),
+        fp.view(),
+        src,
+        "E0100",
+        3,
+        "unknown type 'StringView': import it with `import std::string::StringView;`"
+    );
+    assert(fixes.len() >= 1, "missing import quick fix produced");
+    assert(fixes[0].title.view().contains("std::string::StringView"), "quick fix title names exact import");
+
+    // Wrap into RefactorPreviewModel, apply via journal, verify real `agni check` passes, then undo!
+    let first_qf = fixes.remove(0);
+    var preview = ctrl::RefactorPreviewModel::from_plan(root.view(), first_qf.title.view(), move first_qf.plan);
+    assert(preview.files.len() == 1 && preview.enabled_edit_count == 1, "one file enabled");
+
+    // Toggle file OFF -> apply must do nothing!
+    let p0 = preview.files[0].path.clone();
+    assert(preview.toggle_file(p0.view()), "toggle off ok");
+    assert(preview.enabled_edit_count == 0, "0 edits enabled");
+    let skipped = preview.apply_with_journal("qf_skip");
+    assert(skipped.state == .rolled_back, "disabled apply does nothing");
+
+    // Toggle back ON -> apply via journal!
+    assert(preview.toggle_file(p0.view()), "toggle on ok");
+    let applied = preview.apply_with_journal("qf_apply");
+    assert(applied.state == .cleaned && preview.applied, "journaled quick fix applied");
+    let fixed_txt = read_str_or_empty(fp.view());
+    assert(fixed_txt.view().contains("import std::string::StringView;"), "import inserted");
+
+    // Real `agni check` passes on the quick-fixed file!
+    let chk = Command::new(toolchain::DEFAULT_AGNI_018_PATH).arg("check").arg(fp.view()).output();
+    match move chk {
+        ok(o) => { assert(o.status.success(), "real agni check passes after quick fix!"); },
+        err(_) => { assert(false, "agni check spawn error"); },
+    }
+
+    // Single-action undo restores byte-for-byte!
+    let undone = preview.undo_last_refactor("qf_undo");
+    assert(undone.state == .cleaned && !preview.applied, "undo succeeded");
+    assert(tx_journal::sha256_text(read_str_or_empty(fp.view()).view()).view() == orig_sha.view(), "restored byte-for-byte");
+
+    // 2. W0700 missing docs quick fix!
+    let doc_fp = join_p(root.view(), "qf_doc.agni");
+    let doc_src = "module qf_doc;\npub const VALUE: i64 = 1;\n";
+    discard fs::write_atomic_durable(doc_fp.view(), doc_src.bytes());
+    let doc_fixes = ctrl::suggest_quick_fixes(root.view(), doc_fp.view(), doc_src, "W0700", 2, "missing docs on pub const 'VALUE'");
+    assert(doc_fixes.len() >= 1 && doc_fixes[0].id.view() == "qf.add_doc_comment", "W0700 doc fix produced");
+
+    // 3. W0922 organize imports quick fix!
+    let org_fp = join_p(root.view(), "qf_org.agni");
+    let org_src = "module qf_org;\nimport z::b;\nimport a::a;\nimport z::b;\n";
+    discard fs::write_atomic_durable(org_fp.view(), org_src.bytes());
+    let org_fixes = ctrl::suggest_quick_fixes(root.view(), org_fp.view(), org_src, "W0922", 2, "unused import");
+    assert(org_fixes.len() >= 1 && org_fixes[0].id.view() == "qf.organize_imports", "organize imports fix produced");
+}
+
+fn test_package_manager_vm_and_docs_cards() {
+    // 1. Open real `studio_refactor_pkg` via PackageManagerViewModel.
+    var vm = ctrl::PackageManagerViewModel::open(".", true, true);
+    assert(vm.graph.toolchain_version.view() == "0.18.0", "active toolchain is 0.18.0");
+    assert(vm.graph.cli_matches_lock, "real agni.lock matches CLI graph");
+    assert(vm.graph.external_fetch_count == 0, "offline zero-fetch enforced");
+
+    // 2. Offline guard blocks git & registry previews.
+    assert(!vm.preview_add_git("g", "https://example.invalid/g.git", "abc"), "offline blocks git");
+    assert(!vm.preview_add_registry("foo@1.0.0"), "offline blocks registry");
+
+    // 3. Real DocCardModel builders (`agni api`, `agni explain`, `agni search`).
+    let api_card = vm.lookup_api_card("PACKAGE_NAME", "project");
+    assert(api_card.status == .ok && api_card.subtitle.view().contains("StringView"), "api card built");
+
+    let ex_card = vm.lookup_explain_card("E0902");
+    assert(ex_card.status == .ok && !ex_card.body.is_empty(), "explain card built");
+
+    let cards = vm.search_docs_cards("plan", "project", 10);
+    assert(cards.len() >= 1 && cards[0].origin.view() == "cli_search", "live search cards built");
+
+    // 4. Toolchain switch rollback on missing SDK + A->B->A if 0.5.0-prototype present.
+    let start_epoch = vm.toolchain_mgr.epoch;
+    let bad = vm.switch_toolchain("0.18.0", "C:\\missing_sdk_wave4_xyz");
+    assert(!bad.switched && bad.rolled_back && vm.toolchain_mgr.epoch == start_epoch, "missing SDK rolls back");
+    if (vm.toolchain_mgr.find_by_id("0.5.0-prototype") != null) {
+        let sb = vm.switch_toolchain("0.5.0-prototype", "");
+        assert(sb.switched && vm.toolchain_mgr.host_toolchain.id.view() == "0.18.0", "host isolated on switch B");
+        let sa = vm.switch_toolchain("0.18.0", "");
+        assert(sa.switched && vm.toolchain_mgr.epoch == start_epoch + 2, "epoch bumped A->B->A");
+    }
+
+    // 5. Temp project add path dep -> apply -> undo round-trip through PackageManagerViewModel!
+    let tmp = match fs::TempDir::new() { ok(t) => move t, err(_) => { assert(false, "tmpdir failed"); return; } };
+    let root = tmp.path().to_string_lossy();
+    let app_dir = join_p(root.view(), "app");
+    let dep_dir = join_p(root.view(), "helper_lib");
+    discard fs::create_dir_all(join_p(app_dir.view(), "src").view());
+    discard fs::create_dir_all(join_p(dep_dir.view(), "src").view());
+    let orig_m = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n";
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "agni.toml").view(), orig_m.bytes());
+    discard fs::write_atomic_durable(join_p(app_dir.view(), "src/lib.agni").view(), "module lib;\n".bytes());
+    discard fs::write_atomic_durable(join_p(dep_dir.view(), "agni.toml").view(), "[package]\nname = \"helper_lib\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\nentry = \"src/lib.agni\"\n".bytes());
+    discard fs::write_atomic_durable(join_p(dep_dir.view(), "src/lib.agni").view(), "module lib;\n".bytes());
+
+    var pvm = ctrl::PackageManagerViewModel::open(app_dir.view(), true, false);
+    assert(pvm.preview_add_path("helper_lib", dep_dir.view()), "preview add path ok");
+    let app_tx = pvm.apply_pending("vm_apply");
+    assert(app_tx.state == .cleaned, "vm apply ok");
+    assert(read_str_or_empty(join_p(app_dir.view(), "agni.toml").view()).view().contains("helper_lib"), "dep added");
+    let undo_tx = pvm.undo_last_change("vm_undo");
+    assert(undo_tx.state == .cleaned, "vm undo ok");
+    assert(read_str_or_empty(join_p(app_dir.view(), "agni.toml").view()).view() == orig_m, "manifest restored byte-for-byte");
+}
+
+fn main() {
+    test_quick_fixes_and_preview_model();
+    test_package_manager_vm_and_docs_cards();
+}

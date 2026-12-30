@@ -1,0 +1,322 @@
+/// Wave 4 Live Test for JetBrains-Class `IdeDebugController`.
+/// Exercises real `lldb-dap.exe` + real `agni 0.18.0 --debug=full` PDB binary:
+/// - Conditional breakpoint (`i == 3`) inside a loop + hit_count tracking
+/// - BreakpointStore toggle / enable-disable / condition / logpoint / remove
+/// - Watches (`sum + i`) evaluated live & invalidated on resume
+/// - Step into `add_step`, frame switching (`frame 0 -> frame 1`) refreshing locals & returning `(file, line)`
+/// - Inline debug value overlays extracted for active lines
+/// - Debug console explicit expression evaluation + error reporting
+/// - Panic stop via `break_on_panic = true`
+/// - `build_layout_visual_bars` proportional byte/padding bar visualizer + symbolic layout
+/// - Clean teardown with 0 orphaned processes
+module ide_debug_controller_test;
+
+import studio_debug_inspect::BreakpointStore;
+import studio_debug_inspect::DEFAULT_AGNI_EXE_WIN;
+import studio_debug_inspect::DEFAULT_LLDB_DAP_WIN;
+import studio_debug_inspect::FieldSpec;
+import studio_debug_inspect::IdeDebugController;
+import studio_debug_inspect::build_layout_visual_bars;
+import studio_debug_inspect::compute_struct_layout;
+import studio_debug_inspect::is_pid_alive;
+import studio_debug_inspect::mark_symbolic_layout;
+import studio_debug_inspect::target_windows_x64;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::process::Command;
+import std::process::Stdio;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::duration::Duration;
+
+fn join_path(dir: StringView, leaf: StringView): String {
+    var p = String::from(dir);
+    p.push_str("\\");
+    p.push_str(leaf);
+    return p;
+}
+
+fn build_fixture(work_dir: StringView, name: StringView, source: StringView): (String, String) fails String {
+    var sl = String::from(name);
+    sl.push_str(".agni");
+    var el = String::from(name);
+    el.push_str(".exe");
+    let src_path = join_path(work_dir, sl.view());
+    let exe_path = join_path(work_dir, el.view());
+    match fs::write_file(src_path.view(), source.bytes()) {
+        ok() => {},
+        err(_e) => { return err(String::from("write failed")); },
+    }
+    let out = match Command::new(DEFAULT_AGNI_EXE_WIN)
+        .arg("build")
+        .arg(src_path.view())
+        .arg("--debug=full")
+        .arg("-o")
+        .arg(exe_path.view())
+        .stdout(.piped)
+        .stderr(.piped)
+        .output() {
+        ok(o) => move o,
+        err(_e) => { return err(String::from("build spawn failed")); },
+    };
+    if (!out.status.success()) {
+        return err(String::from("build failed"));
+    }
+    return ok((move src_path, move exe_path));
+}
+
+fn test_breakpoint_store_and_layout_bars(): i32 {
+    var store = BreakpointStore::new();
+    let id1 = store.add_line("a.agni", 10);
+    let id2 = store.add_conditional("a.agni", 20, "i == 3");
+    let id3 = store.add_logpoint("a.agni", 30, "val={i}");
+    if (store.items.len() != 3) { return 1; }
+    if (!store.set_enabled(id1, false)) { return 2; }
+    if (store.enabled_specs_for_file("a.agni").len() != 2) { return 3; }
+    if (!store.set_condition(id2, "i == 4")) { return 4; }
+    if (!store.set_log_message(id3, "x={x}")) { return 5; }
+    if (store.toggle("a.agni", 40) != true) { return 6; }
+    if (store.toggle("a.agni", 40) != false) { return 7; }
+    if (!store.remove(id1)) { return 8; }
+    if (store.items.len() != 2) { return 9; }
+
+    // Type Layout Visualizer proportional bars check (PadStruct: u8 + 7 pad + u64 + u16 + 6 tail = 24B).
+    let win = target_windows_x64();
+    var specs = ArrayList<FieldSpec>::new();
+    specs.push(FieldSpec::concrete("a", "u8", 1, 1));
+    specs.push(FieldSpec::concrete("b", "u64", 8, 8));
+    specs.push(FieldSpec::concrete("c", "u16", 2, 2));
+    let lay = compute_struct_layout("PadStruct", &win, specs.as_slice(), "natural", false);
+    let bars = build_layout_visual_bars(&lay);
+    if (bars.len() != 5) { return 10; }
+    var sum_bytes: usize = 0;
+    var sum_pct: f64 = 0.0;
+    var pad_count: usize = 0;
+    for (i in 0..bars.len()) {
+        sum_bytes += bars[i].size;
+        sum_pct += bars[i].pct;
+        if (bars[i].is_padding) { pad_count += 1; }
+    }
+    if (sum_bytes != 24 || pad_count != 2) { return 11; }
+    if (sum_pct < 99.9 || sum_pct > 100.1) { return 12; }
+
+    let sym = mark_symbolic_layout("Generic<T>", &win, "uninstantiated T");
+    let sbars = build_layout_visual_bars(&sym);
+    if (sbars.len() != 1 || sbars[0].kind.view() != "symbolic") { return 13; }
+
+    var empty_specs = ArrayList<FieldSpec>::new();
+    let empty_lay = compute_struct_layout("Empty", &win, empty_specs.as_slice(), "natural", false);
+    let ebars = build_layout_visual_bars(&empty_lay);
+    if (ebars.len() != 1 || ebars[0].kind.view() != "empty" || ebars[0].size != 0) { return 14; }
+    return 0;
+}
+
+fn test_live_ide_debug_controller(work_dir: StringView): i32 {
+    let src: StringView = "module ide_dbg_fx;\nfn add_step(acc: i32, val: i32): i32 {\n    let next = acc + val;\n    return next;\n}\nfn main() {\n    var sum: i32 = 0;\n    var i: i32 = 0;\n    while (i < 6) {\n        sum = add_step(sum, i);\n        i += 1;\n    }\n    let _done = sum;\n}\n";
+    let built = match build_fixture(work_dir, "ide_dbg_fx", src) {
+        ok(pair) => move pair,
+        err(_e) => { return 20; },
+    };
+
+    var ctrl = IdeDebugController::new();
+    // Conditional breakpoint on line 10 (`sum = add_step(sum, i);`) when `i == 3`!
+    let bp_id = ctrl.breakpoints.add_conditional(built.0.view(), 10, "i == 3");
+    discard ctrl.watches.add("sum + i");
+
+    match ctrl.start_debug(
+        DEFAULT_LLDB_DAP_WIN,
+        built.1.view(),
+        work_dir,
+        built.0.view(),
+        src,
+        false,
+        15000
+    ) {
+        ok() => {},
+        err(_e) => { return 21; },
+    }
+    if (ctrl.breakpoints.items.len() != 1 || !ctrl.breakpoints.items[0].verified) {
+        ctrl.stop_session(2000);
+        return 22;
+    }
+
+    let ev = match ctrl.wait_for_pause(15000) {
+        ok(e) => move e,
+        err(_e) => { ctrl.stop_session(2000); return 23; },
+    };
+    if (ev.stop_generation == 0 || ctrl.breakpoints.items[0].hit_count == 0) {
+        ctrl.stop_session(2000);
+        return 24;
+    }
+    // Verify conditional stop hit at i == 3, sum == 0+1+2 == 3!
+    var got_i3 = false;
+    var got_sum3 = false;
+    for (k in 0..ctrl.active_locals.len()) {
+        let nm = ctrl.active_locals[k].name.view();
+        let dv = ctrl.active_locals[k].display_value.view();
+        if (nm == "i" && dv == "3") { got_i3 = true; }
+        if (nm == "sum" && dv == "3") { got_sum3 = true; }
+    }
+    if (!got_i3 || !got_sum3) {
+        ctrl.stop_session(2000);
+        return 25;
+    }
+    // Watch `sum + i` MUST evaluate to `6`!
+    if (ctrl.watches.items.len() != 1 || ctrl.watches.items[0].value_text.view() != "6") {
+        ctrl.stop_session(2000);
+        return 26;
+    }
+    // Inline debug overlays populated for active lines WITH real values!
+    if (ctrl.inline_values.len() == 0) {
+        ctrl.stop_session(2000);
+        return 27;
+    }
+    var saw_inline_sum = false;
+    var saw_inline_i = false;
+    for (k in 0..ctrl.inline_values.len()) {
+        let t = ctrl.inline_values[k].text.view();
+        if (t.contains("sum = 3")) { saw_inline_sum = true; }
+        if (t.contains("i = 3")) { saw_inline_i = true; }
+    }
+    if (!saw_inline_sum || !saw_inline_i) {
+        ctrl.stop_session(2000);
+        return 45;
+    }
+    // Console eval valid & invalid expressions!
+    let c_ok = ctrl.eval_console("sum", 5000);
+    if (c_ok.is_error || c_ok.output_text.view() != "3") {
+        ctrl.stop_session(2000);
+        return 28;
+    }
+    let c_err = ctrl.eval_console("nonexistent_var_xyz", 5000);
+    if (!c_err.is_error || ctrl.console.len() != 2) {
+        ctrl.stop_session(2000);
+        return 29;
+    }
+
+    // Step INTO `add_step(sum, i)`! Verify watches invalidated on resume, then refresh at pause!
+    match ctrl.step_into(5000) { ok() => {}, err(_e) => { ctrl.stop_session(2000); return 30; } }
+    if (ctrl.watches.items[0].value_text.view() != "<stale>") {
+        ctrl.stop_session(2000);
+        return 31;
+    }
+    match ctrl.wait_for_pause(10000) { ok(_ev) => {}, err(_e) => { ctrl.stop_session(2000); return 32; } }
+    if (ctrl.frames.len() < 2) {
+        ctrl.stop_session(2000);
+        return 33;
+    }
+    // UNCONDITIONALLY require frame 0 to be inside `add_step` with `acc=3, val=3`!
+    if (!ctrl.frames[0].name.view().contains("add_step")) {
+        ctrl.stop_session(2000);
+        return 46;
+    }
+    var got_acc = false;
+    var got_val = false;
+    for (k in 0..ctrl.active_locals.len()) {
+        let nm = ctrl.active_locals[k].name.view();
+        let dv = ctrl.active_locals[k].display_value.view();
+        if (nm == "acc" && dv == "3") { got_acc = true; }
+        if (nm == "val" && dv == "3") { got_val = true; }
+    }
+    if (!got_acc || !got_val) {
+        ctrl.stop_session(2000);
+        return 47;
+    }
+
+    // Switch frame 0 (`add_step`) -> frame 1 (`main`) and verify caller locals refresh (`sum=3`)!
+    let loc_jmp = match ctrl.select_frame(1, 5000) {
+        ok(pair) => move pair,
+        err(_e) => { ctrl.stop_session(2000); return 34; },
+    };
+    if (loc_jmp.1 <= 0) {
+        ctrl.stop_session(2000);
+        return 35;
+    }
+    var saw_caller_sum = false;
+    for (k in 0..ctrl.active_locals.len()) {
+        if (ctrl.active_locals[k].name.view() == "sum" && ctrl.active_locals[k].display_value.view() == "3") {
+            saw_caller_sum = true;
+        }
+    }
+    if (!saw_caller_sum) {
+        ctrl.stop_session(2000);
+        return 36;
+    }
+
+    // Switch back to frame 0, step_over -> wait -> step_out -> wait!
+    match ctrl.select_frame(0, 5000) { ok(_p) => {}, err(_e) => { ctrl.stop_session(2000); return 48; } }
+    match ctrl.step_over(5000) { ok() => {}, err(_e) => { ctrl.stop_session(2000); return 49; } }
+    match ctrl.wait_for_pause(10000) { ok(_ev) => {}, err(_e) => { ctrl.stop_session(2000); return 50; } }
+    match ctrl.step_out(5000) { ok() => {}, err(_e) => { ctrl.stop_session(2000); return 51; } }
+    match ctrl.wait_for_pause(10000) { ok(_ev) => {}, err(_e) => { ctrl.stop_session(2000); return 52; } }
+
+    // Disable BP live + sync_breakpoints -> MUST clear verified & adapter_id!
+    if (!ctrl.breakpoints.set_enabled(bp_id, false)) { ctrl.stop_session(2000); return 53; }
+    match ctrl.sync_breakpoints(built.0.view(), 5000) {
+        ok() => {},
+        err(_e) => { ctrl.stop_session(2000); return 54; },
+    }
+    if (ctrl.breakpoints.items[0].verified || ctrl.breakpoints.items[0].adapter_id != 0) {
+        ctrl.stop_session(2000);
+        return 55;
+    }
+    // Resume to completion via continue_exec!
+    match ctrl.continue_exec(5000) { ok() => {}, err(_e) => { ctrl.stop_session(2000); return 56; } }
+
+    // Clean stop & verify zero orphaned debuggee PID!
+    let pid = ctrl.last_debuggee_pid;
+    ctrl.stop_session(5000);
+    thread::sleep(Duration::from_millis(80));
+    if (pid != 0 && is_pid_alive(pid)) {
+        return 37;
+    }
+    if (bp_id == 0) { return 38; }
+    return 0;
+}
+
+fn test_controller_panic_stop(work_dir: StringView): i32 {
+    let src: StringView = "module ctrl_panic;\nfn boom() {\n    assert(false, \"ctrl_boom\");\n}\nfn main() {\n    boom();\n}\n";
+    let built = match build_fixture(work_dir, "ctrl_panic", src) {
+        ok(pair) => move pair,
+        err(_e) => { return 40; },
+    };
+    var ctrl = IdeDebugController::new();
+    match ctrl.start_debug(DEFAULT_LLDB_DAP_WIN, built.1.view(), work_dir, built.0.view(), src, true, 15000) {
+        ok() => {},
+        err(_e) => { return 41; },
+    }
+    match ctrl.wait_for_pause(15000) {
+        ok(_ev) => {},
+        err(_e) => { ctrl.stop_session(2000); return 42; },
+    }
+    var saw_boom = false;
+    for (i in 0..ctrl.frames.len()) {
+        if (ctrl.frames[i].name.view().contains("boom")) {
+            saw_boom = true;
+        }
+    }
+    ctrl.stop_session(5000);
+    if (!saw_boom) { return 43; }
+    return 0;
+}
+
+fn main(): i32 {
+    let r0 = test_breakpoint_store_and_layout_bars();
+    if (r0 != 0) { return r0; }
+
+    let dir = match fs::TempDir::new() {
+        ok(td) => move td,
+        err(_e) => { return 90; },
+    };
+    let work_dir = String::from_utf8_lossy(dir.path().as_bytes());
+
+    let r1 = test_live_ide_debug_controller(work_dir.view());
+    if (r1 != 0) { return r1; }
+
+    let r2 = test_controller_panic_stop(work_dir.view());
+    if (r2 != 0) { return r2; }
+
+    return 0;
+}

@@ -1,0 +1,520 @@
+module screenshot_and_project_fs_test;
+
+import studio_platform::{
+    MAX_RECENT_PROJECTS,
+    PlatformError,
+    ProcessRunner,
+    ProcessSpec,
+    RecentProjectEntry,
+    RecentProjectsStore,
+    adler32,
+    bytes_eq,
+    capture_window_by_hwnd_png,
+    capture_window_by_title_png,
+    create_project_dir,
+    create_project_file,
+    delete_project_file,
+    encode_rgba_bmp,
+    encode_rgba_png,
+    format_u64,
+    lang_badge_for_name,
+    rename_project_entry,
+    scan_project_tree,
+    write_rgba_bmp,
+    write_rgba_png,
+};
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::fs::TempDir;
+import std::hash::crc32;
+import std::path::PathView;
+import std::string::String;
+import std::thread;
+import std::time::duration::Duration;
+
+fn must_td(): TempDir {
+    match TempDir::new() {
+        ok(d) => {
+            return move d;
+        },
+        err(_e) => {
+            assert(false, "TempDir::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_bytes_res(r: Result<ArrayList<u8>, PlatformError>): ArrayList<u8> {
+    match move r {
+        ok(b) => {
+            return move b;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn must_write_png(w: u32, h: u32, rgba: Slice<u8>, path: PathView): usize {
+    match write_rgba_png(w, h, rgba, path) {
+        ok(n) => {
+            return n;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn must_read_file(path: PathView): ArrayList<u8> {
+    match fs::read_file(path) {
+        ok(b) => {
+            return move b;
+        },
+        err(_e) => {
+            assert(false, "read_file failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_open_recent(path: PathView): RecentProjectsStore {
+    match RecentProjectsStore::open(path) {
+        ok(s) => {
+            return move s;
+        },
+        err(e) => {
+            assert(false, &e.message);
+            while (true) {}
+        },
+    }
+}
+
+fn read_be32(b: Slice<u8>, off: usize): u32 {
+    return ((b[off] as u32) << 24) |
+        ((b[off + 1] as u32) << 16) |
+        ((b[off + 2] as u32) << 8) |
+        (b[off + 3] as u32);
+}
+
+fn read_le16(b: Slice<u8>, off: usize): u16 {
+    return (b[off] as u16) | ((b[off + 1] as u16) << 8);
+}
+
+fn read_le32(b: Slice<u8>, off: usize): u32 {
+    return (b[off] as u32) |
+        ((b[off + 1] as u32) << 8) |
+        ((b[off + 2] as u32) << 16) |
+        ((b[off + 3] as u32) << 24);
+}
+
+fn make_gradient_rgba(w: u32, h: u32): ArrayList<u8> {
+    var rgba = ArrayList<u8>::new();
+    for (y in 0..h) {
+        for (x in 0..w) {
+            rgba.push(((x * 3) % 256) as u8); // R
+            rgba.push(((y * 5) % 256) as u8); // G
+            rgba.push((((x + y) * 2) % 256) as u8); // B
+            rgba.push(255); // A
+        }
+    }
+    return move rgba;
+}
+
+fn verify_png_structure(png: Slice<u8>, exp_w: u32, exp_h: u32) {
+    let sig: u8[8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    assert(png.len() > 8 + 25 + 12, "png has minimum size");
+    assert(bytes_eq(png[0..8], &sig[..]), "valid PNG signature");
+
+    // Walk chunks verifying CRC-32 of every chunk.
+    var off: usize = 8;
+    var saw_ihdr = false;
+    var saw_idat = false;
+    var saw_iend = false;
+    var idat_bytes = ArrayList<u8>::new();
+    while (off + 12 <= png.len()) {
+        let len = read_be32(png, off) as usize;
+        let tag = png[(off + 4)..(off + 8)];
+        assert(off + 12 + len <= png.len(), "chunk fits within PNG");
+        let data = png[(off + 8)..(off + 8 + len)];
+        let stored_crc = read_be32(png, off + 8 + len);
+        let actual_crc = crc32::crc32(png[(off + 4)..(off + 8 + len)]);
+        assert(actual_crc == stored_crc, "chunk CRC-32 valid");
+        if (bytes_eq(tag, "IHDR".bytes())) {
+            assert(len == 13, "IHDR length == 13");
+            assert(read_be32(data, 0) == exp_w, "IHDR width matches");
+            assert(read_be32(data, 4) == exp_h, "IHDR height matches");
+            assert(data[8] == 8 && data[9] == 6, "8-bit RGBA");
+            assert(data[10] == 0 && data[11] == 0 && data[12] == 0, "standard flags");
+            saw_ihdr = true;
+        } else if (bytes_eq(tag, "IDAT".bytes())) {
+            idat_bytes.extend_from_slice(data);
+            saw_idat = true;
+        } else if (bytes_eq(tag, "IEND".bytes())) {
+            assert(len == 0, "IEND length == 0");
+            saw_iend = true;
+            off += 12 + len;
+            break;
+        }
+        off += 12 + len;
+    }
+    assert(saw_ihdr && saw_idat && saw_iend, "IHDR + IDAT + IEND present");
+    assert(off == png.len(), "no trailing bytes after IEND");
+
+    // Verify zlib header & stored deflate blocks & Adler-32 trailer.
+    let z = idat_bytes.as_slice();
+    assert(z.len() > 6, "zlib stream non-empty");
+    assert(z[0] == 0x78 && z[1] == 0x01, "valid zlib header");
+    assert((((z[0] as u32) * 256 + (z[1] as u32)) % 31) == 0, "zlib FCHECK valid");
+    var zoff: usize = 2;
+    var raw = ArrayList<u8>::new();
+    var last = false;
+    var block_count: usize = 0;
+    while (!last) {
+        assert(zoff + 5 <= z.len(), "deflate block header fits");
+        let bhead = z[zoff];
+        last = (bhead == 0x01);
+        assert(bhead == 0x00 || bhead == 0x01, "stored deflate BTYPE=00");
+        let blen = read_le16(z, zoff + 1);
+        let bnlen = read_le16(z, zoff + 3);
+        assert((blen ^ 0xFFFF) == bnlen, "NLEN == ~LEN");
+        zoff += 5;
+        assert(zoff + (blen as usize) <= z.len() - 4, "block payload fits before adler32");
+        raw.extend_from_slice(z[zoff..(zoff + (blen as usize))]);
+        zoff += blen as usize;
+        block_count += 1;
+    }
+    assert(zoff + 4 == z.len(), "adler32 trailer right after last block");
+    let exp_raw_len = (exp_h as usize) * (1 + (exp_w as usize) * 4);
+    assert(raw.len() == exp_raw_len, "uncompressed scanline byte count matches");
+    let stored_adler = read_be32(z, zoff);
+    assert(adler32(raw.as_slice()) == stored_adler, "Adler-32 matches scanlines");
+    if (exp_raw_len > 65535) {
+        assert(block_count >= 2, "multi-block deflate used for >64 KiB image");
+    }
+}
+
+fn test_png_and_bmp_encoding_and_capture() {
+    let td = must_td();
+    let root = td.path();
+
+    // 1. Small single-block PNG (16x12).
+    let rgba_sm = make_gradient_rgba(16, 12);
+    let png_sm = must_bytes_res(encode_rgba_png(16, 12, rgba_sm.as_slice()));
+    verify_png_structure(png_sm.as_slice(), 16, 12);
+
+    // 2. Multi-block (>65535 raw scanline bytes) PNG (200x120 = 96,120 bytes -> 2 blocks).
+    let rgba_lg = make_gradient_rgba(200, 120);
+    let out_png = root.join(PathView::new("multi_block.png"));
+    let written = must_write_png(200, 120, rgba_lg.as_slice(), out_png.view());
+    let on_disk = must_read_file(out_png.view());
+    assert(on_disk.len() == written, "written PNG size matches disk");
+    verify_png_structure(on_disk.as_slice(), 200, 120);
+
+    // 3. Reject mismatched buffer length.
+    var bad_rejected = false;
+    match encode_rgba_png(10, 10, rgba_sm.as_slice()) {
+        ok(_b) => {},
+        err(_e) => {
+            bad_rejected = true;
+        },
+    }
+    assert(bad_rejected, "mismatched RGBA length rejected");
+
+    // 4. Valid 32-bit BMP encoding & disk write.
+    let bmp = must_bytes_res(encode_rgba_bmp(16, 12, rgba_sm.as_slice()));
+    assert(bmp.len() == 54 + 16 * 12 * 4, "BMP exact byte size");
+    assert(bmp[0] == 66 && bmp[1] == 77, "BMP magic BM");
+    assert(read_le32(bmp.as_slice(), 10) == 54, "BMP pixel offset 54");
+    assert(read_le32(bmp.as_slice(), 18) == 16 && read_le32(bmp.as_slice(), 22) == 12, "BMP dims");
+    let out_bmp = root.join(PathView::new("grad.bmp"));
+    match write_rgba_bmp(16, 12, rgba_sm.as_slice(), out_bmp.view()) {
+        ok(n) => {
+            assert(n == bmp.len(), "BMP written bytes");
+        },
+        err(e) => {
+            assert(false, &e.message);
+        },
+    }
+
+    // 5. Real Win32 capture negative checks fail cleanly without crash/leak.
+    let miss_png = root.join(PathView::new("miss.png"));
+    var miss_title = false;
+    match capture_window_by_title_png("NONEXISTENT_AGNI_TEST_WINDOW_99999", miss_png.view()) {
+        ok(_r) => {},
+        err(_e) => {
+            miss_title = true;
+        },
+    }
+    assert(miss_title, "missing window title returns explicit error");
+    var zero_hwnd = false;
+    match capture_window_by_hwnd_png(0, miss_png.view()) {
+        ok(_r) => {},
+        err(_e) => {
+            zero_hwnd = true;
+        },
+    }
+    assert(zero_hwnd, "HWND 0 returns explicit error");
+    var nul_title = false;
+    match capture_window_by_title_png("bad\0title", miss_png.view()) {
+        ok(_r) => {},
+        err(_e) => {
+            nul_title = true;
+        },
+    }
+    assert(nul_title, "NUL title returns explicit error");
+
+    // 6. Real live Win32 window capture via PowerShell WinForms window -> valid PNG on disk.
+    @target::os("windows") {
+        let win_png = root.join(PathView::new("live_win.png"));
+        let win_title = "AGNI_PLATFORM_CAPTURE_TEST_WIN";
+        var ps_spec = ProcessSpec::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        ps_spec.arg("-NoProfile");
+        ps_spec.arg("-Command");
+        ps_spec.arg("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $f = New-Object System.Windows.Forms.Form; $f.Text = 'AGNI_PLATFORM_CAPTURE_TEST_WIN'; $f.Width = 240; $f.Height = 160; $f.BackColor = [System.Drawing.Color]::FromArgb(30, 31, 34); $t = New-Object System.Windows.Forms.Timer; $t.Interval = 3000; $t.Add_Tick({ $f.Close() }); $t.Start(); $f.ShowDialog() | Out-Null");
+        ps_spec.timeout_ms = 6000;
+        // Start background thread running the timed Form while main thread captures it.
+        var cap_ok = false;
+        let bg = thread::start(fn [move ps_spec](): bool {
+            let r = ProcessRunner::new();
+            let res = r.run_internal(&ps_spec, null);
+            return res.reaped;
+        });
+        var tries: usize = 0;
+        while (tries < 40 && !cap_ok) {
+            tries += 1;
+            match capture_window_by_title_png(win_title, win_png.view()) {
+                ok(cres) => {
+                    assert(cres.width > 0 && cres.height > 0, "live captured dimensions > 0");
+                    let disk_cap = must_read_file(win_png.view());
+                    verify_png_structure(disk_cap.as_slice(), cres.width, cres.height);
+                    cap_ok = true;
+                },
+                err(_e) => {
+                    thread::sleep(Duration::from_millis(75));
+                },
+            }
+        }
+        discard (move bg).join();
+        assert(cap_ok, "live Win32 window captured to valid PNG");
+    }
+}
+
+fn test_project_tree_and_scoped_file_ops() {
+    // 1. Scan real agni-studio repo root verifying dirs-first, skipped dirs, badges, cap.
+    let repo_root = PathView::new("C:\\repos\\agni-studio");
+    let tree = scan_project_tree(repo_root, 200);
+    assert(tree.len() >= 10, "real repo tree populated");
+    assert(tree.len() <= 200, "max_entries honored");
+    var saw_agni_toml = false;
+    var saw_git = false;
+    var saw_dot_agni = false;
+    var first_file_seen_d0 = false;
+    for (i in 0..tree.len()) {
+        let e = &tree[i];
+        if (bytes_eq(e.name.as_bytes(), ".git".bytes())) {
+            saw_git = true;
+        }
+        if (bytes_eq(e.name.as_bytes(), ".agni".bytes())) {
+            saw_dot_agni = true;
+        }
+        if (bytes_eq(e.name.as_bytes(), "agni.toml".bytes())) {
+            saw_agni_toml = true;
+            assert(bytes_eq(e.lang_badge.as_bytes(), "TM".bytes()), "TM badge for agni.toml");
+        }
+        if (e.depth == 0) {
+            if (!e.is_dir) {
+                first_file_seen_d0 = true;
+            } else {
+                assert(!first_file_seen_d0, "depth-0 dirs sorted strictly before files");
+            }
+        }
+    }
+    assert(!saw_git && !saw_dot_agni, "skipped .git and .agni");
+    assert(saw_agni_toml, "found agni.toml");
+    assert(bytes_eq(lang_badge_for_name("main.agni", false).bytes(), "AG".bytes()), "AG badge");
+    assert(bytes_eq(lang_badge_for_name("shell.uix", false).bytes(), "UI".bytes()), "UI badge");
+    assert(bytes_eq(lang_badge_for_name("src", true).bytes(), "DR".bytes()), "DR badge");
+
+    // 2. Scope-checked CRUD operations inside clean temp project root.
+    let td = must_td();
+    let root = td.path();
+    match create_project_dir(root, "src") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    match create_project_file(root, "src/app.agni", "fn main() {}\n".bytes()) {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    // Create file with nested missing subdir.
+    match create_project_file(root, "src/sub/mod.agni", "pub fn x() {}\n".bytes()) {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    // Overwrite refused.
+    var overwrite_denied = false;
+    match create_project_file(root, "src/app.agni", "clobber".bytes()) {
+        ok() => {},
+        err(_e) => { overwrite_denied = true; },
+    }
+    assert(overwrite_denied, "create_project_file refuses overwrite");
+
+    // Traversal refused on EVERY op.
+    var t_dir = false;
+    match create_project_dir(root, "../evil_dir") {
+        ok() => {},
+        err(_e) => { t_dir = true; },
+    }
+    var t_file = false;
+    match create_project_file(root, "../evil.agni", "x".bytes()) {
+        ok() => {},
+        err(_e) => { t_file = true; },
+    }
+    var t_ren = false;
+    match rename_project_entry(root, "src/app.agni", "../escaped.agni") {
+        ok() => {},
+        err(_e) => { t_ren = true; },
+    }
+    var t_del = false;
+    match delete_project_file(root, "../secret.txt") {
+        ok() => {},
+        err(_e) => { t_del = true; },
+    }
+    assert(t_dir && t_file && t_ren && t_del, "all 4 file ops reject traversal");
+
+    // '.' targeting root rejected.
+    var dot_rejected = false;
+    match create_project_file(root, ".", "x".bytes()) {
+        ok() => {},
+        err(_e) => { dot_rejected = true; },
+    }
+    assert(dot_rejected, "dot path targeting root rejected");
+
+    // Real NTFS junction escape: create_project_file MUST NOT create missing subdirs outside root!
+    @target::os("windows") {
+        let outside_td = must_td();
+        let junc = root.join(PathView::new("esc_junc"));
+        let runner = ProcessRunner::new();
+        var jspec = ProcessSpec::new("C:\\Windows\\System32\\cmd.exe");
+        jspec.arg("/c");
+        jspec.arg("mklink");
+        jspec.arg("/J");
+        let j_str = String::from_utf8_lossy(junc.as_bytes());
+        let o_str = String::from_utf8_lossy(outside_td.path().as_bytes());
+        jspec.arg(&j_str);
+        jspec.arg(&o_str);
+        let jres = runner.run_internal(&jspec, null);
+        assert(jres.succeeded, "mklink /J succeeded");
+        var junc_denied = false;
+        match create_project_file(root, "esc_junc/new_sub/pwn.agni", "x".bytes()) {
+            ok() => {},
+            err(_e) => { junc_denied = true; },
+        }
+        assert(junc_denied, "create_project_file refused nested dir creation under junction");
+        let leaked_dir = outside_td.path().join(PathView::new("new_sub"));
+        let leaked = match fs::exists(leaked_dir.view()) {
+            ok(b) => b,
+            err(_e) => false,
+        };
+        assert(!leaked, "no directory created outside root via junction");
+        discard fs::remove_dir(junc.view());
+    }
+
+    // Rename inside root succeeds; clashing target refused.
+    match rename_project_entry(root, "src/app.agni", "src/main.agni") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    var clash_denied = false;
+    match rename_project_entry(root, "src/main.agni", "src/sub/mod.agni") {
+        ok() => {},
+        err(_e) => { clash_denied = true; },
+    }
+    assert(clash_denied, "rename refuses overwriting existing destination");
+
+    // delete_project_file refuses directory, allows regular file.
+    var del_dir_denied = false;
+    match delete_project_file(root, "src/sub") {
+        ok() => {},
+        err(_e) => { del_dir_denied = true; },
+    }
+    assert(del_dir_denied, "delete_project_file refuses directory");
+    match delete_project_file(root, "src/main.agni") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+}
+
+fn test_recent_projects_store() {
+    let td = must_td();
+    let store_path = td.path().join(PathView::new("recent_projects.json"));
+    var store = must_open_recent(store_path.view());
+    assert(store.list_recent().len() == 0, "empty initially");
+    match store.add_recent("C:\\proj\\alpha", "alpha", "0.18.0") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    match store.add_recent("C:\\proj\\beta", "beta", "0.18.0") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    // Re-add alpha with different slash/case -> deduplicated and moved to front!
+    match store.add_recent("c:/PROJ/alpha/", "alpha", "0.18.0") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    assert(store.list_recent().len() == 2, "deduplicated alpha");
+    assert(bytes_eq(store.list_recent()[0].name.as_bytes(), "alpha".bytes()), "alpha promoted");
+
+    // Cap at MAX_RECENT_PROJECTS (20).
+    for (i in 0..25) {
+        var p = String::from("C:\\proj\\item_");
+        p.push_str(&format_u64(i as u64));
+        match store.add_recent(&p, "item", "0.18.0") {
+            ok() => {},
+            err(e) => { assert(false, &e.message); },
+        }
+    }
+    assert(store.list_recent().len() == MAX_RECENT_PROJECTS, "capped at 20");
+
+    // Remove & reload from disk verifying persistence.
+    var removed = false;
+    match store.remove_recent("C:\\proj\\item_24") {
+        ok(b) => { removed = b; },
+        err(e) => { assert(false, &e.message); },
+    }
+    assert(removed, "removed item_24");
+    let reloaded = must_open_recent(store_path.view());
+    assert(reloaded.list_recent().len() == MAX_RECENT_PROJECTS - 1, "persistence verified");
+    // Empty & NUL paths rejected; control chars (< 0x20) escaped cleanly in JSON round-trip!
+    var empty_rej = false;
+    match store.add_recent("", "bad", "0.18.0") {
+        ok() => {},
+        err(_e) => { empty_rej = true; },
+    }
+    var nul_rej = false;
+    match store.add_recent("C:\\proj\\a\0b", "bad", "0.18.0") {
+        ok() => {},
+        err(_e) => { nul_rej = true; },
+    }
+    assert(empty_rej && nul_rej, "add_recent rejects empty and NUL paths");
+    var ctrl_name = String::from("ctrl");
+    ctrl_name.push_byte(1);
+    ctrl_name.push_byte(7);
+    ctrl_name.push_str("name");
+    match store.add_recent("C:\\proj\\ctrl_test", &ctrl_name, "0.18.0") {
+        ok() => {},
+        err(e) => { assert(false, &e.message); },
+    }
+    let ctrl_reloaded = must_open_recent(store_path.view());
+    assert(ctrl_reloaded.list_recent().len() == MAX_RECENT_PROJECTS, "control char JSON round-tripped cleanly");
+}
+
+fn main() {
+    test_png_and_bmp_encoding_and_capture();
+    test_project_tree_and_scoped_file_ops();
+    test_recent_projects_store();
+}

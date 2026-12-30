@@ -1,0 +1,715 @@
+/// Live IDE workflow controllers bridging backend engines to Workbench views (Wave 4):
+/// - `GitPanelModel`: real git status grouping, virtual diff selection, guarded hunk stage/unstage,
+///   and explicitly-confirmed safe commit execution.
+/// - `export_terminal_grid_rows`: converts live `TerminalEmu` SGR 16/256/RGB cells, cursor, and
+///   scrollback stats into resolved RGBA styled rows ready for `TerminalGridSurface`.
+/// - `build_profiler_view` & `build_comparison_card`: stage bars, slowest-20 clickable rows,
+///   and A/B toolchain comparison summary cards.
+module ide_workflow_controllers;
+
+import git_adapter::DiffScope;
+import git_adapter::FileDiff;
+import git_adapter::GitError;
+import git_adapter::GitStatus;
+import git_adapter::GitStatusEntry;
+import git_adapter::HunkPreviewGuard;
+import git_adapter::StatusEntryKind;
+import git_adapter::VirtualDiff;
+import git_adapter::capture_preview_guard;
+import git_adapter::compute_virtual_diff;
+import git_adapter::diff_base_index;
+import git_adapter::diff_index_worktree;
+import git_adapter::git_status;
+import git_adapter::run_git;
+import git_adapter::stage_hunk_checked;
+import git_adapter::unstage_hunk_checked;
+import profiler::CacheDisposition;
+import profiler::ComparisonReport;
+import profiler::TraceSummary;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::ops;
+import std::path::Path;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import terminal_emu::COLOR_DEFAULT;
+import terminal_emu::FLAG_INVERSE;
+import terminal_emu::TerminalEmu;
+
+// ============================================================================
+// 1. Live Git Panel Model
+// ============================================================================
+
+/// Errors surfaced by `GitPanelModel` operations.
+pub enum GitPanelError: Copy, ops::Eq {
+    git_failed,
+    stale_preview,
+    binary_or_ambiguous,
+    invalid_hunk_index,
+    no_active_diff,
+    empty_commit_message,
+    explicit_confirm_required,
+    nothing_staged,
+    unresolved_conflicts,
+}
+
+fn map_git_err(e: GitError): GitPanelError {
+    return match e {
+        .stale_preview => .stale_preview,
+        .binary_or_ambiguous => .binary_or_ambiguous,
+        .invalid_hunk_index => .invalid_hunk_index,
+        _ => .git_failed,
+    };
+}
+
+/// Grouped status entry rendered in the Source Control panel.
+pub struct GitPanelEntry {
+    pub path_bytes: ArrayList<u8>;
+    pub path_display: String;
+    pub orig_path_display: String;
+    pub index_status: u8;
+    pub worktree_status: u8;
+    pub kind: StatusEntryKind;
+    pub is_submodule: bool;
+}
+
+fn clone_panel_entry(e: &GitStatusEntry): GitPanelEntry {
+    var pb = ArrayList<u8>::with_capacity(e.path_bytes.len());
+    var i: usize = 0;
+    while (i < e.path_bytes.len()) {
+        pb.push(e.path_bytes[i]);
+        i += 1;
+    }
+    return GitPanelEntry {
+        path_bytes: move pb,
+        path_display: e.path_display.clone(),
+        orig_path_display: e.orig_path_display.clone(),
+        index_status: e.index_status,
+        worktree_status: e.worktree_status,
+        kind: e.kind,
+        is_submodule: e.is_submodule,
+    };
+}
+
+/// Live Git panel view model backed directly by `git_adapter`.
+pub struct GitPanelModel {
+    pub branch_name: String;
+    pub upstream: String;
+    pub ahead: i32;
+    pub behind: i32;
+    pub is_detached: bool;
+    pub is_initial: bool;
+    pub staged: ArrayList<GitPanelEntry>;
+    pub unstaged: ArrayList<GitPanelEntry>;
+    pub untracked: ArrayList<GitPanelEntry>;
+    pub conflicted: ArrayList<GitPanelEntry>;
+    pub active_rel_path: String;
+    pub active_scope: DiffScope;
+    pub active_file_diff: FileDiff?;
+    pub active_virtual_diff: VirtualDiff?;
+    pub active_guard: HunkPreviewGuard?;
+}
+
+fn populate_groups(model: &mut GitPanelModel, st: &GitStatus) {
+    model.branch_name = st.branch_head.clone();
+    model.upstream = st.branch_upstream.clone();
+    model.ahead = st.ahead;
+    model.behind = st.behind;
+    model.is_detached = st.is_detached;
+    model.is_initial = st.is_initial;
+
+    model.staged = ArrayList<GitPanelEntry>::new();
+    model.unstaged = ArrayList<GitPanelEntry>::new();
+    model.untracked = ArrayList<GitPanelEntry>::new();
+    model.conflicted = ArrayList<GitPanelEntry>::new();
+
+    var i: usize = 0;
+    while (i < st.entries.len()) {
+        let e = &st.entries[i];
+        match e.kind {
+            .unmerged => {
+                model.conflicted.push(clone_panel_entry(e));
+            },
+            .untracked => {
+                model.untracked.push(clone_panel_entry(e));
+            },
+            .ignored => {},
+            .ordinary => {
+                if (e.index_status != 46 && e.index_status != 32) {
+                    model.staged.push(clone_panel_entry(e));
+                }
+                if (e.worktree_status != 46 && e.worktree_status != 32) {
+                    model.unstaged.push(clone_panel_entry(e));
+                }
+            },
+            .renamed_or_copied => {
+                if (e.index_status != 46 && e.index_status != 32) {
+                    model.staged.push(clone_panel_entry(e));
+                }
+                if (e.worktree_status != 46 && e.worktree_status != 32) {
+                    model.unstaged.push(clone_panel_entry(e));
+                }
+            },
+        }
+        i += 1;
+    }
+}
+
+/// Opens a live `GitPanelModel` for `repo_dir`.
+pub fn GitPanelModel::open(repo_dir: PathView): GitPanelModel fails GitPanelError {
+    var model = GitPanelModel {
+        branch_name: String::new(),
+        upstream: String::new(),
+        ahead: 0,
+        behind: 0,
+        is_detached: false,
+        is_initial: false,
+        staged: ArrayList<GitPanelEntry>::new(),
+        unstaged: ArrayList<GitPanelEntry>::new(),
+        untracked: ArrayList<GitPanelEntry>::new(),
+        conflicted: ArrayList<GitPanelEntry>::new(),
+        active_rel_path: String::new(),
+        active_scope: .index_worktree,
+        active_file_diff: null,
+        active_virtual_diff: null,
+        active_guard: null,
+    };
+    try model.refresh(repo_dir);
+    return ok(model);
+}
+
+/// Refreshes grouped status directly from real `git status --porcelain=v2 -z`.
+pub mut fn GitPanelModel.refresh(repo_dir: PathView) fails GitPanelError {
+    let st = match git_status(repo_dir) {
+        ok(s) => move s,
+        err(e) => { return err(map_git_err(e)); },
+    };
+    populate_groups(self, &st);
+    return ok();
+}
+
+fn join_repo_file(repo_dir: PathView, rel_path: StringView): Path {
+    var s = repo_dir.to_string_lossy();
+    if (!s.is_empty()) {
+        let last = s.as_bytes()[s.len() - 1];
+        if (last != 47 && last != 92) {
+            s.push_byte(47);
+        }
+    }
+    s.push_str(rel_path);
+    return Path::from(s.view());
+}
+
+/// Loads real hunk diff, preview guard, and `VirtualDiff` for `rel_path`.
+pub mut fn GitPanelModel.select_file_diff(
+    repo_dir: PathView,
+    rel_path: StringView,
+    scope: DiffScope
+) fails GitPanelError {
+    let fdiff = match scope {
+        .base_index => match diff_base_index(repo_dir, rel_path) {
+            ok(d) => move d,
+            err(e) => { return err(map_git_err(e)); },
+        },
+        _ => match diff_index_worktree(repo_dir, rel_path) {
+            ok(d) => move d,
+            err(e) => { return err(map_git_err(e)); },
+        },
+    };
+    let guard = match capture_preview_guard(repo_dir, rel_path) {
+        ok(g) => move g,
+        err(e) => { return err(map_git_err(e)); },
+    };
+
+    // Build real VirtualDiff from HEAD/index vs index/worktree bytes.
+    var old_bytes = ArrayList<u8>::new();
+    var new_bytes = ArrayList<u8>::new();
+    if (scope == DiffScope::base_index) {
+        var hspec = String::from("HEAD:");
+        hspec.push_str(rel_path);
+        let h_args: StringView[2] = ["show", hspec.view()];
+        match run_git(repo_dir, h_args[0..2]) {
+            ok(b) => { old_bytes = move b; },
+            err(_e) => {},
+        }
+        var ispec = String::from(":");
+        ispec.push_str(rel_path);
+        let i_args: StringView[2] = ["show", ispec.view()];
+        match run_git(repo_dir, i_args[0..2]) {
+            ok(b) => { new_bytes = move b; },
+            err(_e) => {},
+        }
+    } else {
+        var ispec = String::from(":");
+        ispec.push_str(rel_path);
+        let i_args: StringView[2] = ["show", ispec.view()];
+        match run_git(repo_dir, i_args[0..2]) {
+            ok(b) => { old_bytes = move b; },
+            err(_e) => {},
+        }
+        let full = join_repo_file(repo_dir, rel_path);
+        match fs::read_bytes(full.as_path_view()) {
+            ok(b) => { new_bytes = move b; },
+            err(_e) => {},
+        }
+    }
+
+    let vdiff = compute_virtual_diff(old_bytes.as_slice(), new_bytes.as_slice());
+    self.active_rel_path = String::from(rel_path);
+    self.active_scope = scope;
+    self.active_file_diff = move fdiff;
+    self.active_virtual_diff = move vdiff;
+    self.active_guard = move guard;
+    return ok();
+}
+
+/// Safely stages a selected hunk from the active preview, then refreshes status & diff.
+pub mut fn GitPanelModel.stage_selected_hunk(
+    repo_dir: PathView,
+    hunk_index: usize
+) fails GitPanelError {
+    if let fd = &self.active_file_diff {
+        if let grd = &self.active_guard {
+            match stage_hunk_checked(repo_dir, fd, hunk_index, grd) {
+                ok() => {},
+                err(e) => { return err(map_git_err(e)); },
+            }
+            let rel = self.active_rel_path.clone();
+            let scope = self.active_scope;
+            try self.refresh(repo_dir);
+            try self.select_file_diff(repo_dir, rel.view(), scope);
+            return ok();
+        }
+    }
+    return err(GitPanelError::no_active_diff);
+}
+
+/// Safely unstages a selected hunk from the active staged preview, then refreshes status & diff.
+pub mut fn GitPanelModel.unstage_selected_hunk(
+    repo_dir: PathView,
+    hunk_index: usize
+) fails GitPanelError {
+    if let fd = &self.active_file_diff {
+        if let grd = &self.active_guard {
+            match unstage_hunk_checked(repo_dir, fd, hunk_index, grd) {
+                ok() => {},
+                err(e) => { return err(map_git_err(e)); },
+            }
+            let rel = self.active_rel_path.clone();
+            let scope = self.active_scope;
+            try self.refresh(repo_dir);
+            try self.select_file_diff(repo_dir, rel.view(), scope);
+            return ok();
+        }
+    }
+    return err(GitPanelError::no_active_diff);
+}
+
+fn is_blank_ascii(s: StringView): bool {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch != 32 && ch != 9 && ch != 10 && ch != 13) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Explicitly gated real `git commit -m <message>`.
+/// Refuses unconfirmed commits, blank messages, empty staged set, or unresolved conflicts.
+pub mut fn GitPanelModel.commit_staged(
+    repo_dir: PathView,
+    message: StringView,
+    explicit_user_confirm: bool
+): String fails GitPanelError {
+    if (!explicit_user_confirm) {
+        return err(GitPanelError::explicit_confirm_required);
+    }
+    if (is_blank_ascii(message)) {
+        return err(GitPanelError::empty_commit_message);
+    }
+    try self.refresh(repo_dir);
+    if (self.conflicted.len() > 0) {
+        return err(GitPanelError::unresolved_conflicts);
+    }
+    if (self.staged.len() == 0) {
+        return err(GitPanelError::nothing_staged);
+    }
+    let commit_args: StringView[3] = ["commit", "-m", message];
+    match run_git(repo_dir, commit_args[0..3]) {
+        ok(_out) => {},
+        err(e) => { return err(map_git_err(e)); },
+    }
+    let rev_args: StringView[2] = ["rev-parse", "HEAD"];
+    let oid_raw = match run_git(repo_dir, rev_args[0..2]) {
+        ok(b) => move b,
+        err(e) => { return err(map_git_err(e)); },
+    };
+    var end = oid_raw.len();
+    while (end > 0 && (oid_raw[end - 1] == 10 || oid_raw[end - 1] == 13)) {
+        end -= 1;
+    }
+    let oid = String::from_utf8_lossy(oid_raw.as_slice()[0..end]);
+    try self.refresh(repo_dir);
+    return ok(oid);
+}
+
+// ============================================================================
+// 2. Terminal Cell-Grid Bridge (SGR 16/256/RGB -> RGBA styled rows)
+// ============================================================================
+
+/// Darcula default terminal foreground (`#BCBEC4FF`) and background (`#1E1F22FF`).
+pub const TERM_DEFAULT_FG_RGBA: u32 = 0xBCBEC4FF;
+pub const TERM_DEFAULT_BG_RGBA: u32 = 0x1E1F22FF;
+
+/// Resolved styled cell ready for zero-copy painting in `TerminalGridSurface`.
+pub struct TerminalBridgeCell: Copy, ops::Eq {
+    pub codepoint: u32;
+    pub fg_rgba: u32;
+    pub bg_rgba: u32;
+    pub flags: u16;
+    pub width: u8;
+    pub combining_count: u8;
+}
+
+/// Resolved styled row.
+pub struct TerminalBridgeRow {
+    pub row_index: usize;
+    pub cells: ArrayList<TerminalBridgeCell>;
+}
+
+/// Complete live snapshot exported from `TerminalEmu`.
+pub struct TerminalGridSnapshot {
+    pub cols: usize;
+    pub rows: usize;
+    pub cursor_row: usize;
+    pub cursor_col: usize;
+    pub cursor_visible: bool;
+    pub using_alt_screen: bool;
+    pub bracketed_paste: bool;
+    pub scrollback_len: usize;
+    pub evicted_lines_total: u64;
+    pub evicted_bytes_total: u64;
+    pub accounting_ok: bool;
+    pub grid_rows: ArrayList<TerminalBridgeRow>;
+}
+
+fn cube_channel(level: u8): u8 {
+    return match level {
+        0 => 0,
+        1 => 95,
+        2 => 135,
+        3 => 175,
+        4 => 215,
+        _ => 255,
+    };
+}
+
+fn pack_rgba(r: u8, g: u8, b: u8): u32 {
+    return ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF;
+}
+
+fn ansi16_rgba(idx: u8): u32 {
+    // JetBrains Darcula ANSI 16 palette.
+    return match idx {
+        0 => 0x2B2D30FF,  // black
+        1 => 0xF75464FF,  // red
+        2 => 0x6AAB73FF,  // green
+        3 => 0xE0A82EFF,  // yellow
+        4 => 0x56A8F5FF,  // blue
+        5 => 0xC77DBBFF,  // magenta
+        6 => 0x2AACB8FF,  // cyan
+        7 => 0xBCBEC4FF,  // white
+        8 => 0x6F737AFF,  // bright black
+        9 => 0xFF6B7AFF,  // bright red
+        10 => 0x7EC488FF, // bright green
+        11 => 0xF2C14EFF, // bright yellow
+        12 => 0x78BDFFFF, // bright blue
+        13 => 0xD998CEFF, // bright magenta
+        14 => 0x4FCBD6FF, // bright cyan
+        _ => 0xE8EAF0FF,  // bright white
+    };
+}
+
+/// Resolves a `TerminalEmu` packed color (default / indexed 0..255 / truecolor RGB) to `0xRRGGBBAA`.
+pub fn resolve_sgr_color_rgba(encoded: u32, is_fg: bool): u32 {
+    if (encoded == COLOR_DEFAULT) {
+        return if (is_fg) { TERM_DEFAULT_FG_RGBA } else { TERM_DEFAULT_BG_RGBA };
+    }
+    let tag = encoded >> 24;
+    if (tag == 0x02) {
+        let r = ((encoded >> 16) & 0xFF) as u8;
+        let g = ((encoded >> 8) & 0xFF) as u8;
+        let b = (encoded & 0xFF) as u8;
+        return pack_rgba(r, g, b);
+    }
+    if (tag == 0x01) {
+        let idx = (encoded & 0xFF) as u8;
+        if (idx < 16) {
+            return ansi16_rgba(idx);
+        }
+        if (idx >= 232) {
+            let v = (8 + (idx - 232) * 10) as u8;
+            return pack_rgba(v, v, v);
+        }
+        let c = idx - 16;
+        let ri = c / 36;
+        let gi = (c % 36) / 6;
+        let bi = c % 6;
+        return pack_rgba(cube_channel(ri), cube_channel(gi), cube_channel(bi));
+    }
+    return if (is_fg) { TERM_DEFAULT_FG_RGBA } else { TERM_DEFAULT_BG_RGBA };
+}
+
+/// Exports the live `TerminalEmu` screen buffer into styled RGBA rows for `TerminalGridSurface`.
+pub fn export_terminal_grid_rows(emu: &TerminalEmu): TerminalGridSnapshot {
+    var rows = ArrayList<TerminalBridgeRow>::with_capacity(emu.rows);
+    var r: usize = 0;
+    while (r < emu.rows) {
+        var cells = ArrayList<TerminalBridgeCell>::with_capacity(emu.cols);
+        var c: usize = 0;
+        while (c < emu.cols) {
+            let src = emu.cell_at(r, c);
+            var fg = resolve_sgr_color_rgba(src.fg, true);
+            var bg = resolve_sgr_color_rgba(src.bg, false);
+            if ((src.flags & FLAG_INVERSE) != 0) {
+                let tmp = fg;
+                fg = bg;
+                bg = tmp;
+            }
+            var comb_len: u8 = 0;
+            if (src.combining_ref != 0) {
+                comb_len = emu.combining_marks(src).len() as u8;
+            }
+            cells.push(TerminalBridgeCell {
+                codepoint: src.codepoint,
+                fg_rgba: fg,
+                bg_rgba: bg,
+                flags: src.flags,
+                width: src.width,
+                combining_count: comb_len,
+            });
+            c += 1;
+        }
+        rows.push(TerminalBridgeRow { row_index: r, cells: move cells });
+        r += 1;
+    }
+
+    return TerminalGridSnapshot {
+        cols: emu.cols,
+        rows: emu.rows,
+        cursor_row: emu.cursor_row(),
+        cursor_col: emu.cursor_col(),
+        cursor_visible: emu.cursor_visible,
+        using_alt_screen: emu.using_alt_screen,
+        bracketed_paste: emu.bracketed_paste,
+        scrollback_len: emu.scrollback_len(),
+        evicted_lines_total: emu.evicted_lines_total,
+        evicted_bytes_total: emu.evicted_bytes_total,
+        accounting_ok: emu.scrollback_accounting_ok(),
+        grid_rows: move rows,
+    };
+}
+
+// ============================================================================
+// 3. Build Profiler & A/B Comparison View Model
+// ============================================================================
+
+/// Proportional bar row for phase or worker breakdown.
+pub struct ProfilerBarRow {
+    pub label: String;
+    pub duration_ticks: u64;
+    pub inclusive_ticks: u64;
+    pub span_count: u64;
+    pub pct_of_wall: f64;
+    pub cache_hit_pct: f64;
+}
+
+/// Clickable row in the slowest-20 table.
+pub struct SlowRowView {
+    pub span_id: u64;
+    pub label: String;
+    pub worker: String;
+    pub phase: String;
+    pub module_name: String;
+    pub symbol_name: String;
+    pub duration_ticks: u64;
+    pub exclusive_ticks: u64;
+    pub pct_of_wall: f64;
+    pub cache_disposition: CacheDisposition;
+    pub invalidation_cause: String;
+}
+
+/// View model consumed by the Bottom Dock Build Profiler pane.
+pub struct ProfilerViewModel {
+    pub total_events: u64;
+    pub valid_span_count: u64;
+    pub wall_ticks: u64;
+    pub total_worker_ticks: u64;
+    pub sum_inclusive_ticks: u64;
+    pub gap_count: u64;
+    pub total_gap_ticks: u64;
+    pub cache_hits: u64;
+    pub cache_misses: u64;
+    pub cache_denominator: u64;
+    pub cache_hit_pct: f64;
+    pub critical_path_valid: bool;
+    pub critical_path_ticks: u64;
+    pub validation_reason: String;
+    pub stage_bars: ArrayList<ProfilerBarRow>;
+    pub worker_bars: ArrayList<ProfilerBarRow>;
+    pub slowest_rows: ArrayList<SlowRowView>;
+}
+
+/// Summary card for alternating A/B & B/A toolchain comparisons.
+pub struct ComparisonCard {
+    pub label_a: String;
+    pub label_b: String;
+    pub paired_runs: usize;
+    pub mean_pct_change: f64;
+    pub median_pct_change: f64;
+    pub ci95_low_pct: f64;
+    pub ci95_high_pct: f64;
+    pub confirmed_regression: bool;
+    pub comparable: bool;
+    pub source_unchanged: bool;
+    pub lock_unchanged: bool;
+    pub diag_added_count: usize;
+    pub diag_removed_count: usize;
+    pub diag_changed_count: usize;
+    pub test_added_count: usize;
+    pub test_removed_count: usize;
+    pub test_changed_count: usize;
+    pub verdict_badge: String;
+}
+
+fn pct_of(part: u64, whole: u64): f64 {
+    if (whole == 0) { return 0.0; }
+    return ((part as f64) / (whole as f64)) * 100.0;
+}
+
+/// Builds a `ProfilerViewModel` from a finalized `TraceSummary`.
+pub fn build_profiler_view(summary: &TraceSummary): ProfilerViewModel {
+    let wall = summary.wall_ticks;
+    let overall_cache_pct = summary.cache_hit_rate * 100.0;
+
+    var stage_bars = ArrayList<ProfilerBarRow>::with_capacity(summary.phase_times.len());
+    var i: usize = 0;
+    while (i < summary.phase_times.len()) {
+        let p = &summary.phase_times[i];
+        stage_bars.push(ProfilerBarRow {
+            label: p.phase.clone(),
+            duration_ticks: p.merged_ticks,
+            inclusive_ticks: p.inclusive_ticks,
+            span_count: p.span_count,
+            pct_of_wall: pct_of(p.merged_ticks, wall),
+            cache_hit_pct: overall_cache_pct,
+        });
+        i += 1;
+    }
+
+    var worker_bars = ArrayList<ProfilerBarRow>::with_capacity(summary.worker_times.len());
+    i = 0;
+    while (i < summary.worker_times.len()) {
+        let w = &summary.worker_times[i];
+        worker_bars.push(ProfilerBarRow {
+            label: w.worker.clone(),
+            duration_ticks: w.busy_ticks,
+            inclusive_ticks: w.inclusive_ticks,
+            span_count: w.span_count,
+            pct_of_wall: pct_of(w.busy_ticks, wall),
+            cache_hit_pct: overall_cache_pct,
+        });
+        i += 1;
+    }
+
+    var slowest_rows = ArrayList<SlowRowView>::with_capacity(summary.slowest_20.len());
+    i = 0;
+    while (i < summary.slowest_20.len()) {
+        let s = &summary.slowest_20[i];
+        var lbl = s.module_name.clone();
+        if (!s.symbol_name.is_empty()) {
+            if (!lbl.is_empty()) { lbl.push_str("::"); }
+            lbl.push_str(s.symbol_name.view());
+        }
+        if (lbl.is_empty()) {
+            lbl = s.phase.clone();
+        }
+        slowest_rows.push(SlowRowView {
+            span_id: s.span_id,
+            label: move lbl,
+            worker: s.worker.clone(),
+            phase: s.phase.clone(),
+            module_name: s.module_name.clone(),
+            symbol_name: s.symbol_name.clone(),
+            duration_ticks: s.duration_ticks,
+            exclusive_ticks: s.exclusive_ticks,
+            pct_of_wall: pct_of(s.duration_ticks, wall),
+            cache_disposition: s.cache_disposition,
+            invalidation_cause: s.invalidation_cause.clone(),
+        });
+        i += 1;
+    }
+
+    return ProfilerViewModel {
+        total_events: summary.total_events,
+        valid_span_count: summary.valid_span_count,
+        wall_ticks: summary.wall_ticks,
+        total_worker_ticks: summary.total_worker_ticks,
+        sum_inclusive_ticks: summary.sum_inclusive_ticks,
+        gap_count: summary.gap_count,
+        total_gap_ticks: summary.total_gap_ticks,
+        cache_hits: summary.cache_hits,
+        cache_misses: summary.cache_misses,
+        cache_denominator: summary.cache_denominator,
+        cache_hit_pct: overall_cache_pct,
+        critical_path_valid: summary.critical_path_valid,
+        critical_path_ticks: summary.critical_path_ticks,
+        validation_reason: summary.validation_reason.clone(),
+        stage_bars: move stage_bars,
+        worker_bars: move worker_bars,
+        slowest_rows: move slowest_rows,
+    };
+}
+
+/// Builds a summary card from a paired A/B `ComparisonReport`.
+pub fn build_comparison_card(
+    report: &ComparisonReport,
+    label_a: StringView,
+    label_b: StringView
+): ComparisonCard {
+    let badge = if (!report.comparable) {
+        String::from("NON_COMPARABLE")
+    } else if (report.confirmed_regression) {
+        String::from("REGRESSION")
+    } else if (report.ci95_high_pct < 0.0) {
+        String::from("IMPROVEMENT")
+    } else {
+        String::from("NO_REGRESSION")
+    };
+
+    return ComparisonCard {
+        label_a: String::from(label_a),
+        label_b: String::from(label_b),
+        paired_runs: report.paired_runs,
+        mean_pct_change: report.mean_pct_change,
+        median_pct_change: report.median_pct_change,
+        ci95_low_pct: report.ci95_low_pct,
+        ci95_high_pct: report.ci95_high_pct,
+        confirmed_regression: report.confirmed_regression,
+        comparable: report.comparable,
+        source_unchanged: report.source_unchanged,
+        lock_unchanged: report.lock_unchanged,
+        diag_added_count: report.diag_diff.added.len(),
+        diag_removed_count: report.diag_diff.removed.len(),
+        diag_changed_count: report.diag_diff.changed.len(),
+        test_added_count: report.test_diff.added.len(),
+        test_removed_count: report.test_diff.removed.len(),
+        test_changed_count: report.test_diff.status_changed.len(),
+        verdict_badge: move badge,
+    };
+}

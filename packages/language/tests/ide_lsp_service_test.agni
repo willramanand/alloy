@@ -1,0 +1,220 @@
+module test_ide_lsp_service;
+
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::io::println;
+import std::process;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::duration::Duration;
+import studio_language::context::str_eq;
+import studio_language::ide_lsp_service::IdeHighlightKind;
+import studio_language::ide_lsp_service::IdeHighlightToken;
+import studio_language::ide_lsp_service::IdeLspSession;
+import studio_language::ide_lsp_service::ide_highlight_kind_id;
+import studio_language::ide_lsp_service::parse_hover_info;
+
+const AGNI_EXE: StringView = "C:\\Users\\willr\\AppData\\Local\\agni\\bin\\agni.exe";
+
+fn fmt_u32(n: u32): String {
+    var v = n;
+    if (v == 0) {
+        return String::from("0");
+    }
+    var rev = ArrayList<u8>::new();
+    while (v > 0) {
+        rev.push(b'0' + ((v % 10) as u8));
+        v /= 10;
+    }
+    var out = ArrayList<u8>::with_capacity(rev.len());
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return match String::from_utf8(move out) {
+        ok(s) => s,
+        err(_) => String::from("0"),
+    };
+}
+
+fn has_kind(tokens: &ArrayList<IdeHighlightToken>, kind: IdeHighlightKind): bool {
+    let target = ide_highlight_kind_id(kind);
+    for (i in 0..tokens.len()) {
+        if (tokens[i].kind_id == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn main() {
+    let pid_str = fmt_u32(process::id());
+    var dir = String::from("C:\\Users\\willr\\AppData\\Local\\Temp\\agni_studio_w4_");
+    dir.push_str(pid_str.view());
+    discard fs::remove_dir_all(dir.view());
+    var src_dir = dir.clone();
+    src_dir.push_str("\\src");
+    discard fs::create_dir_all(src_dir.view());
+
+    var manifest_path = dir.clone();
+    manifest_path.push_str("\\agni.toml");
+    let manifest_src = "[package]\nname = \"ide_w4_demo\"\nversion = \"0.1.0\"\nentry = \"src/main.agni\"\n";
+    discard fs::write_file(manifest_path.view(), manifest_src.bytes());
+
+    var math_path = src_dir.clone();
+    math_path.push_str("\\math_util.agni");
+    let math_src = "module math_util;\n/// Computes a weighted score.\npub const WEIGHT: i32 = 3;\npub fn weighted_sum(a: i32, b: i32): i32 {\n    if (a > b) {\n        return a * WEIGHT + b;\n    }\n    return a + b;\n}\n";
+    discard fs::write_file(math_path.view(), math_src.bytes());
+
+    var main_path = src_dir.clone();
+    main_path.push_str("\\main.agni");
+    let main_src = "module main;\nimport math_util::weighted_sum;\npub fn entry(x: i32): i32 {\n    let res = weighted_sum(x, 10);\n    return res;\n}\n";
+    discard fs::write_file(main_path.view(), main_src.bytes());
+
+    // 1. Live `agni 0.18.0 lsp --stdio` session
+    var session = IdeLspSession::start_for_workspace(AGNI_EXE, dir.view());
+    assert(session.is_lsp_live(), "IdeLspSession must start live agni 0.18.0 lsp");
+    assert(str_eq(session.server_version.view(), "0.18.0"), "server version must be 0.18.0");
+
+    // Open math_util.agni & verify rich JetBrains syntax token categories
+    let math_open = session.open_file(math_path.view(), math_src);
+    assert(math_open.tokens.len() > 20, "math_util must yield rich highlight tokens");
+    assert(has_kind(&math_open.tokens, .keyword), "must highlight keyword (pub/fn/const)");
+    assert(has_kind(&math_open.tokens, .control_keyword), "must highlight control_keyword (if/return)");
+    assert(has_kind(&math_open.tokens, .type_name), "must highlight type_name (i32)");
+    assert(has_kind(&math_open.tokens, .function_name), "must highlight function_name (weighted_sum)");
+    assert(has_kind(&math_open.tokens, .constant), "must highlight constant (WEIGHT)");
+    assert(has_kind(&math_open.tokens, .doc_comment), "must highlight doc_comment");
+    assert(has_kind(&math_open.tokens, .number_lit), "must highlight number_lit");
+    assert(math_open.outline.len() >= 3, "outline must include module/const/fn");
+
+    // Open main.agni
+    let main_open = session.open_file(main_path.view(), main_src);
+    assert(main_open.tokens.len() > 15, "main must yield highlight tokens");
+
+    let initial_diags = session.poll_diagnostics(main_path.view(), 5000);
+    assert(initial_diags.len() == 0, "valid main.agni must have zero diagnostics");
+
+    // Hover on `weighted_sum` call site (line 3, col 16)
+    let hov_opt = session.query_hover(main_path.view(), 3, 16);
+    assert(hov_opt != null, "hover on weighted_sum MUST return structured IdeHoverInfo");
+    if let hov = move hov_opt {
+        assert(!hov.signature.is_empty(), "hover signature must be non-empty");
+    }
+
+    // Definition on `weighted_sum` call site jumps to math_util.agni!
+    let def_opt = session.query_definition(main_path.view(), 3, 16);
+    assert(def_opt != null, "definition on weighted_sum MUST return IdeLocation");
+    if let def = move def_opt {
+        assert(def.line == 3, "weighted_sum definition must be on line 3 of math_util.agni");
+        let ubytes = def.uri.as_bytes();
+        let needle = "math_util.agni".bytes();
+        var ends_ok = ubytes.len() >= needle.len();
+        if (ends_ok) {
+            let off = ubytes.len() - needle.len();
+            for (ni in 0..needle.len()) {
+                if (ubytes[off + ni] != needle[ni]) { ends_ok = false; break; }
+            }
+        }
+        assert(ends_ok, "definition uri MUST target math_util.agni");
+    }
+
+    // Verify unclosed ``` hover fence never truncates last 2 bytes of signature
+    let unclosed_hov = parse_hover_info("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```agni\\nfn demo(): i32\"}}}");
+    assert(unclosed_hov != null, "unclosed hover fence must parse");
+    if let uh = move unclosed_hov {
+        assert(str_eq(uh.signature.view(), "fn demo(): i32"), "unclosed fence MUST preserve full signature");
+    }
+
+    // Completions sorted by prefix match (`weighted_sum`)
+    let comps = session.query_completions(main_path.view(), 3, 16);
+    assert(comps.len() > 0, "completion query must return real LSP items");
+    var found_ws = false;
+    for (i in 0..comps.len()) {
+        if (str_eq(comps[i].label.view(), "weighted_sum")) {
+            found_ws = true;
+            assert(comps[i].score >= 30, "prefix match should score weighted_sum highly");
+        }
+    }
+    assert(found_ws, "completions must include weighted_sum from imported module");
+
+    // Incremental edit (<5 ms syntax update!) introducing a real type error, verify diagnostics
+    let broken_main = "module main;\nimport math_util::weighted_sum;\npub fn entry(x: i32): i32 {\n    let res: i32 = \"bad_type\";\n    return res;\n}\n";
+    let edit_res = session.edit_file(main_path.view(), broken_main);
+    assert(edit_res.tokens.len() > 15, "edit must return updated highlight tokens");
+    assert(edit_res.syntax_elapsed_us < 5000, "incremental syntax edit must be <5 ms");
+    let err_diags = session.poll_diagnostics(main_path.view(), 5000);
+    assert(err_diags.len() > 0, "broken edit must emit real LSP diagnostics");
+
+    // Recover back to clean valid code + verify token reuse on single-line edit!
+    let rec_res = session.edit_file(main_path.view(), main_src);
+    assert(rec_res.tokens.len() > 15, "recovery edit must return highlight tokens");
+    let clean_diags = session.poll_diagnostics(main_path.view(), 5000);
+    assert(clean_diags.len() == 0, "recovered main.agni must clear diagnostics");
+
+    // Multi-line single-token numeric edit MUST reuse unchanged tokens!
+    let inc_num = "module main;\nimport math_util::weighted_sum;\npub fn entry(x: i32): i32 {\n    let res = weighted_sum(x, 25);\n    return res;\n}\n";
+    let reuse_res = session.edit_file(main_path.view(), inc_num);
+    assert(reuse_res.reused_tokens > 0, "single-line numeric edit MUST reuse unchanged tokens");
+
+    // Verify debounced edit coalescing via flush_due_edits()
+    let inc_num2 = "module main;\nimport math_util::weighted_sum;\npub fn entry(x: i32): i32 {\n    let res = weighted_sum(x, 42);\n    return res;\n}\n";
+    discard session.edit_file(main_path.view(), inc_num2);
+    thread::sleep(Duration::from_millis(95));
+    assert(session.flush_due_edits() == 1, "flush_due_edits must flush coalesced edit after debounce window");
+    let post_flush_diags = session.poll_diagnostics(main_path.view(), 5000);
+    assert(post_flush_diags.len() == 0, "flushed debounced edit must analyze cleanly");
+
+    // Verify edit_file on an UNOPENED Agni file opens on LSP cleanly!
+    var unopened_path = src_dir.clone();
+    unopened_path.push_str("\\fresh_edit.agni");
+    let fresh_src = "module fresh_edit;\npub fn ok_val(): i32 {\n    return 7;\n}\n";
+    let fresh_edit = session.edit_file(unopened_path.view(), fresh_src);
+    assert(fresh_edit.tokens.len() > 5, "unopened edit_file must highlight");
+    let fresh_diags = session.poll_diagnostics(unopened_path.view(), 5000);
+    assert(fresh_diags.len() == 0, "unopened edit_file must open on LSP cleanly");
+
+    // Verify multi-byte UTF-8 scalar edits (😀 -> 😁 and é -> è) round-trip without U+FFFD!
+    var utf_path = src_dir.clone();
+    utf_path.push_str("\\utf_rt.agni");
+    let utf_v1 = "module utf_rt;\n// 😀 café\npub fn f(): i32 { return 1; }\n";
+    let utf_v2 = "module utf_rt;\n// 😁 cafè\npub fn f(): i32 { return 1; }\n";
+    discard session.open_file(utf_path.view(), utf_v1);
+    discard session.edit_file(utf_path.view(), utf_v2);
+    let cached_utf = session.cached_source(utf_path.view()) ?? String::new();
+    assert(str_eq(cached_utf.view(), utf_v2), "emoji/accented edit_file MUST round-trip byte-for-byte without U+FFFD");
+
+    // Companion language unified highlight mapping (.uix, agni.toml, .c)
+    let uix_res = session.open_file("ui/app.uix", "@state count = 0;\ncomponent App { <Text>\"ok\"</Text> }\n");
+    assert(has_kind(&uix_res.tokens, .macro_builtin) && has_kind(&uix_res.tokens, .annotation) && has_kind(&uix_res.tokens, .string_lit),
+        ".uix must map directives/tags/strings to unified highlight kinds");
+    let toml_res = session.open_file("agni.toml", manifest_src);
+    assert(has_kind(&toml_res.tokens, .annotation) && has_kind(&toml_res.tokens, .string_lit),
+        "agni.toml must map sections/strings to unified highlight kinds");
+    let c_res = session.open_file("native/helper.c", "#include <stdio.h>\n// note\nint add(int a, int b) { return a + b; }\n");
+    assert(has_kind(&c_res.tokens, .keyword) && has_kind(&c_res.tokens, .comment) && has_kind(&c_res.tokens, .macro_builtin),
+        ".c must map keywords/comments/directives to unified highlight kinds");
+
+    session.shutdown();
+    assert(!session.is_lsp_live(), "session must report not live after shutdown");
+
+    // 2. Graceful offline syntax-only fallback when agni_exe path is missing!
+    var offline = IdeLspSession::start_for_workspace("C:\\nonexistent\\missing_agni.exe", dir.view());
+    assert(!offline.is_lsp_live() && offline.offline_syntax_only, "missing exe must fall back to offline syntax-only");
+    assert(!offline.last_error.is_empty(), "offline fallback must record explicit reason");
+    let off_open = offline.open_file(math_path.view(), math_src);
+    assert(off_open.tokens.len() > 20 && has_kind(&off_open.tokens, .control_keyword),
+        "offline syntax-only fallback MUST still highlight Agni files");
+    assert(offline.query_completions(math_path.view(), 3, 10).len() == 0,
+        "offline completions must safely return empty");
+    assert(offline.query_hover(math_path.view(), 3, 10) == null,
+        "offline hover must safely return null");
+    assert(offline.query_definition(math_path.view(), 3, 10) == null,
+        "offline definition must safely return null");
+    offline.shutdown();
+
+    discard println($"W4_LSP_METRICS: edit_syntax_us={edit_res.syntax_elapsed_us} reused={edit_res.reused_tokens} relexed={edit_res.relexed_tokens} comps={comps.len()}");
+    discard fs::remove_dir_all(dir.view());
+}

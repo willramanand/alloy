@@ -1,0 +1,726 @@
+/// Wave 4 IDE controllers: actionable Quick-Fix engine, RefactorPreviewModel,
+/// and PackageManagerViewModel wrapping real P08/P10 engines.
+module ide_refactor_pkg_controller;
+
+import docs_index;
+import packages;
+import refactor;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::string::String;
+import std::string::StringView;
+import toolchain;
+import tx_journal;
+
+/// Single actionable quick-fix backed by a real validated `RefactorPlan` (never fake string replaces).
+pub struct QuickFixAction {
+    /// Stable quick-fix identifier.
+    pub id: String;
+    /// User-facing menu title (e.g., `"Add import std::string::StringView;"`).
+    pub title: String;
+    /// Originating compiler or lint diagnostic code (e.g., `"E0100"`, `"W0700"`).
+    pub diagnostic_code: String;
+    /// Compact preview summary line.
+    pub preview_summary: String;
+    /// Real journal-ready refactoring plan backing this fix.
+    pub plan: refactor::RefactorPlan;
+}
+
+/// Clones a `QuickFixAction` summary metadata helper.
+fn push_if_planned(
+    out: &mut ArrayList<QuickFixAction>,
+    id: StringView,
+    title: StringView,
+    diag_code: StringView,
+    plan: refactor::RefactorPlan
+) {
+    if (plan.status == .planned && plan.edits.len() > 0) {
+        var summary = String::from(tx_journal::fmt_usize(plan.edits.len()).view());
+        summary.push_str(" edit(s): ");
+        summary.push_str(plan.behavior_change_note.view());
+        out.push(QuickFixAction {
+            id: String::from(id),
+            title: String::from(title),
+            diagnostic_code: String::from(diag_code),
+            preview_summary: move summary,
+            plan: move plan,
+        });
+    }
+}
+
+/// Extracts a well-known stdlib import path suggested by a compiler diagnostic message or code.
+fn resolve_suggested_import(diag_msg: StringView): StringView {
+    if (diag_msg.contains("import it with `import ")) {
+        if let s = diag_msg.find("import it with `import ") {
+            let start = s + 23;
+            let rest = diag_msg.slice(start, diag_msg.byte_len());
+            if let semi = rest.find(";") {
+                return rest.slice(0, semi).trim();
+            }
+        }
+    }
+    if (diag_msg.contains("'StringView'")) { return "std::string::StringView"; }
+    if (diag_msg.contains("'String'")) { return "std::string::String"; }
+    if (diag_msg.contains("'ArrayList'")) { return "std::collection::array_list::ArrayList"; }
+    if (diag_msg.contains("'HashMap'")) { return "std::collection::hash_map::HashMap"; }
+    if (diag_msg.contains("'Path'")) { return "std::path::Path"; }
+    if (diag_msg.contains("'Instant'")) { return "std::time::Instant"; }
+    if (diag_msg.contains("'Duration'")) { return "std::time::Duration"; }
+    return "";
+}
+
+/// Returns the enclosing function name preceding `diag_line` (1-based), or empty if none.
+fn find_enclosing_fn_name(source_text: StringView, diag_line: usize): String {
+    let b = source_text.bytes();
+    var line: usize = 1;
+    var i: usize = 0;
+    var last_fn = String::new();
+    while (i < b.len() && line <= diag_line) {
+        let ls = i;
+        while (i < b.len() && b[i] != 10) {
+            i = i + 1;
+        }
+        let lv = source_text.slice(ls, i).trim_start();
+        var after_fn = lv;
+        var found = false;
+        if (lv.starts_with("fn ")) {
+            after_fn = lv.slice(3, lv.byte_len());
+            found = true;
+        } else if (lv.starts_with("pub fn ")) {
+            after_fn = lv.slice(7, lv.byte_len());
+            found = true;
+        }
+        if (found) {
+            let ab = after_fn.bytes();
+            var k: usize = 0;
+            while (k < ab.len()) {
+                let c = ab[k];
+                let ok_c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+                if (!ok_c) { break; }
+                k = k + 1;
+            }
+            if (k > 0) {
+                last_fn = String::from(after_fn.slice(0, k));
+            }
+        }
+        if (i < b.len() && b[i] == 10) {
+            line = line + 1;
+            i = i + 1;
+        }
+    }
+    return last_fn;
+}
+
+/// Suggests real actionable `QuickFixAction`s backed by validated `RefactorPlan`s
+/// for a compiler or lint diagnostic at `(file_path, diag_line)`.
+pub fn suggest_quick_fixes(
+    workspace_root: StringView,
+    file_path: StringView,
+    source_text: StringView,
+    diag_code: StringView,
+    diag_line: usize,
+    diag_msg: StringView
+): ArrayList<QuickFixAction> {
+    var fixes = ArrayList<QuickFixAction>::new();
+
+    // 1. Missing import fix (`E0100` or compiler hint `import it with ...`) -> real `plan_add_import`.
+    let suggested_imp = resolve_suggested_import(diag_msg);
+    if (!suggested_imp.is_empty()) {
+        var title = String::from("Add import ");
+        title.push_str(suggested_imp);
+        title.push(';');
+        let p = refactor::plan_add_import(workspace_root, file_path, suggested_imp);
+        push_if_planned(&mut fixes, "qf.add_import", title.view(), diag_code, move p);
+    }
+
+    // 2. Organize/deduplicate imports (`W0922` or import-related diagnostic) -> real `plan_organize_imports`.
+    if (diag_code == "W0922" || diag_msg.contains("import")) {
+        let p = refactor::plan_organize_imports(workspace_root, file_path);
+        push_if_planned(&mut fixes, "qf.organize_imports", "Organize and deduplicate imports", diag_code, move p);
+    }
+
+    // 3. Propagate error (`fails` / fallible mismatch) -> real `plan_propagate_error`.
+    if (diag_msg.contains("fails") || diag_msg.contains("IoError") || diag_code == "E0201") {
+        let fn_name = find_enclosing_fn_name(source_text, diag_line);
+        if (!fn_name.is_empty()) {
+            let err_type = if (diag_msg.contains("IoError")) { "IoError" } else { "i64" };
+            var title = String::from("Add `fails ");
+            title.push_str(err_type);
+            title.push_str("` to ");
+            title.push_str(fn_name.view());
+            let p = refactor::plan_propagate_error(workspace_root, file_path, fn_name.view(), err_type);
+            push_if_planned(&mut fixes, "qf.propagate_error", title.view(), diag_code, move p);
+        }
+    }
+
+    // 4. Complete non-exhaustive match -> real `plan_complete_match` when `match` closing brace present.
+    if (diag_msg.contains("exhaustive") || diag_msg.contains("missing variant") || diag_msg.contains("match")) {
+        if let m_idx = source_text.find("match ") {
+            if let open_rel = source_text.slice(m_idx, source_text.byte_len()).find("{") {
+                let open_abs = m_idx + open_rel;
+                let sb = source_text.bytes();
+                var depth: usize = 0;
+                var pos = open_abs;
+                var close_abs: usize = 0;
+                while (pos < sb.len()) {
+                    if (sb[pos] == 123) { depth = depth + 1; }
+                    else if (sb[pos] == 125) {
+                        depth = depth - 1;
+                        if (depth == 0) {
+                            close_abs = pos;
+                            break;
+                        }
+                    }
+                    pos = pos + 1;
+                }
+                if (close_abs > open_abs) {
+                    var variants = ArrayList<String>::new();
+                    if (diag_msg.contains("'.")) {
+                        // Extract single named missing variant from diagnostic message if quoted.
+                        if let vpos = diag_msg.find("'.") {
+                            let rest = diag_msg.slice(vpos + 2, diag_msg.byte_len());
+                            if let endq = rest.find("'") {
+                                let vname = rest.slice(0, endq);
+                                if (refactor::is_valid_ident(vname)) {
+                                    variants.push(String::from(vname));
+                                }
+                            }
+                        }
+                    }
+                    if (variants.len() > 0) {
+                        let p = refactor::plan_complete_match(workspace_root, file_path, &variants, close_abs);
+                        push_if_planned(&mut fixes, "qf.complete_match", "Add missing match arm(s)", diag_code, move p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Missing doc comment (`W0700`) -> real baseline-checked `RefactorPlan` inserting `/// TODO` stub.
+    if (diag_code == "W0700" && diag_line >= 1) {
+        let np = match tx_journal::normalize_path(file_path, workspace_root) {
+            ok(p) => move p,
+            err(_) => { return fixes; },
+        };
+        let sb = source_text.bytes();
+        var line: usize = 1;
+        var pos: usize = 0;
+        while (pos < sb.len() && line < diag_line) {
+            if (sb[pos] == 10) {
+                line = line + 1;
+            }
+            pos = pos + 1;
+        }
+        if (line == diag_line) {
+            let sha = tx_journal::sha256_text(source_text);
+            var edits = ArrayList<tx_journal::FileEdit>::new();
+            let doc_stub = "/// TODO: document public item.\n";
+            edits.push(tx_journal::FileEdit::new(np.view(), sha.view(), pos, pos, doc_stub));
+            var diff = String::from("--- ");
+            diff.push_str(np.view());
+            diff.push_str("\n+++ ");
+            diff.push_str(np.view());
+            diff.push_str("\n+ /// TODO: document public item.\n");
+            let doc_plan = refactor::RefactorPlan {
+                kind: .rename,
+                tier: .tier_a,
+                status: .planned,
+                coverage_complete: true,
+                changes_public_api: false,
+                behavior_change_note: String::from("adds documentation comment only; zero runtime change"),
+                reason: String::new(),
+                edits: move edits,
+                skipped_notes: ArrayList<String>::new(),
+                preview_diff: move diff,
+                preexisting_diags: ArrayList<refactor::RefactorDiagnostic>::new(),
+                new_diags: ArrayList<refactor::RefactorDiagnostic>::new(),
+            };
+            push_if_planned(&mut fixes, "qf.add_doc_comment", "Add documentation comment", diag_code, move doc_plan);
+        }
+    }
+
+    return fixes;
+}
+
+/// One grouped file entry shown in the Refactor Preview UI panel.
+pub struct RefactorPreviewFile {
+    /// Normalized absolute file path.
+    pub path: String;
+    /// Number of edits targeting this file.
+    pub edit_count: usize;
+    /// Whether this file is currently toggled ON for apply.
+    pub enabled: bool;
+}
+
+/// UI view model for grouped refactoring preview, per-file toggling, journaled apply, and single-action undo.
+pub struct RefactorPreviewModel {
+    /// Workspace root scope.
+    pub workspace_root: String;
+    /// User-facing preview title.
+    pub title: String;
+    /// Backing refactoring plan.
+    pub plan: refactor::RefactorPlan;
+    /// Grouped per-file toggles.
+    pub files: ArrayList<RefactorPreviewFile>;
+    /// Total edits across currently enabled files.
+    pub enabled_edit_count: usize;
+    /// True after successful journaled apply.
+    pub applied: bool;
+    /// Last transaction status message.
+    pub last_message: String;
+    /// Saved undo groups for single-action undo.
+    pub undo_history: ArrayList<tx_journal::UndoGroup>;
+}
+
+/// Constructs a `RefactorPreviewModel` from a `RefactorPlan`.
+pub fn RefactorPreviewModel::from_plan(
+    workspace_root: StringView,
+    title: StringView,
+    plan: refactor::RefactorPlan
+): RefactorPreviewModel {
+    var files = ArrayList<RefactorPreviewFile>::new();
+    var i: usize = 0;
+    while (i < plan.edits.len()) {
+        let ep = plan.edits[i].path.view();
+        var found = false;
+        var j: usize = 0;
+        while (j < files.len()) {
+            if (files[j].path.view() == ep) {
+                files[j].edit_count = files[j].edit_count + 1;
+                found = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if (!found) {
+            files.push(RefactorPreviewFile {
+                path: String::from(ep),
+                edit_count: 1,
+                enabled: true,
+            });
+        }
+        i = i + 1;
+    }
+    let total = plan.edits.len();
+    return RefactorPreviewModel {
+        workspace_root: String::from(workspace_root),
+        title: String::from(title),
+        plan: move plan,
+        files: move files,
+        enabled_edit_count: total,
+        applied: false,
+        last_message: String::new(),
+        undo_history: ArrayList<tx_journal::UndoGroup>::new(),
+    };
+}
+
+/// Toggles inclusion of `file_path` and recomputes `enabled_edit_count`.
+pub mut fn RefactorPreviewModel.toggle_file(file_path: StringView): bool {
+    var toggled = false;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < self.files.len()) {
+        if (self.files[i].path.view() == file_path) {
+            self.files[i].enabled = !self.files[i].enabled;
+            toggled = true;
+        }
+        if (self.files[i].enabled) {
+            count = count + self.files[i].edit_count;
+        }
+        i = i + 1;
+    }
+    self.enabled_edit_count = count;
+    return toggled;
+}
+
+/// Applies all currently enabled edits atomically through `tx_journal::execute_transaction`.
+pub mut fn RefactorPreviewModel.apply_with_journal(tx_id: StringView): tx_journal::TxResult {
+    var selected = ArrayList<tx_journal::FileEdit>::new();
+    var i: usize = 0;
+    while (i < self.plan.edits.len()) {
+        let ep = self.plan.edits[i].path.view();
+        var is_on = false;
+        var j: usize = 0;
+        while (j < self.files.len()) {
+            if (self.files[j].path.view() == ep && self.files[j].enabled) {
+                is_on = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if (is_on) {
+            selected.push(self.plan.edits[i].clone_edit());
+        }
+        i = i + 1;
+    }
+
+    if (selected.len() == 0) {
+        self.last_message = String::from("no enabled edits selected");
+        return tx_journal::TxResult {
+            tx_id: String::from(tx_id),
+            state: .rolled_back,
+            tx_dir: String::new(),
+            files_planned: 0,
+            files_replaced: 0,
+            files_rolled_back: 0,
+            conflict_paths: ArrayList<String>::new(),
+            error_message: self.last_message.clone(),
+            fault_triggered: false,
+            undo_groups: ArrayList<tx_journal::UndoGroup>::new(),
+        };
+    }
+
+    var res = tx_journal::execute_transaction(
+        self.workspace_root.view(),
+        tx_id,
+        self.title.view(),
+        &selected,
+        tx_journal::FaultInjection::none()
+    );
+    if (res.state == .cleaned || res.state == .committed) {
+        self.applied = true;
+        self.last_message = String::from("applied via journaled transaction");
+        while (res.undo_groups.len() > 0) {
+            if let ug = res.undo_groups.pop() {
+                self.undo_history.push(move ug);
+            }
+        }
+    } else {
+        self.last_message = res.error_message.clone();
+    }
+    return res;
+}
+
+/// Undoes the most recently applied refactoring group atomically.
+pub mut fn RefactorPreviewModel.undo_last_refactor(tx_id: StringView): tx_journal::TxResult {
+    let ug_opt = self.undo_history.pop();
+    if let ug = move ug_opt {
+        let res = tx_journal::undo_group(&ug, tx_id);
+        if (res.state == .cleaned || res.state == .committed) {
+            self.applied = false;
+            self.last_message = String::from("undid refactoring transaction cleanly");
+        } else {
+            // Preserve undo group on conflict so user can inspect/retry!
+            self.undo_history.push(move ug);
+            self.last_message = res.error_message.clone();
+        }
+        return res;
+    }
+    self.last_message = String::from("no refactoring undo group available");
+    return tx_journal::TxResult {
+        tx_id: String::from(tx_id),
+        state: .rolled_back,
+        tx_dir: String::new(),
+        files_planned: 0,
+        files_replaced: 0,
+        files_rolled_back: 0,
+        conflict_paths: ArrayList<String>::new(),
+        error_message: self.last_message.clone(),
+        fault_triggered: false,
+        undo_groups: ArrayList<tx_journal::UndoGroup>::new(),
+    };
+}
+
+/// Structured documentation card ready for the Right Dock Docs pane.
+pub struct DocCardModel {
+    /// Display title (symbol name or diagnostic code).
+    pub title: String;
+    /// Signature or manual link subtitle.
+    pub subtitle: String;
+    /// Full body documentation text.
+    pub body: String;
+    /// Origin label (`agni_api`, `agni_explain`, `cli_search`, `local_doc_index`).
+    pub origin: String;
+    /// Toolchain version that answered this card.
+    pub toolchain_version: String;
+    /// Explicitly true if symbol lacks docs.
+    pub has_missing_docs: bool;
+    /// Example verification status label.
+    pub example_status: String;
+    /// Query status.
+    pub status: docs_index::DocsQueryStatus;
+}
+
+/// Unified package, toolchain, and documentation controller wrapping real P10 engines.
+pub struct PackageManagerViewModel {
+    /// Active project root directory.
+    pub project_dir: String;
+    /// Offline guard flag (zero external fetches when true).
+    pub offline: bool;
+    /// Locked lockfile flag.
+    pub locked: bool;
+    /// Real toolchain picker/switcher (host isolated from project switches!).
+    pub toolchain_mgr: toolchain::ToolchainManager;
+    /// Real local docs & diagnostic index keyed by `(toolchain, rev, graph, target, mode)`.
+    pub docs: docs_index::DocsIndex;
+    /// Latest inspected dependency graph.
+    pub graph: packages::PackageGraph;
+    /// Pending previewed package change plan (optional list of 0 or 1).
+    pub pending_plans: ArrayList<packages::PackageChangePlan>;
+    /// Undo stack of applied package transactions.
+    pub undo_history: ArrayList<tx_journal::UndoGroup>;
+    /// Last user-facing status message.
+    pub status_message: String;
+}
+
+/// Creates a `PackageManagerViewModel` detecting host toolchains and opening `project_dir`.
+pub fn PackageManagerViewModel::open(
+    project_dir: StringView,
+    offline: bool,
+    locked: bool
+): PackageManagerViewModel {
+    let tc = toolchain::ToolchainManager::detect_default();
+    let exe = tc.active_project.executable_path.clone();
+    let graph = packages::inspect_project(exe.view(), project_dir, offline, locked);
+    let key = docs_index::DocsCacheKey {
+        toolchain_version: tc.active_project.version.clone(),
+        toolchain_build_id: tc.active_project.build_id.clone(),
+        package_rev: graph.root_version.clone(),
+        graph_hash: tx_journal::fmt_usize(graph.nodes.len()),
+        target: graph.target.clone(),
+        mode: String::from("dev"),
+    };
+    let docs = docs_index::DocsIndex::new(exe.view(), move key);
+    return PackageManagerViewModel {
+        project_dir: String::from(project_dir),
+        offline: offline,
+        locked: locked,
+        toolchain_mgr: move tc,
+        docs: move docs,
+        graph: move graph,
+        pending_plans: ArrayList<packages::PackageChangePlan>::new(),
+        undo_history: ArrayList<tx_journal::UndoGroup>::new(),
+        status_message: String::from("opened project package view"),
+    };
+}
+
+/// Refreshes the dependency graph from real `agni plan` / `agni context`.
+pub mut fn PackageManagerViewModel.refresh() {
+    let exe = self.toolchain_mgr.active_project.executable_path.view();
+    self.graph = packages::inspect_project(exe, self.project_dir.view(), self.offline, self.locked);
+    self.status_message = String::from("refreshed dependency graph");
+}
+
+/// Previews adding a local path dependency without touching project files.
+pub mut fn PackageManagerViewModel.preview_add_path(alias: StringView, dep_path: StringView): bool {
+    let exe = self.toolchain_mgr.active_project.executable_path.view();
+    let p = packages::preview_add_path_dep(exe, self.project_dir.view(), alias, dep_path, self.offline);
+    let ok = p.ok;
+    self.status_message = p.message.clone();
+    self.pending_plans.clear();
+    self.pending_plans.push(move p);
+    return ok;
+}
+
+/// Previews adding a Git dependency (blocked automatically when `self.offline == true`).
+pub mut fn PackageManagerViewModel.preview_add_git(alias: StringView, url: StringView, rev: StringView): bool {
+    let exe = self.toolchain_mgr.active_project.executable_path.view();
+    let p = packages::preview_add_git_dep(exe, self.project_dir.view(), alias, url, rev, self.offline);
+    let ok = p.ok;
+    self.status_message = p.message.clone();
+    self.pending_plans.clear();
+    self.pending_plans.push(move p);
+    return ok;
+}
+
+/// Previews adding a registry dependency (blocked automatically when `self.offline == true`).
+pub mut fn PackageManagerViewModel.preview_add_registry(pkg_spec: StringView): bool {
+    let exe = self.toolchain_mgr.active_project.executable_path.view();
+    let p = packages::preview_add_registry_dep(exe, self.project_dir.view(), pkg_spec, self.offline);
+    let ok = p.ok;
+    self.status_message = p.message.clone();
+    self.pending_plans.clear();
+    self.pending_plans.push(move p);
+    return ok;
+}
+
+/// Previews updating a dependency.
+pub mut fn PackageManagerViewModel.preview_update(alias: StringView): bool {
+    let exe = self.toolchain_mgr.active_project.executable_path.view();
+    let p = packages::preview_update_dep(exe, self.project_dir.view(), alias, self.offline);
+    let ok = p.ok;
+    self.status_message = p.message.clone();
+    self.pending_plans.clear();
+    self.pending_plans.push(move p);
+    return ok;
+}
+
+/// Previews removing a direct dependency.
+pub mut fn PackageManagerViewModel.preview_remove(alias: StringView): bool {
+    let exe = self.toolchain_mgr.active_project.executable_path.view();
+    let p = packages::preview_remove_dep(exe, self.project_dir.view(), alias);
+    let ok = p.ok;
+    self.status_message = p.message.clone();
+    self.pending_plans.clear();
+    self.pending_plans.push(move p);
+    return ok;
+}
+
+/// Commits the pending package change plan through `tx_journal.agni` with baseline SHA-256 guards.
+pub mut fn PackageManagerViewModel.apply_pending(tx_id: StringView): tx_journal::TxResult {
+    if (self.pending_plans.len() == 0) {
+        self.status_message = String::from("no pending package plan");
+        return tx_journal::TxResult {
+            tx_id: String::from(tx_id),
+            state: .rolled_back,
+            tx_dir: String::new(),
+            files_planned: 0,
+            files_replaced: 0,
+            files_rolled_back: 0,
+            conflict_paths: ArrayList<String>::new(),
+            error_message: self.status_message.clone(),
+            fault_triggered: false,
+            undo_groups: ArrayList<tx_journal::UndoGroup>::new(),
+        };
+    }
+    var res = packages::apply_package_plan(&self.pending_plans[0], tx_id);
+    if (res.state == .cleaned || res.state == .committed) {
+        self.pending_plans.clear();
+        while (res.undo_groups.len() > 0) {
+            if let ug = res.undo_groups.pop() {
+                self.undo_history.push(move ug);
+            }
+        }
+        self.refresh();
+        self.status_message = String::from("applied package change via journal");
+    } else {
+        self.status_message = res.error_message.clone();
+    }
+    return res;
+}
+
+/// Undoes the most recent package change transaction cleanly.
+pub mut fn PackageManagerViewModel.undo_last_change(tx_id: StringView): tx_journal::TxResult {
+    let ug_opt = self.undo_history.pop();
+    if let ug = move ug_opt {
+        let res = tx_journal::undo_group(&ug, tx_id);
+        if (res.state == .cleaned || res.state == .committed) {
+            self.refresh();
+            self.status_message = String::from("undid package change cleanly");
+        } else {
+            self.undo_history.push(move ug);
+            self.status_message = res.error_message.clone();
+        }
+        return res;
+    }
+    self.status_message = String::from("no package undo group available");
+    return tx_journal::TxResult {
+        tx_id: String::from(tx_id),
+        state: .rolled_back,
+        tx_dir: String::new(),
+        files_planned: 0,
+        files_replaced: 0,
+        files_rolled_back: 0,
+        conflict_paths: ArrayList<String>::new(),
+        error_message: self.status_message.clone(),
+        fault_triggered: false,
+        undo_groups: ArrayList<tx_journal::UndoGroup>::new(),
+    };
+}
+
+/// Switches the active project toolchain (isolating Studio host) and resyncs `docs_index` cache key.
+pub mut fn PackageManagerViewModel.switch_toolchain(
+    target_id: StringView,
+    required_sdk_dir: StringView
+): toolchain::SwitchResult {
+    let sw = self.toolchain_mgr.switch_project(target_id, required_sdk_dir, true);
+    self.status_message = sw.message.clone();
+    if (sw.switched) {
+        let new_key = docs_index::DocsCacheKey {
+            toolchain_version: self.toolchain_mgr.active_project.version.clone(),
+            toolchain_build_id: self.toolchain_mgr.active_project.build_id.clone(),
+            package_rev: self.graph.root_version.clone(),
+            graph_hash: tx_journal::fmt_usize(self.graph.nodes.len()),
+            target: self.graph.target.clone(),
+            mode: String::from("dev"),
+        };
+        self.docs.set_active_key(self.toolchain_mgr.active_project.executable_path.view(), move new_key);
+    }
+    return sw;
+}
+
+/// Builds a `DocCardModel` from real `agni api SYMBOL --scope SCOPE --format json`.
+pub mut fn PackageManagerViewModel.lookup_api_card(symbol: StringView, scope: StringView): DocCardModel {
+    let (st, entry_opt, err_msg) = self.docs.query_api(symbol, scope, self.project_dir.view());
+    if let e = move entry_opt {
+        let ex_lbl = match e.example_status {
+            .verified => "verified",
+            .unverified => "unverified",
+            .unavailable => "unavailable",
+            .none => "none",
+        };
+        return DocCardModel {
+            title: move e.qualified_path,
+            subtitle: move e.signature,
+            body: if (!e.doc.is_empty()) { move e.doc } else { move e.summary },
+            origin: move e.origin,
+            toolchain_version: self.toolchain_mgr.active_project.version.clone(),
+            has_missing_docs: e.has_missing_docs,
+            example_status: String::from(ex_lbl),
+            status: st,
+        };
+    }
+    return DocCardModel {
+        title: String::from(symbol),
+        subtitle: String::new(),
+        body: move err_msg,
+        origin: String::from("agni_api"),
+        toolchain_version: self.toolchain_mgr.active_project.version.clone(),
+        has_missing_docs: true,
+        example_status: String::from("none"),
+        status: st,
+    };
+}
+
+/// Builds a `DocCardModel` from real `agni explain CODE --format json`.
+pub mut fn PackageManagerViewModel.lookup_explain_card(code: StringView): DocCardModel {
+    let (st, ex_opt, err_msg) = self.docs.query_explain(code);
+    if let ex = move ex_opt {
+        return DocCardModel {
+            title: move ex.code,
+            subtitle: move ex.manual_link,
+            body: move ex.meaning,
+            origin: String::from("agni_explain"),
+            toolchain_version: move ex.toolchain_version,
+            has_missing_docs: false,
+            example_status: if (ex.example_id_count > 0) { String::from("available") } else { String::from("none") },
+            status: st,
+        };
+    }
+    return DocCardModel {
+        title: String::from(code),
+        subtitle: String::new(),
+        body: move err_msg,
+        origin: String::from("agni_explain"),
+        toolchain_version: self.toolchain_mgr.active_project.version.clone(),
+        has_missing_docs: true,
+        example_status: String::from("none"),
+        status: st,
+    };
+}
+
+/// Searches docs and returns structured `DocCardModel` items from real `agni search` (or `local_doc_index`).
+pub mut fn PackageManagerViewModel.search_docs_cards(
+    query: StringView,
+    scope: StringView,
+    max_results: usize
+): ArrayList<DocCardModel> {
+    let resp = self.docs.query_search(query, scope, self.project_dir.view(), max_results);
+    var cards = ArrayList<DocCardModel>::with_capacity(resp.entries.len());
+    var i: usize = 0;
+    while (i < resp.entries.len()) {
+        let e = &resp.entries[i];
+        cards.push(DocCardModel {
+            title: e.qualified_path.clone(),
+            subtitle: e.signature.clone(),
+            body: if (!e.summary.is_empty()) { e.summary.clone() } else { e.doc.clone() },
+            origin: e.origin.clone(),
+            toolchain_version: self.toolchain_mgr.active_project.version.clone(),
+            has_missing_docs: e.has_missing_docs,
+            example_status: String::from("none"),
+            status: resp.status,
+        });
+        i = i + 1;
+    }
+    return cards;
+}
