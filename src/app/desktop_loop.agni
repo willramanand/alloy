@@ -1049,15 +1049,38 @@ pub fn run_interactive_desktop_ex(
     project_dir: StringView,
     safe_mode: bool,
 ) fails seam::SeamError {
+    try run_interactive_desktop_with_opts(
+        project_dir,
+        safe_mode,
+        seam::BackendPreference::auto,
+        "",
+    );
+    return ok();
+}
+
+/// Interactive desktop loop with configurable backend (`auto`/`d3d12`/`vulkan`) and optional
+/// `--driver-pipe <path>` agent automation driver (`seam 0.15.0`).
+pub fn run_interactive_desktop_with_opts(
+    project_dir: StringView,
+    safe_mode: bool,
+    backend: seam::BackendPreference,
+    driver_pipe_path: StringView,
+) fails seam::SeamError {
     let win_title: StringView = "Alloy";
     var agni_bin = controller::resolve_agni_bin();
-    var wb = try studio_workbench::build_studio_app(
-        win_title,
-        1440,
-        900,
-        false,
-        seam::BackendPreference::d3d12,
-    );
+    var wb = try studio_workbench::build_studio_app(win_title, 1440, 900, false, backend,);
+    wb.app.set_stall_watchdog_ms(250);
+    var driver_opt: seam::SeamTestDriver? = null;
+    var driver_resp_path = String::new();
+    if (!driver_pipe_path.bytes().is_empty()) {
+        var drv = seam::SeamTestDriver::new();
+        drv.attach(&mut wb.app);
+        driver_opt = move drv;
+        driver_resp_path = inspectors::clone_str(driver_pipe_path);
+        driver_resp_path.push_str(".resp");
+    }
+    var popout_windows = ArrayList<seam::WindowId>::new();
+    var last_chrome_w: f32 = 1440.0;
 
     var lifecycle = doc_lifecycle::DocLifecycleManager::new(project_dir);
     if (safe_mode) {
@@ -1130,6 +1153,7 @@ pub fn run_interactive_desktop_ex(
         },
     };
     studio_platform::apply_frameless_chrome_by_title(win_title);
+    wb.sync_custom_chrome_hits(last_chrome_w);
 
     // Spawn optional background services ONLY after first frame painted, when `!safe_mode`
     // AND workspace trust authorizes each action (`P01`, `W01`).
@@ -1254,6 +1278,149 @@ pub fn run_interactive_desktop_ex(
 
         wb.caps_lock_active = studio_platform::is_caps_lock_on();
         let now_ms = veyl::monotonic_ms();
+
+        // Seam 0.15.0: native cursor sync + Win11 Snap Layout hit regions on resize.
+        wb.apply_pending_cursor();
+        var cur_win_w: f32 = last_chrome_w;
+        if (wb.chrome_canvas.is_valid()) {
+            match wb.app.host.scene().store.layout_box(wb.chrome_canvas) {
+                ok(bx) => {
+                    if (bx.w > 1.0) {
+                        cur_win_w = bx.w;
+                    }
+                },
+                // Layout not yet computed for chrome canvas.
+                err(_) => {},
+            };
+        }
+        if (
+            cur_win_w > 1.0 && (cur_win_w - last_chrome_w > 0.5 || last_chrome_w - cur_win_w > 0.5)
+        ) {
+            last_chrome_w = cur_win_w;
+            wb.sync_custom_chrome_hits(last_chrome_w);
+        }
+
+        // Seam 0.15.0: optional `--driver-pipe` automation polling.
+        if (!driver_pipe_path.bytes().is_empty()) {
+            if let drv = &mut driver_opt {
+                match drv.poll_pipe_file(
+                    &mut wb.app,
+                    driver_pipe_path,
+                    driver_resp_path.view(),
+                ) {
+                    ok(_) => {},
+                    // Pipe file absent or transient IO error; retry next frame.
+                    err(_) => {},
+                };
+            }
+        }
+
+        // Seam 0.15.0: OS drag-and-drop files & folders.
+        let drops = wb.app.take_drop_files();
+        for (di in 0..drops.len()) {
+            let d = &drops[di];
+            for (pi in 0..d.paths.len()) {
+                let p_s = d.paths[pi].view();
+                let is_dir = match fs::metadata(p_s) {
+                    ok(m) => m.is_dir(),
+                    // Unreadable dropped path; fall back to file open attempt.
+                    err(_) => false,
+                };
+                if (is_dir) {
+                    if (has_any_dirty_doc(&mut wb)) {
+                        pending_switch_dir = inspectors::clone_str(p_s);
+                        wb.request_close_prompt(
+                            studio_workbench::ClosePromptReason::open_folder
+                        );
+                        wb.dirty_canvases = wb.dirty_canvases | (1 << 5) | (1 << 8);
+                    } else {
+                        do_switch_to = inspectors::clone_str(p_s);
+                    }
+                } else {
+                    var drop_lsp_ref: (&async_lsp::AsyncLspClient)? = null;
+                    if let _c = &async_lsp_opt {
+                        drop_lsp_ref = _c;
+                    }
+                    if let did = open_file_via_lifecycle(
+                        &mut wb,
+                        &mut lifecycle,
+                        active_project.view(),
+                        p_s,
+                        false,
+                        &mut layout_field_lines,
+                        &mut probe_cache,
+                        &mut analysis_cache,
+                        &mut diag_store_state,
+                        &mut tracked_docs,
+                        drop_lsp_ref,
+                        &doc_lang_overrides,
+                    ) {
+                        last_doc_id = did;
+                    }
+                }
+            }
+        }
+
+        // Seam 0.15.0: per-monitor DPIv2 change handling.
+        let dpi_evs = wb.app.take_dpi_changes();
+        if (!dpi_evs.is_empty()) {
+            let new_scale = dpi_evs[dpi_evs.len() - 1].scale_factor;
+            wb.shell.dpi_scale = new_scale;
+            wb.primary_view.invalidate_for_gpu_recovery(new_scale);
+            wb.secondary_view.invalidate_for_gpu_recovery(new_scale);
+            wb.shell.sync_to_host(&mut wb.app.host);
+            wb.sync_custom_chrome_hits(last_chrome_w);
+            wb.dirty_canvases = 0x7FFFF;
+            var dmsg = String::from("DPI scale changed to ");
+            dmsg.push_str(
+                studio_platform::format_u64((new_scale * 100.0) as u64).view()
+            ); // positive scale %
+            dmsg.push('%');
+            append_output_line(&mut wb, dmsg.view());
+        }
+
+        // Seam 0.15.0: secondary tear-off window events.
+        let win_evs = wb.app.take_window_events();
+        for (wi in 0..win_evs.len()) {
+            match &win_evs[wi] {
+                .close_requested { window_id } => {
+                    var pi: usize = 0;
+                    while (pi < popout_windows.len()) {
+                        if (popout_windows[pi].repr() == window_id.repr()) {
+                            wb.app.close_window(*window_id);
+                            popout_windows.remove(pi);
+                            break;
+                        }
+                        pi += 1;
+                    }
+                },
+                _ => {},
+            };
+        }
+
+        // Seam 0.15.0: frame-stall watchdog telemetry.
+        let stalls = wb.app.take_stall_snapshots();
+        for (si in 0..stalls.len()) {
+            let st = &stalls[si];
+            var smsg = String::from("[stall] ");
+            smsg.push_str(
+                studio_platform::format_u64(st.frame_stats.frame_total_ms as u64).view() // non-negative duration
+            );
+            smsg.push_str("ms (threshold ");
+            smsg.push_str(studio_platform::format_u64(st.threshold_ms as u64).view());
+            smsg.push_str("ms) last=");
+            smsg.push_str(st.last_event.view());
+            append_output_line(&mut wb, smsg.view());
+            wb.bottom_tool.flame_rows.push(
+                studio_workbench::ProfileFlameRow {
+                    name: String::from("UI frame stall"),
+                    ms: st.frame_stats.frame_total_ms as f64,
+                    pct: 100.0,
+                    depth: 0,
+                }
+            );
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 12);
+        }
 
         // Update live animated progress indicator & elapsed timer while any build/debug task runs.
         let any_bg = build_rx_opt != null || dbg_active;
@@ -2734,19 +2901,29 @@ pub fn run_interactive_desktop_ex(
             wb.mark_all_canvases_dirty();
         }
 
-        // 2. Live Win32 Clipboard (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`)
+        // 2. Cross-platform OS Clipboard (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`) via `seam 0.15.0`.
         if (!wb.pending_clipboard_copy.view().bytes().is_empty()) {
             let clip_s = inspectors::clone_str(wb.pending_clipboard_copy.view());
             wb.pending_clipboard_copy.clear();
-            studio_platform::clipboard_set_text(clip_s.view());
+            match seam::os_clipboard_set(clip_s.view()) {
+                ok() => {},
+                // Clipboard unavailable in headless/restricted environment.
+                err(_) => {},
+            };
         }
         if (wb.pending_clipboard_paste) {
             wb.pending_clipboard_paste = false;
-            if let clip_txt = studio_platform::clipboard_get_text() {
-                if (!clip_txt.view().bytes().is_empty()) {
-                    wb.type_into_primary(clip_txt.view());
-                }
-            }
+            match seam::os_clipboard_get() {
+                ok(clip_opt) => {
+                    if let clip_txt = move clip_opt {
+                        if (!clip_txt.view().bytes().is_empty()) {
+                            wb.type_into_primary(clip_txt.view());
+                        }
+                    }
+                },
+                // Clipboard unavailable in headless/restricted environment.
+                err(_) => {},
+            };
         }
 
         // 3. Non-Blocking Autocomplete (`Ctrl+Space`, tagged with `completion_query_gen`).
@@ -3547,7 +3724,11 @@ pub fn run_interactive_desktop_ex(
                             r += 1;
                         }
                         if (!clip.view().bytes().is_empty()) {
-                            studio_platform::clipboard_set_text(clip.view());
+                            match seam::os_clipboard_set(clip.view()) {
+                                ok() => {},
+                                // Clipboard unavailable in headless/restricted environment.
+                                err(_) => {},
+                            };
                         }
                         break;
                     }
@@ -5106,6 +5287,117 @@ pub fn run_interactive_desktop_ex(
             wb.pending_refresh_uix_tree = false;
             enterprise_ops::sync_uix_live_tree(&mut wb);
         }
+        // Seam 0.15.0: Live Inspector Highlight, UIX Hot-Reload, Tear-Off Pop-Out, Input Trace Recorder.
+        if (wb.pending_highlight_uix_node != -1) {
+            let raw_hl = wb.pending_highlight_uix_node;
+            wb.pending_highlight_uix_node = -1;
+            if (raw_hl == -2) {
+                wb.app.set_inspector_highlight(null, null);
+            } else if (raw_hl >= 0) {
+                wb.app.set_inspector_highlight(
+                    null,
+                    veyl::NodeId::from_repr(raw_hl as u32), // node id repr fits u32
+                );
+            }
+            wb.dirty_canvases = 0x7FFFF;
+        }
+        if (wb.pending_hot_reload_uix) {
+            wb.pending_hot_reload_uix = false;
+            var uix_src = String::from(studio_workbench::studio_shell_uix());
+            var reloading_shell = true;
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                if (wb.docs[didx].path.view().ends_with(".uix")) {
+                    uix_src = wb.docs[didx].buffer.doc.text();
+                    reloading_shell = false;
+                }
+            }
+            let chk = wb.app.reload_uix_template_checked(uix_src.view());
+            if (!chk.ok) {
+                var emsg = String::from("UIX check failed (");
+                emsg.push_str(
+                    studio_platform::format_u64(chk.diagnostics.len() as u64).view()
+                );
+                emsg.push_str(" diagnostic(s))");
+                if (!chk.diagnostics.is_empty()) {
+                    emsg.push_str(": ");
+                    emsg.push_str(chk.diagnostics[0].message.view());
+                } else if (!chk.error.view().bytes().is_empty()) {
+                    emsg.push_str(": ");
+                    emsg.push_str(chk.error.view());
+                }
+                append_output_line(&mut wb, emsg.view());
+            } else if (reloading_shell) {
+                let rep = wb.hot_reload_shell(uix_src.view());
+                if (rep.ok) {
+                    var hmsg = String::from("UIX hot-reloaded (preserved=");
+                    hmsg.push_str(
+                        studio_platform::format_u64(rep.preserved_states as u64).view()
+                    );
+                    hmsg.push_str(", reset=");
+                    hmsg.push_str(
+                        studio_platform::format_u64(rep.reset_states as u64).view()
+                    );
+                    hmsg.push(')');
+                    append_output_line(&mut wb, hmsg.view());
+                    wb.dirty_canvases = 0x7FFFF;
+                } else {
+                    append_output_line(&mut wb, rep.error.view());
+                }
+            } else {
+                append_output_line(&mut wb, "UIX template validated OK (0 errors)");
+            }
+        }
+        if (wb.pending_popout_window) {
+            wb.pending_popout_window = false;
+            var ptitle = String::from("Alloy Pop-Out");
+            if let didx = wb.find_doc_index(wb.primary_view.doc_id) {
+                ptitle = String::from("Alloy — ");
+                ptitle.push_str(
+                    controller::folder_basename(wb.docs[didx].path.view()).view()
+                );
+            }
+            let opts = seam::WindowOptions::new(ptitle.view(), 960, 640);
+            match wb.app.create_window(move opts) {
+                ok(wid) => {
+                    wb.app.focus_window(wid);
+                    popout_windows.push(wid);
+                    append_output_line(&mut wb, "Opened pop-out window");
+                },
+                err(_) => {
+                    append_output_line(&mut wb, "Failed to open pop-out window");
+                },
+            };
+        }
+        if (wb.pending_toggle_record_trace) {
+            wb.pending_toggle_record_trace = false;
+            let next_on = !wb.trace_recording_active;
+            wb.trace_recording_active = next_on;
+            wb.app.recorder_mut().set_enabled(next_on);
+            if (next_on) {
+                append_output_line(&mut wb, "Input trace recording started");
+            } else {
+                let trace_dir_pb = PathView::new(active_project.view()).join(".agni-studio");
+                let trace_dir_s = String::from_utf8_lossy(trace_dir_pb.as_bytes());
+                // Best-effort directory creation; save_jsonl reports any write failure below.
+                discard fs::create_dir_all(PathView::new(trace_dir_s.view()));
+                let trace_pb = PathView::new(trace_dir_s.view()).join("session.trace.jsonl");
+                let trace_path = String::from_utf8_lossy(trace_pb.as_bytes());
+                let ev_cnt = wb.app.recorder().len();
+                match wb.app.recorder().save_jsonl(trace_path.view()) {
+                    ok() => {
+                        var tmsg = String::from("Saved input trace (");
+                        tmsg.push_str(studio_platform::format_u64(ev_cnt as u64).view());
+                        tmsg.push_str(" events) -> ");
+                        tmsg.push_str(trace_path.view());
+                        append_output_line(&mut wb, tmsg.view());
+                    },
+                    err(_) => {
+                        append_output_line(&mut wb, "Failed to save input trace JSONL");
+                    },
+                };
+            }
+            wb.dirty_canvases = wb.dirty_canvases | (1 << 2) | (1 << 10);
+        }
         if (!wb.pending_git_stash_action.view().bytes().is_empty()) {
             let sact = inspectors::clone_str(wb.pending_git_stash_action.view());
             wb.pending_git_stash_action.clear();
@@ -5963,6 +6255,12 @@ pub fn run_interactive_desktop_ex(
         pty_tabs[pti_end].pty.close();
         pti_end += 1;
     }
+    var pwi_end: usize = 0;
+    while (pwi_end < popout_windows.len()) {
+        wb.app.close_window(popout_windows[pwi_end]);
+        pwi_end += 1;
+    }
+    popout_windows.clear();
     try (move wb).shutdown();
     return ok();
 }

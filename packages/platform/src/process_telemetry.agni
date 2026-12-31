@@ -5,8 +5,15 @@ module process_telemetry;
 
 import file_io;
 import std::collection::array_list::ArrayList;
+@target::os("linux")
+import std::fs;
 @target::os("windows")
 import std::memory::core as memory;
+@target::os("linux")
+import std::path::PathView;
+@target::os("linux")
+import std::string::String;
+import std::string::StringView;
 import std::thread;
 
 @target::os("windows")
@@ -241,8 +248,245 @@ pub mut fn TelemetryTracker.sample_process(pid: u32): ProcessTelemetrySample {
     }
 }
 
-/// POSIX fallback returning `valid = false` cleanly (zero fake telemetry numbers).
-@target::family("posix")
+/// Parses `VmRSS:`, `VmHWM:`, and `VmData:` values (in kB) from Linux `/proc/<pid>/status`.
+pub fn parse_proc_status_kb(status_text: StringView): (u64, u64, u64) {
+    let b = status_text.bytes();
+    var vm_rss: u64 = 0;
+    var vm_hwm: u64 = 0;
+    var vm_data: u64 = 0;
+    var start: usize = 0;
+    let n = b.len();
+    for (i in 0..=n) {
+        if (i < n && b[i] != 10 && b[i] != 13) {
+            continue;
+        }
+        if (i > start) {
+            let line = b[start..i];
+            if (line_starts_with(line, "VmRSS:".bytes())) {
+                vm_rss = parse_first_u64(line[6..line.len()]);
+            } else if (line_starts_with(line, "VmHWM:".bytes())) {
+                vm_hwm = parse_first_u64(line[6..line.len()]);
+            } else if (line_starts_with(line, "VmData:".bytes())) {
+                vm_data = parse_first_u64(line[7..line.len()]);
+            }
+        }
+        start = i + 1;
+    }
+    return (vm_rss, vm_hwm, vm_data);
+}
+
+fn line_starts_with(line: Slice<u8>, prefix: Slice<u8>): bool {
+    if (prefix.len() > line.len()) {
+        return false;
+    }
+    for (i in 0..prefix.len()) {
+        if (line[i] != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parse_first_u64(bytes: Slice<u8>): u64 {
+    var i: usize = 0;
+    while (i < bytes.len() && (bytes[i] == 32 || bytes[i] == 9)) {
+        i += 1;
+    }
+    var val: u64 = 0;
+    while (i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57) {
+        let d = (bytes[i] - 48) as u64;
+        if (val < 1844674407370955161 || (val == 1844674407370955161 && d <= 5)) {
+            val = val * 10 + d;
+        } else {
+            return 18446744073709551615;
+        }
+        i += 1;
+    }
+    return val;
+}
+
+fn parse_u64_strict(bytes: Slice<u8>): (u64, bool) {
+    if (bytes.len() == 0) {
+        return (0, false);
+    }
+    var val: u64 = 0;
+    for (i in 0..bytes.len()) {
+        let ch = bytes[i];
+        if (ch < 48 || ch > 57) {
+            return (0, false);
+        }
+        let d = (ch - 48) as u64;
+        if (val < 1844674407370955161 || (val == 1844674407370955161 && d <= 5)) {
+            val = val * 10 + d;
+        } else {
+            return (0, false);
+        }
+    }
+    return (val, true);
+}
+
+fn parse_proc_status_pid(status_text: StringView): u32 {
+    let b = status_text.bytes();
+    var start: usize = 0;
+    let n = b.len();
+    for (i in 0..=n) {
+        if (i < n && b[i] != 10 && b[i] != 13) {
+            continue;
+        }
+        if (i > start) {
+            let line = b[start..i];
+            if (line_starts_with(line, "Pid:".bytes())) {
+                let p = parse_first_u64(line[4..line.len()]);
+                if (p <= 0xFFFFFFFF) {
+                    // Bounds checked <= u32::MAX above.
+                    return p as u32;
+                }
+            }
+        }
+        start = i + 1;
+    }
+    return 0;
+}
+
+/// Parses `(utime_ticks, stime_ticks, ok)` from Linux `/proc/<pid>/stat` (fields 14 and 15).
+/// Locates the LAST `')'` so process names containing spaces or parentheses parse cleanly.
+pub fn parse_proc_stat_ticks(stat_text: StringView): (u64, u64, bool) {
+    let b = stat_text.bytes();
+    var close_idx: usize = 0;
+    var found_close = false;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == 41) { // ')'
+            close_idx = i;
+            found_close = true;
+        }
+        i += 1;
+    }
+    if (!found_close || close_idx + 1 >= b.len()) {
+        return (0, 0, false);
+    }
+    // After ') ', token 0=state (field 3), ..., token 11=utime (field 14), token 12=stime (field 15).
+    var p = close_idx + 1;
+    var tok_idx: usize = 0;
+    var utime: u64 = 0;
+    var stime: u64 = 0;
+    var got_u = false;
+    var got_s = false;
+    while (p < b.len()) {
+        while (
+            p < b.len() && (b[p] == 32 || b[p] == 9 || b[p] == 10 || b[p] == 13)
+        ) {
+            p += 1;
+        }
+        if (p >= b.len()) {
+            break;
+        }
+        let tok_start = p;
+        while (
+            p < b.len() && b[p] != 32 && b[p] != 9 && b[p] != 10 && b[p] != 13
+        ) {
+            p += 1;
+        }
+        let tok = b[tok_start..p];
+        if (tok_idx == 11) {
+            let parsed = parse_u64_strict(tok);
+            if (!parsed.1) {
+                return (0, 0, false);
+            }
+            utime = parsed.0;
+            got_u = true;
+        } else if (tok_idx == 12) {
+            let parsed = parse_u64_strict(tok);
+            if (!parsed.1) {
+                return (0, 0, false);
+            }
+            stime = parsed.0;
+            got_s = true;
+            break;
+        }
+        tok_idx += 1;
+    }
+    if (!got_u || !got_s) {
+        return (0, 0, false);
+    }
+    return (utime, stime, true);
+}
+
+/// Real Linux `/proc/<pid>/{status,stat}` telemetry (`pid == 0` reads `/proc/self/`).
+@target::os("linux")
+pub mut fn TelemetryTracker.sample_process(pid: u32): ProcessTelemetrySample {
+    var status_path = String::from("/proc/");
+    var stat_path = String::from("/proc/");
+    if (pid == 0) {
+        status_path.push_str("self/status");
+        stat_path.push_str("self/stat");
+    } else {
+        let pstr = file_io::format_u64(pid as u64);
+        status_path.push_str(&pstr);
+        status_path.push_str("/status");
+        stat_path.push_str(&pstr);
+        stat_path.push_str("/stat");
+    }
+    let status_text = match fs::read_to_string(PathView::new(&status_path)) {
+        ok(s) => s,
+        err(_e) => {
+            return ProcessTelemetrySample::invalid(pid);
+        },
+    };
+    let mem = parse_proc_status_kb(&status_text);
+    var actual_pid = pid;
+    if (actual_pid == 0) {
+        actual_pid = parse_proc_status_pid(&status_text);
+    }
+    var user_us: u64 = 0;
+    var kernel_us: u64 = 0;
+    var time_ok = false;
+    match fs::read_to_string(PathView::new(&stat_path)) {
+        ok(stat_text) => {
+            let ticks = parse_proc_stat_ticks(&stat_text);
+            if (ticks.2) {
+                // Standard Linux USER_HZ=100 -> 10,000 us per tick, clamped against u64 overflow.
+                let ut_clamped = if (ticks.0 > 1844674407370955) {
+                    1844674407370955
+                } else {
+                    ticks.0
+                };
+                let st_clamped = if (ticks.1 > 1844674407370955) {
+                    1844674407370955
+                } else {
+                    ticks.1
+                };
+                user_us = ut_clamped * 10000;
+                kernel_us = st_clamped * 10000;
+                time_ok = true;
+            }
+        },
+        err(_e) => {
+            // Stat unavailable; still report real memory counters from /proc/<pid>/status.
+        },
+    }
+    let now_ms = file_io::now_unix_ms();
+    let cpu_pct = if (time_ok) {
+        self.compute_and_store_cpu_pct(actual_pid, now_ms, kernel_us, user_us)
+    } else {
+        0.0
+    };
+    return ProcessTelemetrySample {
+        pid: actual_pid,
+        timestamp_ms: now_ms,
+        working_set_kb: mem.0,
+        peak_working_set_kb: if (mem.1 >= mem.0) { mem.1 } else { mem.0 },
+        private_kb: mem.2,
+        cpu_kernel_us: kernel_us,
+        cpu_user_us: user_us,
+        cpu_pct: cpu_pct,
+        page_faults: 0,
+        valid: true,
+    };
+}
+
+/// macOS fallback returning `valid = false` cleanly (zero fake telemetry numbers).
+@target::os("macos")
 pub mut fn TelemetryTracker.sample_process(pid: u32): ProcessTelemetrySample {
     return ProcessTelemetrySample::invalid(pid);
 }

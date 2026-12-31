@@ -1,0 +1,394 @@
+/// Wave 28 Automated Semantic UI QA Suite (`tests/alloy_seam_driver_qa_test.agni`):
+/// Exercises REAL `seam 0.15.0` & `veyl 0.15.0` APIs on a live headless `StudioWorkbench`:
+/// 1. `SeamTestDriver.tree` semantic UIX + tagged canvas region audit
+/// 2. `SeamTestDriver.find_text_overlaps` / `assert_no_text_overlap` + `find_text_clipping`
+///    (both untrusted WITH 28px amber banner AND trusted WITHOUT banner)
+/// 3. Real semantic click-through (`btab.debug`, `rtab.ownership`, `rail.git`,
+///    `banner.trust_btn`, `status.encoding`) + `wait_settled` + `is_settled`
+/// 4. Public GPU telemetry (`last_frame_stats`) + visual tree (`inspect_tree`) +
+///    `set_inspector_highlight` set/clear
+/// 5. Checked UIX hot-reload (`reload_uix_template_checked`) valid vs malformed
+/// 6. Deterministic input recording & replay (`SeamRecorder` / `SeamReplayer` JSONL in RAII `TempDir`)
+/// 7. Multi-window lifecycle (`create_window` / `focus_window` / `close_window`) + native `CursorKind`
+module alloy_seam_driver_qa_test;
+
+import seam;
+import std::collection::ArrayList;
+import std::fs;
+import std::io;
+import std::string::String;
+import std::string::StringView;
+import studio_platform;
+import studio_workbench;
+
+fn join_path(dir: StringView, leaf: StringView): String {
+    var out = String::from(dir);
+    if (
+        !out.is_empty() && !out.view().ends_with("\\") && !out.view().ends_with("/")
+    ) {
+        out.push('\\');
+    }
+    out.push_str(leaf);
+    return out;
+}
+
+fn has_region_id(nodes: Slice<seam::DriverNode>, wanted: StringView): bool {
+    for (i in 0..nodes.len()) {
+        if (nodes[i].id.view() == wanted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn consume_all_canvas_dirty(wb: &mut studio_workbench::StudioWorkbench) {
+    let sc = wb.app.host.scene_mut();
+    sc.consume_canvas_dirty(wb.chrome_canvas);
+    sc.consume_canvas_dirty(wb.activity_rail_canvas);
+    sc.consume_canvas_dirty(wb.tabbar_canvas);
+    sc.consume_canvas_dirty(wb.breadcrumbs_canvas);
+    sc.consume_canvas_dirty(wb.statusbar_canvas);
+    sc.consume_canvas_dirty(wb.primary_canvas);
+    sc.consume_canvas_dirty(wb.secondary_canvas);
+    sc.consume_canvas_dirty(wb.diff_canvas);
+    sc.consume_canvas_dirty(wb.terminal_canvas);
+    sc.consume_canvas_dirty(wb.left_tool_canvas);
+    sc.consume_canvas_dirty(wb.right_tool_canvas);
+    sc.consume_canvas_dirty(wb.bottom_header_canvas);
+    sc.consume_canvas_dirty(wb.bottom_tool_canvas);
+    sc.consume_canvas_dirty(wb.wizard_canvas);
+    sc.consume_canvas_dirty(wb.palette_canvas);
+    sc.consume_canvas_dirty(wb.dropdown_canvas);
+    sc.consume_canvas_dirty(wb.toolchain_canvas);
+    sc.consume_canvas_dirty(wb.settings_canvas);
+    sc.consume_canvas_dirty(wb.dialog_canvas);
+}
+
+fn paint_and_drain(
+    wb: &mut studio_workbench::StudioWorkbench,
+    now_ms: u64,
+    label: StringView
+) {
+    wb.dirty_canvases = 0x7FFFF;
+    match wb.paint_and_step(now_ms) {
+        ok(_) => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, label);
+        },
+    };
+    wb.drain_shell_events();
+    match wb.paint_and_step(now_ms + 8) {
+        ok(_) => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, label);
+        },
+    };
+}
+
+fn report_overlaps(phase: StringView, violations: Slice<seam::TextOverlapViolation>) {
+    if (violations.is_empty()) {
+        return;
+    }
+    var hdr = String::from("TEXT_OVERLAP[");
+    hdr.push_str(phase);
+    hdr.push_str("] count=");
+    hdr.push_str(studio_platform::format_u64(violations.len() as u64).view());
+    discard io::println(hdr.view());
+    var i: usize = 0;
+    while (i < violations.len() && i < 20) {
+        let v = &violations[i];
+        var msg = String::from("  canvas=");
+        msg.push_str(v.canvas_id.view());
+        msg.push_str(" a=\"");
+        msg.push_str(v.text_a.view());
+        msg.push_str("\" [");
+        msg.push_str(studio_platform::format_u64(v.bounds_a[0] as u64).view()); // non-negative scene coord
+        msg.push(',');
+        msg.push_str(studio_platform::format_u64(v.bounds_a[1] as u64).view()); // non-negative scene coord
+        msg.push(',');
+        msg.push_str(studio_platform::format_u64(v.bounds_a[2] as u64).view()); // non-negative width
+        msg.push(',');
+        msg.push_str(studio_platform::format_u64(v.bounds_a[3] as u64).view()); // non-negative height
+        msg.push_str("] vs b=\"");
+        msg.push_str(v.text_b.view());
+        msg.push_str("\" [");
+        msg.push_str(studio_platform::format_u64(v.bounds_b[0] as u64).view()); // non-negative scene coord
+        msg.push(',');
+        msg.push_str(studio_platform::format_u64(v.bounds_b[1] as u64).view()); // non-negative scene coord
+        msg.push(',');
+        msg.push_str(studio_platform::format_u64(v.bounds_b[2] as u64).view()); // non-negative width
+        msg.push(',');
+        msg.push_str(studio_platform::format_u64(v.bounds_b[3] as u64).view()); // non-negative height
+        msg.push(']');
+        discard io::println(msg.view());
+        i += 1;
+    }
+}
+
+fn click_and_pump(
+    driver: &mut seam::SeamTestDriver,
+    wb: &mut studio_workbench::StudioWorkbench,
+    target: StringView,
+    now_ms: u64
+) {
+    match driver.click(&mut wb.app, target) {
+        ok() => {},
+        err(e) => {
+            discard io::println(target);
+            discard io::println(e.message.view());
+            assert(false, "driver.click failed on semantic region");
+        },
+    };
+    match wb.app.step_frame(now_ms) {
+        ok(_) => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "step_frame after click failed");
+        },
+    };
+    wb.drain_shell_events();
+    match wb.paint_and_step(now_ms + 16) {
+        ok(_) => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "paint_and_step after click failed");
+        },
+    };
+}
+
+fn run_qa_suite(wb: &mut studio_workbench::StudioWorkbench, tmp_dir: StringView) {
+    let sample_src: StringView = "module sample_qa;\n\npub struct WidgetState {\n    flag: u8;\n    count: u64;\n    label: u8;\n}\n\npub fn compute(seed: u64): u64 {\n    if (seed > 10) {\n        return seed * 2;\n    }\n    return seed + 1;\n}\n\nfn main() {\n    let out = compute(12);\n    assert(out == 24, \"ok\");\n}\n";
+    wb.open_persistent_document("src/sample_qa.agni", "sample_qa.agni", sample_src);
+    wb.shell.left_dock_open = true;
+    wb.shell.right_dock_open = true;
+    wb.shell.bottom_panel_open = true;
+    wb.shell.status.trust = studio_workbench::TrustBadge::untrusted;
+    wb.primary_view.top_banner_h = 28.0;
+    wb.sync_custom_chrome_hits(1280.0);
+
+    var driver = seam::SeamTestDriver::new();
+    driver.attach(&mut wb.app);
+    paint_and_drain(wb, 100, "initial untrusted paint failed");
+
+    // 1. Semantic Tree & Tagged Canvas Region Audit
+    let tree = driver.tree(&wb.app, null);
+    assert(tree.len() >= 25, "driver.tree returned >=25 real UIX+canvas nodes");
+    let required: StringView[9] = [
+        "chrome.run",
+        "btab.debug",
+        "status.trust",
+        "banner.untrusted",
+        "banner.trust_btn",
+        "rtab.ownership",
+        "rail.git",
+        "status.encoding",
+        "status.lang",
+    ];
+    for (ri in 0..9) {
+        if (!has_region_id(tree.as_slice(), required[ri])) {
+            discard io::println(required[ri]);
+            assert(false, "required semantic region missing from driver.tree");
+        }
+    }
+
+    // 2. Automated Visual Defect QA (untrusted WITH 28px amber banner)
+    let ov_untrusted = driver.find_text_overlaps(&wb.app, null, null);
+    report_overlaps("untrusted", ov_untrusted.as_slice());
+    let clip_untrusted = driver.find_text_clipping(&wb.app, null, null);
+    match driver.assert_no_text_overlap(&wb.app, null) {
+        ok() => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "assert_no_text_overlap failed (untrusted state)");
+        },
+    };
+
+    // 3. Real Semantic Click-Through + Settled Check
+    click_and_pump(&mut driver, wb, "btab.debug", 200);
+    assert(
+        wb.bottom_tool.mode == studio_workbench::BottomToolViewMode::debug,
+        "clicking btab.debug switched bottom tool to debug"
+    );
+
+    click_and_pump(&mut driver, wb, "rtab.ownership", 240);
+    assert(
+        wb.right_tool.mode == studio_workbench::RightToolViewMode::ownership,
+        "clicking rtab.ownership switched right tool to ownership"
+    );
+
+    click_and_pump(&mut driver, wb, "rail.git", 280);
+    assert(
+        wb.left_tool.mode == studio_workbench::LeftToolViewMode::git,
+        "clicking rail.git switched left tool to git"
+    );
+
+    click_and_pump(&mut driver, wb, "banner.trust_btn", 320);
+    assert(
+        wb.shell.status.trust == studio_workbench::TrustBadge::trusted,
+        "clicking banner.trust_btn promoted workspace to trusted"
+    );
+    assert(
+        wb.primary_view.top_banner_h == 0.0,
+        "trusted promotion collapsed top_banner_h to 0.0"
+    );
+
+    // Re-check text overlaps in trusted state (WITHOUT amber banner)
+    let ov_trusted = driver.find_text_overlaps(&wb.app, null, null);
+    report_overlaps("trusted", ov_trusted.as_slice());
+    match driver.assert_no_text_overlap(&wb.app, null) {
+        ok() => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "assert_no_text_overlap failed (trusted state)");
+        },
+    };
+
+    click_and_pump(&mut driver, wb, "status.encoding", 360);
+    assert(
+        wb.chrome_dropdown.visible && wb.chrome_dropdown.kind == studio_workbench::ChromeDropdownKind::encoding,
+        "clicking status.encoding opened upward encoding dropdown"
+    );
+
+    consume_all_canvas_dirty(wb);
+    match driver.wait_settled(&mut wb.app, 500) {
+        ok(_frames) => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "driver.wait_settled timed out");
+        },
+    };
+    assert(wb.app.is_settled(null), "app reports settled after wait_settled");
+
+    // 4. Live Public GPU Telemetry & Visual Tree Highlight
+    let nodes = wb.app.inspect_tree(null, 256);
+    assert(nodes.len() >= 20, "inspect_tree returned >=20 real SceneNodeInfo entries");
+    wb.app.set_inspector_highlight(null, nodes[0].node_id);
+    wb.app.set_inspector_highlight(null, null);
+    let fstats = wb.app.last_frame_stats(null);
+    assert(
+        fstats.draw_calls > 0 || fstats.quad_count > 0,
+        "last_frame_stats non-zero draw/quad telemetry"
+    );
+
+    // 5. Checked UIX Hot-Reload (valid shell passes; malformed fails cleanly leaving scene intact)
+    let ok_reload = wb.app.reload_uix_template_checked(studio_workbench::studio_shell_uix());
+    assert(ok_reload.ok, "valid studio_shell_uix passes reload_uix_template_checked");
+    assert(ok_reload.diagnostics.is_empty(), "valid UIX emits 0 diagnostics");
+
+    let bad_reload = wb.app.reload_uix_template_checked("<window><unclosed></window");
+    assert(!bad_reload.ok, "malformed UIX rejected by reload_uix_template_checked");
+    assert(
+        !bad_reload.diagnostics.is_empty() || !bad_reload.error.is_empty(),
+        "malformed UIX reports structured diagnostic or error"
+    );
+    let nodes_after = wb.app.inspect_tree(null, 256);
+    assert(nodes_after.len() >= 20, "live scene intact after rejected UIX reload");
+
+    // 6. Deterministic Input Recorder & Replayer JSONL round-trip
+    wb.app.recorder_mut().clear();
+    wb.app.recorder_mut().set_enabled(true);
+    let ptr_down = seam::SeamInputEvent::pointer_down {
+        x: 120.0,
+        y: 20.0,
+        button: 1,
+        now_ms: 400,
+    };
+    let ptr_up = seam::SeamInputEvent::pointer_up { x: 120.0, y: 20.0, button: 1 };
+    let key_ev = seam::SeamInputEvent::key_down { key: 0x41, mods: 0 };
+    let primary_wid = seam::SeamHost::primary_window_id().repr();
+    wb.app.recorder_mut().record_input(400, primary_wid, &ptr_down);
+    wb.app.recorder_mut().record_input(416, primary_wid, &ptr_up);
+    wb.app.recorder_mut().record_input(432, primary_wid, &key_ev);
+    wb.app.recorder_mut().set_enabled(false);
+    assert(wb.app.recorder().len() == 3, "recorder captured 3 deterministic events");
+
+    let trace_path = join_path(tmp_dir, "seam_qa_trace.jsonl");
+    match wb.app.recorder().save_jsonl(trace_path.view()) {
+        ok() => {},
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "recorder.save_jsonl failed");
+        },
+    };
+    var replayer = match seam::SeamReplayer::load_jsonl(trace_path.view()) {
+        ok(r) => move r,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "SeamReplayer::load_jsonl failed");
+            return;
+        },
+    };
+    assert(replayer.len() == 3, "SeamReplayer loaded exact 3 recorded events");
+    let replayed = wb.app.replay_step(&mut replayer, 500);
+    assert(replayed == 3, "replay_step dispatched all 3 recorded events");
+    assert(replayer.is_finished(), "replayer marked finished after replay_step");
+
+    // 7. Multi-Window Lifecycle & Native CursorKind
+    let pop_wid = match wb.app.create_window(
+        seam::WindowOptions::new("Alloy Popout QA", 640, 480)
+    ) {
+        ok(id) => id,
+        err(e) => {
+            discard io::println(e.message.view());
+            assert(false, "create_window popout failed");
+            return;
+        },
+    };
+    let focused_ok = wb.app.focus_window(pop_wid);
+    assert(focused_ok, "focus_window succeeded on popout");
+    let closed_ok = wb.app.close_window(pop_wid);
+    assert(closed_ok, "close_window succeeded on popout");
+
+    wb.pending_cursor_kind = 3; // ResizeEW
+    wb.apply_pending_cursor();
+
+    var summary = String::from("SEAM_DRIVER_QA_TEST: OK (tree=");
+    summary.push_str(studio_platform::format_u64(tree.len() as u64).view());
+    summary.push_str(" nodes=");
+    summary.push_str(studio_platform::format_u64(nodes.len() as u64).view());
+    summary.push_str(" clip_untrusted=");
+    summary.push_str(studio_platform::format_u64(clip_untrusted.len() as u64).view());
+    summary.push_str(" draws=");
+    summary.push_str(studio_platform::format_u64(fstats.draw_calls).view());
+    summary.push_str(" quads=");
+    summary.push_str(studio_platform::format_u64(fstats.quad_count).view());
+    summary.push_str(" replayed=");
+    summary.push_str(studio_platform::format_u64(replayed as u64).view());
+    summary.push(')');
+    discard io::println(summary.view());
+}
+
+fn main() {
+    let td = match fs::TempDir::new() {
+        ok(d) => move d,
+        err(_) => {
+            assert(false, "TempDir::new failed");
+            return;
+        },
+    };
+    let tmp_dir = td.path().to_string_lossy();
+
+    var wb = match studio_workbench::build_studio_app(
+        "Alloy Seam Driver QA",
+        1280,
+        800,
+        true,
+        seam::BackendPreference::headless,
+    ) {
+        ok(w) => move w,
+        err(_) => {
+            assert(false, "build_studio_app headless failed");
+            return;
+        },
+    };
+
+    run_qa_suite(&mut wb, tmp_dir.view());
+    match (move wb).shutdown() {
+        ok() => {},
+        err(_) => {
+            // Headless shutdown cleanup error does not invalidate completed QA assertions.
+        },
+    };
+}

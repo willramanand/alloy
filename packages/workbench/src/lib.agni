@@ -295,6 +295,8 @@ pub import tool_views::truncate_ellipsis;
 
 import seam::AppBuilder;
 import seam::BackendPreference;
+import seam::ChromeHitConfig;
+import seam::CursorKind;
 import seam::KeyChord;
 import seam::SeamApp;
 import seam::SeamError;
@@ -320,6 +322,8 @@ import veyl::a11y::tree::ROLE_CANVAS;
 
 @target::os("windows")
 import veyl::DirectWriteBackend;
+@target::os("linux")
+import veyl::PortableTextBackend;
 
 pub const PACKAGE_NAME: StringView = "studio_workbench";
 pub const STUDIO_APP_ID: StringView = "dev.agni.alloy";
@@ -332,10 +336,13 @@ pub enum StudioTextBackend: TextBackend {
     dwrite { pub inner: DirectWriteBackend },
 }
 
-/// Platform text shaping backend used by `StudioWorkbench` (non-Windows).
+/// Platform text shaping backend used by `StudioWorkbench` (Linux).
+/// Uses real `veyl::PortableTextBackend` (FreeType + HarfBuzz + fontconfig), falling back
+/// to `MockTextBackend` only if native font libraries are unavailable.
 @target::os("linux")
 pub enum StudioTextBackend: TextBackend {
     mock { pub inner: MockTextBackend },
+    portable { pub inner: PortableTextBackend },
 }
 
 /// Shapes a paragraph through the active platform text backend.
@@ -358,6 +365,9 @@ pub mut fn StudioTextBackend.shape_paragraph(req: &ParagraphReq, out: &mut Shape
         .mock { inner } => {
             inner.shape_paragraph(req, out);
         },
+        .portable { inner } => {
+            inner.shape_paragraph(req, out);
+        },
     };
 }
 
@@ -372,7 +382,12 @@ pub fn StudioTextBackend.is_native(): bool {
 
 /// Returns `true` when backed by a real native shaper (Linux).
 @target::os("linux")
-pub fn StudioTextBackend.is_native(): bool => false;
+pub fn StudioTextBackend.is_native(): bool {
+    return match self {
+        .mock { inner: _ } => false,
+        .portable { inner: _ } => true,
+    };
+}
 
 fn create_text_backend(headless: bool): StudioTextBackend fails SeamError {
     if (headless) {
@@ -398,7 +413,14 @@ fn create_text_backend(headless: bool): StudioTextBackend fails SeamError {
         };
     }
     @target::os("linux") {
-        return ok(StudioTextBackend::mock { inner: MockTextBackend::new() });
+        match PortableTextBackend::new("JetBrains Mono") {
+            ok(ptb) => {
+                return ok(StudioTextBackend::portable { inner: move ptb });
+            },
+            err(_) => {
+                return ok(StudioTextBackend::mock { inner: MockTextBackend::new() });
+            },
+        };
     }
 }
 
@@ -762,6 +784,14 @@ pub struct StudioWorkbench {
     pub dragging_splitter: u8;
     /// Last OS cursor shape code pushed to `SceneHost.set_cursor` (`255` = unset).
     last_applied_cursor_kind: u8;
+    // Wave 27: Seam/Veyl 0.15.0 native inspection, custom chrome & pop-out state
+    pub pending_highlight_uix_node: i64;
+    pub pending_popout_window: bool;
+    pub pending_hot_reload_uix: bool;
+    pub pending_toggle_record_trace: bool;
+    pub trace_recording_active: bool;
+    selected_uix_node_raw: u64;
+    last_chrome_hit_w: i32;
     /// Responsive hover state across all canvases.
     pub hover: UiHoverState;
 }
@@ -1100,6 +1130,13 @@ pub fn build_studio_app(
         pending_git_commit_msg: String::new(),
         dragging_splitter: 0,
         last_applied_cursor_kind: 255,
+        pending_highlight_uix_node: -1,
+        pending_popout_window: false,
+        pending_hot_reload_uix: false,
+        pending_toggle_record_trace: false,
+        trace_recording_active: false,
+        selected_uix_node_raw: 0,
+        last_chrome_hit_w: 0,
         hover: UiHoverState::none(),
     };
     wb.shell.sync_to_host(&mut wb.app.host);
@@ -2612,6 +2649,14 @@ pub mut fn StudioWorkbench.open_chrome_dropdown(
                 "",
                 false
             );
+            push_dd_item(
+                &mut self.chrome_dropdown.items,
+                "__tab_popout__",
+                "Pop Out Window",
+                "",
+                "",
+                false
+            );
         },
         .right_more => {
             push_dd_item(
@@ -2687,6 +2732,26 @@ pub mut fn StudioWorkbench.open_chrome_dropdown(
                 "",
                 "",
                 false
+            );
+            push_dd_item(
+                &mut self.chrome_dropdown.items,
+                "__right_popout__",
+                "Pop Out Inspector Window",
+                "",
+                "",
+                false
+            );
+            push_dd_item(
+                &mut self.chrome_dropdown.items,
+                "__right_record_trace__",
+                if (self.trace_recording_active) {
+                    "Stop Input Trace"
+                } else {
+                    "Record Input Trace"
+                },
+                "",
+                "",
+                self.trace_recording_active
             );
             push_dd_item(
                 &mut self.chrome_dropdown.items,
@@ -3282,6 +3347,9 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
         self.dirty_canvases = 0x7FFFF;
     }
     let win_w = if (win_m.logical_width > 200) { win_m.logical_width as f32 } else { 1440.0 };
+    if ((win_w as i32) != self.last_chrome_hit_w) {
+        self.sync_custom_chrome_hits(win_w);
+    }
 
     // Top frameless window chrome canvas
     if (self.chrome_canvas.is_valid()) {
@@ -4157,6 +4225,27 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                 }
                             }
                             self.pending_open_problem_location = move loc;
+                        }
+                        self.dirty_canvases = self.dirty_canvases | (1 << 10);
+                        self.app.host.scene_mut().mark_canvas_dirty(self.right_tool_canvas);
+                    } else if (self.right_tool.mode == RightToolViewMode::uix_live_tree) {
+                        if (self.right_tool.hit_test_uix_hot_reload_btn(
+                            ev_buf[i].local_x,
+                            ev_buf[i].local_y,
+                            rext.0
+                        )) {
+                            self.pending_hot_reload_uix = true;
+                        } else if let trow = self.right_tool.hit_test_uix_tree_row(
+                            ev_buf[i].local_y
+                        ) {
+                            let raw = self.right_tool.uix_tree_rows[trow].node_id_raw;
+                            if (raw != 0 && self.selected_uix_node_raw == raw) {
+                                self.selected_uix_node_raw = 0;
+                                self.pending_highlight_uix_node = -2;
+                            } else {
+                                self.selected_uix_node_raw = raw;
+                                self.pending_highlight_uix_node = raw as i64;
+                            }
                         }
                         self.dirty_canvases = self.dirty_canvases | (1 << 10);
                         self.app.host.scene_mut().mark_canvas_dirty(self.right_tool_canvas);
@@ -8893,6 +8982,8 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                     self.dirty_canvases = self.dirty_canvases | (1 << 5);
                                 } else if (item_id.view() == "__tab_split__") {
                                     self.execute_action(CMD_VIEW_SPLIT);
+                                } else if (item_id.view() == "__tab_popout__") {
+                                    self.pending_popout_window = true;
                                 }
                                 self.shell.sync_to_host(&mut self.app.host);
                             },
@@ -8934,6 +9025,10 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
                                         ay
                                     );
                                     keep_dd_open = true;
+                                } else if (item_id.view() == "__right_popout__") {
+                                    self.pending_popout_window = true;
+                                } else if (item_id.view() == "__right_record_trace__") {
+                                    self.pending_toggle_record_trace = true;
                                 } else if (item_id.view() == "__right_hide__") {
                                     self.shell.right_dock_open = false;
                                 }
@@ -9500,11 +9595,68 @@ pub mut fn StudioWorkbench.drain_canvas_interactions() {
         }
     }
     if (self.pending_cursor_kind != self.last_applied_cursor_kind) {
-        self.last_applied_cursor_kind = self.pending_cursor_kind;
-        self.app.host.scene_mut().set_cursor(
-            cursor_shape_from_kind(self.pending_cursor_kind)
-        );
+        self.apply_pending_cursor();
     }
+}
+
+/// Applies `pending_cursor_kind` (`0..9`) to both the Veyl scene host and Seam window cursor API.
+pub mut fn StudioWorkbench.apply_pending_cursor() {
+    self.last_applied_cursor_kind = self.pending_cursor_kind;
+    let ck: CursorKind = match self.pending_cursor_kind {
+        1 => CursorKind::text,
+        2 => CursorKind::pointer,
+        3 => CursorKind::resize_ew,
+        4 => CursorKind::resize_ns,
+        5 => CursorKind::resize_nesw,
+        6 => CursorKind::resize_nwse,
+        7 => CursorKind::move_cursor,
+        8 => CursorKind::wait,
+        9 => CursorKind::not_allowed,
+        _ => CursorKind::default,
+    };
+    self.app.set_cursor(ck);
+    self.app.host.scene_mut().set_cursor(cursor_shape_from_kind(self.pending_cursor_kind));
+}
+
+/// Registers native Win11 Snap Layouts maximize button & interactive titlebar exclusions
+/// matching exact `paint_top_chrome_hover` coordinates.
+pub mut fn StudioWorkbench.sync_custom_chrome_hits(win_w: f32) {
+    let w = if (win_w > 200.0) { win_w } else { 1280.0 };
+    let bh = TOP_CHROME_HEIGHT as i32;
+    let close_x = w - 38.0;
+    let max_x = close_x - 38.0;
+    let min_x = max_x - 38.0;
+    let flask_x = min_x - 36.0;
+    let hammer_x = flask_x - 28.0;
+    let bug_x = hammer_x - 28.0;
+    let run_w: f32 = 82.0;
+    let run_x = bug_x - run_w - 10.0;
+    let dbg_w: f32 = 76.0;
+    let dbg_x = run_x - dbg_w - 8.0;
+
+    var cfg = ChromeHitConfig::new(bh, 6);
+    cfg.set_max_button(max_x as i32, 0, 38, bh - 1);
+    cfg.add_exclusion(94, 8, 102, 28); // folder
+    if (w > 980.0) {
+        cfg.add_exclusion(198, 8, 78, 28); // git
+    }
+    let pill_w: f32 = if (w >= 1180.0) { 340.0 } else if (w >= 900.0) { 240.0 } else { 150.0 };
+    var pill_x = (w - pill_w) * 0.5;
+    if (pill_x < 288.0) {
+        pill_x = 288.0;
+    }
+    if (pill_x + pill_w + 14.0 < dbg_x) {
+        cfg.add_exclusion(pill_x as i32, 8, pill_w as i32, 28); // search pill
+    }
+    cfg.add_exclusion(dbg_x as i32, 8, dbg_w as i32, 28); // config
+    cfg.add_exclusion(run_x as i32, 8, run_w as i32, 28); // run + dropdown
+    cfg.add_exclusion((bug_x + 1.0) as i32, 9, 25, 26); // debug icon
+    cfg.add_exclusion((hammer_x + 1.0) as i32, 9, 25, 26); // build icon
+    cfg.add_exclusion((flask_x + 1.0) as i32, 9, 25, 26); // test icon
+    cfg.add_exclusion(min_x as i32, 0, 38, bh - 1); // minimize
+    cfg.add_exclusion(close_x as i32, 0, 38, bh - 1); // close
+    discard self.app.set_custom_chrome(null, &cfg);
+    self.last_chrome_hit_w = w as i32;
 }
 
 /// Drains custom UIX events and Seam command actions into live workbench state.
@@ -9626,6 +9778,9 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
         self.dirty_canvases = 0x7FFFF;
     }
     let win_w = if (win_m.logical_width > 200) { win_m.logical_width as f32 } else { 1440.0 };
+    if ((win_w as i32) != self.last_chrome_hit_w) {
+        self.sync_custom_chrome_hits(win_w);
+    }
     let fallback_ew = if (win_m.logical_width > 680) {
         (win_m.logical_width - 644) as f32
     } else {
@@ -9813,6 +9968,13 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
                     }
                     if (self.shell.status.trust == TrustBadge::untrusted) {
                         let bw_u = self.primary_view.viewport_w;
+                        dl.begin_region(
+                            "banner.untrusted",
+                            "banner",
+                            "Restricted Mode",
+                            [0.0, 0.0, bw_u, 28.0],
+                            false
+                        );
                         dl.rect(
                             [0.0, 0.0, bw_u, 28.0],
                             CanvasShapeStyle {
@@ -9827,6 +9989,13 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
                             11.5,
                             0xF5B7_42FF,
                             CanvasTextOptions { family: FONT_UI, weight: 600, .. }
+                        );
+                        dl.begin_region(
+                            "banner.trust_btn",
+                            "button",
+                            "Trust Workspace",
+                            [bw_u - 134.0, 4.0, 122.0, 20.0],
+                            true
                         );
                         dl.rounded_rect(
                             [bw_u - 134.0, 4.0, 122.0, 20.0],
@@ -9844,6 +10013,8 @@ pub mut fn StudioWorkbench.paint_and_step(now_ms: u64): bool fails SeamError {
                             0xFFFF_FFFF,
                             CanvasTextOptions { family: FONT_UI, weight: 600, .. }
                         );
+                        dl.end_region();
+                        dl.end_region();
                     }
                 }
                 sc.mark_canvas_dirty(self.primary_canvas);

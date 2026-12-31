@@ -11,6 +11,8 @@ import std::ops;
 import std::path::PathView;
 import std::process::Command;
 import std::process::Stdio;
+@target::family("posix")
+import std::process::find_program;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf16;
@@ -538,25 +540,213 @@ pub fn reveal_in_file_explorer(path: StringView): bool {
 // ---- Non-Windows explicit stubs ----
 
 @target::family("posix")
+fn posix_first_trimmed_line(bytes: Slice<u8>): String? {
+    var end = bytes.len();
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 10 || bytes[i] == 13) {
+            end = i;
+            break;
+        }
+    }
+    var start: usize = 0;
+    while (start < end && (bytes[start] == 32 || bytes[start] == 9)) {
+        start += 1;
+    }
+    while (end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9)) {
+        end -= 1;
+    }
+    if (end <= start) {
+        return null;
+    }
+    return String::from_utf8_lossy(bytes[start..end]);
+}
+
+@target::family("posix")
+fn posix_has_program(name: StringView): bool {
+    return match find_program(name) {
+        ok(opt) => opt != null,
+        err(_e) => false,
+    };
+}
+
+@target::family("posix")
 pub fn set_native_cursor(_kind: NativeCursorKind) {}
 
 @target::family("posix")
-pub fn pick_folder_dialog(_title: StringView): String? {
+pub fn pick_folder_dialog(title: StringView): String? {
+    if (path_has_nul(title.bytes())) {
+        return null;
+    }
+    if (posix_has_program("zenity")) {
+        var title_arg = String::from("--title=");
+        title_arg.push_str(title);
+        let cmd = Command::new(
+            "zenity"
+        ).arg("--file-selection").arg("--directory").arg(&title_arg);
+        match cmd.output() {
+            ok(out) => {
+                if (out.status.success()) {
+                    return posix_first_trimmed_line(out.stdout.as_slice());
+                }
+                return null;
+            },
+            err(_e) => {
+                // Fall through to kdialog fallback if zenity failed to execute.
+            },
+        }
+    }
+    if (posix_has_program("kdialog")) {
+        var title_arg = String::from("--title=");
+        title_arg.push_str(title);
+        let cmd = Command::new(
+            "kdialog"
+        ).arg("--getexistingdirectory").arg(".").arg(&title_arg);
+        match cmd.output() {
+            ok(out) => {
+                if (out.status.success()) {
+                    return posix_first_trimmed_line(out.stdout.as_slice());
+                }
+                return null;
+            },
+            err(_e) => {
+                return null;
+            },
+        }
+    }
     return null;
 }
 
 @target::family("posix")
 pub fn pick_save_file_dialog(
-    _title: StringView,
-    _default_name: StringView,
-    _initial_dir: StringView
+    title: StringView,
+    default_name: StringView,
+    initial_dir: StringView
 ): String? {
+    if (
+        path_has_nul(title.bytes()) || path_has_nul(default_name.bytes()) ||
+            path_has_nul(initial_dir.bytes())
+    ) {
+        return null;
+    }
+    var seed = String::new();
+    if (!initial_dir.is_empty() && !default_name.is_empty()) {
+        let joined = PathView::new(initial_dir).join(PathView::new(default_name));
+        seed = String::from_utf8_lossy(joined.as_bytes());
+    } else if (!default_name.is_empty()) {
+        seed = String::from(default_name);
+    } else if (!initial_dir.is_empty()) {
+        seed = String::from(initial_dir);
+    }
+    if (posix_has_program("zenity")) {
+        var title_arg = String::from("--title=");
+        title_arg.push_str(title);
+        var cmd = Command::new(
+            "zenity"
+        ).arg("--file-selection").arg("--save").arg("--confirm-overwrite").arg(&title_arg);
+        if (!seed.is_empty()) {
+            var fn_arg = String::from("--filename=");
+            fn_arg.push_str(&seed);
+            cmd = (move cmd).arg(&fn_arg);
+        }
+        match cmd.output() {
+            ok(out) => {
+                if (out.status.success()) {
+                    return posix_first_trimmed_line(out.stdout.as_slice());
+                }
+                return null;
+            },
+            err(_e) => {
+                // Fall through to kdialog fallback if zenity failed to execute.
+            },
+        }
+    }
+    if (posix_has_program("kdialog")) {
+        var kseed = if (seed.is_empty()) { String::from(".") } else { seed.clone() };
+        let kb = kseed.as_bytes();
+        if (kb.len() > 0 && kb[0] == 45) { // '-'
+            var safe_seed = String::from("./");
+            safe_seed.push_str(&kseed);
+            kseed = move safe_seed;
+        }
+        var title_arg = String::from("--title=");
+        title_arg.push_str(title);
+        let cmd = Command::new("kdialog").arg("--getsavefilename").arg(&kseed).arg(&title_arg);
+        match cmd.output() {
+            ok(out) => {
+                if (out.status.success()) {
+                    return posix_first_trimmed_line(out.stdout.as_slice());
+                }
+                return null;
+            },
+            err(_e) => {
+                return null;
+            },
+        }
+    }
     return null;
 }
 
 @target::family("posix")
-pub fn reveal_in_file_explorer(_path: StringView): bool {
-    return false;
+pub fn reveal_in_file_explorer(path: StringView): bool {
+    let pb = path.bytes();
+    if (pb.len() == 0 || path_has_nul(pb)) {
+        return false;
+    }
+    let pv = PathView::new(path);
+    let exists = match fs::exists(pv) {
+        ok(b) => b,
+        err(_e) => false,
+    };
+    if (!exists) {
+        return false;
+    }
+    let abs_path = match fs::canonical(pv) {
+        ok(cp) => String::from_utf8_lossy(cp.as_bytes()),
+        err(_e) => {
+            return false;
+        },
+    };
+    let abs_pv = PathView::new(&abs_path);
+    @target::os("macos") {
+        let cmd = Command::new(
+            "open"
+        ).arg(
+            "-R"
+        ).arg(
+            "--"
+        ).arg(&abs_path).stdin(Stdio::null_io).stdout(Stdio::null_io).stderr(Stdio::null_io);
+        return match cmd.start() {
+            ok(_child) => true,
+            err(_e) => false,
+        };
+    }
+    @target::os("linux") {
+        var open_target = abs_path.clone();
+        match fs::metadata(abs_pv) {
+            ok(meta) => {
+                if (!meta.is_dir()) {
+                    if let par = abs_pv.parent() {
+                        let ps = String::from_utf8_lossy(par.as_bytes());
+                        if (!ps.is_empty()) {
+                            open_target = move ps;
+                        }
+                    }
+                }
+            },
+            err(_e) => {
+                // Fall back to canonical path directly.
+            },
+        }
+        let cmd = Command::new(
+            "xdg-open"
+        ).arg(
+            &open_target
+        ).stdin(Stdio::null_io).stdout(Stdio::null_io).stderr(Stdio::null_io);
+        return match cmd.start() {
+            ok(_child) => true,
+            err(_e) => false,
+        };
+    }
 }
 
 @target::family("posix")
